@@ -206,7 +206,7 @@ prompts/
   phase-4-ship.md       ← 提 PR + 飞书评论回写
      │
      │ runPlanWorkflow 启动时
-     │ buildSuperPrompt() 把 4 个 phase prompt 一次性串成 super-prompt
+     │ buildSuperPrompt() 把 4 个 phase prompt 一次性串成 super-prompt（V0.2 历史名；现为 task-prompts.ts 的 buildSuperPromptWithBudget，只拼 `_super.md` 模板）
      │ {{taskId}} / {{repoPath}} / {{feishuStoryUrl}} / {{artifactPath}} / {{prevArtifactPath}} / ... 占位符替换
      ▼
   agent.send(superPrompt)  ← 一次 SDK Run 跑完全程
@@ -498,7 +498,7 @@ V1 = `spec → [feedback] → plan → [feedback] → build → [feedback] → �
 
 ## 16. Chat 模式架构（重要、写 chat 相关代码前必读）
 
-> 2026-05-09 ~ 2026-05-11 拍板。Chat 模式是 plan→build 阶段化流程之外的**第二条主线**、形态上是单 SDK Run 长循环、跟 plan 模式共享基础设施但 runner / API 路由 / UI 完全独立。
+> 2026-05-09 ~ 2026-05-11 拍板。Chat 模式是 plan→build 阶段化流程之外的**第二条主线**、形态上是单 SDK Run 长循环、跟 plan 模式共享基础设施但 runner / API 路由独立（2026-12-01 起对话层 UI——事件流 / 输入区 / 队列 / 停止——与 task 同一套共享代码，见 `docs/conversation-core.md`）。
 >
 > ⚠️ **V0.3.5 + V0.4 重大改动**（本节正文还停留在 2026-05-11 的描述、阅读时叠加这些变更）：
 >
@@ -696,7 +696,7 @@ start-workflow：
   POST /api/tasks/[id]/start-workflow
     ├─ patchPhase taskStatus=running、currentPhase=context
     ├─ Agent.create(task.repoPath、{ mcpServers: { aiFlowChat, ...userMcp }, model })
-    ├─ buildSuperPrompt() 一次性拼出 4 phase 的完整指令书
+    ├─ buildSuperPrompt() 一次性拼出 4 phase 的完整指令书（V0.2 历史名；现为 buildSuperPromptWithBudget，见文首「整篇 archived」）
     ├─ agent.send(superPrompt) → 拿到 run
     └─ fire-and-forget、立即返回 { task, already }
 

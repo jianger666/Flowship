@@ -21,10 +21,7 @@ import {
 
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
 import type { Task } from "@/lib/types";
-import {
-  removePendingByQueueFailed,
-  removePendingByUserReply,
-} from "@/lib/chat-pending-reconcile";
+import { removePendingByQueueFailed } from "@/lib/chat-pending-reconcile";
 
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-ownership-r32-qf-"));
 const DATA_DIR = path.join(TMP_ROOT, "data");
@@ -371,23 +368,6 @@ describe("R31-1 / R32：前端 pending reducer 按 itemId 对账", () => {
     ];
     const next = removePendingByQueueFailed(prev, ["a", "c"]);
     expect(next).toEqual([{ itemId: "b", displayText: "B" }]);
-  });
-
-  it("② user_reply 优先按 meta.queueItemId；无 id 时 displayText 兜底", () => {
-    const prev = [
-      { itemId: "x1", displayText: "same-text" },
-      { itemId: "x2", displayText: "same-text" },
-    ];
-    // 同文案两条：按 id 只清精确那条
-    const byId = removePendingByUserReply(prev, {
-      text: "same-text",
-      meta: { queueItemId: "x2" },
-    });
-    expect(byId).toEqual([{ itemId: "x1", displayText: "same-text" }]);
-
-    // 旧事件无 queueItemId：按文案清第一条匹配
-    const byText = removePendingByUserReply(prev, { text: "same-text" });
-    expect(byText).toEqual([{ itemId: "x2", displayText: "same-text" }]);
   });
 
   it("② 图/附件 pending 同样只靠 itemId（文案相同也不误伤）", () => {

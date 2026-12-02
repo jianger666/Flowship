@@ -163,13 +163,3 @@ export const unmarkViewed = (map: ViewedMap, key: string): ViewedMap => {
   return out;
 };
 
-/** 只保留 liveKeys 里还存在的条目（文件已不在改动列表里就清掉）；无变化时原样返回 */
-export const pruneViewed = (map: ViewedMap, liveKeys: ReadonlySet<string>): ViewedMap => {
-  const keys = Object.keys(map);
-  if (keys.every((k) => liveKeys.has(k))) return map;
-  const out = emptyMap();
-  for (const k of keys) {
-    if (liveKeys.has(k)) out[k] = map[k];
-  }
-  return out;
-};

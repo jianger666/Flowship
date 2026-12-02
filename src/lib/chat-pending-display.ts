@@ -10,7 +10,10 @@
  * - inflight：立即发送途中（提交时没有 run 在跑、网络状态正常）
  *             → 渲染成正式用户气泡 + 列表末尾「准备环境… / 正在恢复对话… / 正在发送…」进度行
  * - queued：提交时 run 在跑，这条排在后面 → 虚线 + 「排队中…」+ 可编辑 / 删除
- * - undefined：HTTP 状态未知 / 终态未知（uncertain），或 task 模式的占位 → 沿用旧样式，如实写「发送中…」
+ * - undefined：HTTP 状态未知 / 终态未知（uncertain）→ 沿用旧样式，如实写「发送中…」
+ *
+ * chat 与 task 共用这套分类（task 只有「run 没在跑、直发」才放占位，恒 inflight；排队发送不放占位、
+ * 由输入条上方的排队条表达）。
  *
  * 为什么 queued 要「提交时刻快照」而不能在渲染时看 isRunning：
  * 立即发送路径里 agent.send 受理（runStatus→running）早于 user_reply 落盘，
@@ -86,7 +89,9 @@ export const shouldShowSendLoading = (s: {
  * 阶段文案（< 3s 说「准备环境…」、之后说「等待模型响应…」）也跟着退回去。带上服务端落盘的
  * user_reply 时间，重挂后就能接着数。
  *
- * 取「最近一条 user_reply」：进度行出现时（`isRunning && 末项是用户消息 / 纯启动组`）它就是本轮的起点。
+ * 取「最近一条触发本轮的事件」：用户消息（user_reply），或推进新 action（action_start，task 的一轮 run
+ * 由它起头、前面最近的 user_reply 可能是几小时前的——只认 user_reply 会把「已等待」算成几小时）。
+ * 进度行出现时（`isRunning && 末项是用户消息 / 纯启动组`）它就是本轮的起点。
  * 有 inflight 占位时不取：user_reply 还没落盘，流里最近的那条是**上一轮**的，取了会把「已等待」
  * 一上来就算成几分钟——这时进度行是刚挂载的，按挂载起算本来就对。
  */
@@ -97,7 +102,7 @@ export const loadingSinceTs = (
   if (hasInflight) return undefined;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i]!;
-    if (it.kind !== "user_reply") continue;
+    if (it.kind !== "user_reply" && it.kind !== "action_start") continue;
     return typeof it.ts === "number" && Number.isFinite(it.ts) && it.ts > 0 ? it.ts : undefined;
   }
   return undefined;
@@ -160,26 +165,22 @@ export const shouldShowComposerStopOnly = (s: {
   !shouldShowComposerRunning(s);
 
 /**
- * 输入框能不能输入（第三轮 review D7-03）。
+ * 事件流底部的状态行槽位要不要预留（chat / task 同一条规则）。
  *
- * `submitting`（提交飞行中）**要算进可输入**：编辑器在 POST 飞行期间不锁（第二轮 V5-01：发完能立刻补一句 / 贴图），
- * 防双发靠提交闩锁（lib/composer-actions 的 createSubmitLatch，event-stream 持有）+ ConversationComposer.handleSubmit / 发送键对 submitting 的拦截（composerSubmitBlock），不靠锁编辑器。
- * 之前 chat 的 `canReply = !isSubmitting` 折进来，空闲首发回车到服务端受理的 1.3–6.7s 整个编辑器灰掉。
+ * 运行期间（含刚按回车、还没 running 的那一小段）始终占住一行高度：状态行有 / 无（让位给流尾进度行、
+ * 两种状态切换的间隙）时，输入框和事件流可视区高度不变——不预留的话，状态行每出没一次输入框就整体上下跳一截。
  *
- * 注意只改「编辑器能不能输入」；行内动作（重发 / 重新生成 / 原地编辑 / 引用）仍看 `awaitingUser`（= canReply）。
+ * - 只看属主主 run：旁路群答疑在飞时空闲任务不该撑开一个空槽并动画伸缩（R3-05）；
+ * - `hasInflight` / `submitting` 是「刚按回车、服务端还没受理」那 1.3–6.7s——槽位提前预留，受理后不再从无到有地顶一下。
  */
-export const deriveComposeEnabled = (s: {
-  /** 调用方说「可回复」（chat：!isSubmitting；缺省 awaiting_user） */
-  awaitingUser: boolean;
-  awaitingAsk: boolean;
-  isRunning: boolean;
-  allowQueueWhileRunning: boolean;
+export const shouldReserveStatusSlot = (s: {
+  /** 属主主 run 是否在跑（不含旁路群答疑） */
+  mainRunActive: boolean;
+  /** 有「立即发送途中」的占位（user_reply 还没落盘） */
+  hasInflight: boolean;
+  /** 本地提交飞行中 */
   submitting: boolean;
-}): boolean =>
-  s.awaitingUser ||
-  s.awaitingAsk ||
-  (s.isRunning && s.allowQueueWhileRunning) ||
-  s.submitting;
+}): boolean => s.mainRunActive || s.hasInflight || s.submitting;
 
 /**
  * 点停止键：现在就停，还是等这次提交落地再停。

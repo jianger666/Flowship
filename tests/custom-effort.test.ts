@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   CUSTOM_EFFORT_PARAM_ID,
   DEFAULT_THINKING_VALUE,
-  defaultEffortValue,
   parseCatalogThinkingValues,
   parseEffortValues,
   reasoningFieldsFromCatalog,
@@ -367,7 +366,7 @@ describe("custom-effort / models.dev", () => {
     ).toBe("max");
   });
 
-  it("Default / 没带档 → 不传 thinkingLevel，不再回落到第一档", () => {
+  it("Default / 没带档 → 不传 thinkingLevel，不再回落到第一档（custom-agent-backend 据此决定要不要给模型发思考档）", () => {
     expect(thinkingLevelFromParams()).toBeUndefined();
     expect(
       thinkingLevelFromParams([{ id: "thinking", value: "default" }]),
@@ -376,11 +375,10 @@ describe("custom-effort / models.dev", () => {
     expect(thinkingLevelFromParams([{ id: "effort", value: "high" }])).toBe("high");
     expect(thinkingLevelFromParams([{ id: "effort", value: "none" }])).toBe("off");
     expect(thinkingLevelFromParams([{ id: "thinking", value: "off" }])).toBe("off");
+    // 选的档不在该模型支持的档位里 → 不传（而不是挑一个近似档）
     expect(
       thinkingLevelFromParams([{ id: "effort", value: "xhigh" }], ["high", "max"]),
     ).toBeUndefined();
-    expect(defaultEffortValue(["minimal", "low", "high"])).toBe("default");
-    expect(defaultEffortValue([])).toBeUndefined();
   });
 
   it("trigger 常显思考档：没写进 params 的 Default 也要标，不能只靠截断后的模型名", () => {

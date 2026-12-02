@@ -325,11 +325,6 @@ export interface PendingGroupReply {
   chatId: string;
   /** 发起人 open_id（回群时 @ 他） */
   requesterOpenId: string;
-  /**
-   * 回群时要不要 @ 发起人。缺省 true（人类和机器人提问都 @；发起方吃掉后静默，一轮结束）。
-   * false = 只发正文不 @——保留字段，兼容旧登记/旧单测，新登记不再置 false。
-   */
-  atRequester?: boolean;
   /** 发起人姓名（@ 标签展示名 / 事件 meta） */
   requesterName: string;
   /**
@@ -359,8 +354,6 @@ export interface PendingGroupReply {
    * 流式卡上就成了永远只有一句话、每次调工具整句被替换）。
    */
   answer: string;
-  /** 最近一个被工具调用截断的非空段落（旧语义的遗留字段：现在只作调试 / 单测可见，不再参与「发什么」的判定） */
-  lastSegment: string;
   /**
    * 本 run 里已被 tool_call 收段的全部非空段落（trim 后、按时间序）。
    * 群里发的终稿 = 这些 + 当前段 `answer`，用空行拼（{@link visibleGroupReplyText}）。
@@ -590,7 +583,6 @@ export const rememberGroupReply = (
   entry: Omit<
     PendingGroupReply,
     | "answer"
-    | "lastSegment"
     | "closedSegments"
     | "startedAt"
     | "awaitingMessages"
@@ -627,7 +619,6 @@ export const rememberGroupReply = (
   list.push({
     ...rest,
     answer: "",
-    lastSegment: "",
     startedAt: now,
     createdAt: now,
     expiresAt: now + GROUP_REPLY_TTL_MS,
@@ -773,7 +764,7 @@ const AWAITING_MESSAGES_MAX = 50;
 const CLOSED_SEGMENTS_MAX = 200;
 
 /**
- * 本 run 又调了一次工具 → 当前段结束：非空就追加进 `closedSegments`（并记 `lastSegment`）、`answer` 清空。
+ * 本 run 又调了一次工具 → 当前段结束：非空就追加进 `closedSegments`、`answer` 清空。
  *
  * 分段的目的**不再是「只发最后一段」**（2026-11-09 撤：那样流式卡上永远只有一句话、每调一次工具整句换掉，
  * 看起来像卡死）——而是让群里的内容按「段」累积：终稿 / 流式正文 = 全部段落用空行拼起来
@@ -794,7 +785,6 @@ export const closeGroupReplySegment = (
   if (!entry || entry.kind !== "question") return;
   const seg = entry.answer.trim();
   if (!seg) return;
-  entry.lastSegment = seg;
   const closed = entry.closedSegments ?? [];
   closed.push(seg);
   if (closed.length > CLOSED_SEGMENTS_MAX) closed.shift();
@@ -835,14 +825,6 @@ export const acceptGroupReplyMessage = (
   if (entry.answer.trim()) return;
   appendGroupReplyAnswer(taskId, runTag, text);
 };
-
-/**
- * 旧语义：当前段，空则退回上一非空段。**已不再被出向使用**（2026-11-09 起群里发累积全文，
- * 见 visibleGroupReplyText），仅保留给外部调用 / 单测。
- */
-export const finalGroupReplyText = (
-  entry: Pick<PendingGroupReply, "answer" | "lastSegment">,
-): string => entry.answer.trim() || (entry.lastSegment ?? "").trim();
 
 /**
  * 群里应该看到的**累积全文**：已收段落 + 当前段，用空行拼（只增不换——后一次一定以前一次为前缀，

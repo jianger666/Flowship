@@ -108,6 +108,15 @@ export type ActiveStatus = {
   yieldToTail?: boolean;
 };
 
+/**
+ * 状态行让位的判定（event-stream 与测试共用同一个函数，不各写一份）：
+ * 状态行标了 `yieldToTail`、且流尾确有进度行（PendingRow / BootStageRow / `__loading__`）→ 不画；其余原样。
+ */
+export const yieldStatusToTail = (
+  status: ActiveStatus | null,
+  tailHasProgressRow: boolean,
+): ActiveStatus | null => (status?.yieldToTail && tailHasProgressRow ? null : status);
+
 /** 工具都跑完、下一句还没出来：空等挂在这一句，不挂在 write 上（也是说不清上一个工具时的兜底文案） */
 export const PROCESSING_PLACEHOLDER_LABEL = "处理中…";
 
@@ -177,10 +186,10 @@ export const stallFallbackStatus = (stallSinceTs: number): ActiveStatus => ({
  * 工作过程组末尾要不要挂「处理中…」。
  * 本组已是流尾、没有还在跑的工具、正文还没开始流；末成员是 thinking 时思考行本身就是进度，不再叠一行。
  *
- * `statusLineVisible`：输入框上方的粘性状态行这一帧确实会画出来（chat 形态且有状态文案）。
+ * `statusLineVisible`：输入框上方的粘性状态行这一帧确实会画出来（chat / task 同一条状态行、有状态文案）。
  * 此时它已经在说「正在分析 X 的结果 · 12s」，组尾再转一圈「处理中…」就是同一句废话说两遍
  * （Bug 记录 #5 的现象描述：工作过程组末尾和输入框上方各有一遍「处理中…」）——让位给状态行。
- * task 形态没有状态行，仍由组尾这一行兜底。
+ * 状态行没有文案的那一帧（false），仍由组尾这一行兜底。
  */
 export const shouldShowProcessingPlaceholder = (input: {
   isRunning: boolean;
@@ -354,7 +363,7 @@ const MEMBER_KINDS = new Set<string>([
  * 启动链 info 进组（2026-09-23、用户嫌每次发消息刷 6 行）：
  * 唤醒 / 已唤醒 / 准备工作区 / 启动 agent / MCP 跳过——纯过程噪音、与 thinking 同档，
  * 收进工作过程组（跑着展开、完事收起）。后端事件不动，只收前端展示。
- * 「用户停止了…」「本次新增…批次」「已回复」等操作反馈不在此列、继续独立平铺。
+ * 「用户停止了…」「已回复」等操作反馈不在此列、继续独立平铺。
  *
  * 约定（2026-09-24，review 立约）：新增过程类 info 必须带 `meta.subkind` 机器字段、
  * 前端只认字段；中文前缀匹配仅兼容无字段的历史事件，别再加新前缀。
@@ -868,14 +877,19 @@ const deriveActiveStatusBase = (
     // task 形态一轮 run 的起点（推进了新 action）：和 user_reply 同理是回扫的终点——
     // 不能越过它去读上一个 action 的尾巴（否则新 action 刚启动就说成「正在分析 shell 的结果」，
     // 上个 action 里没回结果的孤儿 tool_call 也会混进「还在跑的工具」）。
-    // 与 user_reply 的区别：task 形态流尾没有 PendingRow 给这一段计时（那是 chat 回车后的占位），
-    // 所以这里自己带 action_start 的 ts 当起点、状态行走字；也不 yieldToTail（没有进度行可让）。
-    // 这一段正是「启动过程」组里 spinner 不转、唯一的活信号是页面头部「停止」的窗口（V16-05）。
+    // 与 user_reply 的区别：推进新 action（点按钮 / advance_next 登记）没有「用户发出去的那句话」可占位——
+    // PendingRow 只跟着「发出去、还没落盘的消息」走（chat / task 一视同仁：在 task 里敲回车发消息同样有占位），
+    // 推进不走消息通道，所以 action_start 落盘到启动提示落盘之间流尾什么在转的东西都没有——
+    // 状态行是唯一的「还在跑」信号（V16-05：页面头部「停止」是唯一的活信号的那个窗口），
+    // 所以这里自己带 action_start 的 ts 当起点、状态行走字。
+    // 一旦启动提示落盘成纯启动组，流尾就会挂上「准备环境…已等待 Ns」进度行（`__loading__`，起点同样取最近的
+    // action_start；两种会话同一条规则）——同一件事不能上下各说一遍，所以也 yieldToTail：
+    // 让不让位由调用方看流尾有没有进度行决定（yieldStatusToTail），没有进度行时状态行照常画、照常走字。
     // chat 的事件里不会有 action_start，这条分支对 chat 零影响
     if (ev.kind === "action_start") {
       return opts?.streaming
         ? idleBase({ label: "正在回复…" })
-        : idleBase({ label: "正在启动…", ...sinceOf(ev) });
+        : idleBase({ label: "正在启动…", yieldToTail: true, ...sinceOf(ev) });
     }
 
     // 自定义 pi 压缩：字已经在屏上，但 agent_settled 还没到——别继续说「正在回复」

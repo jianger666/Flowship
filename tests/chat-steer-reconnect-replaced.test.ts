@@ -52,6 +52,7 @@ const {
   canSteerChatRun,
   cancelChatRun,
   closeChatSessionUnconditional,
+  composeChatPrompt,
   hasChatSession,
   isChatRunActive,
   resumeChatSession,
@@ -253,7 +254,8 @@ describe("steer 在飞时自动重连摘实例 → 重排队、新实例上投�
       expect(mockResume).toHaveBeenCalledTimes(2);
       expect(reconnect.send).toHaveBeenCalledTimes(2);
       expect(String(reconnect.send.mock.calls[0]?.[0])).toContain("网络连接中断");
-      expect(reconnect.send.mock.calls[1]?.[0]).toBe(STEER_TEXT);
+      // 与普通 send 同口径：正文 + 每轮路径提醒（只一份——被重排的是原文、送出时才拼，不会叠加）
+      expect(reconnect.send.mock.calls[1]?.[0]).toBe(composeChatPrompt(STEER_TEXT));
       // 旧实例上的 steer 只发过一次、没有被再次 steer
       expect(a.steer).toHaveBeenCalledTimes(1);
       // 气泡只有 steer 路径落的那一条——重排条带 skipPersistEvent，flush 不再落 user_reply

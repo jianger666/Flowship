@@ -14,7 +14,9 @@
  * 修法：流尾是「只有启动链提示」的工作过程组、且 run 还在跑 = 模型还没开口，照样挂 `__loading__`；
  * 挂上后状态行让位、组尾的「处理中…」也让位（同一件事不上下各说一遍）。
  *
- * UI 在 node 环境跑不起来（见 vitest.config.ts），所以判定函数走纯函数测试，接线走源码契约。
+ * 两种会话同一条规则（2026-12-01 事件流统一：不再有「只在 chat 判」的闸）；
+ * 判定函数走纯函数测试；接线有两层：本文件的源码契约（挂载点 / 参数还在不在），和
+ * `tests/conversation-pane-render.test.ts` 里「启动窗口里流尾进度行与状态行二选一」的整树 SSR 渲染（最终 DOM 上看让位对不对）。
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -22,9 +24,11 @@ import { describe, expect, it } from "vitest";
 
 import { shouldShowSendLoading } from "@/lib/chat-pending-display";
 import {
+  deriveActiveStatus,
   groupChatRenderItems,
   isBootOnlyWorkGroup,
   shouldShowProcessingPlaceholder,
+  yieldStatusToTail,
   type ChatRenderItem,
 } from "@/lib/chat-turns";
 import type { StreamRenderItem } from "@/lib/tool-display";
@@ -108,11 +112,11 @@ describe("isBootOnlyWorkGroup", () => {
 });
 
 describe("切走再切回后的进度行：把纯函数拼成事件流里的判定", () => {
-  /** 与 event-stream 第三层 memo 同口径：末项是 user_reply，或（chat）是纯启动组 */
-  const loadingShown = (events: TaskEvent[], opts: { isRunning: boolean; isChat?: boolean; hasInflight?: boolean }) => {
+  /** 与 event-stream 第三层 memo 同口径：末项是 user_reply，或是纯启动组（没有会话形态参数） */
+  const loadingShown = (events: TaskEvent[], opts: { isRunning: boolean; hasInflight?: boolean }) => {
     const last = lastOf(grouped(events));
     const lastIsUser = last?.kind === "user_reply";
-    const lastIsBootOnly = (opts.isChat ?? true) && isBootOnlyWorkGroup(last);
+    const lastIsBootOnly = isBootOnlyWorkGroup(last);
     return shouldShowSendLoading({
       isRunning: opts.isRunning,
       lastIsUser: lastIsUser || lastIsBootOnly,
@@ -143,14 +147,53 @@ describe("切走再切回后的进度行：把纯函数拼成事件流里的判�
     ).toBe(false);
   });
 
-  it("task 形态不走这条（没有状态行、启动组本来就带进行态）", () => {
-    expect(loadingShown([userReply(), mcpSkipped()], { isRunning: true, isChat: false })).toBe(false);
+  it("task 一轮 run 起头是 action_start：纯启动组流尾 + 在跑 → 同样挂进度行（不再有「task 不走这条」）", () => {
+    const actionStart = ev({ id: "s1", kind: "action_start", text: "开始 build" });
+    expect(loadingShown([actionStart, mcpSkipped()], { isRunning: true })).toBe(true);
+    expect(loadingShown([actionStart, mcpSkipped()], { isRunning: false })).toBe(false);
   });
 
   it("原有语义不变：末项是 user_reply + 在跑 → 挂；有 inflight 占位 → 挂", () => {
     expect(loadingShown([userReply()], { isRunning: true })).toBe(true);
     expect(loadingShown([userReply()], { isRunning: false })).toBe(false);
     expect(loadingShown([], { isRunning: false, hasInflight: true })).toBe(true);
+  });
+
+  describe("同一个「还在启动」窗口里，流尾进度行与输入框上方的状态行二选一（不上下各说一遍）", () => {
+    /** 状态行这一帧画不画：event-stream 同一个让位判定（yieldStatusToTail），流尾有没有进度行用上面同口径的 loadingShown */
+    const statusLineShown = (events: TaskEvent[], opts: { isRunning: boolean }): boolean =>
+      yieldStatusToTail(deriveActiveStatus(events), loadingShown(events, opts)) !== null;
+    const actionStart = ev({ id: "s1", kind: "action_start", text: "开始 build" });
+
+    it("task：action_start 之后是纯启动组 + 在跑 → 只有「准备环境…」进度行，状态行让位", () => {
+      const events = [actionStart, mcpSkipped()];
+      expect(loadingShown(events, { isRunning: true })).toBe(true);
+      expect(deriveActiveStatus(events)?.label).toBe("正在启动…");
+      expect(statusLineShown(events, { isRunning: true })).toBe(false);
+    });
+
+    it("task：action_start 刚落盘、启动提示还没来 → 流尾没有进度行，状态行是唯一的「还在跑」信号、照常画", () => {
+      expect(loadingShown([actionStart], { isRunning: true })).toBe(false);
+      expect(statusLineShown([actionStart], { isRunning: true })).toBe(true);
+    });
+
+    it("chat：user_reply 之后（含纯启动组）→ 进度行说了，状态行让位", () => {
+      for (const events of [[userReply()], [userReply(), mcpSkipped()]]) {
+        expect(loadingShown(events, { isRunning: true })).toBe(true);
+        expect(statusLineShown(events, { isRunning: true })).toBe(false);
+      }
+    });
+
+    it("模型开口之后：进度行没了，状态行改说具体在干什么（不带 yieldToTail、照常画）", () => {
+      const events = [
+        actionStart,
+        mcpSkipped(),
+        ev({ id: "c1", kind: "tool_call", text: "调用 shell", meta: { callId: "x", name: "shell", args: "{}" } }),
+      ];
+      expect(loadingShown(events, { isRunning: true })).toBe(false);
+      expect(deriveActiveStatus(events)?.label).toBe("正在执行 shell");
+      expect(statusLineShown(events, { isRunning: true })).toBe(true);
+    });
   });
 });
 
@@ -195,9 +238,9 @@ describe("事件流接线（源码契约）", () => {
 
   const itemsMemo = () => sliceBalanced(eventStream, "const items: RenderItem[] = useMemo", "(");
 
-  it("第三层 memo：纯启动组流尾只在 chat 判，并并入 lastIsUser 交给 shouldShowSendLoading", () => {
+  it("第三层 memo：纯启动组流尾（两种会话同一规则）并入 lastIsUser 交给 shouldShowSendLoading", () => {
     const memo = itemsMemo();
-    expect(memo).toContain("const lastIsBootOnly = isChat && isBootOnlyWorkGroup(last);");
+    expect(memo).toContain("const lastIsBootOnly = isBootOnlyWorkGroup(last);");
     const call = sliceBalanced(memo, "shouldShowSendLoading(", "(");
     expect(call).toContain("lastIsUser: lastIsUser || lastIsBootOnly,");
   });

@@ -311,18 +311,5 @@ describe("maybeGenerateChatTitle（标题生成）", () => {
   });
 });
 
-describe("契约（补充）：说话条发送前拒悬空提供方（.tsx 无法直接 import，只钉源码接线）", () => {
-  it("task-talk-composer.handleSubmit 在加闩锁 / 发请求前先判 isTaskProviderDangling，用 DANGLING_TASK_PROVIDER_MESSAGE 提示", async () => {
-    const { readFileSync } = await import("node:fs");
-    const src = readFileSync(
-      path.resolve(import.meta.dirname, "..", "src/components/tasks/task-talk-composer.tsx"),
-      "utf8",
-    );
-    const at = src.indexOf("const handleSubmit = async () => {");
-    expect(at).toBeGreaterThan(0);
-    const body = src.slice(at, src.indexOf("submitLatchRef.current = true;", at));
-    expect(body).toMatch(/isSettingsLoaded\(\)\s*&&\s*isTaskProviderDangling\(task,\s*getSettings\(\)\)/);
-    expect(body).toContain("DANGLING_TASK_PROVIDER_MESSAGE");
-    expect(body).toMatch(/toast\.error\(DANGLING_TASK_PROVIDER_MESSAGE\);\s*return;/);
-  });
-});
+// 说话条（输入条）发送前拒悬空提供方：真 hook 行为测试见 tests/use-task-channel.test.ts（precheck）
+// 与 tests/use-conversation-composer.test.ts（precheck 拒绝 = 不清输入框、不占闩）。

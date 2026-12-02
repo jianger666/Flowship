@@ -36,7 +36,7 @@ export const DroppedQueueCard = ({
   texts: readonly string[];
   /** `meta.droppedAttachments`（图片 / 文件条的文字占位，Q6-04）：放不回输入框，只列出来提醒重新添加 */
   attachments?: readonly string[];
-  /** log 形态的 action 归属标，chat 形态不传 */
+  /** action 归属标：事件挂在某个 action 名下才有（chat 没有 action、天然不传） */
   actionTag?: string;
 }) => {
   const onRestoreDraft = useStreamActions()?.onRestoreDraft;

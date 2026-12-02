@@ -6,10 +6,8 @@
  * 无条件把 running 与 awaiting_ack 一并打成 cancelled——已通过 check 的交卷产物状态丢了：
  * 「推进」的隐式认可（advance 的 pendingAck 分支）、输入条「再聊聊」的 ack 上下文随之消失，产物只能重跑。
  *
- * 修法（stop-task.ts）：leaveAwaitingAck = (trigger !== "exclude")
- *   · 普通 stop（/stop 路由、飞书卡片；缺省 / "stop"）：只把 running 收成 cancelled，awaiting_ack 保留，
- *     runStatus 仍回 idle（与归档同口径）；
- *   · exclude（划除 action 时的自动收尾）：用户明说这个 action 不要了，awaiting_ack 仍一并收成 cancelled。
+ * 修法（stop-task.ts）：leaveAwaitingAck: true——stop（/stop 路由、飞书卡片）只把 running 收成 cancelled，
+ * awaiting_ack 保留，runStatus 仍回 idle（与归档同口径）。
  *
  * 手法：真 task-fs + 真 stop-task + 真 task-runner（cancelTaskRun / supersedePendingAsks / advanceTask），
  * 只 mock 外部重依赖（SDK / MCP / skills / 杀孤儿进程 / chat-pending）；任务用 writeMeta 直接造，
@@ -258,9 +256,9 @@ describe("R14 Q7a-05：停止只收 running，已交卷（awaiting_ack）的 act
     return frames;
   };
 
-  const stop = async (id: string, trigger?: "stop" | "exclude") => {
+  const stop = async (id: string) => {
     const task = (await getTask(id))!;
-    return stopTaskAgent(task, trigger ? { trigger } : undefined);
+    return stopTaskAgent(task);
   };
 
   beforeEach(() => {
@@ -293,27 +291,19 @@ describe("R14 Q7a-05：停止只收 running，已交卷（awaiting_ack）的 act
   // ───────────────────────── 任务要求 1：核心回归 ─────────────────────────
   it.each([
     {
-      label: "缺省 trigger（/stop 路由、飞书卡片）+ runStatus=running（收尾旁白还在流、有活 run）",
-      trigger: undefined,
+      label: "runStatus=running（收尾旁白还在流、有活 run）",
       runStatus: "running" as const,
       hasRun: true,
     },
     {
-      label: "显式 trigger=stop + runStatus=running（有活 run）",
-      trigger: "stop" as const,
-      runStatus: "running" as const,
-      hasRun: true,
-    },
-    {
-      label: "缺省 trigger + runStatus=awaiting_user（旁白已结束、无活 run）",
-      trigger: undefined,
+      label: "runStatus=awaiting_user（旁白已结束、无活 run）",
       runStatus: "awaiting_user" as const,
       hasRun: false,
     },
   ])(
-    "【回归 1】普通 stop 保留 awaiting_ack：$label → action 仍 awaiting_ack、runStatus=idle。" +
+    "【回归 1】stop 保留 awaiting_ack：$label → action 仍 awaiting_ack、runStatus=idle。" +
       "改前：action 被无条件打成 cancelled，已通过 check 的交卷状态丢了",
-    async ({ trigger, runStatus, hasRun }) => {
+    async ({ runStatus, hasRun }) => {
       const id = alloc();
       await seedTask(id, {
         runStatus,
@@ -322,7 +312,7 @@ describe("R14 Q7a-05：停止只收 running，已交卷（awaiting_ack）的 act
       });
       const run = hasRun ? installFakeRun(id) : null;
 
-      const result = await stop(id, trigger);
+      const result = await stop(id);
 
       // 盘上状态：action 保留审阅位，task 级回 idle（与归档同口径）
       const meta = await metaOf(id);
@@ -367,38 +357,6 @@ describe("R14 Q7a-05：停止只收 running，已交卷（awaiting_ack）的 act
       expect(result.task.actions[0]!.status).toBe("cancelled");
       expect(run.cancel).toHaveBeenCalledTimes(1);
       expect(result.hadAgent).toBe(true);
-    },
-    60_000,
-  );
-
-  // ───────────────────────── 任务要求 3：对照 ─────────────────────────
-  it(
-    "【对照 3】trigger=exclude + awaiting_ack → 仍收成 cancelled（划除 = 用户明说不要了；保持原语义），事件文案按划除措辞",
-    async () => {
-      const id = alloc();
-      // action-exclude 路由只在 runStatus=awaiting_user 时才自动调 stop(exclude)——按真实入口造
-      await seedTask(id, {
-        runStatus: "awaiting_user",
-        currentActionId: "act1",
-        actions: [{ id: "act1", status: "awaiting_ack" }],
-      });
-
-      const result = await stop(id, "exclude");
-
-      const meta = await metaOf(id);
-      expect(meta.actions[0]!.status).toBe("cancelled");
-      expect(meta.runStatus).toBe("idle");
-      // awaiting_ack 本就有 endedAt，收尾沿用原值（`endedAt ?? now`），不重写
-      expect(meta.actions[0]!.endedAt).toBe(ACK_ENDED_AT);
-      expect(result.task.actions[0]!.status).toBe("cancelled");
-
-      // trigger 确实一路透传到了停止事件文案：划除措辞，而不是「用户停止了」
-      const events = await readEvents(id);
-      const stopEvent = events.find(
-        (e) => e.kind === "info" && e.meta?.stopped === true,
-      );
-      expect(stopEvent?.text).toContain("划除时自动停止了");
-      expect(stopEvent?.text).not.toContain("用户停止了");
     },
     60_000,
   );

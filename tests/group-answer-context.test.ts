@@ -75,11 +75,10 @@ describe("buildTaskStateSnapshot", () => {
     ).toContain("任务已放弃");
   });
 
-  it("当前 action（label + 状态 + 产物文件名）与最近阶段（新→旧、不含当前、不含划除的、最多 4 个）", () => {
+  it("当前 action（label + 状态 + 产物文件名）与最近阶段（新→旧、不含当前、最多 4 个）", () => {
     const actions = [
       action({ id: "a1", n: 1, type: "plan", artifactPath: "/x/actions/1-plan.md" }),
       action({ id: "a2", n: 2, type: "build", artifactPath: "C:\\d\\actions\\2-build.md" }),
-      action({ id: "a3", n: 3, type: "review", excluded: true }),
       action({ id: "a4", n: 4, type: "custom", customLabel: "周报生成", status: "error" }),
       action({ id: "a5", n: 5, type: "ship", status: "cancelled" }),
       action({ id: "a6", n: 6, type: "dev" }),
@@ -96,7 +95,7 @@ describe("buildTaskStateSnapshot", () => {
     ).join("\n");
 
     expect(text).toContain("当前阶段：#7 改代码（已交卷、等属主审阅，产物 7-build.md）");
-    // 最近 4 个（排除当前 a7 与划除的 a3）：a6 a5 a4 a2，新→旧
+    // 最近 4 个（排除当前 a7）：a6 a5 a4 a2，新→旧
     const recent = text.slice(text.indexOf("最近的阶段"));
     expect(recent.indexOf("#6 联调")).toBeLessThan(recent.indexOf("#5 提测"));
     expect(recent.indexOf("#5 提测")).toBeLessThan(recent.indexOf("#4 周报生成"));
@@ -105,7 +104,6 @@ describe("buildTaskStateSnapshot", () => {
     expect(recent).toContain("#5 提测：已取消");
     expect(recent).toContain("产物 2-build.md"); // Windows 反斜杠路径也取得到文件名
     expect(recent).not.toContain("#1 出方案"); // 超出 4 个
-    expect(recent).not.toContain("#3 复核"); // 被划除
     expect(recent).not.toContain("#7"); // 当前那个不重复
   });
 

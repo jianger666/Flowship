@@ -181,16 +181,6 @@ export const mergeTeamLibraryConfig = (
 };
 
 /**
- * 团队流程核心 skill（UI「推荐」标 + 卸载时 toast 提醒用；
- * 不参与默认启停判定——首次策略按目录区分共享 / 团队规范，见 computeDefaultSkillStates）
- */
-export const KNOWLEDGE_GLOBAL_DEFAULT_ENABLED = [
-  "requirement-analyzer",
-  "wk-harness",
-  "knowledge-base-qa",
-] as const;
-
-/**
  * 组共享沉淀目录（`skills/…`）——能力页「共享」市场、含派生 action 壳。
  * 团队规范在 `knowledge/skills/…`，不走这条。
  */

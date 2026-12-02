@@ -79,7 +79,6 @@ describe("信号常量 ↔ _super.md 一致性", () => {
     expect(chatPendingSrc).not.toContain("先说的内容会正常显示");
   });
 
-
   it("task 提示词含飞书缺权限指引（只推免审、不重试、不静默降级）", () => {
     expect(superMd).toContain("app_scope_not_applied");
     expect(superMd).toContain("只推免审");
@@ -145,8 +144,8 @@ describe("prompt 模板占位符对账（防漏渲染）", () => {
     return out;
   };
 
-  it("_super.md 占位符 ⊆ buildSuperPrompt 供值表", () => {
-    // 跟 task-runner.buildSuperPrompt 的 renderSuperPromptTemplate vars 对账——
+  it("_super.md 占位符 ⊆ buildSuperPromptWithBudget 供值表", () => {
+    // 跟 task-prompts.buildSuperPromptWithBudget 的 renderSuperPromptTemplate vars 对账——
     // 在那边加占位符忘了供值、这里炸
     const supplied = new Set([
       "taskId",
@@ -230,6 +229,28 @@ describe("ask_user 收尾文案（对齐 Cursor SDK、去掉空完成硬限制�
     expect(text).toContain("前台");
     expect(text).toContain("86400000");
     expect(text).not.toContain("wait-ack");
+  });
+
+  it("askSubmittedText 的细则逐条在（审代码 r30：删掉「不要 grep / 禁止后台 / 不要自己编 URL / 不要为交卷挂 curl」测试仍全绿——这几句只在这一处）", () => {
+    const curl = 'curl -NsS --no-buffer "http://127.0.0.1:8676/api/tasks/t1/ask-wait?token=abc"';
+    const text = askSubmittedText("ask_test", curl);
+    // 本轮没结束、前台跑、不许放后台
+    expect(text).toContain("**本轮还没结束。**");
+    expect(text).toContain("禁止 `&` / nohup / 后台");
+    // 不许自己摸索：grep / read / 再调本工具 / 自己编 URL
+    expect(text).toContain("不要 grep / read / 再调本工具，也不要自己编 URL");
+    // 超时：24 小时，别用宿主默认的 2 分钟
+    expect(text).toContain("timeout 填 86400000");
+    expect(text).toContain("不要用默认 120000");
+    // 怎么读输出：# 开头是空闲心跳，答案只认 [ASK_USER_REPLY]（含 deferred）
+    expect(text).toContain("以 `#` 开头的行是空闲输出，忽略");
+    expect(text).toContain("`[ASK_USER_REPLY deferred]`");
+    // 拿到答案后：同一轮继续；交卷走 submit_work，不为交卷挂 curl
+    expect(text).toContain("拿到答案后在同一轮继续干活");
+    expect(text).toContain("交卷仍然走 `submit_work`，不要为交卷挂 curl");
+    // curl 原样附在最后；没传就不附（不能凭空造一条）
+    expect(text.endsWith(curl)).toBe(true);
+    expect(askSubmittedText("ask_test")).not.toContain("curl -");
   });
 });
 

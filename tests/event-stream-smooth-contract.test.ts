@@ -8,7 +8,7 @@
  *  2. 流式项与定稿事件是两个组件、两个 key，定稿时整段卸载重挂 → 同一个 EventRow + 定稿接管流式项的 key
  *  3. run 结束时状态行槽位 28px 一帧消失、跟 1/2 撞在同一帧 → 槽位高度过渡
  *  4. 横幅 / 悬浮条 display:none ↔ block 硬切 → 淡入淡出
- *  5. 流式时点横幅：程序化 scrollToIndex 被贴底拽回 → 跳转前先停跟随（见 event-stream-scroll-contract）
+ *  5. 流式时点横幅：程序化 scrollToIndex 被贴底拽回 → 跳转前先停跟随
  *  6. 「回到最新」瞬移 → 控制器里的短缓动（见 stream-follow-controller.test）
  *
  * UI 行为在 node 环境跑不起来（见 vitest.config.ts），靠源码契约守住接线；

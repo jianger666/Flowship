@@ -428,8 +428,8 @@ describe("面板接线与 UI 约定（源码契约）", () => {
 
   // R2-14 ④：旧正则偏弱——`title={expr}`（表达式写法）、`ring-/fill-/from-…` 等调色板前缀、`lime|teal|cyan|pink|rose|purple…` 色名、
   // `bg-white / text-black`、`opacity-60` 整块透明、带 motion-reduce 的 animate-pulse 都漏。
-  // 这里的规则与 tests/ui-convention-scan.test.ts 同口径（不能 import 测试文件：会把它的 describe 一并注册进来，所以复制一份；
-  // 那边按 FIXED_FILES 扫、这边按目录枚举扫，互为双保险）。扫描前先剥注释：注释里解释旧写法是正常的
+  // 这里按目录枚举扫（原 tests/ui-convention-scan.test.ts 的 FIXED_FILES 扫描已于 2026-11-30 删除，这里是 browser UI 文件唯一的文本扫描）。
+  // 扫描前先剥注释：注释里解释旧写法是正常的
   const stripCode = (s: string) =>
     s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   const PALETTES =
@@ -438,7 +438,7 @@ describe("面板接线与 UI 约定（源码契约）", () => {
     `\\b(?:bg|text|border(?:-[xytblrse])?|ring|fill|stroke|from|via|to|outline|divide|shadow|decoration|accent|caret)-(?:${PALETTES})-\\d{2,3}\\b`,
   );
   const RAW_WHITE_BLACK = /\b(?:bg|text|border|ring|fill|stroke)-(?:white|black)\b/;
-  // 20~99 的中间 opacity；disabled / hover / focus 家族（失活与显隐）放过——与 ui-convention-scan 的 STATE_VARIANT 一致
+  // 20~99 的中间 opacity；disabled / hover / focus 家族（失活与显隐）放过
   const STATE_VARIANT = /(?:^|:)(?:(?:peer|group|aria|data)-)?(?:disabled|hover|focus|focus-within|focus-visible)(?:\/[\w-]+)?:/;
   const midOpacity = (src: string) =>
     [...src.matchAll(/(?<![\w/-])((?:[\w/-]+:)*)opacity-(?:[2-9]\d)\b/g)]

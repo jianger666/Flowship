@@ -1,11 +1,11 @@
 /**
  * Ownership R23 跨入口矩阵（fable5-chat-polish 第二十三轮验收点名）
  *
- * 面向修复后的目标行为：claim 后条件事务 / 入场 observer 贯穿 / stop 重读收尾 /
- * finalize 占 terminal lifecycle 等。修复代理并行落地前本文件预期跑不过——
- * 主线统一跑通后按文末「关键假设」核对漂移。
+ * 面向修复后的目标行为：claim 后条件事务 / 入场 observer 贯穿 / stop 重读收尾等。
+ * 修复代理并行落地前本文件预期跑不过——主线统一跑通后按文末「关键假设」核对漂移。
  *
- * 覆盖：验收「测试覆盖评价」展开的 8 条真实调用链（不许预摆 meta 直测 helper）。
+ * 覆盖：验收「测试覆盖评价」展开的真实调用链（不许预摆 meta 直测 helper；
+ * 原第 8 条 finalize × advance 已随 finalizeTask 于 2026-11-30 删除）。
  * setup 对齐 ownership-failpoint-matrix.test.ts。
  */
 import { mkdtempSync, promises as fs } from "node:fs";
@@ -92,16 +92,13 @@ const { getPendingAsk, setChatAwaitingNotifier } = await import(
   "@/lib/server/chat-pending"
 );
 const {
-  beginChatLifecycle,
   clearChatGate,
   endChatLifecycle,
-  getChatLifecycle,
 } = await import("@/lib/server/chat-gate");
 const { stopTaskAgent } = await import("@/lib/server/stop-task");
 const {
   advanceTask,
   deliverAskReply,
-  finalizeTask,
   resumeCurrentActionWithMessage,
   startOneShotQuestion,
 } = await import("@/lib/server/task-runner");
@@ -1034,90 +1031,6 @@ describe("ownership R23 跨入口矩阵（I1～I5）", () => {
     },
     20_000,
   );
-
-  // ─────────────────────────────────────────────────────────────
-  // 8) finalize × 并发 advance（进行中 + 终态后）
-  // ─────────────────────────────────────────────────────────────
-  it("R23-M8 finalize 进行中 / 完成后 advance 均被拒（R23-7 / I5）", async () => {
-    // 旧实现：finalize 只 revoke、不占 lifecycle；revoke 后新 advance 拿到新 gen 合法启动，
-    // finalize 随后写 merged + 可能删 worktree——倒挂。
-    const id = alloc();
-    await writeMeta(makeMeta(id));
-    makeInstantAgent("agent_r23_m8");
-
-    // —— 进行中：修复后 finalize 占 finalizing lifecycle；此处用同协议 begin 模拟窗口 ——
-    // （真实 finalizeTask 入口也会 begin；卡住 waitForTaskToStop 可并发验证）
-    const began = (
-      beginChatLifecycle as (tid: string, phase: string) => boolean
-    )(id, "finalizing");
-    expect(began).toBe(true);
-    expect(getChatLifecycle(id)).toBe("finalizing");
-
-    await expect(
-      advanceTask({
-        task: (await getTask(id))!,
-        actionType: "plan",
-        userInstruction: "R23-M8 finalize 进行中推进",
-        apiKey: CREDS.apiKey,
-        model: CREDS.model,
-      }),
-    ).rejects.toThrow();
-
-    // 进行中不得落新 action
-    expect((await readMetaV06(id))?.actions).toHaveLength(0);
-    endChatLifecycle(id);
-
-    // —— 并发真链：卡住 runner 让 finalize 停在 waitForTaskToStop，期间 advance 被拒 ——
-    runningTasks.set(id, {
-      instanceId: allocTaskRunInstanceId(),
-      agentId: "agent_r23_m8_stuck",
-      startedAt: Date.now(),
-      startSnapshot: { title: `r23 ${id}` },
-      cancel: () => {
-        /* 不清理 runningTasks，拉长 finalize 窗口 */
-      },
-    });
-    const pFin = finalizeTask(id, "merged");
-    // R24-8：旧写法 catch 吞超时并把核心 expect 放条件分支——等待失败会整体跳过假绿
-    await waitUntil(
-      () =>
-        getChatLifecycle(id) === "finalizing" ||
-        getChatLifecycle(id) === "stopping",
-      3000,
-    );
-    expect(getChatLifecycle(id)).not.toBeNull();
-    await expect(
-      advanceTask({
-        task: (await getTask(id))!,
-        actionType: "plan",
-        userInstruction: "R23-M8 finalize 真链窗口推进",
-        apiKey: CREDS.apiKey,
-        model: CREDS.model,
-      }),
-    ).rejects.toThrow();
-
-    // 放行 finalize
-    runningTasks.delete(id);
-    await raceExpectSettled(pFin, 5000);
-
-    const afterFin = await readMetaV06(id);
-    expect(afterFin?.repoStatus).toBe("merged");
-    expect(afterFin?.runStatus).toBe("idle");
-
-    // —— 完成后：终态准入仍拒（I5）——
-    await expect(
-      advanceTask({
-        task: (await getTask(id))!,
-        actionType: "plan",
-        userInstruction: "R23-M8 merged 后推进",
-        apiKey: CREDS.apiKey,
-        model: CREDS.model,
-      }),
-    ).rejects.toThrow(/终态|merged|已合入|repoStatus|不允许|无法|developing|abandon/i);
-
-    expect((await readMetaV06(id))?.actions).toHaveLength(0);
-    expect((await readMetaV06(id))?.repoStatus).toBe("merged");
-  });
 });
 
 /*
@@ -1134,7 +1047,6 @@ describe("ownership R23 跨入口矩阵（I1～I5）", () => {
  * R23-M6  stop.afterGate 期间 append → 重读收尾全部非终态、无僵尸（R23-6, I2/I5）
  * R23-M6b append.afterPrepare × stop → commit 拒写、无幽灵 running / idle（R24-8）
  * R23-M7  reconnect.beforeResume × advance → 不关 B 会话 / 不发 reconnect prompt（R23-5, I3）
- * R23-M8  finalize 进行中+完成后 advance 均拒（R23-7, I5）
  *
  * ─────────────────────────────────────────────────────────────
  * 关键假设（修复落地后主线核对用）
@@ -1153,10 +1065,7 @@ describe("ownership R23 跨入口矩阵（I1～I5）", () => {
  * 6. tryAutoReconnect 在退避 sleep 返回后、closeTaskSession/resume 之前调用
  *    failpoint("reconnect.beforeResume")；每个 await 后复查同一 opHandle；
  *    close/resume 带 expected session instance CAS。
- * 7. finalizeTask 入口 beginChatLifecycle(taskId, "finalizing")（或等价 terminal
- *    phase），直到状态提交 / 会话关闭 / worktree 清理结束才 end；advance 准入在锁内
- *    拒绝 lifecycle≠null 与 repoStatus∉{developing}。
- * 8. ChatLifecyclePhase 扩展含 "finalizing"；isOpOwner / advance 路由识别该相位。
+ * （原 7 / 8「finalizeTask 占 terminal lifecycle」随 finalizeTask 于 2026-11-30 删除，对应用例 R23-M8 一并删除）
  *
  * ─────────────────────────────────────────────────────────────
  * 依赖的全部插桩点名

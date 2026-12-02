@@ -69,6 +69,7 @@ const {
   canSteerChatRun,
   cancelChatRun,
   closeChatSessionUnconditional,
+  composeChatPrompt,
   discardStashedBackgroundResultsForDeletedTask,
   drainBackgroundResults,
   forceClearChatRun,
@@ -880,7 +881,7 @@ describe("F3 管道的盲点（R19-11）：空闲 / 退回 / 失败 / busy 各�
     expect(await sendChatMessage(task, "用户抢先说话")).toBe("sent");
     expect(isChatRunActive(TASK_ID)).toBe(true);
     expect(sends).toHaveLength(1);
-    expect(sends[0]!.text).toBe("用户抢先说话");
+    expect(sends[0]!.text).toBe(composeChatPrompt("用户抢先说话")); // 正文 + 每轮路径提醒
 
     // 放行 drain：sendChatMessage 回 busy → putBack
     taskFsGate.gate = null;

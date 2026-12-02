@@ -84,14 +84,12 @@ const { setFailpoint, clearFailpoints } = await import(
   "@/lib/server/failpoints"
 );
 const {
-  beginChatLifecycle,
   clearChatGate,
   endChatLifecycle,
 } = await import("@/lib/server/chat-gate");
 const { stopTaskAgent } = await import("@/lib/server/stop-task");
 const {
   advanceTask,
-  finalizeTask,
   resumeCurrentActionWithMessage,
   TASK_OP_STALE_HTTP_MESSAGE,
 } = await import("@/lib/server/task-runner");
@@ -247,13 +245,9 @@ describe("ownership R23 wave1", () => {
     await fs.rm(TMP_ROOT, { recursive: true, force: true }).catch(() => {});
   });
 
-  // R14 Q7a-05 之后：普通 stop 不再把已交卷（awaiting_ack）的 action 打成 cancelled（保留给用户之后 ack、与归档同口径）；
-  // 划除（trigger=exclude）仍把它收成 cancelled。两种收尾下 auto-approve 都必须因 revoke 被拒——不落「已通过」、不改写 completed。
-  // 本用例原本钉的是后者的竞态（stop 写 cancelled、auto-approve 不得盖回 completed），现参数化覆盖两种触发。
-  it.each([
-    { trigger: undefined, expectStatus: "awaiting_ack" as const },
-    { trigger: "exclude" as const, expectStatus: "cancelled" as const },
-  ])("R23-1a：stop(trigger=$trigger) 与 advance auto-approve 竞态 → action 终态 $expectStatus、auto-approve 不改写 completed", async ({ trigger, expectStatus }) => {
+  // R14 Q7a-05 之后：stop 不再把已交卷（awaiting_ack）的 action 打成 cancelled（保留给用户之后 ack、与归档同口径）。
+  // stop 与 advance auto-approve 竞态时 auto-approve 必须因 revoke 被拒——不落「已通过」、不改写 completed。
+  it("R23-1a：stop 与 advance auto-approve 竞态 → action 仍是 awaiting_ack、auto-approve 不改写 completed", async () => {
     // R24-8：旧用例先完整 stop 再用 fresh task 调 advance——pendingAck 分支根本不进；
     // 改为：带着 awaiting_ack 快照入场 → 锁住 task 让 auto-approve 卡在 patchActionIfOwner →
     // stop revoke → 放行后条件写被拒、不落「已通过」。
@@ -289,7 +283,7 @@ describe("ownership R23 wave1", () => {
     await sleep(80);
 
     const hangStop = installHangingFailpoint("stop.afterGate");
-    const pStop = stopTaskAgent(taskSnap, trigger ? { trigger } : {});
+    const pStop = stopTaskAgent(taskSnap);
     await hangStop.waitHit();
     // 此时已 revoke + lifecycle=stopping；放行后 auto-approve 的 isOwner/结构条件必失败
     releaseLock();
@@ -301,7 +295,7 @@ describe("ownership R23 wave1", () => {
 
     const fresh = await readMetaV06(id);
     expect(fresh?.actions.find((a) => a.id === "act_ack")?.status).toBe(
-      expectStatus,
+      "awaiting_ack",
     );
     const events = await readEvents(id);
     expect(
@@ -458,25 +452,13 @@ describe("ownership R23 wave1", () => {
     expect(fresh?.runStatus).toBe("idle");
   });
 
-  it("R23-7：finalize 期间 advance 拒绝 + repoStatus 终态拒推进", async () => {
+  // R23-7 原本一并测了 finalize 期间的 lifecycle 闸与 finalizeTask 本身；finalizeTask 已随「合入 / 放弃」流程删除，
+  // 但 core 入口的 repoStatus 终态守卫（assertTaskNotTerminalForAdvance）仍在 advanceTask 里，这一半补回来
+  it("R23-7：repoStatus 终态（已合入 / 已放弃）拒绝推进（advanceTask core 入口）", async () => {
     const id = alloc();
     await writeMeta(makeMeta(id));
     makeInstantAgent("agent_r23_7");
 
-    // finalizing lifecycle 挡推进
-    expect(beginChatLifecycle(id, "finalizing")).toBe(true);
-    await expect(
-      advanceTask({
-        task: (await getTask(id))!,
-        actionType: "plan",
-        userInstruction: "R23-7 during finalize",
-        apiKey: CREDS.apiKey,
-        model: CREDS.model,
-      }),
-    ).rejects.toThrow(/终结|停止|变更|TASK_OP_STALE|正在/);
-    endChatLifecycle(id, "finalizing");
-
-    // repoStatus 终态拒推进（core 入口）
     const meta = (await readMetaV06(id))!;
     meta.repoStatus = "merged";
     await writeMeta(meta);
@@ -501,12 +483,6 @@ describe("ownership R23 wave1", () => {
         model: CREDS.model,
       }),
     ).rejects.toThrow(/已放弃/);
-
-    // finalizeTask 本身占 finalizing（占得到才跑完）
-    meta.repoStatus = "developing";
-    await writeMeta(meta);
-    await finalizeTask(id, "abandoned");
-    expect((await readMetaV06(id))?.repoStatus).toBe("abandoned");
   });
 
   it("R23-8：reuse send 成功后 currentOpId 已释放", async () => {

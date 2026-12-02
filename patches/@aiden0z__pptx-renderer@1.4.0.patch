@@ -1,0 +1,78 @@
+diff --git a/dist/aiden0z-pptx-renderer.es.js b/dist/aiden0z-pptx-renderer.es.js
+index 969a042875b85ebfc89705bfd41e8d1ddaf8c75a..b7973e2e7ddfb641f72e437695824fecaf282690 100644
+--- a/dist/aiden0z-pptx-renderer.es.js
++++ b/dist/aiden0z-pptx-renderer.es.js
+@@ -560,13 +560,19 @@ const Pm = [
+   "hlink",
+   "folHlink"
+ ];
++/* flowship-patch(color-hex-only): 主题色槽位（colorScheme 的唯一来源）也只收 3 / 6 位十六进制，别的当黑色；没写值照旧是 undefined。
++   这条路不经过 Ot：图表默认配色（Bl → hc → echarts option.color）直接拿这里的返回值，echarts 会把它原样拼进 tooltip 的 style.cssText，
++   夹带 `;background-image:url(…)` 就是悬停即外联。形状 / 文字的颜色走 Ot（上面已补）。 */
++function flowshipHexOnly(e) {
++  return e === void 0 ? e : typeof e == "string" && /^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(e) ? e : "000000";
++}
+ function Tm(e) {
+   const t = e.child("srgbClr");
+   if (t.exists())
+-    return t.attr("val");
++    return flowshipHexOnly(t.attr("val"));
+   const n = e.child("sysClr");
+   if (n.exists())
+-    return n.attr("lastClr") ?? n.attr("val");
++    return flowshipHexOnly(n.attr("lastClr") ?? n.attr("val"));
+ }
+ function Tl(e) {
+   const t = {};
+@@ -2160,7 +2166,8 @@ function ah(e) {
+   return Math.max(0, Math.min(1, e / 1e5));
+ }
+ function Ot(e, t) {
+-  let n = e, i = 1;
++  /* flowship-patch(color-hex-only): 颜色必须是 3 / 6 位十六进制，否则当黑色——防止色值里夹带 CSS（url() 外联 / 多层 background） */
++  let n = /^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(e) ? e : "000000", i = 1;
+   for (const a of t)
+     switch (a.name.startsWith("a:") ? a.name.slice(2) : a.name) {
+       case "tint":
+@@ -3558,7 +3565,9 @@ function qa(e) {
+ }
+ function ef(e) {
+   const t = qa(e);
+-  return qh.has(t) ? t : `"${e.trim().replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
++  /* flowship-patch(font-family-no-control-chars): 字体名来自 pptx 原文，CSS 字符串里的换行 / 回车 / 换页会让字符串提前结束，
++     后面的内容变成新的声明（echarts 的 tooltip 把图例字体拼进 style.cssText 的 font:）——控制字符一律换成空格 */
++  return qh.has(t) ? t : `"${e.trim().replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+ }
+ function Kl(e) {
+   const t = qa(e);
+@@ -46591,7 +46600,7 @@ function ey(e, t) {
+         } catch {
+           if (a === "sysClr") {
+             const r = i.attr("lastClr");
+-            if (r) {
++            if (r && /^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(r)) { /* flowship-patch(color-hex-only) */
+               const o = i.child("alpha"), l = o.exists() ? (o.numAttr("val") ?? 1e5) / 1e5 : 1;
+               return { color: `#${r}`, alpha: l, pos: n / 1e5 };
+             }
+@@ -47304,7 +47313,8 @@ function Ey(e, t) {
+   return n;
+ }
+ function hc(e) {
+-  return dy.map((t) => e.theme.colorScheme.get(t)).filter((t) => !!t).map((t) => t.startsWith("#") ? t : `#${t}`);
++  /* flowship-patch(color-hex-only): 默认配色直接进 echarts，出口再过一遍白名单（Tm 已校验；防以后别的来源往 colorScheme 里塞） */
++  return dy.map((t) => e.theme.colorScheme.get(t)).filter((t) => !!t).map((t) => flowshipHexOnly(t)).map((t) => t.startsWith("#") ? t : `#${t}`);
+ }
+ function Ry(e, t) {
+   const n = e.replace("#", "");
+@@ -48715,8 +48725,9 @@ function gx(e, t, n, i, a) {
+     tooltip: {
+       trigger: "item",
+       formatter: (S) => {
+-        const C = S;
+-        return `${C.seriesName}<br/>x: ${C.value[0]}, y: ${C.value[1]}, size: ${C.value[2]}`;
++        /* flowship-patch(bubble-tooltip-escape): echarts 会把返回值当 HTML 赋给 innerHTML，系列名来自 pptx 原文，必须转义 */
++        const C = S, E = (X) => String(X).replace(/[&<>"']/g, (Y) => "&#" + Y.charCodeAt(0) + ";");
++        return `${E(C.seriesName)}<br/>x: ${E(C.value[0])}, y: ${E(C.value[1])}, size: ${E(C.value[2])}`;
+       }
+     },
+     legend: vi(

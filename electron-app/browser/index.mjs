@@ -12,7 +12,7 @@ import path from "node:path";
 
 import { createActivityLog } from "./activity-log.mjs";
 import * as actions from "./actions.mjs";
-import { collectClearTargets, haltTabsForClear, resumeTabsAfterClear } from "./clear-data.mjs";
+import { collectClearTargets, countUnhaltedTabs, haltTabsForClear, resumeTabsAfterClear, watchLateLanding } from "./clear-data.mjs";
 import { assertEvaluateNotUserControlled, ensureEvaluateApproval, revokeEvaluateApproval, runApprovedEvaluate } from "./evaluate-approval.mjs";
 import { debugPauseGate } from "./ops/debug.mjs";
 import { createIncognitoManager, INCOGNITO_PARTITION_RE, isIncognitoPartition, wipeIncognitoSession } from "./incognito.mjs";
@@ -279,6 +279,9 @@ export const normalizeOpArgs = (op, rawArgs) => {
       return {
         message: reqStr(args, "message", { max: 500 }),
         timeoutMs: optNum(args, "timeoutMs", { min: 1000, max: 6 * 60 * 60 * 1000, dflt: 1_800_000 }),
+        // 群里非属主触发的一轮，server 明说 false：这次 ask 的结果里不带所有者的浏览器操作记录、也不把它们标已读（见 session.askUserToAct）。
+        // 没给 / true = 照旧送达，属主轮的参数形状不变——所以只有 false 才写进结果
+        ...(optBool(args, "withActivity", true) === false ? { withActivity: false } : {}),
       };
     case "status":
     case "close_session":
@@ -458,7 +461,8 @@ export const createBrowserManager = (deps) => {
   /** @type {Map<string, BrowserSession>} */
   const sessions = new Map();
   /**
-   * 主进程侧配置镜像（server 经 config 消息推送）。契约 §15 的默认值：放开型默认关、收紧型默认开。
+   * 主进程侧配置镜像（server 经 config 消息推送，握手后的第一条 config 就会整体覆盖）。契约 §15 的默认值：放开型默认关、收紧型默认开——
+   * 这只是「server 还没推过 config」时的保守兜底；产品出厂默认（2026-11-27 起浏览器开关全开）在 server 侧 settings.ts，由它推过来，主进程不替 server 放开能力。
    * 主进程**独立**校验这些开关（不只靠 server 工具注册）：server 被攻破 / 老版本也推不出越权能力。
    */
   const config = {
@@ -1263,7 +1267,7 @@ export const createBrowserManager = (deps) => {
 
   const opAsk = (taskId, a, signal) => {
     const session = ensureSession(taskId);
-    return session.askUserToAct({ message: a.message, timeoutMs: a.timeoutMs, signal });
+    return session.askUserToAct({ message: a.message, timeoutMs: a.timeoutMs, signal, withActivity: a.withActivity !== false });
   };
 
   const opStatus = (taskId) => {
@@ -1772,6 +1776,7 @@ export const createBrowserManager = (deps) => {
       // 「清除了但刷新还是登录状态」就是这么来的。终止 → 清除 → 恢复；无痕 / 空白页 / 非 http(s) 的标签不碰。
       const halted = await haltTabsForClear(collectClearTargets(sessions.values(), { isAppUrl: deps.isAppUrl }), { log });
       let reloadedTabs = 0;
+      let skippedTabs = 0;
       try {
         await attempt("clearStorageData", () =>
           ses.clearStorageData({
@@ -1796,10 +1801,15 @@ export const createBrowserManager = (deps) => {
         await closeConnectionsSafe(ses, log, "清除浏览数据");
       } finally {
         // 放进 finally：清除失败也要把用户的页面还回去，不能让标签停在空白页
+        // 终止没成功、页面还在原地的标签先清点（恢复之后它们的 url 又变回原地址，没法区分了）；它们的 JS 没停，登录态仍可能被写回（r28 P2-6）
+        skippedTabs = countUnhaltedTabs(halted);
         reloadedTabs = resumeTabsAfterClear(halted, { log, isAppUrl: deps.isAppUrl });
+        // 终止超时、导航还悬着的标签：等它迟到落地（落在这次恢复之后）再补一次恢复，免得标签永远停在空白页（r28 P2-5）
+        watchLateLanding(halted, { log, isAppUrl: deps.isAppUrl });
       }
       if (failures.length > 0) throw failures[0];
-      return { reloadedTabs };
+      // skippedTabs 只在有时才带：全部停下的常规结果形状不变（老渲染端 / 现有测试按 { reloadedTabs } 取）
+      return skippedTabs > 0 ? { reloadedTabs, skippedTabs } : { reloadedTabs };
     };
     // 一次只跑一个：面板菜单与设置页都有入口，并发的两轮「终止 → 清除 → 恢复」会互相踩（后来者直接复用进行中的这一轮）
     let clearing = null;

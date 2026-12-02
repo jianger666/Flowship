@@ -12,7 +12,7 @@
  *
  * - dial back aggressive language：不堆「🚨 绝对禁止」、点明陷阱 + 解释 why
  * - 单一源：下面三条句子行（ASK_USER / WAIT / SCHEDULE）供 chat 起手段 chatTurnProtocolSection 引用；
- *   task 的交卷 / 结束回合写在 _super.md「核心机制」里（wait / schedule 两段靠测试对账同口径）
+ *   task 侧的用法以工具 description 为准（_super.md「核心机制」只留跨工具的顺序与边界），测试对账 description 与这里同口径
  */
 
 /**
@@ -26,7 +26,7 @@ export const ASK_USER_TURN_LINE =
 /**
  * `wait` 工具的使用纪律（chat / task 单一源）。
  *
- * 和「不要为闲聊执行等待 / 轮询」（chat）、「不要执行任何等待 / 轮询命令」（_super.md）不矛盾：那两条禁的是「等用户」的旧协议套路；
+ * 和「不要为闲聊执行等待 / 轮询」（chat）不矛盾：那条禁的是「等用户」的旧协议套路；
  * 这条是「真有外部的事要等」时的正路——用我们自己的 `wait`（界面显示已等时长和原因、用户能跳过、停止 / 插话会叫醒它），
  * 不用 shell sleep（占一个终端、界面上是个没头没尾的命令），也不用 SDK 自带的 await（对界面完全不可见）。
  */
@@ -58,10 +58,10 @@ export const chatTurnProtocolSection = (): string =>
     "几个关键：",
     // 「回复正文直接输出、别只说我先查就结束」由 chat-runner 起手 prompt 末尾的 recency 钉子单独承担
     //（钉在用户当前句之后、更靠近生成点），这里不重复；chat 不挂 submit_work（见 chat-system-tools.ts），也不再提它
-    "- **说完就正常结束回复**——不要为闲聊执行等待 / 轮询（sleep / watch / 自己编的 curl 都不要）；提问只用 `ask_user` 返回里的那条 curl。",
+    "- **说完就正常结束回复**——不要为闲聊执行等待 / 轮询（`ask_user` 返回里的那条 curl 除外）。",
     ASK_USER_TURN_LINE,
     WAIT_TOOL_TURN_LINE,
     SCHEDULE_TOOL_TURN_LINE,
-    "- 飞书权限缺失时（`app_scope_not_applied` / `token_missing`）：把缺的 scope 原样列出来问用户去开通，只推免审的常规权限（发消息、收消息、群信息、卡片这类）；群成员列表（`im:chat:members:read`）要审核、只告知不催（仅“我在不在群”可查）；看不懂的、要审核的只告知、不催。不要反复重试同一条，更不许静默降级凑合（比如拿不到 open_id 就发纯文本代替真 `@`，必须先停下来问用户要）。",
+    "- 飞书权限缺失时（`app_scope_not_applied`）：把缺的 scope 原样列出来问用户去开通，只推免审的常规权限（发消息、收消息、群信息、卡片这类）；群成员列表（`im:chat:members:read`）要审核、只告知不催（仅“我在不在群”可查），看不懂的也只告知；身份缺失（`token_missing` / 未登录）→ 问用户是否代为登录（见「飞书 CLI 登录兜底」）。不要反复重试同一条，更不许静默降级凑合（比如拿不到 open_id 就发纯文本代替真 `@`，必须先停下来问用户要）。",
     "- 内部机制（工具名 / 协议）别在正文里提、直接给用户该看的内容。",
   ].join("\n");

@@ -26,7 +26,6 @@ vi.mock("@/lib/server/company-env-fs", () => ({
 
 import { PATCH, PUT } from "@/app/api/settings/route";
 import { settingsFilePath, validateSettingsPatch } from "@/lib/server/settings-fs";
-import { maskSettingsSecrets } from "@/lib/server/settings-fs";
 
 const BASE = {
   apiKey: "sk-new-rotated-key-0002",
@@ -88,16 +87,6 @@ describe("PATCH /api/settings：只替换补丁里的键", () => {
     );
     expect(res.status).toBe(200);
     expect((await readDisk()).apiKey).toBe("sk-old-revoked-key-0001");
-  });
-
-  it("补丁里的 apiKey 是掩码展示串 → 沿用盘上真值（与 PUT 同一套掩码兜底）", async () => {
-    const masked = maskSettingsSecrets({ ...BASE }).apiKey as string;
-    expect(masked).not.toBe(BASE.apiKey);
-    const res = await patch({ patch: { apiKey: masked, reuseAgentDefault: false } });
-    expect(res.status).toBe(200);
-    const disk = await readDisk();
-    expect(disk.apiKey).toBe(BASE.apiKey);
-    expect(disk.reuseAgentDefault).toBe(false);
   });
 
   it("remove：删掉可选键；但不能删必备三项", async () => {

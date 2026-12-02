@@ -3,9 +3,9 @@
  *
  * 之前 task 说话条写死「AI 正在跑，回车排队…」，而默认设置是 `mod-enter`：
  * 用户照着提示按 Enter 只会换行、排不进队。
+ * （输入条现在是 chat / task 共用的 ConversationDock，「占位文案真的按个人快捷键走」见
+ *  tests/conversation-composer.test.ts 与 tests/use-conversation-composer.test.ts。）
  */
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { getRunningQueuePlaceholder } from "@/lib/submit-shortcut";
@@ -22,17 +22,5 @@ describe("getRunningQueuePlaceholder", () => {
     const text = getRunningQueuePlaceholder("enter");
     expect(text).toContain("Enter");
     expect(text).not.toContain("Cmd/Ctrl");
-  });
-});
-
-describe("task 说话条不再写死「回车排队」", () => {
-  it("task-talk-composer 用 getRunningQueuePlaceholder + useSubmitShortcut", () => {
-    const src = readFileSync(
-      path.resolve(import.meta.dirname, "../src/components/tasks/task-talk-composer.tsx"),
-      "utf-8",
-    );
-    expect(src).not.toContain("回车排队");
-    expect(src).toContain("getRunningQueuePlaceholder(submitShortcut)");
-    expect(src).toContain("useSubmitShortcut()");
   });
 });

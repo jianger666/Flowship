@@ -3,7 +3,7 @@
 /**
  * Picker（下拉底层：trigger + 列表弹层）
  *
- * 为什么不用 shadcn Select（`src/components/ui/select.tsx` / Base UI Select）当底层：
+ * 为什么不用 Base UI Select（shadcn 的 select 组件，已删）当底层：
  * - Select 只有单选语义，MultiSelect / 模型调参这种「点完还要接着点」做不了
  * - Base UI Select 默认 `alignItemWithTrigger`：弹层把当前选中项对齐到 trigger 上，
  *   短列表（提供方 / 协议）会看起来像「列表飘到按钮中间」，用户已拍板禁止

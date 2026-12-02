@@ -13,7 +13,7 @@
  *   - delete：pi 没有、这里补一个（node fs.rm）
  *   - task（子 agent 分派）：pi 无子 agent，在 custom-agent-backend.ts 里用进程内嵌套会话实现
  *
- * 参数形状：prompt / artifact-writer 按 Cursor 写死（fileText / globPattern / oldText 顶层）。
+ * 参数形状：模型常按 Cursor 习惯给 fileText / globPattern / oldText 顶层别名（prompt 里已不再教，但存量习惯 / 旧会话仍会带）。
  * pi 校验在 execute 之前、多余字段会炸。所以 prepareArguments 把 Cursor 别名收成
  * pi 规范字段再交给原生 execute（customTools 同名会盖掉 builtin）。
  */
@@ -154,7 +154,7 @@ export const formatShellStatusNote = (opts: {
 };
 
 // ----------------- Cursor 参数别名 → pi 规范字段 -----------------
-// prompt 教 fileText / globPattern；pi schema 要 content / pattern。校验在 execute 前，
+// 模型常给 fileText / globPattern（prompt 里已不再教、但习惯在）；pi schema 要 content / pattern。校验在 execute 前，
 // 别名必须先收成规范名、再删掉多余键，否则 TypeBox additionalProperties 会拒。
 
 const PATH_ALIASES = ["file_path", "target_file", "filePath"] as const;
@@ -1023,15 +1023,3 @@ export const buildGitTokenFreeBashTool = (cwd: string): ToolDefinition =>
       spawnHook: (ctx) => ({ ...ctx, env: stripGitTokenEnv(ctx.env) }),
     }),
   );
-
-/** 供 subagent 提示 / 其它处复用：规范编码工具名清单（含原生同名 + 这里补的） */
-export const CANONICAL_CODING_TOOL_NAMES = [
-  "read",
-  "grep",
-  "glob",
-  "shell",
-  "edit",
-  "write",
-  "delete",
-  "task",
-] as const;

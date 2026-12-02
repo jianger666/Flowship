@@ -12,9 +12,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   CLEAR_BROWSING_DATA_CONFIRM,
+  clearResultToast,
   clearSuccessMessage,
   reloadedTabsOf,
   runClearBrowsingData,
+  skippedTabsOf,
   type ClearDataDeps,
 } from "@/components/browser/clear-data-flow";
 
@@ -139,6 +141,33 @@ describe("clearSuccessMessage / reloadedTabsOf：重新加载了页面就说一�
   });
 });
 
+describe("skippedTabsOf / clearSuccessMessage / clearResultToast：有页面没能停下就如实说（r28 P2-6）", () => {
+  it("带 skippedTabs → 文案在原有提示后面追加「没能停下……请关闭或刷新后再清一次」，级别是警告", () => {
+    const r = { reloadedTabs: 2, skippedTabs: 1 };
+    const msg = clearSuccessMessage(r);
+    expect(msg.startsWith("已清除浏览器登录数据，已重新加载 2 个标签页；但有 1 个页面没能停下")).toBe(true);
+    expect(msg).toContain("请关闭或刷新这些标签页后再清一次");
+    expect(clearResultToast(r)).toEqual({ level: "warning", message: msg });
+    expect(skippedTabsOf(r)).toBe(1);
+  });
+
+  it("没有重载过任何页面、只有没停下的：不出现「已重新加载 0 个」", () => {
+    const msg = clearSuccessMessage({ reloadedTabs: 0, skippedTabs: 3 });
+    expect(msg.startsWith("已清除浏览器登录数据；但有 3 个页面没能停下")).toBe(true);
+    expect(msg).not.toContain("重新加载 0");
+  });
+
+  it("没有 skippedTabs / 老壳 / 形状不对 → 与以前完全一样（success 级、文案不变），不因返回值形状让「成功」变成报错", () => {
+    for (const r of [{ reloadedTabs: 2 }, { reloadedTabs: 2, skippedTabs: 0 }, undefined, null, {}, "x", { skippedTabs: "1" }, { skippedTabs: -1 }, { skippedTabs: 1.5 }, { skippedTabs: Number.NaN }]) {
+      expect(skippedTabsOf(r), JSON.stringify(r)).toBe(0);
+      expect(clearResultToast(r).level, JSON.stringify(r)).toBe("success");
+      expect(clearResultToast(r).message).toBe(clearSuccessMessage(r));
+      expect(clearSuccessMessage(r)).not.toContain("没能停下");
+    }
+    expect(clearSuccessMessage({ reloadedTabs: 2 })).toBe("已清除浏览器登录数据，已重新加载 2 个标签页");
+  });
+});
+
 describe("接线（源码契约）", () => {
   const root = path.resolve(import.meta.dirname, "..");
   const read = (rel: string) => readFileSync(path.join(root, rel), "utf8");
@@ -160,10 +189,10 @@ describe("接线（源码契约）", () => {
     expect(panel).not.toContain("清除浏览器登录数据？");
   });
 
-  it("两处成功提示都走 clearSuccessMessage（带重新加载的标签数）；设置页把主进程的结果交回去而不是丢弃", () => {
+  it("两处成功提示都走 clearResultToast（文案带重新加载 / 没能停下的标签数，没停下时是警告级）；设置页把主进程的结果交回去而不是丢弃", () => {
     const card = strip(read("src/components/settings/browser-card.tsx"));
     const panel = strip(read("src/components/browser/browser-panel.tsx"));
-    const ok = /onSuccess:\s*\(result\)\s*=>\s*toast\.success\(clearSuccessMessage\(result\)\)/;
+    const ok = /onSuccess:\s*\(result\)\s*=>\s*\{\s*const \{ level, message \} = clearResultToast\(result\);\s*toast\[level\]\(message\);\s*\}/;
     expect(card).toMatch(ok);
     expect(panel).toMatch(ok);
     expect(card).toMatch(/return await api\.clearBrowsingData\(\)/);

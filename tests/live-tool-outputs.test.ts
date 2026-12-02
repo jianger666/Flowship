@@ -3,11 +3,12 @@
  *
  * 之前只有 chat-view 在收、task 页直接 `return` 丢掉，几分钟的 `pnpm build/test`
  * 在 task 页只有转圈 + 「等待输出…」。现在收集逻辑抽成纯函数（reduceLiveToolOutputs）
- * + 薄 hook（useLiveToolOutputs），chat / task 两处共用。
+ * + 薄 hook（useLiveToolOutputs），住在 SmoothEventStream 里，chat / task 两种会话形态共用。
  *
  * UI 行为在 node 环境跑不起来（见 vitest.config.ts），所以：
  *   - 收集 / 清理语义：纯函数测试；
- *   - 「task 页真的接上了」：源码契约（同 event-stream-scroll-contract 的做法）。
+ *   - 「两种形态真的接上了」：帧 → 缓冲的接线已收进 lib/conversation-live（absorb ephemeral 帧 / done 释放 latch 时清 /
+ *     切任务清），行为见 tests/conversation-live.test.ts、tests/use-conversation-live.test.ts。
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -104,8 +105,8 @@ describe("affectsLiveToolOutputs", () => {
   });
 });
 
-/** 源码契约：task 页真的把直播输出接给了 EventStream（修前是 `return` 丢掉） */
-describe("task 页接入 useLiveToolOutputs（源码契约）", () => {
+/** 源码契约：hook 本身（稳定回调 / 复用纯函数） */
+describe("useLiveToolOutputs hook（源码契约）", () => {
   const srcDir = path.resolve(import.meta.dirname, "..", "src");
   const read = (...segments: string[]): string =>
     readFileSync(path.join(srcDir, ...segments), "utf-8");
@@ -114,27 +115,6 @@ describe("task 页接入 useLiveToolOutputs（源码契约）", () => {
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/(^|[^:])\/\/.*$/gm, "$1");
 
-  const page = stripComments(read("app", "tasks", "[id]", "page.tsx"));
-  const chatView = stripComments(read("components", "tasks", "chat-view.tsx"));
-
-  it("task 页：用 hook 收集、把 liveToolOutputs 传给 EventStream、切任务 / 收尾要清", () => {
-    expect(page).toContain("useLiveToolOutputs");
-    // 页面现在渲染的是 SmoothEventStream（平滑吐字 state 下沉的薄包装、props 原样透传给 EventStream；V11-07）
-    expect(page).toMatch(/<SmoothEventStream[\s\S]*?liveToolOutputs=\{liveToolOutputs\}/);
-    // onEvent 里先交给 hook 吸收（吸收了 = ephemeral 帧，不进持久 events）
-    expect(page).toMatch(/absorbLiveToolOutputEvent\(ev\)/);
-    // 收尾（done）与切任务都要清，漏了上个任务的尾行会串到新任务
-    expect(page).toMatch(/clearLiveToolOutputs\(\)/);
-    expect(page).toMatch(/\[task\?\.id,\s*clearLiveToolOutputs\]/);
-  });
-
-  it("chat 页与 task 页共用同一个 hook（逻辑只有一份）", () => {
-    expect(chatView).toContain("useLiveToolOutputs");
-    // 旧的内联收集（自己 setState + 自己 trim）不能再有
-    expect(chatView).not.toContain("setLiveToolOutputs");
-    expect(chatView).not.toContain("trimLiveOutputLines");
-  });
-
   it("hook 本身：稳定回调（切任务 effect 依赖它不能每帧重跑）、复用纯函数", () => {
     const hook = stripComments(read("hooks", "use-live-tool-outputs.ts"));
     expect(hook).toContain("reduceLiveToolOutputs");
@@ -142,7 +122,6 @@ describe("task 页接入 useLiveToolOutputs（源码契约）", () => {
     expect(hook.match(/useCallback\(/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
   });
 
-  // 「liveToolOutputs 不进 activeStatus 的 memo / statusEvents 的依赖」（HANDOFF:1336）
-  // 由 tests/event-stream-scroll-contract.test.ts 钉着；本次改动只从页面往 EventStream 多传一个 prop、
-  // 不碰 event-stream.tsx，所以那条契约原样成立。
+  // 「liveToolOutputs 不进 activeStatus 的 memo / statusEvents 的依赖」原由 tests/event-stream-scroll-contract.test.ts 钉着
+  // （2026-11-30 随文本钉子测试删除，现在没有测试守）；改 event-stream.tsx 时注意别把它放进那两处依赖。
 });

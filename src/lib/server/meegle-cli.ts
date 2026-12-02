@@ -1068,61 +1068,6 @@ export const queryWorkitemsByMql = async (
     JSON.stringify({ mql }),
   ]);
 
-/** bug 简要字段（避开 `--fields _all` 的服务端序列化错） */
-export interface BugBrief {
-  name: string;
-  statusKey?: string;
-  statusLabel?: string;
-  priorityLabel?: string;
-  description?: string;
-  relatedStoryId?: string;
-  relatedStoryName?: string;
-}
-
-/**
- * 拉单条 bug 详情（name / status / priority / description / 关联产品需求）。
- * fields 显式列、不用 `_all`。
- */
-export const fetchBugBrief = async (
-  projectKey: string,
-  workItemId: string,
-): Promise<BugBrief> => {
-  const resp = (await runMeegle([
-    "workitem",
-    "get",
-    "--project-key",
-    projectKey,
-    "--work-item-id",
-    workItemId,
-    "--fields",
-    "name,work_item_status,priority,description,field_cf759f",
-  ])) as Record<string, unknown>;
-
-  // 响应可能是扁平字段、也可能包在 fields / data 里——多形态容错
-  const flat = flattenWorkitemFields(resp);
-  const name =
-    asStr(flat.name) ?? asStr(flat.work_item_name) ?? asStr(resp.name) ?? workItemId;
-  const status = pickNestedKeyLabel(flat.work_item_status ?? flat.status);
-  const priority = pickNestedKeyLabel(flat.priority);
-  const related = pickNestedKeyLabel(flat.field_cf759f);
-  const description =
-    asStr(flat.description) ??
-    (typeof flat.description === "object" && flat.description
-      ? asStr((flat.description as Record<string, unknown>).doc_text) ??
-        asStr((flat.description as Record<string, unknown>).text)
-      : undefined);
-
-  return {
-    name,
-    statusKey: status?.key,
-    statusLabel: status?.label,
-    priorityLabel: priority?.label ?? priority?.key,
-    description,
-    relatedStoryId: related?.key,
-    relatedStoryName: related?.label,
-  };
-};
-
 /** 把 workitem get 响应摊成 field_key → value 的扁平 map。
  * 实测（2026-07-14）响应形状：`{ work_item_attribute: { work_item_name,
  * work_item_status, ... }, work_item_fields: [{ key, name, value }] }`——

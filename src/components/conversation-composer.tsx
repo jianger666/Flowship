@@ -2,7 +2,7 @@
  * ConversationComposer：会话输入壳（v1.1.x、用户点名「封装一个高级的输入框、chat / task 都复用」）
  *
  * 层次：`RichInput`（输入内核、见 rich-input.tsx）+ 本文件（会话外壳）。
- * chat 输入岛（event-stream chat 变体）与 task「跟 AI 说」条都用本组件——
+ * chat 与 task 的输入区都经 `ConversationDock` 用本组件（chat 是输入岛版式、task 是栏底条版式）——
  * 差异全部走 props 开关（排队 / 停止 / 模型 slot / 工作目录行），不复制组件。
  * 推进弹窗 / ask 答题卡只用内核、不进这一层（它们的提交按钮是自己的）。
  *
@@ -11,9 +11,9 @@
  * - 未绑仓警示条 / 排队提示条 / 岛顶配置行（工作目录 / 分支）
  * - footer 右侧发送键；运行态原地换成 spinner + 红色停止键（不顶布局）、可选排队发送
  *
- * 状态归调用方（草稿 / 附件 hook / slash / 提交逻辑）、本组件只管交互和视觉——
- * 两个调用方各自的业务分支（disabled 判定 / placeholder / 发送通道）不进来。
- * `@` / 历史 / 未绑仓警示读 ComposerSessionProvider（ChatView / TaskTalk 注入）。
+ * 状态归调用方（草稿 / 附件 hook / slash / 提交逻辑，见 `useConversationComposer`）、本组件只管交互和视觉——
+ * chat / task 各自的业务分支（disabled 判定 / placeholder / 发送通道）不进来。
+ * `@` / 历史 / 未绑仓警示读 ComposerSessionProvider（由 ChatView / 任务详情页注入）。
  */
 
 "use client";

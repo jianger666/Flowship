@@ -48,10 +48,15 @@ export const isAskWaitStreamEvent = (ev: TaskEvent): boolean => {
   return false;
 };
 
-export const isHiddenFromEventStream = (
-  ev: TaskEvent,
-  opts?: { isChat?: boolean },
-): boolean => {
+/**
+ * 事件流不渲染的事件（**单一闸，没有任何形态参数**：chat / task、事件流 / 状态行 / 错误恢复 / 输入历史 / 无障碍播报
+ * 看到的永远是同一份「可见事件」）。
+ *
+ * 以前这里有个 `{ isChat }` 参数：启动进度 / 旧启动噪声只在 chat 形态下藏。结果是不传参的调用方
+ * （↑ 输入历史、错误恢复、锚点判定…）与事件流口径不一致，task 若哪天也发启动进度还得再补一处。
+ * 现在无条件藏：这两类事件本来就只是「状态」，由底部状态行 / 进度行呈现，不是一行内容。
+ */
+export const isHiddenFromEventStream = (ev: TaskEvent): boolean => {
   // 交卷 / 提问成功后被平台消音的模型输出（thinking / 正文 / 工具）
   if (ev.meta?.muted === true) return true;
   // 跳过 / 过期标记：卡片折叠行已经说了，别同话说两遍
@@ -74,11 +79,7 @@ export const isHiddenFromEventStream = (
   // 属主主流不该被它吹爆（失败本身该轮的问答卡有「失败」标 + 过程里有 error 行）。
   // 「属主自己运行的错误永远可见」的既有原则不受影响：属主主链的事件不会带 groupRun。
   if (groupRunTagOf(ev) !== "") return true;
-  if (opts?.isChat) {
-    // 启动进度：ephemeral 的「状态」，由底部状态行单独呈现，不进事件流
-    if (isChatStartupNoiseInfo(ev) || isBootStageInfo(ev)) {
-      return true;
-    }
-  }
+  // 启动进度（ephemeral）/ 旧版「Chat 任务启动」噪声：由底部状态行单独呈现，不进事件流
+  if (isChatStartupNoiseInfo(ev) || isBootStageInfo(ev)) return true;
   return false;
 };

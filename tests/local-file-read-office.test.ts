@@ -922,13 +922,13 @@ describe("xlsx 恶意构造输入（CVE-2023-30533 原型污染回归）", () =>
 
 // ───────────────────────── 大小上限 ─────────────────────────
 
-describe("docx / xlsx 大小上限", () => {
+describe("docx / xlsx / pptx 大小上限", () => {
   it("assertOfficePreviewSize：上限内放行、超限抛带 MB 数的中文错误", () => {
     expect(() => assertOfficePreviewSize(MAX_OFFICE_PREVIEW_BYTES)).not.toThrow();
     expect(() => assertOfficePreviewSize(MAX_OFFICE_PREVIEW_BYTES + 1)).toThrow(/文件过大.*预览上限/);
   });
 
-  it.each(["big.xlsx", "big.docx"])("%s 超限在读文件内容之前就被拒绝", async (name) => {
+  it.each(["big.xlsx", "big.docx", "big.pptx"])("%s 超限在读文件内容之前就被拒绝", async (name) => {
     const file = path.join(TMP, name);
     // 稀疏文件：只改 size、不真写 20MB
     const fh = await fs.open(file, "w");

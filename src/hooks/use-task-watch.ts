@@ -6,15 +6,18 @@
  * 抽出来的动机：原来 chat-view.tsx 跟 task/[id]/page.tsx 几乎一模一样地写了一遍 SSE useEffect、
  * 包括 ref 化 callback、AbortController、AbortError 静默吞、组件卸载清理。
  *
- * 用法：
+ * **业务层不要直接用它**：chat / task 两种会话形态的回调（帧 → 实时态 / latch / toast 的翻译）
+ * 统一在 `hooks/use-conversation-live` + `lib/conversation-live`（那里有「共享帧只能在一处处理」的类型强制），
+ * 直接调 useTaskWatch 自己写一套回调 = 又回到两边各写各的、越写越不一致。本 hook 只管连接生命周期。
+ *
+ * 用法（本 hook 自身的契约，示意）：
  * ```
  * useTaskWatch(task.id, {
  *   onEvent: (ev) => { ... },
  *   onTaskUpdate: (t) => setTask(t),
- *   onActionUpdate: (a) => { ... },
- *   onAssistantDelta: (text) => setStreamingText(p => p + text),
+ *   onAssistantDelta: (text) => { ... },
  *   onDone: (t) => { ... },
- *   onErrorMessage: (msg) => toast.error(`watch 出错：${msg}`),
+ *   onErrorMessage: (msg) => toast.error(msg),
  * });
  * ```
  *
@@ -22,9 +25,9 @@
  * - callback 走 ref：避免父组件 re-render 触发 callback 引用变化、effect 反复 abort/重连
  * - 仅在 taskId / enabled / reconnectKey 变化时重连
  * - errorChannel 区分两类错误：
- *   - SSE 协议层错误（onError envelope）→ onErrorMessage
- *   - watchTaskStream 自己 throw（HTTP 4xx / 网络断）→ onWatchException
- *   两类 toast 文案不同（前者「watch 出错」、后者「watch 异常」）、保留原代码语义
+ *   - SSE 协议层错误（onError envelope）→ onErrorMessage：message 是 runner 拼好的可读文案，原样展示
+ *   - watchTaskStream 自己 throw（HTTP 4xx / 网络断）→ onWatchException：「watch 异常：…」，休眠时带「重连」按钮
+ *   两类的 toast 在 conversation-live 里统一，不再按 chat / task 各一套文案
  * - enabled 开关：父组件可控制（如未 hydrate 时禁用订阅）
  * - reconnectKey：调用方需要主动让 SSE 重连的场景下使用——
  *   服务端在 task 终态（merged/abandoned）时收到 watch-task 请求会 bootstrap 完直接 close、
@@ -127,7 +130,7 @@ export interface UseTaskWatchCallbacks {
   onActionUpdate?: (action: ActionRecord) => void;
   onAssistantDelta?: (text: string) => void;
   /**
-   * 思考实时增量（纯内存、不落盘）——chat 用它在思考进行中把「进行中的 thinking 行」画进流程。
+   * 思考实时增量（纯内存、不落盘）——事件流（chat / task 都有）用它在思考进行中把「进行中的 thinking 行」画进流程。
    * eventId = 这段思考落盘后那条 thinking 事件的 id（同一段内不变、id 变了 = 新的一段）
    */
   onThinkingDelta?: (text: string, eventId: string) => void;

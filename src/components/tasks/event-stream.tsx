@@ -17,7 +17,7 @@
  *   - event-stream/rows.tsx  MarkdownText / EventRow（含流式中的 AI 回复）/ AskUserRequestRow
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import {
   ArrowDown as ArrowDownIcon,
@@ -29,13 +29,6 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
-import { ConversationComposer } from "@/components/conversation-composer";
-import {
-  resolveSkillReferences,
-  fetchSkills,
-} from "@/components/slash-skills";
-import { useRichInput } from "@/hooks/use-rich-input";
-import { useSubmitShortcut } from "@/hooks/use-settings";
 import {
   StreamFollowContext,
   useIsAwayFromBottom,
@@ -92,7 +85,6 @@ import {
   resolveItemKey,
   streamItemId,
 } from "@/lib/stream-handoff";
-import { getSubmitShortcutHint } from "@/lib/submit-shortcut";
 import { fetchEarlierBatch, shouldReopenEarlierPaging } from "@/lib/earlier-events";
 import { useTaskOutline } from "@/hooks/use-task-outline";
 import {
@@ -101,20 +93,7 @@ import {
   resolveActiveOutlineId,
 } from "@/lib/stream-outline";
 import { StreamOutlineRail } from "./stream-outline-rail";
-import {
-  fetchEarlierEvents,
-  skipWait,
-  type ImagePayload,
-} from "@/lib/task-store";
-import {
-  runOptimisticSubmit,
-  uploadPayloadsToPending,
-} from "@/lib/optimistic-submit";
-import { appendToDraft, registerComposerInsert } from "@/lib/composer-insert-bridge";
-import { shouldAutoFocusComposer } from "@/lib/composer-refocus";
-import { createSubmitLatch, startLatchedSubmit } from "@/lib/composer-actions";
-import { mergeRestoredList, restoreDraftMerged } from "@/lib/talk-draft-merge";
-import { MAX_PATHS } from "@/hooks/use-path-attach";
+import { fetchEarlierEvents, skipWait } from "@/lib/task-store";
 import type { Task, TaskEvent } from "@/lib/types";
 import { isCompactionInfo } from "@/lib/compaction-display";
 import {
@@ -132,6 +111,7 @@ import {
   latestEventTs,
   shouldShowProcessingPlaceholder,
   sliceCurrentRunEvents,
+  yieldStatusToTail,
   type WorkGroupItem,
 } from "@/lib/chat-turns";
 import {
@@ -149,32 +129,33 @@ import {
   hasInflightPending,
   loadingSinceTs,
   resolveLoadingStart,
-  deriveComposeEnabled,
-  shouldShowComposerRunning,
-  shouldShowComposerStopOnly,
+  shouldReserveStatusSlot,
   shouldShowSendLoading,
   type PendingBubbleMode,
 } from "@/lib/chat-pending-display";
 import type { LiveThinking } from "@/lib/thinking-live";
 import {
+  capabilitiesOf,
+  conversationKindOf,
+} from "@/lib/conversation-capabilities";
+import {
+  defaultStreamLayout,
+  STREAM_EMPTY_HINT,
+  type StreamLayout,
+} from "@/lib/stream-layout";
+import {
   extractActiveBootStage,
   isScheduleUserReply,
-  prependRestoredToDraft,
   resolveStickyTurn,
   shouldShowTurnDivider,
 } from "@/lib/chat-stream-display";
+import { findLastUserReply } from "./event-stream/resend-payload";
+import { useStreamActions } from "./event-stream/stream-actions";
 import {
-  StreamActionsProvider,
-  useStreamActions,
-} from "./event-stream/stream-actions";
-import {
-  extractUserReplyAttachments,
-  extractUserReplyImages,
   formatTs,
   mergeAdjacentThinking,
   summarize,
 } from "./event-stream/utils";
-import { buildResendPayload } from "./event-stream/resend-payload";
 import {
   AskUserRequestRow,
   CompactionRow,
@@ -189,7 +170,6 @@ import {
 import { GroupQaInlineRow } from "./group-qa-inline-row";
 import { ActiveStatusLine } from "./event-stream/active-status-line";
 import { BackgroundSubagentsBar } from "./background-subagents-bar";
-import { ScheduleChip } from "./schedule-chip";
 import { SubagentDetailHost } from "./subagent-detail";
 import {
   backgroundJobIdSet,
@@ -203,7 +183,6 @@ import { EventsSkippedNotice } from "./events-skipped-notice";
 import { LowDiskBanner } from "./low-disk-bar";
 import { StorageDegradedBar } from "./storage-degraded-bar";
 import { StreamAnnouncer } from "./stream-announcer";
-import { pathBasename } from "@/lib/path-utils";
 import type { StorageDegradedState } from "@/lib/storage-degraded";
 
   // streaming placeholder 作为 list 末尾的「虚拟 item」、参与虚拟滚动
@@ -392,72 +371,19 @@ const PendingRow = ({ since }: { since?: number }) => {
   );
 };
 
-/** uploads 文件 → base64 ImagePayload（重发带图） */
-const fetchUploadAsPayload = async (
-  taskId: string,
-  absPath: string,
-  mimeType: string,
-  filename?: string,
-): Promise<ImagePayload | null> => {
-  try {
-    const name = pathBasename(absPath);
-    const res = await fetch(
-      `/api/tasks/${encodeURIComponent(taskId)}/uploads/${encodeURIComponent(name)}`,
-    );
-    if (!res.ok) return null;
-    const buf = await res.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]!);
-    }
-    return {
-      data: btoa(binary),
-      mimeType,
-      filename,
-    };
-  } catch {
-    return null;
-  }
-};
-
 interface Props {
   task: Task;
   // 流式 placeholder：chat-view 维护、SDK chunk 推到这里、收到正式 assistant_message 事件清空
   // 非空时在事件流末尾渲染一个「AI 回复中...」卡片、内容随 chunk 拼接增长（打字机效果）
   // V1 仅 chat 模式用、plan 模式不传
   streamingText?: string;
-  // attachments：附加的文件 / 目录绝对路径数组、后端发给 agent 时拼成
-  // [ATTACHED_PATHS] 段、agent 用 `read` 工具自己读
-  // skillRefs：选中的 skill（name + absPath）、后端拼进 agent 消息、不进 user_reply 气泡
-  onUserReply?: (
-    text: string,
-    images?: ImagePayload[],
-    attachments?: string[],
-    skillRefs?: Array<{ name: string; absPath: string }>,
-  ) => boolean | void | Promise<boolean | void>;
-  // V0.2 plan workflow 模式下传 true、不渲染底部「自由回复」输入框
-  // 因为 plan 模式的 HITL 是 phase ack（通过 / 再聊聊）、不是 free-form 聊天
-  // ack 按钮由父组件渲染在顶部 / 详情区其他位置
-  hideReplyComposer?: boolean;
-  // V0.4：输入框可用判定下放给父组件
-  // - 不传：用旧行为（task.status === "awaiting_user" 才可用、给 plan 用）
-  // - 传：父组件决定（chat-view 传：draft / completed / failed / awaiting_user 都可用、running / starting 不可用）
-  // 命名上跟 awaiting_user 解耦——父组件知道更多状态（如 starting）、UI 该不该可用归它判
-  canReply?: boolean;
-  // 请求飞行中：透传 Composer.submitting（防连点；与 canReply 互补）
+  // 输入区不在事件流里：chat / task 的输入条都是容器渲染的 ConversationDock（components/conversation-dock），
+  // 事件流只管「流」。行内回复类动作（重发 / 重新生成 / 引用 / 原地编辑 / 放回输入框）经 StreamActions context 的 `reply` 拿。
+  // 本地提交飞行中（发送通道的 submitting）：回车到服务端受理之间（1.3–6.7s）状态行占位槽要先预留，
+  // 不让它从无到有地把输入区顶一下。**不是**输入条的禁用判据——输入条自己读通道。
   submitting?: boolean;
-  // V0.4：禁用时底部的状态文案（chat 自由化下、文案需要随 task.status / starting 动态变）
-  // 不传：用旧 plan 文案「agent 在等待你回复时输入框才会激活」
-  disabledHint?: string;
-  // V0.6.24：footer 左侧 slot（chat 模式注入模型选择器、plan / task 模式不传）
-  composerLeading?: ReactNode;
-  // chat 模式 textarea 上方一行 slot（注入工作目录 + 分支选择器、跟底部 model 分两处放）
-  composerTop?: ReactNode;
-  // agent 正在跑。两个用途：
-  // 1) chat 运行态——底部操作行把发送键换成红色停止键 + loading 转圈（V0.7.21）
-  // 2) **工具块是否还该转圈**——false 时 coerceStaleRunningTools 把未闭合的 tool_call
-  //    改判「已中断」（治历史脏数据）
+  // agent 正在跑。用途：**工具块是否还该转圈**——false 时 coerceStaleRunningTools 把未闭合的 tool_call
+  //    改判「已中断」（治历史脏数据），以及状态行 / 组尾「处理中…」
   // **必填**：曾漏传（task 详情页）→ 恒 false → 跑 action 时长 shell / subagent 全被
   // 渲染成灰色「已中断」。别改回可选。
   isRunning: boolean;
@@ -469,13 +395,15 @@ interface Props {
    * 主流里没有旁路工具块可画），所以两者在 task 页同值；缺省 = isRunning（chat 没有旁路）。
    */
   mainRunActive?: boolean;
-  onStop?: () => void;
-  stopping?: boolean;
-  // V0.7.11：渲染形态
-  // log（默认）：task 模式事件流——卡片行 + header 折叠、信息密度优先
-  // chat：自由模式对话——Cursor agent window 风格（窄列居中 / AI 平铺 /
-  //       用户浅色块 / 过程细行 / 圆角输入岛）
-  variant?: "log" | "chat";
+  /**
+   * 版式（以呈现为主：栏宽 / 首尾留白 / 搜索栏位置 / 空态居中 / 轮次胶囊；另有少量行为面——回复折叠头、`ask_user_reply` 画法，
+   * 见 lib/stream-layout 与 docs/conversation-core.md §3「版式也管的几件事」）。
+   * 不传 = 按会话形态（`task.mode`）取默认：chat → centered、task → panel。
+   *
+   * 功能「有没有」不看它：事件流里没有任何 `isChat` / 会话形态布尔——功能走能力登记表
+   * （lib/conversation-capabilities）或数据 / 容器回调驱动（事件里有就画、容器传了回调就有按钮）。
+   */
+  layout?: StreamLayout;
   // v1.0.x 事件懒加载：上拉到顶自动拉更早分页、拉到的事件通过它插到父组件事件列表头部。
   // 不传 = 不启用分页（task.eventsTruncated 也不看）。
   onPrependEvents?: (events: TaskEvent[]) => void;
@@ -492,15 +420,11 @@ interface Props {
    * 服务端 ≤250ms 才发一帧，所以对象身份变得不频繁；EventStream 本来就要随它重渲。
    */
   liveThinking?: LiveThinking | null;
-  /** P3：回退到 checkpointed user_reply */
-  onRewind?: (eventId: string) => void;
   /**
-   * 编辑已发送的消息（Codex / Cursor IDE 式）的「回退」那一半：父组件负责 确认 → 停当前回复 → 回退
-   * 到这条消息之前（有文件检查点连文件一起还原、没有就只回退对话）。返回 ok 后本组件把编辑后的
-   * 内容作为新消息发出——于是被编辑的消息及之后的对话被替换。cancelled = 用户在确认框取消、
-   * failed = 父组件已弹错误提示，两种都保持编辑态。不传 = 退回旧语义（只有最后一条、编辑后追加）。
+   * P3：回退到 checkpointed user_reply。能力登记表 `rewind`（chat 独有）为 false 的会话形态不会用它——
+   * 容器传了也不画按钮；要给 task 补回退，先把登记表改成 { both: true }
    */
-  onEditRewind?: (ev: TaskEvent) => Promise<"ok" | "cancelled" | "failed">;
+  onRewind?: (eventId: string) => void;
   /**
    * 正在回退的那条用户消息 id（回退 / 编辑回退进行中，null / 不传 = 没有回退在飞；第二轮 review V7-05）。
    * 被回退的那一行「回退到这里」转圈、其余行的该按钮禁用——回退要几秒，期间再点只会换来服务端
@@ -515,8 +439,8 @@ interface Props {
     /** HTTP 不确定 */
     uncertain?: boolean;
     /**
-     * 展示分类（lib/chat-pending-display）：inflight = 立即发送途中（正式气泡 + 底部进度行）、
-     * queued = 排队中；缺省 = 旧样式「发送中…」（uncertain / task 模式占位）
+     * 展示分类（lib/chat-pending-display，chat / task 共用）：inflight = 立即发送途中（正式气泡 + 底部进度行）、
+     * queued = 排队中；缺省 = 旧样式「发送中…」（uncertain：发送状态未知）
      */
     mode?: PendingBubbleMode;
     /** 对应服务端 queue itemId（直改 / 直删用） */
@@ -531,11 +455,9 @@ interface Props {
   /** C：待发送气泡直改 / 直删（父组件接 task-store + ledger） */
   onEditPending?: (itemId: string, newText: string) => Promise<boolean | void>;
   onDeletePending?: (itemId: string) => void;
-  /** P5：排队条文案 / 节点（渲染在 composer 上方） */
-  queueBanner?: ReactNode;
   /**
-   * 此刻还在后台跑的子代理（整份快照，服务端 SSE `background_subagents` 帧；只给 chat 用）。
-   * 非空时在输入框上方画「子代理在后台工作」条——主 AI 说完一轮后会话呈现「已结束」，
+   * 此刻还在后台跑的子代理（整份快照，服务端 SSE `background_subagents` 帧；task 目前没有生产者、恒为空）。
+   * 非空时在状态行下方（输入区上方）画「子代理在后台工作」条——主 AI 说完一轮后会话呈现「已结束」，
    * 后台子代理却可能还在干活，没有这条用户完全看不出来。不传 / 空数组 = 不画。
    */
   backgroundSubagents?: readonly BackgroundSubagentJobView[];
@@ -544,8 +466,6 @@ interface Props {
    * 在事件流顶部常驻红条——这段时间的新输出只显示在当前页面、没落盘。不传 / null = 不画。chat 与 task 两种形态都用。
    */
   storageDegraded?: StorageDegradedState | null;
-  /** P5：运行中仍可排队发送 */
-  allowQueueWhileRunning?: boolean;
 }
 
 // 路径附件上限在 use-path-attach hook 内统一管（10 条、跟服务端路由对齐）
@@ -750,22 +670,18 @@ const StreamFloatingBar = ({
 };
 
 /** 渲染管线入口过滤：藏什么只认 isHiddenFromEventStream，别在组件里再写一份 */
-const eventsForStreamRender = (
-  events: TaskEvent[],
-  isChat: boolean,
-): TaskEvent[] =>
-  events.filter((e) => !isHiddenFromEventStream(e, { isChat }));
+const eventsForStreamRender = (events: TaskEvent[]): TaskEvent[] =>
+  events.filter((e) => !isHiddenFromEventStream(e));
 
 /**
  * 共用纯管线：过滤 → thinking 合并 → tool 配对 → 工作过程分组。
  * items useMemo 与 loadEarlier 的 beforeLen/afterLen 必须走同一函数，
  * 否则跨页组合并时 firstItemIndex 差值不准、滚动会跳。
- * 分组对 chat / task(log) 两形态统一生效（2026-07-21 用户拍板 task 不必单独保旧样）；
+ * 分组对 centered / panel 两种版式统一生效（2026-07-21 用户拍板 task 不必单独保旧样）；
  * pending / streaming / loading / boot 虚拟项在分组之后追加、不进本函数。
  */
 const buildStreamItems = (
   events: TaskEvent[],
-  isChat: boolean,
   /**
    * false = 会话已非 running → 把仍挂转圈的工具块改成「已中断」（治历史脏数据）。
    * **无默认值**：默认成 true / false 都会在某条调用路径上悄悄判错（漏传 isRunning
@@ -779,7 +695,7 @@ const buildStreamItems = (
    */
   backgroundJobIds: ReadonlySet<string>,
 ): Array<StreamRenderItem | WorkGroupItem> => {
-  const src = eventsForStreamRender(events, isChat);
+  const src = eventsForStreamRender(events);
   const merged = mergeToolDisplayEvents(mergeAdjacentThinking(src));
   // 仅非 running 时 coerce——running 中的真·进行中工具保持转圈
   const tools = runActive ? merged : coerceStaleRunningTools(merged);
@@ -828,34 +744,29 @@ const streamContentUnitIds = (
 const EventStreamImpl = ({
   task,
   streamingText,
-  onUserReply,
-  hideReplyComposer,
-  canReply,
   submitting,
-  disabledHint,
-  composerLeading,
-  composerTop,
   isRunning,
   mainRunActive = isRunning,
-  onStop,
-  stopping,
-  variant = "log",
+  layout: layoutProp,
   onPrependEvents,
   onTaskUpdate,
   liveToolOutputs,
   liveThinking,
   onRewind,
-  onEditRewind,
   rewindingEventId,
   pendingLocalReplies,
-  queueBanner,
   backgroundSubagents,
   storageDegraded,
-  allowQueueWhileRunning,
   onEditPending,
   onDeletePending,
 }: Props) => {
-  const isChat = variant === "chat";
+  // 会话形态只认 task.mode（单一事实源）；这里不再有 `isChat`：
+  //  - 「功能有没有」→ 能力登记表（lib/conversation-capabilities），或数据 / 容器回调驱动；
+  //  - 「长什么样」→ layout（lib/stream-layout；以呈现为主，少量行为面见 conversation-core.md §3）。
+  const kind = conversationKindOf(task);
+  const caps = capabilitiesOf(kind);
+  const layout = layoutProp ?? defaultStreamLayout(kind);
+  const centered = layout === "centered";
 
   // 当前待答的 ask（V0.13.x 内联答题卡分流用）：命中的那条渲染 AskUserInlineCard、
   // 其余 ask 行走回放卡。判定收口在 lib/ask-pending（只认最新一条未了结的）。
@@ -874,66 +785,9 @@ const EventStreamImpl = ({
     pruneAskDrafts(task.id, pendingAskIdForDrafts);
   }, [task.id, pendingAskIdForDrafts]);
 
-  // 输入框可用 = 父组件传 canReply（没传回退 awaiting_user）；提前算、下面 useRichInput 要用
-  const canCompose = canReply ?? task.runStatus === "awaiting_user";
-  // 自动聚焦判定：跟 canCompose 同款（chat 下 agent 答完 → canCompose true → focus）
-  const isAwaitingUser = canCompose;
-  // 提问期间输入条仍可发（回车顶掉当前卡）；chat 运行中还可排队
+  // 有待答提问：状态行说「等你回答」、答题卡置底（输入条自己的待答逻辑在 useConversationComposer）
   const awaitingAsk = !!pendingAskEvent;
-  // 能不能输入：提交飞行中（submitting）也可输入——编辑器不锁，防双发靠同步提交闩（sendingLatch）+ ConversationComposer 对 submitting 的拦截 + 发送键 disabled
-  // （第三轮 review D7-03：chat 的 canReply=!isSubmitting 曾折进来，空闲首发回车到受理的 1.3–6.7s 整个编辑器灰掉）。
-  // 只管编辑器；行内动作（重发 / 重新生成 / 原地编辑 / 引用）和自动聚焦仍看 canCompose
-  const composeEnabled = deriveComposeEnabled({
-    awaitingUser: isAwaitingUser,
-    awaitingAsk,
-    isRunning,
-    allowQueueWhileRunning: !!allowQueueWhileRunning,
-    submitting: !!submitting,
-  });
-  // 输入框按运行态画（停止键）：run 在跑，或回车后提交还在飞（服务端还没受理、isRunning 尚为假）。
-  // 后者气泡已是正式消息、列表末尾是「准备环境…」，输入框不能还只是一个转圈的发送键、停不了
-  // （实测这段窗口热路径 1.3–2.7s、冷路径 4.5–6.7s）。判定与停止语义见 lib/chat-pending-display。
-  const composerRunning = shouldShowComposerRunning({
-    isRunning,
-    submitting: !!submitting,
-    awaitingAsk,
-  });
-  // 后台子代理还在跑（V16-03）：主 AI 说完一轮后 isRunning 归零，没有它输入框就没有停止入口——
-  // 只多一个停止键（stopOnly），不把整套运行态带出来（R3-02：转圈 / 「排队发送」/ 附件按钮消失）
-  const composerStopOnly = shouldShowComposerStopOnly({
-    isRunning,
-    submitting: !!submitting,
-    awaitingAsk,
-    backgroundSubagentCount: backgroundSubagents?.length ?? 0,
-  });
-  // 停止键 tooltip：有后台子代理时点名「含 N 个」——停止 = 关整个会话，会连带取消它们，别让用户以为只停主 AI
-  // （没有后台子代理 = undefined，沿用 composer 默认文案）
-  const stopLabel =
-    backgroundSubagents && backgroundSubagents.length > 0
-      ? `停止（含 ${backgroundSubagents.length} 个后台子代理）`
-      : undefined;
 
-  // 输入态整套（草稿 + skill + 图 + 路径附件 + 聚焦句柄）走公共 hook、
-  // 跟 task「跟 AI 说」条 / 推进弹窗 / 答题卡同一份实现（见 hooks/use-rich-input.ts）
-  const rich = useRichInput({
-    taskId: task.id,
-    draft: { scope: "reply", id: task.id },
-    // 不可输入时附件 handler 短路；chat 排队时 running 仍可附图
-    disabled: !composeEnabled,
-  });
-  const setDraft = rich.setValue;
-  const restoreDraft = rich.restore;
-  const inputRef = rich.focusRef;
-  // 路径 / 图片附件的最新值镜像：提交失败恢复（submitVia 的 restore）发生在 POST 返回之后，
-  // 闭包里的 rich.pathAttach.paths / rich.attach.images 是发送那一刻（已秒清）的陈旧值——
-  // 合并要读「此刻」的（R5-01：飞行中又贴的图 / 拖的文件不能被快照覆盖）
-  const pathsRef = useRef(rich.pathAttach.paths);
-  pathsRef.current = rich.pathAttach.paths;
-  const imagesRef = useRef(rich.attach.images);
-  imagesRef.current = rich.attach.images;
-
-  // 个人偏好的提交快捷键（placeholder 提示用；提交判定在 Composer 内部）
-  const submitShortcutHint = getSubmitShortcutHint(useSubmitShortcut());
   // Virtuoso 句柄：搜索命中 / 提问锚点这类「跳到某一项」用 scrollToIndex；
   // 跟随最新的贴底不走它（见下方 scrollToBottom 与跟随控制器）
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
@@ -974,10 +828,11 @@ const EventStreamImpl = ({
   // 状态行再带一遍就是上下重复（2026-10-12 用户截图）。取原始值（number）而不是整个对象：
   // 起点在整段思考内不变，状态行不跟着每帧重算。null = 没在思考
   const thinkingSince = liveThinking ? liveThinking.since : null;
+  // 启动阶段进度是数据驱动的：服务端发了 ephemeral 的 boot 进度事件就画、没发就没有（不按会话形态门控——
+  // 哪天另一种会话也发布启动进度，这里天然跟上，不用再补一句判断）
   const activeBoot = useMemo(
-    () =>
-      isChat && !isThinkingLive ? extractActiveBootStage(task.events) : null,
-    [isChat, isThinkingLive, task.events],
+    () => (!isThinkingLive ? extractActiveBootStage(task.events) : null),
+    [isThinkingLive, task.events],
   );
   const displayedBoot = useStagedBootDisplay(activeBoot);
 
@@ -995,10 +850,10 @@ const EventStreamImpl = ({
     [backgroundSubagents],
   );
   const baseItems = useMemo(
-    () => buildStreamItems(task.events, isChat, isRunning, backgroundJobIds),
-    [task.events, isChat, isRunning, backgroundJobIds],
+    () => buildStreamItems(task.events, isRunning, backgroundJobIds),
+    [task.events, isRunning, backgroundJobIds],
   );
-  // 群问答轮次（原始事件聚合，不走主流程过滤管线；chat 形态无群桥接不展示）。
+  // 群问答轮次（原始事件聚合，不走主流程过滤管线；事件里有才画——没有群桥接的会话天然没有这类事件）。
   // 群里非属主的提问只有两种去处，都在这一条事件流里：有活会话 → 并进同一会话（普通气泡，带「非宿主」标）；
   // 没有活会话 → 只读旁路答疑，做完以一张「问 + 答」内联卡落在这里（汇总事件处）。不再有单独的「群问答」页签。
   const groupQaRounds = useMemo(
@@ -1031,8 +886,8 @@ const EventStreamImpl = ({
   // 有「立即发送途中」的占位（刚按回车、user_reply 还没落盘）：气泡按正式消息显示，
   // 「在等什么」由列表末尾的进度行说明（取代旧的虚线「发送中…」气泡）
   const hasInflight = useMemo(
-    () => isChat && hasInflightPending(pendingLocalReplies),
-    [isChat, pendingLocalReplies],
+    () => hasInflightPending(pendingLocalReplies),
+    [pendingLocalReplies],
   );
 
   // 流式 → 定稿的「同一个节点」交接（lib/stream-handoff，2026-10-17「吐完字整段抖一下」）：
@@ -1057,7 +912,8 @@ const EventStreamImpl = ({
     // 正文已经在流（streamingText）就不再是思考态——兜住实时帧晚于正文到达的竞态。
     // 放在这一层而不是 baseItems：它随思考实时帧变、不能拖着整条分组管线重算；
     // attachLiveThinking 只改流尾一项、前面的项引用不变，memo 的成员行不会被击穿
-    const live = isChat && isRunning && !streamingText ? liveThinking : null;
+    const live =
+      caps.thinkingLive && isRunning && !streamingText ? liveThinking : null;
     const flow = live ? attachLiveThinking(orderedItems, live) : orderedItems;
     const pendingItems = (pendingLocalReplies ?? []).map(
       (p): PendingLocalItem => ({
@@ -1087,7 +943,7 @@ const EventStreamImpl = ({
     // F 批次：启动链进度（正在检查 MCP / 创建会话 / 发送首包）——
     // 渐进单行（经最小停留缓冲挨个切换）；agent 活动后整组消失。
     // 有活跃 boot 行时它就是进度指示、压制通用 __loading__ 占位。
-    if (isChat && displayedBoot) {
+    if (displayedBoot) {
       return [
         ...withPending,
         {
@@ -1119,8 +975,9 @@ const EventStreamImpl = ({
     // ③ 已受理、启动提示（如「已跳过不可用的 MCP」）已落盘成「启动过程」组、模型还没开口：
     // 末项不再是 user_reply，但仍是「等 AI」。启动阶段的 ephemeral 进度行（displayedBoot）只在内存里，
     // 回车后立刻切走再切回会丢——不在这里补，列表里就一个「在转」的东西都没有（2026-10-17 用户截图）。
-    // 只在 chat 判：task 形态没有状态行、启动组本来就带自己的进行态。
-    const lastIsBootOnly = isChat && isBootOnlyWorkGroup(last);
+    // 两种会话同一条规则（数据驱动：流尾是纯启动组 = 还在等 AI）：状态行 / 进度行是两种会话共有的，
+    // 不再有「task 没有状态行」这种理由。
+    const lastIsBootOnly = isBootOnlyWorkGroup(last);
     // 两段共用同一个 __loading__ 项（同 id → 占位落盘交接时不重挂载、「已等待 Ns」不清零）：
     // ① 已按回车、user_reply 还没落盘（inflight 占位）——此时 runStatus 可能还没 running；
     // ② 已受理、user_reply 已落盘、AI 还没动静（原有）；③ 同上、但流尾是纯启动提示组。
@@ -1146,11 +1003,11 @@ const EventStreamImpl = ({
     streamingText,
     handoff.seq,
     isRunning,
-    isChat,
     pendingLocalReplies,
     hasInflight,
     displayedBoot,
     liveThinking,
+    caps.thinkingLive,
   ]);
 
   // 「N 条新内容」的计量单位（回到最新按钮）：工作过程组按**成员**摊开算。
@@ -1306,9 +1163,9 @@ const EventStreamImpl = ({
   const statusEvents = useMemo(
     () =>
       sliceCurrentRunEvents(task.events).filter(
-        (e) => !isHiddenFromEventStream(e, { isChat }),
+        (e) => !isHiddenFromEventStream(e),
       ),
-    [isChat, task.events],
+    [task.events],
   );
 
   // 流尾是不是一行进度（「等待模型响应…」/ 启动阶段）。是 = 它已经在说「还在等」，
@@ -1327,7 +1184,7 @@ const EventStreamImpl = ({
   // 运行中粘性状态行（Batch C）：running 时 chat / task 都有；有 streamingText 时 label「正在回复…」正常。
   // task 形态（V16-05）：assistant_message 之后 / 落盘的 thinking 之后 / action_start 后的「启动过程」组，
   // 流里没有任何转圈或计时、唯一的活信号是页面头部的「停止」（长列表滚下去就看不见）——
-  // 同一个纯函数、同一份本轮切片，画在事件流底部（见下方 reserveTaskStatusSlot）。
+  // 同一个纯函数、同一份本轮切片，画在事件流底部（见下方 reserveStatusSlot）。
   // task 的 liveToolOutputs 每个 delta 也是新引用：输入只能是本轮切片（statusEvents），别挂回全量事件
   const activeStatus = useMemo(() => {
     // 只看属主主 run：旁路群答疑 run 在飞不该让主任务的状态行冒出来（R3-05）
@@ -1346,9 +1203,8 @@ const EventStreamImpl = ({
       // 只传计时起点、不传原文——原文在工作过程组的思考行里，不上下各摆一遍
       thinkingSince,
     });
-    // 「正在启动…」让位：流尾已经有一行进度时，状态行不再并存（见 tailHasProgressRow）
-    if (status?.yieldToTail && tailHasProgressRow) return null;
-    return status;
+    // 「正在启动…」让位：流尾已经有一行进度时，状态行不再并存（见 tailHasProgressRow；判定在 yieldStatusToTail）
+    return yieldStatusToTail(status, tailHasProgressRow);
   }, [
     mainRunActive,
     hasInflight,
@@ -1361,11 +1217,10 @@ const EventStreamImpl = ({
     tailHasProgressRow,
   ]);
 
-  // 状态行这一帧会不会真的画出来：与下方渲染条件同口径——
-  // chat = 输入框上方那条（隐藏输入区时不画）；task = 事件流底部那条（V16-05，恒画、有 activeStatus 才有内容）。
+  // 状态行这一帧会不会真的画出来：有 activeStatus 就画（事件流底部那条，chat / task 同一处，V16-05）。
   // 画出来时它已经在说「正在分析 X 的结果 · 12s」，工作过程组尾的「处理中…」据此让位，
   // 不再同一句废话上下各说一遍；没有状态行可让位时（没在跑 / 让位给流尾进度行），组尾仍兜底
-  const statusLineVisible = (!isChat || !hideReplyComposer) && !!activeStatus;
+  const statusLineVisible = !!activeStatus;
 
   // 状态行「跳过等待」：叫醒本会话里在睡的 wait（0 个 = 刚好到点自己醒了，不提示）。
   // 失败才 toast；成功后状态行靠事件流里 wait 的 tool_result 自己切走
@@ -1378,14 +1233,13 @@ const EventStreamImpl = ({
     }
   }, [taskIdForSkip]);
 
-  // 状态行槽位：运行期间（含刚按回车、还没 running 的那一小段）始终占住 h-7 的位置。
-  // 状态行有 / 无（让位给流尾进度行、两种状态切换的间隙）时，输入框和事件流可视区高度不变——
-  // 不预留的话，状态行每出没一次，输入框就整体上下跳 28px、事件流底部跟着伸缩。
-  const reserveStatusSlot = isChat && (isRunning || hasInflight || !!submitting);
-  // task 形态的同款槽位（事件流底部）：运行期间预留，状态行出没不带着列表可视区高度上下跳。
-  // 没有 hasInflight / submitting：那两个是 chat 输入框的提交飞行态，task 的「跟 AI 说」在页面级输入条里
-  // 只看属主主 run：旁路群答疑在飞时空闲任务不该撑开一个空槽并动画伸缩（R3-05）
-  const reserveTaskStatusSlot = !isChat && mainRunActive;
+  // 状态行槽位（chat / task 同一条规则，判据与理由见 shouldReserveStatusSlot）：运行期间始终占住 h-7 的位置，
+  // 状态行出没时输入框和事件流可视区高度不变（不预留的话，输入框会整体上下跳 28px）
+  const reserveStatusSlot = shouldReserveStatusSlot({
+    mainRunActive,
+    hasInflight,
+    submitting: !!submitting,
+  });
 
   // 轮次分割判定用的 kind 序列。挂 orderedItems 不挂 items：虚拟项一律追加在尾部、
   // 且都不是 user_reply，越界读回 undefined、shouldShowTurnDivider 自然返回 false，
@@ -1631,7 +1485,7 @@ const EventStreamImpl = ({
   const taskIdRef = useRef(task.id);
   taskIdRef.current = task.id;
 
-  // 切 task 重置分页状态 + 换载对应输入（hook 的初值只在 mount 时读一次、详情页内导航不重挂）
+  // 切 task 重置分页状态等视图态（详情页内导航不重挂）；输入条的草稿由 ConversationDock 自己按 taskId 换载
   useEffect(() => {
     pagedOnceRef.current = false;
     loadingEarlierRef.current = false;
@@ -1639,9 +1493,6 @@ const EventStreamImpl = ({
     setHasMoreEarlier(false);
     setLoadingEarlier(false);
     setEarlierFailed(false);
-    // 切 task 换载对应输入：正文草稿 + 图/路径快照一起回来（restore 内部先读后装，
-    // 不会像老的两段式那样把空串写回存储抹掉目标草稿）
-    restoreDraft();
     // 重开初始定位闸；跟随态**不在这里**改——它跟初始定位是同一个决定，
     // 统一由下面的渲染期 latch 出（effect 跑在渲染之后，在这里置 true 会把
     // 同一帧刚按锚点恢复出来的「非贴底」冲掉）
@@ -1657,7 +1508,7 @@ const EventStreamImpl = ({
     }
     const textEl = stickyTextRef.current;
     if (textEl) textEl.textContent = "";
-  }, [task.id, restoreDraft]);
+  }, [task.id]);
   // eventsTruncated 就绪（refresh / SSE bootstrap 都可能晚于 mount）时同步分页开关（升降都跟）；
   // 已经拉过页就不再被它改（本地分页状态才是准的）
   useEffect(() => {
@@ -1732,7 +1583,7 @@ const EventStreamImpl = ({
             fetchEarlierEvents(requestedTaskId, beforeId, limit),
           // 与 items useMemo / 下面的 firstItemIndex 差值同一个函数
           countItems: (evs) =>
-            buildStreamItems(evs as TaskEvent[], isChat, isRunning, backgroundJobIds)
+            buildStreamItems(evs as TaskEvent[], isRunning, backgroundJobIds)
               .length,
           isCancelled: () => taskIdRef.current !== requestedTaskId,
         });
@@ -1750,13 +1601,11 @@ const EventStreamImpl = ({
           // chat 工作组跨页合并——必须与 items 同一套 buildStreamItems 算前后条数差值
           const beforeItems = buildStreamItems(
             cur,
-            isChat,
             isRunning,
             backgroundJobIds,
           );
           const afterItems = buildStreamItems(
             [...fresh, ...cur],
-            isChat,
             isRunning,
             backgroundJobIds,
           );
@@ -2086,181 +1935,8 @@ const EventStreamImpl = ({
     jumpToItem(idx, "center", "smooth");
   }, [pendingAskId, jumpToItem]);
 
-  // 自动聚焦：进入「可输入」时把光标放进输入框、用户立刻可以打字
-  // - 解决以前的痛点：agent 回完话、用户得鼠标点输入框才能输入
-  // - 仅在 status「变成」awaiting_user 的边缘触发、避免用户主动点别处后被强抢焦点
-  // - autoFocus 属性不行（只 mount 时生效）、必须 useEffect 跟着 status 变
-  useEffect(() => {
-    if (isAwaitingUser) {
-      // 加个微延迟、让 disabled→enabled 的 DOM 变化先 commit、再 focus 才稳
-      // 焦点已在右侧抽屉里（比如正盯着子代理详情）就不抢：否则后台子代理唤醒主 AI、一轮说完，
-      // 用户在抽屉里按空格 / 翻页的键会变成往输入框里打字。在 timer 回调里判（不是 effect 体里），
-      // 取的是「真正要 focus 那一刻」的焦点位置
-      // 页面上有非空选区也不抢（R5-01 ◐）：受理后 / 一轮说完回到可输入时，用户可能正选着上一条 AI 回复要复制，
-      // 一 focus 选区就没了。判定见 lib/composer-refocus.shouldAutoFocusComposer
-      const timer = setTimeout(() => {
-        if (
-          !shouldAutoFocusComposer({
-            activeInsideSheet: isInsideSheet(document.activeElement),
-            selection: window.getSelection(),
-          })
-        ) {
-          return;
-        }
-        inputRef.current?.focus();
-      }, 0);
-      return () => clearTimeout(timer);
-    }
-    // inputRef 是 useRichInput 里的 useRef、引用恒定；进 deps 只为满足 lint
-  }, [isAwaitingUser, inputRef]);
-
-  // v1.0：chat「最后一条用户消息」重发 / 原地编辑——把（编辑后的）内容作为新消息发到末尾。
-  // 原消息保留（append-only）；重发携带原 meta.images / attachments（批 B 补图）。
-  // 〔更新〕「编辑」现在走下面的 handleEditInPlace（替换这条及之后的对话）；本函数只剩原样重发 / 重新生成
-  // 返回 false = 失败（编辑态保持）；true = 成功
-  const resendLockRef = useRef(false);
-  const handleResend = useCallback(
-    async (
-      text: string,
-      sourceEv?: TaskEvent,
-      // 编辑框发送时传：编辑后的最终这组图（可为空数组），不再按原消息回读；原样重发不传
-      imagesOverride?: ImagePayload[],
-    ): Promise<boolean> => {
-      if (resendLockRef.current) return false;
-      resendLockRef.current = true;
-      try {
-        const skills = await fetchSkills();
-        const refs = resolveSkillReferences(text, skills);
-        const skillRefs =
-          refs.length > 0
-            ? refs.map((s) => ({ name: s.name, absPath: s.absPath }))
-            : undefined;
-
-        let images: ImagePayload[] | undefined;
-        let attachments: string[] | undefined;
-        if (imagesOverride !== undefined && imagesOverride.length > 0) {
-          images = imagesOverride;
-        }
-        if (sourceEv) {
-          const imgs =
-            imagesOverride !== undefined
-              ? []
-              : extractUserReplyImages(sourceEv.meta);
-          if (imgs.length > 0) {
-            const payloads = await Promise.all(
-              imgs.map((img) =>
-                fetchUploadAsPayload(
-                  task.id,
-                  img.absPath,
-                  img.mimeType,
-                  img.filename,
-                ),
-              ),
-            );
-            const ok = payloads.filter((p): p is ImagePayload => p != null);
-            if (ok.length > 0) images = ok;
-            if (ok.length < imgs.length) {
-              toast.warning("部分附图未能重发");
-            }
-          }
-          const atts = extractUserReplyAttachments(sourceEv.meta);
-          if (atts.length > 0) {
-            attachments = atts.map((a) => a.absPath);
-          }
-        }
-
-        const result = await onUserReply?.(
-          text,
-          images,
-          attachments,
-          skillRefs,
-        );
-        return result !== false;
-      } finally {
-        resendLockRef.current = false;
-      }
-    },
-    [onUserReply, task.id],
-  );
-
-  // 最新的 onUserReply：它闭包着发送那一刻的 task 快照（runStatus 等）。原地编辑里回退会把 task 换掉，
-  // 之后发送要用换过之后的那一份（否则刚停掉的 run 在旧快照里还是 running、新消息被误标成「排队中」）
-  const onUserReplyRef = useRef(onUserReply);
-  onUserReplyRef.current = onUserReply;
-
-  // chat 原地编辑任意一条用户消息：编辑后的内容替换「这条及之后的对话」，然后从这里重新跑。
-  // 顺序：先回读图 / 附件（回退会删事件，图要在删之前取）→ 父组件 确认 / 停 / 回退 → 发新消息。
-  // 回退成功但新消息没发出去时旧消息已经删了，把用户打的字和图放回输入框、别让它丢。
-  // images = 编辑框里最终这一组图（用户可能删了原图、贴了新图）；不传才按原消息回读。
-  // 返回 false = 没改成（编辑态保持）；true = 回退已提交（这一行已不在了，编辑态随之消失）。
-  const replaceComposerImages = rich.attach.replaceAll;
-  const maxComposerImages = rich.attach.maxImages;
-  const handleEditInPlace = useCallback(
-    async (
-      text: string,
-      sourceEv?: TaskEvent,
-      images?: ImagePayload[],
-    ): Promise<boolean> => {
-      if (!sourceEv || !onEditRewind || resendLockRef.current) return false;
-      resendLockRef.current = true;
-      try {
-        const payload = await buildResendPayload(
-          task.id,
-          { ...sourceEv, text },
-          images !== undefined ? { images } : undefined,
-        );
-        if (payload.imagesPartial) toast.warning("部分附图未能带上");
-        const rewound = await onEditRewind(sourceEv);
-        if (rewound !== "ok") return false;
-        // 回退把 task 快照换掉了：让出一拍给 React 渲染出去、onUserReplyRef 才是新的那一份
-        //（只影响「排队中 / 发送中」这类展示判断，不影响消息本身是否送达；用定时器不用 rAF——窗口在后台时 rAF 不触发）
-        await new Promise<void>((r) => setTimeout(r, 50));
-        const sent = await onUserReplyRef.current?.(
-          text,
-          payload.images,
-          payload.attachments,
-          payload.skillRefs,
-        );
-        if (sent === false) {
-          setDraft((prev) => (prev.trim() ? `${text}\n\n${prev}` : text));
-          if (payload.images && payload.images.length > 0) {
-            // 与输入框已有的图合并（此刻的、不是闭包里的）：恢复项在前、按内容去重、守上限
-            replaceComposerImages(
-              mergeRestoredList(
-                uploadPayloadsToPending(payload.images),
-                imagesRef.current,
-                (i) => i.data,
-                maxComposerImages,
-              ),
-            );
-          }
-          inputRef.current?.focus();
-          toast.warning(
-            "已回到这条消息之前，但新消息没发出去；内容已放回输入框，可修改后重发",
-          );
-        }
-        return true;
-      } finally {
-        resendLockRef.current = false;
-      }
-    },
-    [
-      onEditRewind,
-      task.id,
-      setDraft,
-      inputRef,
-      replaceComposerImages,
-      maxComposerImages,
-    ],
-  );
-
-  // 最后一条用户消息：重发入口挂它；「重新生成」也复用它的原文 + 图/附件
-  const lastUserReply = useMemo(() => {
-    for (let i = task.events.length - 1; i >= 0; i--) {
-      if (task.events[i]!.kind === "user_reply") return task.events[i]!;
-    }
-    return undefined;
-  }, [task.events]);
+  // 最后一条用户消息：「↻ 重发」入口挂它；「重新生成」也复用它的原文 + 图/附件
+  const lastUserReply = useMemo(() => findLastUserReply(task.events), [task.events]);
   const lastUserReplyId = lastUserReply?.id;
 
   // 最后一条 AI 回复：只有它 hover 出「重新生成」（其后没有更新的 assistant / 等价于尾部往前第一条）
@@ -2274,97 +1950,16 @@ const EventStreamImpl = ({
   // 最后一条是定时到点发的（不是用户说的话）：没有「重新生成」——原样再发 = 把系统样板 / AI 自己写的备忘当成用户的话发出去
   const canRegenerateFromLastUserReply = !!lastUserReply && !isScheduleUserReply(lastUserReply);
 
+  // 行内回复类动作（重发 / 重新生成 / 引用 / 原地编辑）的**实现**不在事件流里：
+  // 容器（ChatView / task 页）经 hooks/use-reply-actions 生成、用 StreamActions context 注入，chat 与 task 同一份。
+  // 事件流只决定哪一行挂哪个动作；enabled=false（通道正在提交 / task 终态没有输入条）或没注入时整组不画。
+  const streamReply = useStreamActions()?.reply;
+  const inlineReply = streamReply?.enabled ? streamReply : undefined;
   // 重新生成 = 把最后一条用户消息原样再发一遍（append-only、历史保留、不弹确认）
   const handleRegenerate = useCallback(async () => {
-    if (!lastUserReply || isScheduleUserReply(lastUserReply)) return;
-    await handleResend(lastUserReply.text, lastUserReply);
-  }, [handleResend, lastUserReply]);
-
-  // 引用追问：选中 AI 回复 → 浮动「引用」→ 把选区写成 markdown blockquote 前置进 draft
-  // （零服务端改动；blockquote 语义模型天然理解；不进 composer 内部）
-  const handleQuote = useCallback(
-    (text: string) => {
-      const quoted = text
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n");
-      setDraft((prev) => `${quoted}\n\n${prev}`);
-      inputRef.current?.focus();
-    },
-    [setDraft, inputRef],
-  );
-
-  // 「未送达」卡的「放回输入框」（V3-05）：run 出错 / 会话关闭时排队消息被清掉，把丢掉的话前置回草稿、聚焦。
-  // 草稿住在这一层（rich），所以由这里注入、卡片不碰输入框；父层（ChatView / 详情页）注入的能力原样透传。
-  // 只在 chat 且渲染了输入岛时提供——否则放回的是一个看不见的草稿、等于没放
-  const parentStreamActions = useStreamActions();
-  const handleRestoreDraft = useCallback(
-    (text: string) => {
-      setDraft((prev) => prependRestoredToDraft(prev, text));
-      inputRef.current?.focus();
-    },
-    [setDraft, inputRef],
-  );
-  const canRestoreDraft = isChat && !hideReplyComposer;
-
-  // 代码改动面板「引用到对话」：把选中的 diff 片段接在草稿后面、聚焦输入框。
-  // 同「放回输入框」：只在 chat 且渲染了输入岛时接单——没有输入框就不注册（面板据此提示「找不到输入框」）
-  useEffect(() => {
-    if (!canRestoreDraft) return;
-    return registerComposerInsert(task.id, (text) => {
-      setDraft((prev) => appendToDraft(prev, text));
-      inputRef.current?.focus();
-    });
-  }, [canRestoreDraft, task.id, setDraft, inputRef]);
-  const mergedStreamActions = useMemo(
-    () => ({
-      ...parentStreamActions,
-      onRestoreDraft: canRestoreDraft ? handleRestoreDraft : undefined,
-    }),
-    [parentStreamActions, canRestoreDraft, handleRestoreDraft],
-  );
-
-  // 同步飞行闩：防 isSubmitting state 一帧延迟导致连点 / 连按 Enter 重复提交
-  // （纯函数 createSubmitLatch / startLatchedSubmit 见 lib/composer-actions，行为测试 tests/submit-latch.test.ts，Q6-03）
-  const [sendingLatch] = useState(createSubmitLatch);
-  // 取草稿 → 发送 → 成功清空
-  // 提交模式走公共 runOptimisticSubmit（与 task 输入条同一份）：
-  // 快照 payload 后立刻 reset（气泡靠 SSE user_reply 补），失败才恢复正文+路径。
-  const submitVia = (send: typeof onUserReply) => {
-    // 没发送函数 / 文本 / 图 / 路径一个都没有（纯空消息不发）/ 闩被占 → 不发；落定（成功 / 失败 / 抛错）都释放闩
-    startLatchedSubmit({
-      latch: sendingLatch,
-      hasSend: !!send,
-      hasContent: rich.hasContent,
-      run: () => {
-        if (!send) return Promise.resolve();
-        // skill 指引不拼进 text——独立字段传服务端，气泡只显示用户原文
-        const snap = rich.payload();
-        return runOptimisticSubmit({
-          payload: snap,
-          reset: () => rich.reset(),
-          // 失败恢复：chat 编辑器不锁（D7-03），POST 飞行期间输入框可能已有新敲的下一句 / 新图 / 新路径——
-          // 合并而不是覆盖（原文在前、新敲的在后；图 / 路径去重、守上限），与 task 说话条同一套规则（R5-01）
-          restore: (p) =>
-            restoreDraftMerged(p, {
-              setValue: (updater) => rich.setValue(updater),
-              currentPaths: () => pathsRef.current,
-              currentImages: () => imagesRef.current,
-              replacePaths: (paths) => rich.pathAttach.replaceAll(paths),
-              replaceImages: (imgs) => rich.attach.replaceAll(imgs),
-              maxPaths: MAX_PATHS,
-              maxImages: rich.attach.maxImages,
-            }),
-          // 占位走父级 ledger，不过这里。onUserReply 可同步可异步，包一层统一成 Promise。
-          send: () =>
-            Promise.resolve(send(snap.text, snap.images, snap.attachments, snap.skillRefs)),
-          // 返 false=失败（恢复草稿）；成功靠 SSE user_reply 补气泡
-          isFailure: (result) => result === false,
-        });
-      },
-    });
-  };
-  const handleSend = () => submitVia(onUserReply);
+    if (!inlineReply || !lastUserReply) return;
+    await inlineReply.regenerate(lastUserReply);
+  }, [inlineReply, lastUserReply]);
 
   // 对话类 item（AI / 用户 / streaming / ask_user）：回合节奏里「一段新的话」的开头。
   // 各档间距的数值与理由在 lib/event-stream-rhythm（组间大、组内小，chat / task 同一套）
@@ -2425,16 +2020,14 @@ const EventStreamImpl = ({
     <SubagentDetailHost task={task}>
     {/* 跟随控制器透给深层子树：工作过程组的「自动折叠」要看用户是不是在翻历史 */}
     <StreamFollowContext.Provider value={follow}>
-    {/* 行内动作：透传父层注入的（错误卡重试 / 重新推进）+ 本层补的「放回输入框」（草稿住在这一层） */}
-    <StreamActionsProvider value={mergedStreamActions}>
     <PaneSearchHighlightProvider value={searchHighlightCtx}>
     <div
       className="flex h-full flex-col"
       data-pane-search="event-stream"
       onPointerDown={() => setActivePaneSearchScope("event-stream")}
     >
-      {/* log 形态保留固定标题栏；chat 搜索改为内容区右上角悬浮，不占垂直布局。 */}
-      {!isChat && (
+      {/* panel 版式保留固定标题栏；centered 版式的搜索改为内容区右上角悬浮，不占垂直布局。 */}
+      {!centered && (
         <EventStreamSearchBar
           active={searchActive}
           query={searchQuery}
@@ -2460,10 +2053,10 @@ const EventStreamImpl = ({
           className="h-10 shrink-0 border-b px-4"
         />
       )}
-      {/* log 形态：范围提示是标题栏下方一条细行（占位只在搜索且有更早未加载时出现） */}
-      {!isChat && renderSearchScopeNotice("border-b px-4 py-1")}
+      {/* panel 版式：范围提示是标题栏下方一条细行（占位只在搜索且有更早未加载时出现） */}
+      {!centered && renderSearchScopeNotice("border-b px-4 py-1")}
       {/* 存储降级红条：事件写盘失败期间常驻（新输出没落盘，见 StorageDegradedBar）；
-          chat 形态在最顶，log 形态在标题栏 / 范围提示之下 */}
+          centered 版式在最顶，panel 版式在标题栏 / 范围提示之下 */}
       {storageDegraded ? <StorageDegradedBar state={storageDegraded} /> : null}
       {/* 低磁盘预警红条（B2-4c / Q15-10）：数据目录所在盘剩余 < 500MB 时常驻（见 LowDiskBar）。
           上面那条是「已经写失败」、更紧急且已经把磁盘问题说清了——它在时这条不画，免得两条红的说同一件事 */}
@@ -2476,7 +2069,7 @@ const EventStreamImpl = ({
       {/* min-h-0 让 flex-1 子项能正确 shrink、Virtuoso 拿到确定高度才能内部 scroll。
           relative：给 chat 搜索与「AI 在等你回答」悬浮条定位 */}
       <div className="relative min-h-0 flex-1">
-        {isChat && (
+        {centered && (
           <EventStreamSearchBar
             active={searchActive}
             query={searchQuery}
@@ -2498,8 +2091,8 @@ const EventStreamImpl = ({
             )}
           />
         )}
-        {/* chat 形态：搜索框是右上角悬浮的，范围提示紧贴其下同样悬浮（不占垂直布局） */}
-        {isChat &&
+        {/* centered 版式：搜索框是右上角悬浮的，范围提示紧贴其下同样悬浮（不占垂直布局） */}
+        {centered &&
           renderSearchScopeNotice(
             "absolute right-3 top-12 z-20 max-w-[min(28rem,calc(100%-1.5rem))] rounded-md border border-border bg-background px-2 py-0.5 shadow-sm",
           )}
@@ -2552,23 +2145,23 @@ const EventStreamImpl = ({
           onBackToBottom={backToBottom}
         />
         {/* 左侧提问时间线。
-            chat 内容居中、两侧是大片空白：把手贴内容列左缘（贴最左缘离正文几百 px、没人注意得到）；
-            task 内容铺满：贴最左缘就是正文旁 */}
+            居中版式（chat 主区）内容居中、两侧是大片空白：把手贴内容列左缘（贴最左缘离正文几百 px、没人注意得到）；
+            panel 版式（task 右栏）内容铺满：贴最左缘就是正文旁 */}
         <StreamOutlineRail
           items={railItems}
           activeStore={outlineActiveStore}
           onJump={onOutlineJump}
           jumpingId={jumpingId}
-          anchor={isChat ? "column" : "edge"}
+          anchor={centered ? "column" : "edge"}
         />
         {items.length === 0 ? (
           <div
             className={cn(
               "p-4 text-xs text-muted-foreground",
-              isChat && "flex h-full items-center justify-center text-sm",
+              centered && "flex h-full items-center justify-center text-sm",
             )}
           >
-            {isChat ? "说点什么、agent 会自动启动" : "任务还没开始、暂无事件"}
+            {STREAM_EMPTY_HINT[kind]}
           </div>
         ) : (
           <Virtuoso
@@ -2628,7 +2221,7 @@ const EventStreamImpl = ({
             // 初始定位：一律末尾（直接看最新事件）——**不传 initialTopMostItemIndex**（2026-11-02 评审 K1）：
             // 它的 scrollToIndex 重试链没法取消、会把用户的上滚拽回底部；落底由跟随控制器在容器挂上时接手
             // （attachScroller → 稳定期内贴底链）。切任务必须重挂（chat 在 EventStream 上、task 页在外层 ResizablePanelGroup 上都挂了 key={task.id}）
-            // 每条 item 自带 padding；chat 形态窄列居中 + 按消息类型分配段落间距。
+            // 每条 item 自带 padding；centered 版式窄列居中 + 按消息类型分配段落间距。
             // 注意：firstItemIndex 存在时 Virtuoso 传来的 idx 是「偏移后」的绝对索引、
             // 要先减回 firstItemIndex 才能对 items 数组做定位（分页 prepend 后不减必错位）
             itemContent={(absIdx, item) => {
@@ -2649,10 +2242,10 @@ const EventStreamImpl = ({
                 }
                 className={cn(
                   "min-w-0 max-w-full px-4",
-                  isChat && "mx-auto w-full max-w-3xl px-6",
+                  centered && "mx-auto w-full max-w-3xl px-6",
                   // 回合节奏（chat / task 同一套）：组间大、组内小——说了一句话 + 它接着干的活读成一组
-                  rhythmPaddingTop(variant, tier),
-                  idx === items.length - 1 && rhythmPaddingBottom(variant),
+                  rhythmPaddingTop(layout, tier),
+                  idx === items.length - 1 && rhythmPaddingBottom(layout),
                   // 绝对定位的分隔线以本容器的 padding 盒为基准
                   showGroupDivider && "relative",
                 )}
@@ -2665,12 +2258,12 @@ const EventStreamImpl = ({
                     className={cn(
                       "pointer-events-none absolute h-px bg-gradient-to-r from-transparent via-border to-transparent",
                       RHYTHM_GROUP_DIVIDER_TOP,
-                      isChat ? "inset-x-6" : "inset-x-4",
+                      centered ? "inset-x-6" : "inset-x-4",
                     )}
                   />
                 )}
                 {/* A3 每轮分割线：用户消息 = 新一轮开始、上方细线 + 轮次时间（第一轮不画） */}
-                {isChat &&
+                {centered &&
                   item.kind === "user_reply" &&
                   shouldShowTurnDivider(itemKinds, idx) && (
                     // 轮次分割改「居中时间胶囊 + 两侧渐隐短线」——与 AI 回复正文里的
@@ -2698,7 +2291,7 @@ const EventStreamImpl = ({
                     }}
                     taskId={task.id}
                     task={task}
-                    variant={variant}
+                    layout={layout}
                     runActive={isRunning}
                     streaming
                   />
@@ -2721,7 +2314,7 @@ const EventStreamImpl = ({
                     group={item}
                     taskId={task.id}
                     task={task}
-                    variant={variant}
+                    layout={layout}
                     // 直播输出只有「运行中」的工具块会用（status !== running 时展示落盘 output）；
                     // 没有运行中成员的组不收它，否则别的工具每个输出增量都会击穿所有可见组的 memo（D5-01）
                     liveToolOutputs={
@@ -2779,33 +2372,29 @@ const EventStreamImpl = ({
                     ev={item}
                     taskId={task.id}
                     task={task}
-                    variant={variant}
-                    // chat 最后一条用户消息：hover 出「重发 / 原地编辑」两 icon（可发消息时才给）
+                    layout={layout}
+                    // 最后一条用户消息：hover 出「重发 / 编辑」两 icon（可发消息时才给；chat / task 同一份动作）
                     onResend={
-                      isChat && canCompose && item.id === lastUserReplyId
-                        ? handleResend
+                      inlineReply && item.id === lastUserReplyId
+                        ? inlineReply.resend
                         : undefined
                     }
-                    // chat 最后一条 AI 回复：hover 出「重新生成」（可发 + 有用户消息 + 非 running）
+                    // 最后一条 AI 回复：hover 出「重新生成」（可发 + 有用户消息 + 非 running）
                     onRegenerate={
-                      isChat &&
-                      canCompose &&
+                      inlineReply &&
                       !isRunning &&
                       canRegenerateFromLastUserReply &&
                       item.id === lastAssistantId
                         ? handleRegenerate
                         : undefined
                     }
-                    onRewind={isChat ? onRewind : undefined}
+                    // 回退（chat 的文件检查点）：先过能力登记表（task 没有这项能力，容器误传回调也不会冒出按钮），再看容器给没给
+                    onRewind={caps.rewind ? onRewind : undefined}
                     rewindingEventId={rewindingEventId}
-                    // chat 任意一条用户消息原地编辑（替换这条及之后的对话）：可发消息 + 父组件接了回退才给
-                    onEditInPlace={
-                      isChat && canCompose && onEditRewind
-                        ? handleEditInPlace
-                        : undefined
-                    }
+                    // 任意一条用户消息原地编辑（替换这条及之后的对话）：容器给了回退能力才有（见 ReplyActions.editInPlace）
+                    onEditInPlace={inlineReply?.editInPlace}
                     // 引用追问：可发消息时所有 AI 回复都可引用（不限最后一条）
-                    onQuote={isChat && canCompose ? handleQuote : undefined}
+                    onQuote={inlineReply?.quote}
                     // 错误卡「当轮失败」资格 / 回退按钮只看属主主 run：旁路群答疑在飞不让主任务的错误卡翻篇（D6-02）
                     runActive={mainRunActive}
                   />
@@ -2816,84 +2405,20 @@ const EventStreamImpl = ({
           />
         )}
       </div>
-      {/* hideReplyComposer=true 时（task 模式）只展示事件流、底部输入区由父组件的
-          TaskTalkComposer 替代；chat 形态渲染统一输入岛 <ConversationComposer>（v1.1.x 收口） */}
-      {hideReplyComposer || !isChat ? null : (
-        <div className="shrink-0 px-6 pb-5 pt-1">
-          {/* 运行中粘性状态行：挂 Composer 上方，turn 结束（非 running）自然消失 */}
-          <div className="mx-auto w-full max-w-3xl">
-            {/* 槽位：运行期间始终占住 h-7（ActiveStatusLine 自己也是 h-7、不叠加），
-                状态行出没不带着输入框上下跳 */}
-            <div
-              className={cn(
-                // 高度过渡：run 结束 / 开始时槽位 28px ↔ 0 平滑伸缩，输入框和事件流底边不再整体硬跳一格
-                // （run 一结束这 28px 就消失、恰好跟「吐字收尾 / 工作过程组收起」撞在同一帧——就是「完成后抖一下」的一份）
-                "overflow-hidden transition-[height] duration-200 ease-out motion-reduce:transition-none",
-                reserveStatusSlot ? "h-7" : "h-0",
-              )}
-            >
-              {activeStatus && (
-                <ActiveStatusLine
-                  status={activeStatus}
-                  onSkipWait={handleSkipWait}
-                />
-              )}
-            </div>
-            {/* 后台子代理还在干活的提示条：独立于 run 状态——主 AI 说完这一轮、状态行收起之后它仍然挂着，
-                直到最后一个后台子代理收尾。贴在状态行槽位下、输入岛上（槽位收起时它自然贴到输入岛上沿） */}
-            {backgroundSubagents ? (
-              <BackgroundSubagentsBar jobs={backgroundSubagents} />
-            ) : null}
-            {/* 会话里已设的定时（AI 用 schedule 工具给自己设的「到点叫我」）：没有时整条收起。
-                task 模式的同一条挂在 page.tsx 的「跟 AI 说」输入条上方 */}
-            <ScheduleChip taskId={task.id} events={task.events} />
-          </div>
-          <ConversationComposer
-            {...rich.bind}
-            editorKey={task.id}
-            onSubmit={handleSend}
-            placeholder={
-              awaitingAsk
-                ? "可先答上方提问，也可在此继续说"
-                : composeEnabled
-                  ? `随便聊、贴图、拖文件、/ 唤起 skill（${submitShortcutHint}）`
-                  : (disabledHint ?? "agent 当前没有等待你回复")
-            }
-            disabled={!composeEnabled}
-            ariaLabel="发消息"
-            submitting={submitting}
-            topRow={composerTop}
-            leading={composerLeading}
-            running={composerRunning}
-            stopOnly={composerStopOnly}
-            onStop={onStop}
-            stopping={stopping}
-            stopLabel={stopLabel}
-            allowQueueWhileRunning={allowQueueWhileRunning && !awaitingAsk}
-            queueBanner={queueBanner}
-            className={cn(
-              "mx-auto w-full max-w-3xl",
-              // 失活态（AI 没在等你回复）：只降低边框 / 底色 / 阴影的对比，⛔ 不整体压 opacity——
-              // 旧的整岛 opacity-70 连 placeholder 与文字一起压（实测 3.45 / 4.02:1，低于 AA 4.5:1，V13-12）；
-              // 现在文字 / placeholder 保持 text-muted-foreground 的原始对比度
-              !isAwaitingUser &&
-                !composerRunning &&
-                !awaitingAsk &&
-                "border-border/60 bg-muted/30 shadow-none",
-            )}
-          />
-        </div>
-      )}
-      {/* task 形态的粘性状态行（V16-05）：列表容器之外、固定在事件流底部——长列表滚下去也看得见，
+      {/* 粘性状态行（V16-05）：列表容器之外、固定在事件流底部（chat / task 同一处）——长列表滚下去也看得见，
           不是列表里的虚拟项（那样滚走就没了，正是「AI 在跑但流里没有转圈 / 计时」要修的）。
-          槽位运行期间始终占住 h-7，状态行出没不带着列表可视区高度跳（同 chat 槽位的做法）。
-          task 的输入条在页面级（TaskTalkComposer），所以这里只有状态行、没有输入岛 */}
-      {isChat ? null : (
-        <div className="shrink-0 px-4">
+          输入区不在这里：它是容器渲染的 ConversationDock，紧贴在事件流下方。
+          版式随容器宽度走：chat 是居中窄列（与输入岛同宽同边距），task 是整栏通宽 */}
+      <div className={cn("shrink-0", centered ? "px-6 pt-1" : "px-4")}>
+        <div className={cn(centered && "mx-auto w-full max-w-3xl")}>
+          {/* 槽位：运行期间始终占住 h-7（ActiveStatusLine 自己也是 h-7、不叠加），
+              状态行出没不带着输入框 / 列表可视区上下跳 */}
           <div
             className={cn(
+              // 高度过渡：run 结束 / 开始时槽位 28px ↔ 0 平滑伸缩，输入框和事件流底边不再整体硬跳一格
+              // （run 一结束这 28px 就消失、恰好跟「吐字收尾 / 工作过程组收起」撞在同一帧——就是「完成后抖一下」的一份）
               "overflow-hidden transition-[height] duration-200 ease-out motion-reduce:transition-none",
-              reserveTaskStatusSlot ? "h-7" : "h-0",
+              reserveStatusSlot ? "h-7" : "h-0",
             )}
           >
             {activeStatus && (
@@ -2903,19 +2428,23 @@ const EventStreamImpl = ({
               />
             )}
           </div>
+          {/* 后台子代理还在干活的提示条：独立于 run 状态——主 AI 说完这一轮、状态行收起之后它仍然挂着，
+              直到最后一个后台子代理收尾。贴在状态行槽位下、输入区上（槽位收起时它自然贴到输入区上沿）；
+              必须画在事件流里：它和子代理卡共用同一个 SubagentDetailHost 抽屉 */}
+          {backgroundSubagents ? (
+            <BackgroundSubagentsBar jobs={backgroundSubagents} />
+          ) : null}
         </div>
-      )}
+      </div>
       {/* 读屏播报区（V14-01 / V16-10）：sr-only、挂在列表之外，只念状态行 label（不含秒数）与
           挂载之后新增的失败 / 待答 / 完成。列表里的卡片不加 live 属性（虚拟列表滚入视口会反复播报） */}
       <StreamAnnouncer
         taskId={task.id}
         events={task.events}
-        isChat={isChat}
         statusLabel={activeStatus?.label ?? ""}
       />
     </div>
     </PaneSearchHighlightProvider>
-    </StreamActionsProvider>
     </StreamFollowContext.Provider>
     </SubagentDetailHost>
   );

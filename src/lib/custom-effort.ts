@@ -166,14 +166,6 @@ export const parseCatalogThinkingValues = (options: unknown): string[] => {
 const hasEffortParam = (m: ModelOption): boolean =>
   (m.parameters ?? []).some((p) => isThinkingParamId(p.id));
 
-/** 有思考档时切模型落 Default，不再自动点第一档 */
-export const defaultEffortValue = (
-  values: readonly string[],
-): string | undefined => {
-  if (values.length === 0) return undefined;
-  return DEFAULT_THINKING_VALUE;
-};
-
 export const effortParamFromValues = (
   values: string[],
 ): ModelParameter | null => {

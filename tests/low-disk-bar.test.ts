@@ -41,7 +41,7 @@ const rootClass = (html: string): string => /^<div\b[^>]*\bclass="([^"]*)"/.exec
 /** 去掉标签，只剩用户看得到的文字 */
 const textOf = (html: string): string => html.replace(/<[^>]*>/g, "");
 
-// 与 ui-convention-scan.test.ts / storage-degraded-bar.test.ts 同款的裸色规则
+// 与 storage-degraded-bar.test.ts 同款的裸色规则
 // （不能 import 它们：import 一个测试文件会把它的 describe 一并注册进来）
 const RAW_PALETTE =
   /\b(?:bg|text|border(?:-[xytblrse])?|ring|fill|stroke|from|via|to|outline|divide|shadow|decoration|accent|caret)-(?:red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|slate|gray|zinc|neutral|stone)-\d{2,3}\b/;

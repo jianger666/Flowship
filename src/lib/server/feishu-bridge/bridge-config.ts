@@ -17,16 +17,6 @@ export const getBridgeDataDir = async (): Promise<string> => {
   return dir;
 };
 
-/**
- * 是否 test 实例——与 electron-app/main.js 对齐：
- * env `FLOWSHIP_TEST=1`，或 dataDir 指向 `fe-ai-flow-test`。
- */
-export const isBridgeTestInstance = (): boolean => {
-  if (process.env.FLOWSHIP_TEST === "1") return true;
-  const dir = process.env.FLOWSHIP_DATA_DIR ?? "";
-  return dir.includes("fe-ai-flow-test");
-};
-
 // 卡片深链入口已整体移除（2026-07-20 用户拍板）：飞书不放行自定义协议链接、
 // http 跳板必开一页浏览器体验差——「在 app 中打开」不要了。
 // 壳侧 flowship[-test]:// 协议注册保留（deep-link-handler 仍可被其它入口唤起）。

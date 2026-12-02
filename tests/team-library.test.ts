@@ -16,7 +16,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   DEFAULT_TEAM_LIBRARY,
   GIT_TOKEN_ENV,
-  KNOWLEDGE_GLOBAL_DEFAULT_ENABLED,
   MIRROR_EXCLUDED_TOP_DIRS,
   TEAM_LIBRARY_DATA_BRANCH,
   buildAuthedGitArgs,
@@ -168,12 +167,6 @@ describe("computeDefaultSkillStates", () => {
       "requirement-analyzer": "enabled",
       "fe-helper": "enabled",
     });
-    // 核心名单仍导出（UI 推荐标 / 卸载提醒用、不再参与默认启停判定）
-    expect([...KNOWLEDGE_GLOBAL_DEFAULT_ENABLED]).toEqual([
-      "requirement-analyzer",
-      "wk-harness",
-      "knowledge-base-qa",
-    ]);
   });
 
   it("后续 sync 增量：表外新名一律 disabled（市场手动安装）", () => {

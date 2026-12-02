@@ -365,14 +365,12 @@ describe("接线契约：V2-01 提交即到底", () => {
     expect(effect).toMatch(/task\.id/);
   });
 
-  it("占位 prop 带 local 标记；chat-view 的投影走 projectPendingForStream（local 口径的行为在上方用例钉）；task 页显式标 local:true", () => {
+  it("占位 prop 带 local 标记；chat-view 的投影走 projectPendingForStream（local 口径的行为在上方用例钉）", () => {
     expect(eventStream).toMatch(/local\?: boolean;/);
     const pendingForStream = sliceCall(chatView, "const pendingForStream = useMemo(");
     expect(pendingForStream).toContain("projectPendingForStream(");
     expect(pendingForStream).toContain("queuedAtSubmit: queuedAtSubmitRef.current");
-    // fail-closed 之后，task 说话条的占位必须显式标本地，否则「提交即到底」在 task 页失效
-    const taskPage = read("app", "tasks", "[id]", "page.tsx");
-    const rows = taskPage.slice(taskPage.indexOf("pendingLocalReplies={pendingTalkRows"));
-    expect(rows.slice(0, rows.indexOf("}))}"))).toMatch(/local: true/);
+    // fail-closed 之后，task 说话条的占位必须显式标本地，否则「提交即到底」在 task 页失效：
+    // task 的占位现在由 useTaskChannel 产出，`local: true` 的行为见 tests/use-task-channel.test.ts（乐观占位）
   });
 });

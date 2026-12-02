@@ -18,7 +18,7 @@
  * 不 import flowship-tools / task-runner。
  */
 
-import type { ActionType, PlanBatch } from "../types";
+import type { ActionType } from "../types";
 import { SIGNALS, buildNextActionHead } from "../protocol-signals";
 import {
   buildBotEtiquetteNote,
@@ -27,6 +27,7 @@ import {
 } from "../group-non-owner-prompt";
 import { cancelAskWait, resetAskWaitForTest } from "./ask-wait";
 import { interruptWaits } from "./session-wait";
+import { mediaDisplayReminder, shouldAppendMediaReminder } from "./media-display-prompt";
 
 // ----------------- 类型 -----------------
 
@@ -83,7 +84,7 @@ export type AwaitingNotifier = (
   | Promise<AwaitingNotifyOutcome>
   | AwaitingNotifyOutcome;
 
-// task-scoped「同步 RPC」action（submit_mr / set_feishu_testers / set_plan_batches）——
+// task-scoped「同步 RPC」action（submit_mr / set_feishu_testers）——
 // 系统工具收到调用后查表找 runner 注册的 handler 执行、拿结构化返回值
 export type ChatTaskAction =
   | {
@@ -105,13 +106,6 @@ export type ChatTaskAction =
       actionId: string;
       /** 飞书项目 user_key 列表（空数组 = 显式记忆「没测试人 / 跳过 @」） */
       userKeys: string[];
-    }
-  | {
-      kind: "set_plan_batches";
-      /** 当前 plan action 的 id（批次落到这个 action 的 planBatches 字段） */
-      actionId: string;
-      /** plan 拆出的批次清单（数组顺序 = 建议 build 顺序） */
-      batches: PlanBatch[];
     };
 
 export type ChatTaskActionResult =
@@ -743,7 +737,7 @@ export type AgentMessage = {
   ackContext?: { actionId: string; artifactPath?: string; actionType?: ActionType };
   // user_message：这条是**定时到点**由系统发的（`[SCHEDULE_FIRED …]`），不是用户在任务页说的话。
   // 保留 [USER_MESSAGE] 抬头（协议信号 / 通道不变），但脚注不能再说「这是用户的插话、先判断纯疑问还是修改要求」——
-  // 那会和 _super.md 里「不要走疑问 / 修改二分类、也不要当成用户在改需求」自相矛盾
+  // 那会和 _super.md 里「定时消息不走二分类」、以及这条脚注自己说的「不要走二分类」自相矛盾
   scheduled?: boolean;
   // user_message：这条是需求群里**非属主**发来的、**且提示词开关开着**——脚注换成「只答疑」约束段
   //（见 group-non-owner-prompt）。取代而不是追加默认脚注：默认脚注里「修改要求才动手改」与约束互相打架，
@@ -798,7 +792,7 @@ const attachmentSections = (m: {
  * **只读**消息封装：`[USER_MESSAGE]` 抬头 + 正文 + 附件段，到此为止。
  *
  * 为什么不复用 {@link buildAgentMessage}：它的 `user_message` 分支会追加一段固定行为
- * 约束（「…**修改要求**才动手改（改完说明改了什么）…不要调 submit_work…」）。那段是给
+ * 约束（「…**修改要求**才动手改（…）…不要调 submit_work…」）。那段是给
  * **属主**写的——把它塞进受限（只读）答疑的 prompt，就等于在同一段指令里既写「禁止改」
  * 又写「修改要求才动手改」，还把群里的非属主称作「用户」，只读招牌当场作废。
  *
@@ -847,6 +841,12 @@ export const buildExternalEffectNote = (actionType: ActionType | undefined): str
  * 把用户操作序列化成发给 agent 的消息文本（`agent.send(text)`）。
  * 头部信号字面量（[NEXT_ACTION] / [USER_MESSAGE] / [USER_REPLY]…）与 prompts 的
  * 解读约定一致、由 tests/protocol-signals.test.ts 守护。
+ *
+ * 三种消息末尾都带一句每轮路径提醒（{@link mediaDisplayReminder}，理由与取舍见 media-display-prompt.ts 文件头）：
+ * 推进 action / 输入条消息 / ask_user 答案这几轮 AI 都可能向用户交付文件，不能只覆盖其中一种
+ * （第一版只给输入条消息加、推进 action 与 ask 答案漏了，后补）。不带的两类（都因为这一轮的回复会原文发到飞书群）：
+ * 群里别人发来的 user_message（有标志位，见该分支注释）、以及正文里已带着群回复规则的消息（所有者在群里说的话，
+ * 由 {@link shouldAppendMediaReminder} 看最终文本判）。
  */
 export const buildAgentMessage = (msg: AgentMessage): string => {
   if (msg.kind === "next_action") {
@@ -859,6 +859,8 @@ export const buildAgentMessage = (msg: AgentMessage): string => {
     const lines: string[] = [head];
     if (msg.text && msg.text.trim()) lines.push("", msg.text);
     lines.push(...attachmentSections(msg));
+    // 每轮路径提醒：整条消息最后一段（载荷里的指令 / playbook 在它前面，它只是括号里的系统提醒）
+    if (shouldAppendMediaReminder(msg.text)) lines.push("", mediaDisplayReminder());
     return lines.join("\n");
   }
   if (msg.kind === "user_message") {
@@ -886,14 +888,14 @@ export const buildAgentMessage = (msg: AgentMessage): string => {
     } else if (msg.ackContext) {
       // 提测 / 联调：多一段「重新交卷 ≠ 再对外做一遍」；其它动作类型为空串
       const externalNote = buildExternalEffectNote(msg.ackContext.actionType);
-      // 「〈产出审阅中〉」字面量必须保留——_super.md 教 agent 的判卷闸门就是这个词
+      // 「〈产出审阅中〉」字面量必须保留——_super.md 的 [USER_MESSAGE] 统一处理 + 各 action 的 [USER_MESSAGE] 条款都按这个词识别「要不要先交卷」
       //（审计揪过：文案与 prompt 字面对不上、agent 可能漏交卷）
       lines.push(
-        `〈产出审阅中〉你有一份产出正在等用户审阅（action_id=${msg.ackContext.actionId}${msg.ackContext.artifactPath ? `、artifact=${msg.ackContext.artifactPath}` : ""}）。先判断这条消息的性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改意见**才动 artifact / 代码（模糊的先 ask_user 复述确认）。无论问还是改：先调 submit_work（同 action_id）重新交卷，拿到 \`[SUBMITTED]\` 后再把答案 / 改动说明说给用户，然后结束回复。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${externalNote ? `\n${externalNote}` : ""}`,
+        `〈产出审阅中〉你有一份产出正在等用户审阅（action_id=${msg.ackContext.actionId}${msg.ackContext.artifactPath ? `、artifact=${msg.ackContext.artifactPath}` : ""}）。先判断这条消息的性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改意见**才动 artifact / 代码（明确的小改动直接改，其余先 ask_user 复述确认）。无论问还是改：做完该做的（问类查清、改类改完）后，先调 submit_work（同 action_id）重新交卷，拿到 \`[SUBMITTED]\` 后再把答案 / 改动说明说给用户，然后结束回复。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${externalNote ? `\n${externalNote}` : ""}`,
       );
     } else {
       lines.push(
-        "（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（改完说明改了什么）。不要调 submit_work / submit_mr 推进任务链——进度停在原地、等用户自己推进。处理完自然结束本轮回复。）",
+        "（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（明确的小改动直接改并说明改了什么，其余先向用户复述确认）。不要调 submit_work / submit_mr 推进任务链——进度停在原地、等用户自己推进（用户点名要跑某个 action 才用 advance_next 登记）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。处理完自然结束本轮回复。）",
       );
       if (msg.groupBotEtiquette) {
         lines.push(
@@ -907,10 +909,27 @@ export const buildAgentMessage = (msg: AgentMessage): string => {
         lines.push(buildNonOwnerOpenNote(msg.groupNonOwnerOpen.name));
       }
     }
+    // 每轮路径提醒（起手规则只出现一次、长会话里会漂，理由与取舍见 media-display-prompt.ts 文件头）：整条消息最后一段。
+    // 这一轮写的文字会原文发到飞书群的不加，而 GROUP_REPLY_WHERE 明确要求
+    // 「别出现 Flowship、事件流、产物文件路径这些群里看不到的东西」——提醒要它写预览用的绝对路径，两句话直接相反
+    //（与起手规则不注入群答疑同理）；受限只答疑那条本来就要求「约束段是整条消息的最后一段」。分两类判：
+    //   - 群里别人（非属主 / 机器人）发来的：约束段 / 克制规则 / 限制已关声明是本函数在后面追加的，所以看标志位；
+    //   - 所有者本人在群里说的：尾注是 group-route 经 agentContext 拼进 msg.text 的，所以看最终文本（shouldAppendMediaReminder）。
+    if (
+      !msg.groupNonOwnerGuard &&
+      !msg.groupBotEtiquette &&
+      !msg.groupNonOwnerOpen &&
+      shouldAppendMediaReminder(msg.text)
+    ) {
+      lines.push("", mediaDisplayReminder());
+    }
     return lines.join("\n");
   }
   // user_reply
   const lines: string[] = [SIGNALS.USER_REPLY, "", msg.text];
   lines.push(...attachmentSections(msg));
+  // 每轮路径提醒：整条消息最后一段（不区分答案是谁写的——上面 user_message 那条「群里别人发来的不带」的标志位只管 user_message；
+  // 正文里带了群规则的同样不带，判据同一个）
+  if (shouldAppendMediaReminder(msg.text)) lines.push("", mediaDisplayReminder());
   return lines.join("\n");
 };

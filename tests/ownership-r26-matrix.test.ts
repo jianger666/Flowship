@@ -116,15 +116,12 @@ const { dispatchAskUser } = await import("@/lib/server/flowship-tools");
 const {
   clearChatGate,
   endChatLifecycle,
-  getChatLifecycle,
 } = await import("@/lib/server/chat-gate");
 const {
   buildSessionBridges,
   deliverAskReply,
   deliverTaskQuestion,
-  finalizeTask,
   installSessionIfCurrent,
-  prewarmTaskWorkspace,
 } = await import("@/lib/server/task-runner");
 const { getTask, listTasks } = await import("@/lib/server/task-fs");
 
@@ -295,29 +292,6 @@ const installHangingFailpoint = (name: string) => {
   };
 };
 
-/**
- * 仅首次命中挂起——route getTask 卡住时，finalize 内部后续 getTask 必须放行。
- */
-const installOnceHangingFailpoint = (name: string) => {
-  let hit = false;
-  let used = false;
-  let release!: () => void;
-  const gate = new Promise<void>((r) => {
-    release = r;
-  });
-  setFailpoint(name, async () => {
-    if (used) return;
-    used = true;
-    hit = true;
-    await gate;
-  });
-  return {
-    wasHit: () => hit,
-    release: () => release(),
-    waitHit: () => waitUntil(() => hit),
-  };
-};
-
 const makeSessionAgent = (agentId: string) => {
   const close = vi.fn();
   const cancel = vi.fn().mockResolvedValue(undefined);
@@ -437,145 +411,10 @@ describe("ownership R26 真实 sink 窗口矩阵", () => {
   // ─────────────────────────────────────────────────────────────
   // 1) R26-1：陈旧 task → deliver/resume × finalize
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R26-1 route 陈旧 task：hydrate 持旧 developing × finalize → deliver/resume 不起活会话（R26-1）",
-    async () => {
-      // 旧实现：getTask 读完 developing+sessionAgentId 后 await hydrate；finalize 写终态 /
-      // 关会话 / revoke；route 拿陈旧快照走 deliver→send→resumeTaskSession——不验终态、
-      // 用旧 sessionAgentId Agent.resume + 注册 session + 可能重建 worktree。
-      // R26-1：终态准入下沉到 resume sink——resume 不调 / 调了也不安装、盘上保持终态。
-      // 依赖插桩：taskread.beforeHydrate（仅首次）
-      const id = alloc();
-      await seedRunningAction(id, {
-        runStatus: "idle",
-        currentActionId: null,
-        actions: [
-          {
-            id: "act_done",
-            n: 1,
-            type: "plan",
-            status: "completed",
-            userInstruction: "",
-            artifactPath: "actions/1-plan.md",
-            startedAt: Date.now(),
-            endedAt: Date.now(),
-          },
-        ] as TaskMetaV06["actions"],
-      });
-
-      const resumeClose = vi.fn();
-      mockResume.mockResolvedValue({
-        agentId: "agent_r26_1_resume",
-        close: resumeClose,
-        send: vi.fn().mockResolvedValue({
-          stream: async function* () {
-            /* 空 */
-          },
-          wait: vi.fn().mockResolvedValue({ status: "finished" as const }),
-          cancel: vi.fn().mockResolvedValue(undefined),
-        }),
-      });
-
-      const hang = installOnceHangingFailpoint("taskread.beforeHydrate");
-      const pGet = getTask(id);
-      await hang.waitHit();
-
-      await finalizeTask(id, "merged");
-      expect(getChatLifecycle(id)).toBeNull();
-      expect((await readMetaV06(id))?.repoStatus).toBe("merged");
-      expect(agentSessions.has(id)).toBe(false);
-
-      hang.release();
-      await raceExpectSettled(pGet, 5000);
-      const staleTask = await pGet;
-      expect(staleTask).not.toBeNull();
-      // 返回值仍是 hydrate 前拍下的旧 developing 快照（含 sessionAgentId）
-      expect(staleTask!.repoStatus).toBe("developing");
-      expect(staleTask!.sessionAgentId).toBe("agent_persisted");
-
-      // 等价 /question 陈旧路径：无内存会话 → resume（终态准入应拒、不调 Agent.resume）
-      const pDeliver = deliverTaskQuestion(staleTask!, "R26-1 终态后陈旧 deliver", undefined, {
-        apiKey: CREDS.apiKey,
-        model: CREDS.model,
-      });
-      await raceExpectSettled(pDeliver, 8000);
-      const deliverResult = await pDeliver;
-
-      // 目标：终态准入拦在 Agent.resume 之前（或 resume 后也不安装）
-      if (mockResume.mock.calls.length > 0) {
-        expect(agentSessions.has(id)).toBe(false);
-        expect(resumeClose).toHaveBeenCalled();
-      } else {
-        expect(mockResume).not.toHaveBeenCalled();
-      }
-      expect(agentSessions.has(id)).toBe(false);
-      expect(deliverResult === "no_session" || deliverResult === "stale").toBe(
-        true,
-      );
-      const disk = await readMetaV06(id);
-      expect(disk?.repoStatus).toBe("merged");
-      expect(disk?.runStatus).not.toBe("running");
-      // 无 worktree 重建副作用（本用例未开 isolate；ensure spy 也不应被 resume 拉起）
-      expect(mockEnsureTaskWorktrees).not.toHaveBeenCalled();
-    },
-    20_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // 2) R26-1：prewarm × finalize remove
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R26-1 prewarm：worktree add 前 × finalize → 不执行 ensure / upsert / info（R26-1）",
-    async () => {
-      // 旧实现：prewarm 只与 advance 共 runAdvanceExclusive、不参与 lifecycle/finalize；
-      // ensureTaskWorktrees 挂起期间 finalize 删完 worktree，prewarm 恢复后重新 add +
-      // upsertGitBranch + info event 写回终态任务。
-      // R26-1：prewarm.beforeWorktreeAdd 后验终态——失主不调 ensure。
-      // 依赖插桩：prewarm.beforeWorktreeAdd
-      const id = alloc();
-      const meta = makeMeta(id);
-      meta.isolateWorktree = true;
-      meta.repoPaths = [SUBMIT_REPO];
-      await writeMeta(meta);
-
-      const hang = installHangingFailpoint("prewarm.beforeWorktreeAdd");
-      prewarmTaskWorkspace(id);
-      await hang.waitHit();
-      // 挂起点在 worktree add 前 → ensure 尚未被调
-      expect(mockEnsureTaskWorktrees).not.toHaveBeenCalled();
-
-      // R28-1：finalize 先占 finalizing + revoke，再 join starting。
-      // 等 lifecycle 已 finalizing 再 release——prewarm 的 stillPrewarm 必假、不调 ensure；
-      // 同时 starting 随后归零，join 不会空等到 30s。
-      const pFin = finalizeTask(id, "abandoned");
-      await waitUntil(() => getChatLifecycle(id) === "finalizing", 5000);
-      hang.release();
-      await pFin;
-      expect((await readMetaV06(id))?.repoStatus).toBe("abandoned");
-
-      // prewarm 是 fire-and-forget：deadline 内轮询确认 ensure 始终不被调（不裸 sleep 当收敛）
-      await waitUntil(async () => {
-        const m = await readMetaV06(id);
-        return (
-          m?.repoStatus === "abandoned" &&
-          mockEnsureTaskWorktrees.mock.calls.length === 0
-        );
-      }, 3000);
-      // 再给串行回调一个结算窗口，确认 ensure 仍为 0
-      await sleep(80);
-      expect(mockEnsureTaskWorktrees).not.toHaveBeenCalled();
-      const events = await readEvents(id);
-      expect(
-        events.filter(
-          (e) =>
-            e.kind === "info" &&
-            typeof e.text === "string" &&
-            e.text.includes("后台预热"),
-        ),
-      ).toHaveLength(0);
-    },
-    20_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // 3) R26-2：resume 半状态（resume 已返回、未安装）× B install

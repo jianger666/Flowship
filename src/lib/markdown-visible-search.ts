@@ -2,17 +2,11 @@
  * 产物栏 Markdown 搜索：按渲染可见文本分段计数（与 rehype 文本节点遍历同序）
  */
 
-import { toString } from "mdast-util-to-string";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 
-import {
-  findOccurrencesInFields,
-  normalizePaneSearchQuery,
-  type SearchableField,
-  type SearchOccurrence,
-} from "@/lib/text-search-highlight";
+import { type SearchableField } from "@/lib/text-search-highlight";
 import { scanMermaidSource } from "@/lib/mermaid-source-gate";
 import { remarkCodeReference } from "@/lib/remark-code-reference";
 import { remarkKeepTrailingUnderscore } from "@/lib/remark-keep-trailing-underscore";
@@ -100,10 +94,6 @@ export const markdownToMdast = (markdown: string): MdastNode => {
   // 第二个参数 = 原文：remarkUrlCodeLink 要靠它判断围栏是否真的闭合（没有原文就一律不换）
   return processor.runSync(tree, markdown) as MdastNode;
 };
-
-/** 单段 fallback（测试 / 调试） */
-export const markdownVisiblePlainText = (markdown: string): string =>
-  toString(markdownToMdast(markdown));
 
 /**
  * 「文本 → 可见分段」缓存（D3-03）。搜索开着时 `searchEventStreamRenderOccurrences` 随每个键 / 每个吐字帧重跑，
@@ -206,15 +196,3 @@ export const markdownToSearchableFields = (
   return segments.map((text, segment) => ({ ownerId, field, text, segment }));
 };
 
-export const searchMarkdownVisibleContent = (
-  content: string,
-  query: string,
-  ownerId = "artifact",
-  field = "body",
-): SearchOccurrence[] => {
-  const q = normalizePaneSearchQuery(query);
-  if (!q) return [];
-  const fields = markdownToSearchableFields(content, ownerId, field);
-  if (fields.length === 0) return [];
-  return findOccurrencesInFields(fields, query);
-};

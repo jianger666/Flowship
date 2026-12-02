@@ -122,33 +122,3 @@ export const shouldAttributeTurnToAction = (
   return false;
 };
 
-/**
- * token 数缩写：842 / 12k / 1.2k / 5.4M。
- * 小数只留一位、整数位 >= 10 时不留小数（避免「12.3k」这种没信息量的精度）。
- */
-export const formatTokens = (n: number): string => {
-  const v = safeCount(n);
-  if (v < 1000) return String(v);
-  // 999_500 起四舍五入后会是「1000k」：该进位成 M（第二轮 review V18-04 顺带）
-  const unit =
-    v >= 1_000_000 || Math.round(v / 1000) >= 1000
-      ? { div: 1_000_000, suffix: "M" }
-      : { div: 1000, suffix: "k" };
-  const scaled = v / unit.div;
-  const text = scaled >= 10 ? String(Math.round(scaled)) : scaled.toFixed(1);
-  // 1.0k → 1k
-  return `${text.replace(/\.0$/, "")}${unit.suffix}`;
-};
-
-/** 一轮总共过了多少 token（输入 + 输出）——chip 上那个数 */
-export const turnTotalTokens = (u: TurnTokenUsage): number =>
-  u.inputTokens + u.outputTokens;
-
-/**
- * 缓存命中率 = cacheRead / input（cacheRead 是 input 的子集）。
- * input 为 0 时返 null（没法算、UI 不显示这行）。
- */
-export const cacheHitRatio = (u: TurnTokenUsage): number | null => {
-  if (u.inputTokens <= 0) return null;
-  return Math.min(1, u.cacheReadTokens / u.inputTokens);
-};

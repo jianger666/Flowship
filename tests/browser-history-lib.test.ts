@@ -18,6 +18,7 @@ import {
   normalizeHistoryUrl,
   parseHistoryList,
   removeVisit,
+  reportCountOf,
   sortHistory,
   suggestAddresses,
   upsertVisit,
@@ -52,6 +53,16 @@ describe("URL 口径：与收藏夹是同一份", () => {
 
   it("userinfo 被剥掉、host 小写、默认端口省略", () => {
     expect(normalizeHistoryUrl("https://u:p@Example.COM:443/x")).toMatchObject({ ok: true, url: "https://example.com/x" });
+  });
+});
+
+// 第 41 轮评审 P3-4：清除回包的计数口径只有这一份（store 清洗回包、flow 出 toast 都用它），不再各写一份
+describe("reportCountOf：清除回包里的计数只认正整数", () => {
+  it("正整数原样；缺字段 / 0 / 负数 / 小数 / NaN / ±Infinity / 非数字一律当 0", () => {
+    for (const n of [1, 2, 30, 1_000_000]) expect(reportCountOf(n), String(n)).toBe(n);
+    for (const bad of [undefined, null, 0, -1, -0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "3", [3], {}, true]) {
+      expect(reportCountOf(bad), String(bad)).toBe(0);
+    }
   });
 });
 
@@ -283,6 +294,25 @@ describe("suggestAddresses：匹配", () => {
 
   it("没有任何东西匹配 → []", () => {
     expect(run("zzzz", [H("https://github.com/", "GitHub")])).toEqual([]);
+  });
+
+  // 第 29 轮评审 P3：以前 bareOf 去掉了候选地址的末尾斜杠，输入 `github.com/` 时根地址 `https://github.com/` 自己反而匹配不上
+  it("输入末尾带斜杠（敲完域名顺手补了 /）：根地址照样出现在联想里，子路径也在", () => {
+    const h = [H("https://github.com/", "GitHub"), H("https://github.com/anthropics/claude", "claude"), H("https://gitlab.com/", "GitLab")];
+    const expected = ["https://github.com/", "https://github.com/anthropics/claude"];
+    for (const q of ["github.com", "github.com/", "https://github.com/", "www.github.com/", "HTTPS://GitHub.com/"]) expect(urls(run(q, h)), q).toEqual(expected);
+    expect(urls(run("github.com/a", h))).toEqual(["https://github.com/anthropics/claude"]);
+  });
+
+  it("目录式地址（路径以 / 结尾）：输入带不带末尾斜杠都匹配得上；多个词里带斜杠的词同样", () => {
+    const h = [H("https://github.com/docs/", "Docs")];
+    for (const q of ["github.com/docs", "github.com/docs/", "github.com/doc"]) expect(urls(run(q, h)), q).toEqual(["https://github.com/docs/"]);
+    expect(urls(run("github.com/ docs", h))).toEqual(["https://github.com/docs/"]);
+    expect(urls(run("github.com/docs/x", h))).toEqual([]);
+  });
+
+  it("收藏夹里的根地址同理（只在收藏夹里、不在历史里）", () => {
+    expect(urls(run("example.org/", [], [bk(1, { url: "https://example.org/", title: "Example" })]))).toEqual(["https://example.org/"]);
   });
 
   it("按地址匹配：忽略协议、www.、大小写、末尾斜杠", () => {

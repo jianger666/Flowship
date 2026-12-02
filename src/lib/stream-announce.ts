@@ -107,7 +107,6 @@ const withBrief = (head: string, text: string): string => {
 export const deriveAnnouncements = (
   prevSeq: number,
   events: readonly TaskEvent[],
-  opts: { isChat?: boolean } = {},
 ): StreamAnnouncement => {
   let nextSeq = prevSeq;
   let errorCount = 0;
@@ -126,7 +125,7 @@ export const deriveAnnouncements = (
     if (!isSeq(e.seq)) continue;
     if (e.seq > nextSeq) nextSeq = e.seq;
     if (e.seq <= prevSeq) continue;
-    if (isHiddenFromEventStream(e, { isChat: opts.isChat })) continue;
+    if (isHiddenFromEventStream(e)) continue;
 
     switch (e.kind) {
       case "error":
@@ -192,8 +191,3 @@ export const ANNOUNCE_BUSY_LABEL = "AI 处理中";
 export const announceStatusPresence = (label: string): string =>
   label.trim() ? ANNOUNCE_BUSY_LABEL : "";
 
-export const announceStatusLabel = (label: string): string => {
-  if (/^正在执行\s+\S/.test(label)) return "正在执行工具";
-  if (/^正在分析\s+.+\s+的结果$/.test(label)) return "正在分析工具结果";
-  return label;
-};

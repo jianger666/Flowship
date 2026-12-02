@@ -347,9 +347,6 @@ export const compareVersions = (a: string, b: string): number => {
   return 0;
 };
 
-export const isVersionNewer = (a: string, b: string): boolean =>
-  compareVersions(a, b) > 0;
-
 const isUsableVersion = (v: string): boolean => {
   if (!v || v.includes("dev")) return false;
   return /^\d+\.\d+\.\d+$/.test(v);

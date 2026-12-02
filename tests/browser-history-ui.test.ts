@@ -3,7 +3,7 @@
  * - SSR 渲染（输入框的 ARIA / 属性、联想行的各种形态）——下拉本体在 Portal 里服务端是空的，所以行（SuggestionRow）单独导出来渲染；
  *   键盘 / 鼠标 / 焦点的真实交互在 Electron 真机里验（scripts/browser-e2e/r13-panel-layout.cjs 的联想用例）；
  * - 源码契约：只有「地址栏里敲 / 联想里选」的导航才会记（remember: true 只出现一处）、搜索词与老壳不记、聊天链接 / 收藏项 / 预览入口不记；
- *   「更多」菜单里有清除入口；地址栏 <form> 的结构没被破坏（星标定位参照）；
+ *   「更多」菜单里有清除入口、清除成功的 toast 接在 flow 的 onSuccess 上（removed / other / 没删掉的备份各一条文案用例）；地址栏 <form> 的结构没被破坏（星标定位参照）；
  *   记忆刻意**不是 AI 工具**：AI 侧 / 主进程 / prompts / skills 里不出现它的模块与接口。
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -14,8 +14,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { AddressInput, SuggestionRow } from "@/components/browser/address-input";
+import { clearHistoryResultToast, runClearHistory } from "@/components/browser/history-flow";
 import { Autocomplete, AutocompleteList } from "@/components/ui/autocomplete";
-import type { AddressSuggestion } from "@/lib/browser-history";
+import type { AddressSuggestion, ClearHistoryReport } from "@/lib/browser-history";
 
 const noop = () => {};
 
@@ -55,6 +56,13 @@ describe("SuggestionRow", () => {
 
   it("只在收藏里（不是历史）：没有「×」——从联想里删不掉收藏，删除收藏在收藏夹里做", () => {
     const html = renderRow(sug({ historyId: null, bookmarked: true }));
+    expect(html).not.toContain("从联想中删除");
+    expect(html).not.toContain("<button");
+  });
+
+  it("既在历史又收藏的合并行：也没有「×」——在用户眼里它是一条收藏，点「×」只删背后的历史、行不消失，会让人以为没删掉（第 29 轮 P2-D）", () => {
+    const html = renderRow(sug({ historyId: "h-1", bookmarked: true }));
+    expect(html).toContain("已收藏：");
     expect(html).not.toContain("从联想中删除");
     expect(html).not.toContain("<button");
   });
@@ -149,25 +157,32 @@ describe("接线（源码契约）", () => {
   const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   const panel = () => strip(read("src/components/browser/browser-panel.tsx"));
 
-  it("只有「地址栏里敲 / 联想里选」才记：remember: true 全文件只出现一处（submitAddress），其余导航入口（聊天链接 / 预览 / 收藏项）默认不记", () => {
+  it("只有「地址栏里敲 / 联想里选」才记：remember 只来自 shouldRememberSubmit（没有写死的 remember: true），其余导航入口（聊天链接 / 预览 / 收藏项）默认不记", () => {
     const src = panel();
-    expect(src.match(/remember:\s*true/g)).toHaveLength(1);
-    expect(src).toMatch(/const submitAddress = \(text: string\) => \{[\s\S]*?navigate\(text, \{ remember: true \}\);/);
-    // 回车提交与点联想都走 submitAddress
-    expect(src).toMatch(/onSubmitAddress = \(e: FormEvent<HTMLFormElement>\) => \{[\s\S]*?submitAddress\(draft\);/);
-    expect(src).toMatch(/pickSuggestion = \(s: AddressSuggestion\) => submitAddress\(s\.url\)/);
+    // 写死 true = 聚焦后什么都没改就回车（刷新当前页）也会记——当前页可能是 AI 刚开的 / 搜索结果页（第 29 轮评审 P2-A·a；判定的行为在 browser-history-flow.test.ts）
+    expect(src).not.toMatch(/remember:\s*true/);
+    expect(src).toMatch(/const submitAddress = \(text: string, remember: boolean\) => \{[\s\S]*?navigate\(text, \{ remember \}\);/);
+    // 回车提交与点联想都走 submitAddress，各自用 shouldRememberSubmit 判（回车：看改没改过；点联想：picked）
+    expect(src).toMatch(/onSubmitAddress = \(e: FormEvent<HTMLFormElement>\) => \{[\s\S]*?submitAddress\(draft, shouldRememberSubmit\(\{ typed, picked: false \}\)\);/);
+    expect(src).toMatch(/pickSuggestion = \(s: AddressSuggestion\) => submitAddress\(s\.url, shouldRememberSubmit\(\{ typed, picked: true \}\)\)/);
+    // 「改过文字」不是粘性标志（第 38 轮评审 P3-7）：由草稿与聚焦时的文字比出来，输入法组词取消后 input 事件仍会来、文字没变就不能算敲过
+    expect(src).not.toMatch(/setTyped/);
+    expect(src).toMatch(/const typed = addressEdited\(draft, focusText\);/);
+    expect(src).toMatch(/setFocusText\(currentUrl\);/);
+    expect(src).toMatch(/onTextChange=\{setDraft\}/);
     // navigate 默认 remember=false；收藏项 / 聊天链接那几处调用不带第二个参数
     expect(src).toMatch(/\(raw: string, \{ remember = false \}: \{ remember\?: boolean \} = \{\}\)/);
     expect(src).toMatch(/else navigate\(url\);/);
     expect(src).toMatch(/else navigate\(nav\.url\);/);
   });
 
-  it("记录的前提：主进程接受了、是网址（不是搜索词）、回了解析后的地址（老壳不回 → 不记）", () => {
+  it("记录的前提：主进程接受了、是网址（不是搜索词）、回了解析后的地址（老壳不回 → 不记）——判定在 typedVisitStartOf（行为见 browser-history-flow.test.ts），这里只钉接线", () => {
     const src = panel();
-    expect(src).toMatch(/if \(remember && res\.kind === "url" && typeof res\.url === "string"\) \{\s*beginTypedVisit\(/);
-    // 登记的是主进程解析后的地址、提交那一刻的活动标签（不是之后才推送到的状态）
+    expect(src).toMatch(/const start = typedVisitStartOf\(\{ remember, res, before, startedAt \}\);\s*if \(start\) beginTypedVisit\(start\);/);
+    // 出发点是提交那一刻的活动标签（不是之后才推送到的状态）：在 await 之前读
     expect(src).toMatch(/const before = findActiveTab\(stateRef\.current\);[\s\S]*?const res = await bridge\.navigate\(taskId, input\);/);
-    expect(src).toMatch(/beginTypedVisit\(\{ url: res\.url, tabId: before\?\.id \?\? null, startUrl: before\?\.url \?\? "", startedAt \}\)/);
+    // 不再有面板里内联的「kind === "url"」判断（判定只有 typedVisitStartOf 一份）
+    expect(src).not.toMatch(/res\.kind\s*===/);
     // 被拒绝 / 失败的导航不登记
     expect(src).toMatch(/if \(!res\.ok\) \{\s*toast\.error\([^;]*\);\s*return;\s*\}/);
   });
@@ -184,7 +199,8 @@ describe("接线（源码契约）", () => {
     const src = panel();
     expect(src).toMatch(/history: history\.history,\s*bookmarks: bookmarkApi\.bookmarks,/);
     expect(src).toMatch(/history\.remove\(s\.historyId\)\.catch\(\(err\) => toast\.error\(`删除失败：\$\{historyErrorText\(err\)\}`\)\)/);
-    expect(src).toMatch(/if \(s\.historyId === null\) return;/);
+    // 只有纯历史行能删（合并了收藏的行不能：第 29 轮 P2-D）；`historyId === null` 的判断留着给类型收窄
+    expect(src).toMatch(/if \(!canRemoveSuggestion\(s\) \|\| s\.historyId === null\) return;/);
   });
 
   it("地址栏：AddressInput 在 <form onSubmit={onSubmitAddress}> 里（Enter 照旧走表单提交），下拉锚在整条工具栏上", () => {
@@ -211,6 +227,49 @@ describe("接线（源码契约）", () => {
     expect(login).toBeGreaterThan(history);
     expect(src).toMatch(/<DropdownMenuItem onClick=\{\(\) => void clearHistory\(\)\}>/);
     expect(src).toMatch(/await runClearHistory\(\{\s*confirm,\s*clear: history\.clear,/);
+  });
+
+  // 第 39 轮评审 P3-5：此前只钉到 `clear:`——onSuccess / onError 没接（或接成别的函数、丢了警告级）这份测试照样绿
+  it("清除成功的 toast 接在 flow 的 onSuccess 上（文案与级别都由 clearHistoryResultToast 定），失败走 onError", () => {
+    const src = panel();
+    // 接线：confirm → clear → onSuccess（拿 report 出 level + message 再 toast[level]）→ onError，一个不少
+    expect(src).toMatch(
+      /await runClearHistory\(\{\s*confirm,\s*clear: history\.clear,\s*onSuccess: \(report\) => \{\s*const \{ level, message \} = clearHistoryResultToast\(report\);\s*toast\[level\]\(message\);\s*\},\s*onError: \(msg\) => toast\.error\(`清除失败：\$\{msg\}`\),\s*\}\);/,
+    );
+    // 不能退回「主句直接上 toast.success」：那样丢了另清掉的东西 / 没删掉的备份的交代，也没有警告级
+    expect(src).not.toContain("clearHistorySuccessMessage");
+  });
+
+  // 文案分支：走真的 runClearHistory，onSuccess 写成与上面钉住的面板回调同形，看假 toast 收到什么级别 / 什么字；每个分支一条用例
+  const textCases: Array<[string, ClearHistoryReport, "success" | "warning", string]> = [
+    ["removed：清掉几条说几条", { removed: 3, other: 0 }, "success", "已清除浏览历史（3 条）"],
+    ["other：没有可显示的记录、但清掉了解析不出来的东西，如实说", { removed: 0, other: 2 }, "success", "没有可显示的浏览历史，已清掉残留数据（无效、重复或超出上限的记录，或备份文件）"],
+    ["本来就是空的", { removed: 0, other: 0 }, "success", "没有需要清除的浏览历史"],
+    ["removed 与 other 都有：other 不能被吞掉", { removed: 3, other: 2 }, "success", "已清除浏览历史（3 条），另清掉 2 样残留数据（无效、重复或超出上限的记录，或备份文件）"],
+    [
+      "有备份没删掉（failed）：警告级、如实说",
+      { removed: 3, other: 0, failed: 1 },
+      "warning",
+      "已清除浏览历史（3 条）；但有 1 个备份文件没能删掉（里面可能还留着旧记录），请稍后再清一次",
+    ],
+  ];
+  it.each(textCases)("清除成功的 toast 文案——%s", async (_name, report, level, message) => {
+    const shown: Array<[string, string]> = [];
+    const toast = { success: (m: string) => void shown.push(["success", m]), warning: (m: string) => void shown.push(["warning", m]) };
+    await expect(
+      runClearHistory({
+        confirm: async () => true,
+        clear: async () => report,
+        onSuccess: (r) => {
+          const { level: lv, message: text } = clearHistoryResultToast(r);
+          toast[lv](text);
+        },
+        onError: (m) => {
+          throw new Error(`不该走到 onError：${m}`);
+        },
+      }),
+    ).resolves.toBe("cleared");
+    expect(shown).toEqual([[level, message]]);
   });
 
   it("记录靠 useTypedVisitRecorder：喂标签状态与 history.record；面板里没有第二处记录入口", () => {
@@ -247,9 +306,14 @@ describe("接线（源码契约）", () => {
     }
   });
 
-  it("联想的 Esc 约定：下拉开着时第一下只收下拉并拦住冒泡，再按才退出编辑", () => {
+  it("联想的按键：判定走 addressKeyAction（行为见 browser-history-flow 的测试，含输入法组词期间一律不算）；执行侧——dismiss 只收下拉并拦住冒泡、escape 才退出编辑、remove 拦默认行为后删", () => {
     const src = strip(read("src/components/browser/address-input.tsx"));
-    expect(src).toMatch(/if \(open\) \{\s*e\.stopPropagation\(\);\s*setDismissed\(true\);\s*return;\s*\}\s*onEscape\(e\.currentTarget\);/);
+    expect(src).toContain("addressKeyAction({");
+    expect(src).toMatch(
+      /case "dismiss":\s*e\.stopPropagation\(\);\s*setDismissed\(true\);\s*return;\s*case "escape":\s*onEscape\(e\.currentTarget\);\s*return;\s*case "remove":\s*e\.preventDefault\(\);\s*onRemove\(action\.target\);/,
+    );
+    // 判定不能回到组件里手写（那就绕过了输入法守卫）
+    expect(src).not.toMatch(/e\.key === "Escape"/);
   });
 
   it("输入框的值始终由调用方说了算：只认用户亲自敲 / 贴出来的变化（input-change），选中项 / Esc 清空等请求一律忽略", () => {

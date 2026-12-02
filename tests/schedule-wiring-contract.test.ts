@@ -96,30 +96,13 @@ describe("会话生命周期：归档 / 删除 → 定时一起取消", () => {
     // 归档那一侧必须声明 restorable，否则没有还原信息可用
     const archiveSide = body.slice(body.indexOf("const task = await getTaskMeta(taskId);"));
     expect(archiveSide).toMatch(/restorable: true/);
-    // 终结（合入 / 放弃）不是归档：不带 restorable，取消后不会因取消归档回来
-    const finalizeAt = runner.indexOf("export const finalizeTask = async (");
-    expect(runner.slice(finalizeAt, finalizeAt + 4000)).not.toContain("restorable");
   });
 
-  it("取消失败只 log、不挡归档 / 终结主流程（共用 cancelSchedulesWithNotice）", () => {
+  it("取消失败只 log、不挡归档主流程（cancelSchedulesWithNotice）", () => {
     const helperAt = runner.indexOf("const cancelSchedulesWithNotice = async (");
     expect(helperAt).toBeGreaterThan(0);
     const body = runner.slice(helperAt, helperAt + 1500);
     expect(body).toMatch(/try \{\s*const cancelled = await cancelAllSchedulesForTask[\s\S]*?\} catch \(err\) \{\s*console\.warn\(/);
-  });
-
-  it("任务终结（合入 / 放弃）：取消定时——否则周期定时在终结之后继续触发", () => {
-    const at = runner.indexOf("export const finalizeTask = async (");
-    expect(at).toBeGreaterThan(0);
-    const body = runner.slice(at, at + 4000);
-    const revoke = body.indexOf("revokeTaskOps(taskId);");
-    const cancel = body.indexOf("cancelSchedulesWithNotice(");
-    const cancelRun = body.indexOf("cancelTaskRun(taskId);");
-    expect(revoke).toBeGreaterThan(0);
-    // 在停 agent / 清 worktree / 改 repoStatus 这些动作之前取消，不给到点投递留空窗
-    expect(cancel).toBeGreaterThan(revoke);
-    expect(cancel).toBeLessThan(cancelRun);
-    expect(body.slice(cancel, cancel + 400)).toContain('"cancelled"');
   });
 
   it("删除会话：把任务从调度索引摘掉（紧跟子代理记录的同类清理）", () => {
@@ -265,8 +248,8 @@ describe("UI 接线（review 🟡 修复）", () => {
     const stream = src("src/components/tasks/event-stream.tsx");
     expect(stream).toContain("const canRegenerateFromLastUserReply = !!lastUserReply && !isScheduleUserReply(lastUserReply);");
     expect(stream).toMatch(/!isRunning &&\s*canRegenerateFromLastUserReply &&\s*item\.id === lastAssistantId/);
-    // 处理函数自己也守一道（别的入口调进来也不重发）
-    expect(stream).toContain("if (!lastUserReply || isScheduleUserReply(lastUserReply)) return;");
+    // 处理函数自己也守一道（别的入口调进来也不重发）：现在是 chat / task 共用的 useReplyActions.regenerate，
+    // 行为见 tests/use-reply-actions.test.ts「定时到点发的（不是用户说的话）不重发」
     // 粘顶头走 resolveStickyTurn → userReplyDisplayText
     expect(src("src/lib/chat-stream-display.ts")).toContain("text: userReplyDisplayText(it)");
   });
@@ -282,16 +265,8 @@ describe("UI 接线（review 🟡 修复）", () => {
     expect(s).toMatch(/canRewind && \{/);
   });
 
-  it("会话内定时条：chat 挂在事件流输入岛上方，task 挂在「跟 AI 说」输入条上方（两处都有、各一处）", () => {
-    const es = src("src/components/tasks/event-stream.tsx");
-    expect(es.match(/<ScheduleChip /g)).toHaveLength(1);
-    expect(es).toContain("<ScheduleChip taskId={task.id} events={task.events} />");
-    const page = src("src/app/tasks/[id]/page.tsx");
-    expect(page.match(/<ScheduleChip /g)).toHaveLength(1);
-    expect(page).toContain("<ScheduleChip taskId={task.id} events={task.events} inset />");
-    // task 的条必须在输入条前面
-    expect(page.indexOf("<ScheduleChip")).toBeLessThan(page.indexOf("<TaskTalkComposer"));
-  });
+  // 会话内定时条由共用的 ConversationDock 挂（island 在输入岛上方、footer 在输入条上方，同一时刻只渲染其一）：
+  // 位置 / props 的行为证明在 tests/conversation-dock-wiring.test.ts，「容器 / 事件流自己不再挂」的 AST 对账在 tests/conversation-wiring-contract.test.ts
 
   it("管理页入口：顶栏有「定时任务」按钮 → /schedules；/schedules 是中性页 + 独立布局", () => {
     const header = src("src/components/app-header.tsx");

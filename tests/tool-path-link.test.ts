@@ -14,7 +14,6 @@ import {
   classifyVerbTool,
   toolBlockFilePath,
   toolDetailPathSegment,
-  toolPathNeedsBaseDir,
   verbGroupLabel,
   type ToolBlock,
   type ToolVerbGroup,
@@ -133,25 +132,6 @@ describe("toolDetailPathSegment：展开区 detail 行里可点的那一段", ()
     expect(toolDetailPathSegment("$ pnpm test", "/repo/src/a.ts")).toBeNull();
     expect(toolDetailPathSegment("$ pnpm test", null)).toBeNull();
     expect(toolDetailPathSegment(null, "/repo/src/a.ts")).toBeNull();
-  });
-});
-
-describe("toolPathNeedsBaseDir：要不要去查 task cwd", () => {
-  it("绝对路径直接能跳、不用查", () => {
-    expect(toolPathNeedsBaseDir("/repo/src/a.ts")).toBe(false);
-    expect(toolPathNeedsBaseDir("D:\\repo\\src\\a.ts")).toBe(false);
-    expect(toolPathNeedsBaseDir("D:/repo/src/a.ts")).toBe(false);
-  });
-
-  it("相对路径要拼 cwd", () => {
-    expect(toolPathNeedsBaseDir("src/a.ts")).toBe(true);
-    expect(toolPathNeedsBaseDir("./src/a.ts")).toBe(true);
-  });
-
-  it("url / 空串：给什么 cwd 都跳不了、不必查", () => {
-    expect(toolPathNeedsBaseDir("https://x.com/a.ts")).toBe(false);
-    expect(toolPathNeedsBaseDir("cursor://file/a.ts")).toBe(false);
-    expect(toolPathNeedsBaseDir("")).toBe(false);
   });
 });
 

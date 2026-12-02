@@ -195,8 +195,6 @@ describe("resolveErrorRecovery：重试资格单点判定", () => {
 
 describe("接线源码契约（UI 在 node 下跑不起来，见 vitest.config.ts）", () => {
   const errorCard = readSrc("components", "tasks", "event-stream", "error-card.tsx");
-  const chatView = readSrc("components", "tasks", "chat-view.tsx");
-  const taskPage = readSrc("app", "tasks", "[id]", "page.tsx");
   const advanceRoute = readSrc("app", "api", "tasks", "[id]", "advance", "route.ts");
   const chatRunner = readSrc("lib", "server", "chat-runner.ts");
 
@@ -206,20 +204,11 @@ describe("接线源码契约（UI 在 node 下跑不起来，见 vitest.config.t
     expect(errorCard).toContain("重新推进");
   });
 
-  it("chat / task 两处的重试回调：优先用错误卡给的 source，不再无条件取「最后一条 user_reply」", () => {
-    expect(chatView).toContain("source ?? findLastUserReply(task.events)");
-    expect(taskPage).toContain("source ?? findLastUserReply(task.events)");
-  });
+  // 「重试优先用错误卡给的 source、没给才退回最后一条用户消息」现在是 chat / task 共用的 useReplyActions.retry，
+  // 行为见 tests/use-reply-actions.test.ts；「能不能重新推进」是 planAdvanceBlock，行为见 tests/advance-guard.test.ts。
 
-  it("只有 task 详情页注入 onReadvance（chat 没有「推进」）、且口径与推进按钮一致", () => {
-    expect(taskPage).toContain("onReadvance:");
-    expect(chatView).not.toContain("onReadvance");
-    const body = taskPage.slice(taskPage.indexOf("onReadvance:"));
-    const handler = body.slice(0, body.indexOf("setAdvanceDialogOpen(true)"));
-    expect(handler).toContain('task.runStatus === "running"');
-    expect(handler).toContain("findPendingAskEvent(task.events)");
-    expect(handler).toContain('task.repoStatus === "merged"');
-  });
+  // 「只有 task 详情页注入 onReadvance（chat 没有「推进」）、口径走 planAdvanceBlock（与推进按钮 / 改bug 深链同一份判定）」：
+  // AST 对账在 tests/conversation-wiring-contract.test.ts（写法无关、注释不算）
 
   it("数据源仍在：推进失败补写的 error 带 subkind=advance_failed；后台结果提示带 subkind=background_result", () => {
     expect(advanceRoute).toContain('subkind: "advance_failed"');

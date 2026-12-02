@@ -20,12 +20,7 @@ import {
 
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
 import type { Task } from "@/lib/types";
-import {
-  applyQueueFailedTerminal,
-  applyUserReplyTerminal,
-  reconcilePendingWithQueueState,
-  shouldInsertPendingAfter202,
-} from "@/lib/chat-pending-reconcile";
+import { reconcilePendingWithQueueState } from "@/lib/chat-pending-reconcile";
 
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-ownership-r33-qe-"));
 const DATA_DIR = path.join(TMP_ROOT, "data");
@@ -195,34 +190,6 @@ const collectStream = (
   return { events, unsub };
 };
 
-/** 模拟前端：SSE 终态先到 → 再处理 202 插 pending */
-const simulateSseThen202 = (
-  itemId: string,
-  terminal:
-    | { kind: "user_reply"; text: string }
-    | { kind: "queue_failed"; itemIds: string[] },
-): { pending: Array<{ itemId: string; displayText: string }>; settled: string[] } => {
-  let pending: Array<{ itemId: string; displayText: string }> = [];
-  let settled: string[] = [];
-  if (terminal.kind === "user_reply") {
-    const r = applyUserReplyTerminal(pending, settled, {
-      text: terminal.text,
-      meta: { queueItemId: itemId },
-    });
-    pending = r.pending;
-    settled = r.settled;
-  } else {
-    const r = applyQueueFailedTerminal(pending, settled, terminal.itemIds);
-    pending = r.pending;
-    settled = r.settled;
-  }
-  // 202 后到：已 settled 则不插
-  if (shouldInsertPendingAfter202(settled, itemId)) {
-    pending = [...pending, { itemId, displayText: "late" }];
-  }
-  return { pending, settled };
-};
-
 beforeEach(async () => {
   mockCreate.mockReset();
   mockResume.mockReset();
@@ -260,27 +227,7 @@ const setupIdleSession = async () => {
   return pending;
 };
 
-describe("R32-1：SSE 终态早于 202 → settledItemIds 不插永久 pending", () => {
-  it("① success：user_reply 先到 → 非终态（persisted）；queue_failed 仍可终态清零", () => {
-    // R36-2：user_reply 不再记 settled/delivered；仅 queue_failed 等真终态挡 202
-    const { pending, settled } = simulateSseThen202("cq_success", {
-      kind: "user_reply",
-      text: "hello",
-    });
-    // 空 pending 上 user_reply 无法标 persisted；settled 也不占坑 → 202 仍可插
-    expect(settled).not.toContain("cq_success");
-    expect(pending).toHaveLength(1);
-  });
-
-  it("① EIO：queue_failed 先到 → 202 后到 → pending=0", () => {
-    const { pending, settled } = simulateSseThen202("cq_eio", {
-      kind: "queue_failed",
-      itemIds: ["cq_eio"],
-    });
-    expect(settled).toContain("cq_eio");
-    expect(pending).toHaveLength(0);
-  });
-
+describe("R32-1：flush 持久化失败 → server 先发 queue_failed 终态", () => {
   it("① server 事件序：enqueue 后 flush EIO → 先有 queue_failed（模拟 202 前终态）", async () => {
     await setupIdleSession();
     const { events, unsub } = collectStream(TASK_ID);
@@ -303,12 +250,6 @@ describe("R32-1：SSE 终态早于 202 → settledItemIds 不插永久 pending",
       itemIds: ["item_before_202"],
       reason: "persist_failed",
     });
-    // 前端对账：终态先记账 → 假想 202 不得插 pending
-    const ui = simulateSseThen202("item_before_202", {
-      kind: "queue_failed",
-      itemIds: ["item_before_202"],
-    });
-    expect(ui.pending).toHaveLength(0);
     unsub();
   });
 });
@@ -488,29 +429,6 @@ describe("R32-2：全部清队路径走 failQueuedItems", () => {
 });
 
 describe("R32-2：两 tab 同文案 + queue-priority head 带 id", () => {
-  it("③ 前端：同 displayText 两条 → user_reply 带 id 只标精确那条 persisted", () => {
-    // R36-2：user_reply 非终态——标 persisted，不摘 pending
-    const tabA: Array<{
-      itemId: string;
-      displayText: string;
-      persistence?: "sending" | "persisted"; terminalKnowledge?: "none" | "unknown"; networkUncertain?: boolean;
-    }> = [{ itemId: "tab_a", displayText: "same-text" }];
-    const tabB: Array<{
-      itemId: string;
-      displayText: string;
-      persistence?: "sending" | "persisted"; terminalKnowledge?: "none" | "unknown"; networkUncertain?: boolean;
-    }> = [{ itemId: "tab_b", displayText: "same-text" }];
-    const ev = {
-      text: "same-text",
-      meta: { queueItemId: "tab_a" },
-    };
-    const a = applyUserReplyTerminal(tabA, [], ev).pending;
-    expect(a).toHaveLength(1);
-    expect(a[0]?.itemId).toBe("tab_a");
-    expect(a[0]?.persistence).toBe("persisted");
-    expect(applyUserReplyTerminal(tabB, [], ev).pending).toEqual(tabB);
-  });
-
   it("③ queue-priority 启动 head 的 user_reply 带 meta.queueItemId", async () => {
     // 无会话 + 队非空 → chat-reply 走队列优先启动
     mockCreate.mockResolvedValue({

@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventRow } from "@/components/tasks/event-stream/rows";
 import { DialogProvider } from "@/hooks/use-dialog";
 import { buildInputHistory, buildTaskInputHistory } from "@/lib/composer-history";
+import type { StreamLayout } from "@/lib/stream-layout";
 import type { Task, TaskEvent } from "@/lib/types";
 
 const task = {
@@ -18,29 +19,30 @@ const task = {
 } as unknown as Task;
 const userEv = (meta: Record<string, unknown>, text = "[群消息·来自 小明（非任务所有者）]\n登录接口返回啥？"): TaskEvent =>
   ({ id: "e1", ts: 1, kind: "user_reply", text, meta: { source: "feishu_group", groupSender: "小明", ...meta } }) as unknown as TaskEvent;
-const render = (ev: TaskEvent, variant: "chat" | "log") =>
+const render = (ev: TaskEvent, layout: StreamLayout) =>
   renderToStaticMarkup(
     createElement(
       DialogProvider,
       null,
       createElement(EventRow, {
-        ev, taskId: task.id, task, variant,
+        ev, taskId: task.id, task, layout,
         onResend: vi.fn(async () => true),
-        onEditInPlace: variant === "chat" ? vi.fn(async () => true) : undefined,
+        // 「原地编辑」由容器决定传不传（chat 传、task 不传）；这里 centered ≈ chat 容器、panel ≈ task 容器
+        onEditInPlace: layout === "centered" ? vi.fn(async () => true) : undefined,
       } as never),
     ),
   );
 
 describe("群用户消息行（真渲染）", () => {
-  for (const variant of ["chat", "log"] as const) {
-    it(`[${variant}] 属主群消息（正控）：有重发 / 编辑 / 飞书群标签，无「非宿主」`, () => {
-      const html = render(userEv({}, "[群消息·来自 老陈]\n帮我改一下"), variant);
+  for (const layout of ["centered", "panel"] as const) {
+    it(`[${layout}] 属主群消息（正控）：有重发 / 编辑 / 飞书群标签，无「非宿主」`, () => {
+      const html = render(userEv({}, "[群消息·来自 老陈]\n帮我改一下"), layout);
       expect(html).toContain("飞书群");
       expect(html).not.toContain("非宿主");
       expect(html).toMatch(/原样重发|编辑/);
     });
-    it(`[${variant}] 非属主并入同会话：显示「非宿主」，无重发 / 编辑`, () => {
-      const html = render(userEv({ groupNonOwnerTurn: true }), variant);
+    it(`[${layout}] 非属主并入同会话：显示「非宿主」，无重发 / 编辑`, () => {
+      const html = render(userEv({ groupNonOwnerTurn: true }), layout);
       expect(html).toContain("非宿主");
       expect(html).toContain("飞书群");
       expect(html).not.toMatch(/原样重发|编辑（|编辑后重发/);

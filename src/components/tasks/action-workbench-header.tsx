@@ -23,14 +23,12 @@ interface Props {
   actions: ActionRecord[];
   selectedActionId: string | null;
   onSelectAction: (actionId: string) => void;
-  onToggleExclude?: (action: ActionRecord) => void;
 }
 
 export const ActionWorkbenchHeader = ({
   actions,
   selectedActionId,
   onSelectAction,
-  onToggleExclude,
 }: Props) => {
   return (
     <div className="min-w-0 shrink-0 overflow-hidden border-b px-4 py-2">
@@ -38,7 +36,6 @@ export const ActionWorkbenchHeader = ({
         actions={actions}
         selectedActionId={selectedActionId}
         onSelectAction={onSelectAction}
-        onToggleExclude={onToggleExclude}
       />
     </div>
   );

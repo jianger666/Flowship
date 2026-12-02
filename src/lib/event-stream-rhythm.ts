@@ -12,12 +12,12 @@
  * - 新：15px / 39px，比值 2.60。拉开的办法是**把组间拉大、把组内收紧**（不是整体放大）：
  *   对话档 pt-4/pt-6 → pt-7，紧跟对话的过程行 pt-2 → pt-1。
  *
- * chat 与 task(log) 用同一套数值（用户拍板「task 和 chat 保持一致」）：task 栏比 chat 窄，
- * 更需要靠间距分组——窄栏里没有左右留白可以用来分隔。只有「列表第一条」「最后一条」的
- * 首尾留白按形态区分（chat 窄列居中、首尾要给呼吸感）。
+ * 两种版式（chat 的居中列 / task 的右栏 panel）用同一套数值（用户拍板「task 和 chat 保持一致」）：
+ * task 栏比 chat 窄，更需要靠间距分组——窄栏里没有左右留白可以用来分隔。只有「列表第一条」
+ * 「最后一条」的首尾留白按版式区分（居中列首尾要给呼吸感）。
  */
 
-export type RhythmVariant = "chat" | "log";
+import type { StreamLayout } from "@/lib/stream-layout";
 
 /** 节奏档：决定这一条上方留多少空白 */
 export type RhythmTier =
@@ -74,12 +74,12 @@ export const rhythmTier = (
  * 类名必须是完整字面量（Tailwind 靠扫源码里的整串生成 CSS，拼接的类名不会被生成）。
  */
 export const rhythmPaddingTop = (
-  variant: RhythmVariant,
+  layout: StreamLayout,
   tier: RhythmTier,
 ): string => {
   switch (tier) {
     case "first":
-      return variant === "chat" ? "pt-6" : "pt-4";
+      return layout === "centered" ? "pt-6" : "pt-4";
     case "conversation":
       return "pt-7";
     case "process-after-talk":
@@ -123,6 +123,6 @@ export const rhythmShowsGroupDivider = (
  */
 export const RHYTHM_GROUP_DIVIDER_TOP = "top-3.5";
 
-/** 最后一条的底部留白（给输入框 / 悬浮按钮留出呼吸；chat 窄列居中、比 log 大一档） */
-export const rhythmPaddingBottom = (variant: RhythmVariant): string =>
-  variant === "chat" ? "pb-6" : "pb-4";
+/** 最后一条的底部留白（给输入框 / 悬浮按钮留出呼吸；居中版式比 panel 大一档） */
+export const rhythmPaddingBottom = (layout: StreamLayout): string =>
+  layout === "centered" ? "pb-6" : "pb-4";

@@ -160,7 +160,7 @@ export const createPermissionsTools = (kit: BrowserToolKit): FlowshipToolDef[] =
     name: "browser_permissions",
     label: "浏览器·页面权限",
     description:
-      "查看 / 管理页面权限（定位、通知、剪贴板读取等）：list 总可用（也会列出最近没弹提示就被自动拒绝的请求与原因、系统层是否挡住了麦克风 / 摄像头），grant / deny / reset 要用户在设置里开启「允许 AI 授予页面权限」（reset 会同时清掉拒绝冷却和自动拒绝清单）；默认页面请求权限由用户在提示里决定，用 browser_emulate 设了位置后当前站点的定位自动允许。" +
+      "查看 / 管理页面权限（定位、通知、剪贴板读取等）：list 总可用（也会列出最近没弹提示就被自动拒绝的请求与原因、系统层是否挡住了麦克风 / 摄像头），grant / deny / reset 受设置「允许 AI 授予页面权限」控制（关着会被拒；reset 会同时清掉拒绝冷却和自动拒绝清单）；默认页面请求权限由用户在提示里决定，用 browser_emulate 设了位置后当前站点的定位自动允许。" +
       "屏幕共享 / USB 永远拒绝；摄像头 / 麦克风和其它权限一样可授予、但涉及隐私只在用户明确要求时才授予（microphone 与 camera 是两个独立授予，只授予用户要求的那个；写 media = 两个一起），授予只在本会话内存里按站点（origin）生效。",
     parameters: TBObject({
       action: TBEnum([...PERMISSION_TOOL_ACTIONS]),

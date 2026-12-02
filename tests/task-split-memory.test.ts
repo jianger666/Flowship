@@ -338,7 +338,12 @@ describe("页面接线契约（task 详情页分栏收起态记忆）", () => {
     expect(resizeHandlers.length).toBeGreaterThan(0);
     for (const h of resizeHandlers) expect(h).not.toContain("rememberSplit");
     // 任务切换时的复位 effect：只复位 state + 清恢复标记，不写记忆
-    const reset = code.slice(code.indexOf("setArtifactCollapsed(false);"), code.indexOf("}, [id, clearStreaming]);"));
+    const resetStart = code.indexOf("setArtifactCollapsed(false);");
+    expect(resetStart).toBeGreaterThan(-1);
+    // 切任务复位 effect 的依赖现在只有 [id]（实时态的清理搬进了 useConversationLive，不再有 clearStreaming）
+    const resetEnd = code.indexOf("}, [id]);", resetStart);
+    expect(resetEnd).toBeGreaterThan(resetStart);
+    const reset = code.slice(resetStart, resetEnd);
     expect(reset).toContain("restoredSplitFor.current = null;");
     expect(reset).not.toContain("rememberSplit(");
     expect(reset).not.toContain("writeTaskSplit(");

@@ -209,7 +209,7 @@ contextBridge.exposeInMainWorld("__browser", {
     ipcRenderer.on("browser:picked", listener);
     return () => ipcRenderer.removeListener("browser:picked", listener);
   },
-  /** 清登录态（cookies / storage） @returns {Promise<void>} */
+  /** 清登录态（cookies / storage） @returns {Promise<{ reloadedTabs: number, skippedTabs?: number } | void>} 被终止并重载的标签数；有页面没能停下才带 skippedTabs（老壳 / 失败路径无返回值） */
   clearBrowsingData: () => ipcRenderer.invoke("browser:clearBrowsingData"),
   // —— V4 用户侧（契约 §14.3）：缩放 / 页内查找 / DevTools / 下载 / 对话框 / 模拟；主进程实现在 browser/user-features.mjs ——
   /** 缩放当前 tab："in" | "out" | "reset" */

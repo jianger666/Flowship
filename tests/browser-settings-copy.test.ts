@@ -28,13 +28,13 @@ const html = renderToStaticMarkup(
     DialogProvider,
     null,
     createElement(BrowserSection, {
-      evaluateEnabled: false,
+      evaluateEnabled: true,
       onEvaluateEnabledChange: noop,
-      recordInputValues: false,
+      recordInputValues: true,
       onRecordInputValuesChange: noop,
-      storageAccess: false,
+      storageAccess: true,
       onStorageAccessChange: noop,
-      pagePermissions: false,
+      pagePermissions: true,
       onPagePermissionsChange: noop,
       trustLoopbackCerts: true,
       onTrustLoopbackCertsChange: noop,
@@ -89,13 +89,14 @@ describe("浏览器卡文案：一句话 hint + 气泡 detail", () => {
     });
   }
 
-  it("做决定必须看到的词留在行内 hint：默认关闭 / 风险 / 明文 / 默认只记…（没有全藏进 ⓘ）", () => {
+  it("做决定必须看到的词留在行内 hint：默认开 / 风险 / 明文 / 关闭后只记…（没有全藏进 ⓘ）", () => {
     const hint = (k: keyof typeof BROWSER_SETTING_COPY) => BROWSER_SETTING_COPY[k].hint;
     expect(hint("evaluate")).toContain("风险");
-    expect(hint("evaluate")).toContain("默认关闭");
+    expect(hint("evaluate")).toContain("默认开");
     expect(hint("storage")).toContain("明文");
     expect(hint("storage")).toMatch(/写入|删除|导出|导入/);
-    expect(hint("recordInput")).toContain("默认只记");
+    expect(hint("recordInput")).toContain("连同内容一起告诉 AI");
+    expect(hint("recordInput")).toContain("关闭后只记");
     expect(hint("loopbackCerts")).toContain("localhost");
     expect(hint("clearData")).toContain("重新登录");
   });
@@ -113,12 +114,13 @@ describe("浏览器卡文案：一句话 hint + 气泡 detail", () => {
     expect(C.permissions.detail).toContain("屏幕共享和 USB 永远拒绝");
   });
 
-  it("S-8c 默认开的两项（网络正文 / 本机证书）hint 里写「默认开」；默认关的项（含高级调试）不写，高级调试明写「默认关」", () => {
-    for (const k of ["networkBody", "loopbackCerts"] as const) expect(C[k].hint, k).toContain("默认开");
-    // 默认关的几项不能带「默认开」（含「默认开启」字样的子串也不行）
-    for (const k of ["evaluate", "storage", "permissions", "recordInput", "advancedTools"] as const) expect(C[k].hint, k).not.toContain("默认开");
-    // 高级调试默认关（整组工具说明常驻 prompt，默认不挂才省 token）：用户得主动打开，hint 必须说清「默认关」
-    expect(C.advancedTools.hint).toContain("默认关");
+  it("S-8c 7 个开关出厂都开（2026-11-27 起）：每项 hint 里都写「默认开」，不再有「默认关」（高级调试以前是默认关，页面脚本 / 登录态 / 页面权限 / 输入内容也是）", () => {
+    for (const k of ["evaluate", "storage", "permissions", "networkBody", "recordInput", "advancedTools", "loopbackCerts"] as const) {
+      expect(C[k].hint, k).toContain("默认开");
+      expect(C[k].hint, k).not.toContain("默认关");
+      // detail 里也不能还在说「默认关闭」——那是上一版的口径，用户读到会以为开关默认是关的
+      expect(C[k].detail ?? "", k).not.toContain("默认关");
+    }
   });
 
   it("S-8a / R20-13 高级调试：关闭时进行中的会话也马上被拒；省提示词要到新会话才生效、重新开启也只对新会话——两件事分开说，不再混成一句「立即生效」", () => {
@@ -157,6 +159,17 @@ describe("浏览器卡文案：一句话 hint + 气泡 detail", () => {
     // 回环信任：开关开着时本机子资源也放行；开关关掉就回到 deny（文案里「本机」那几项由开关管）
     expect(decideCertError({ ...base, url: "https://localhost:3000/a.js" })).toMatchObject({ action: "allow", reason: "loopback" });
     expect(decideCertError({ ...base, url: "https://localhost:3000/a.js", config: { trustLoopbackCerts: false } })).toMatchObject({ action: "deny" });
+  });
+
+  it("r31 P2-3 读写登录态关掉后的保护不说满：detail 写明「执行页面脚本」开着时 AI 仍能用脚本读到非 HttpOnly 的 Cookie 和本地存储（原披露项仍在）", () => {
+    const d = C.storage.detail;
+    expect(d).toContain("关闭后只能看到名字和属性");
+    expect(d).toContain("「执行页面脚本」开着时");
+    expect(d).toContain("仍能用脚本读到非 HttpOnly 的 Cookie 和本地存储");
+    // 「执行页面脚本」是设置页里真实存在的那个开关名（改名了这句就指空了）
+    expect(C.evaluate.label).toContain("执行页面脚本");
+    // 原有的披露（browser-r6-s3-net-hygiene 另有钉子）没被挤掉
+    for (const w of ["明文凭据", "0600", "14 天后自动清理", "无痕标签的数据不允许导出"]) expect(d, w).toContain(w);
   });
 
   it("S-8d 脱敏是规则尽力而为：网络正文 / 输入内容的说明都不再说「自动隐去 / 打码」的绝对话，写明不保证全部", () => {

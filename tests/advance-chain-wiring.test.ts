@@ -188,7 +188,7 @@ describe("提示词", () => {
     const props = Object.keys(
       (tool.parameters as { properties: Record<string, unknown> }).properties,
     );
-    for (const name of ["task_id", "action", "user_words", "instruction", "custom_action_id", "dev_push_mode", "batch_ids"]) {
+    for (const name of ["task_id", "action", "user_words", "instruction", "custom_action_id", "dev_push_mode"]) {
       expect(props).toContain(name);
     }
     for (const name of ["user_words", "instruction", "custom_action_id", "dev_push_mode"]) {

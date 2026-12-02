@@ -11,8 +11,7 @@
  *   E. 不落盘：`eventsSkipped` 只出现在约定的几个文件里（types / 文案 / hydrate / store / 事件流 / 组件）——
  *      没有进 meta schema、没有被任何 writeMeta 路径带上
  *
- * 样式只看「渲染出来的 class」、不读源码（cn() 合并后的结果才是用户拿到的）；源码文本层面的扫描由
- * ui-convention-scan.test.ts 的 FIXED_FILES 守（新组件已登记）。
+ * 样式只看「渲染出来的 class」、不读源码（cn() 合并后的结果才是用户拿到的）。
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -216,14 +215,6 @@ describe("D. event-stream 接线（源码契约）", () => {
 
   it("组件从 ./events-skipped-notice 引入", () => {
     expect(stream).toContain('import { EventsSkippedNotice } from "./events-skipped-notice";');
-  });
-
-  it("新组件已登记进 ui-convention-scan 的 FIXED_FILES", () => {
-    const scan = readFileSync(
-      path.resolve(import.meta.dirname, "ui-convention-scan.test.ts"),
-      "utf-8",
-    );
-    expect(scan).toContain('"components/tasks/events-skipped-notice.tsx"');
   });
 
   it("Task 类型里声明了 eventsSkipped?: number（运行时字段）", () => {

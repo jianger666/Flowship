@@ -53,7 +53,8 @@ const buildCspReportOnlyPolicy = (isProd) =>
     // - data:：粘贴图片预览的 dataUrl（use-image-attach / optimistic-submit）、docx 预览里 mammoth
     //   转出的 base64 内嵌图（preview-html-sanitize 只放行 data:image base64）、globals.css 里
     //   mask 用的 data:image/svg+xml
-    // - blob:：src 里 <img> 暂无 blob 用法，作为保守放行（enforce 前若零上报可去掉）
+    // - blob:：pptx 预览（components/preview/slides-viewer.tsx 里的渲染引擎）把内嵌图片转成 blob: URL 再塞进 <img>，
+    //   所以这里必须保留（enforce 前别当「零用法」去掉）
     // - https:：Markdown 里 AI 输出 / 飞书内容的远程图——**默认不加载**（`![](https://…)` 只渲染「加载远程图片」占位，
     //   用户点击后才出 <img>，见 src/lib/remote-image-gate.ts / image-preview.tsx），所以这里的 https: 只服务于
     //   「用户点击加载」的那一张；docx 预览的外链图已在 preview-html-sanitize 里丢弃（只认 data:image base64）。
@@ -63,7 +64,9 @@ const buildCspReportOnlyPolicy = (isProd) =>
 
     // media-src：音视频播放器的 <video src> / <track src> 全是同源的 /api/local-media*（本机磁盘文件经同源路由流式输出，
     // 见 lib/server/local-media.ts）；封面 / 缩略图是 canvas 生成的 data: URL，只给 <img> 用，不进 media。
-    // 显式写出是为了「想收紧 default-src 时不会误伤播放」；不放 blob: / https:——没有远程或 blob 媒体用法。
+    // 显式写出是为了「想收紧 default-src 时不会误伤播放」；不放 blob: / https:——播放器没有远程或 blob 媒体用法。
+    // 已知缺口：pptx 预览里幻灯片内嵌的音视频由渲染引擎转成 blob: URL，enforce 后会被拦（图片不受影响）；
+    // 现在只是 Report-Only、不影响播放。enforce 前要决定：media-src 加 blob:（tests/csp-headers.test.ts 同步改），或接受内嵌媒体不可播。
     "media-src 'self'",
 
     // font-src：katex.min.css 的 @font-face 是相对路径（fonts/KaTeX_*.woff2），打包后落在

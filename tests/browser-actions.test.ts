@@ -284,6 +284,15 @@ describe("normalizeOpArgs", () => {
     expect(normalizeOpArgs("wait_for", { timeMs: 999_999 }).timeMs).toBe(30_000);
   });
 
+  it("ask_user_to_act 的 withActivity：只有明说 false 才写进结果（属主轮的参数形状不变）；非布尔 → BAD_ARGS", () => {
+    const base = { message: "m", timeoutMs: 1_800_000 };
+    expect(normalizeOpArgs("ask_user_to_act", { message: "m" })).toEqual(base);
+    expect(normalizeOpArgs("ask_user_to_act", { message: "m", withActivity: true })).toEqual(base);
+    expect(normalizeOpArgs("ask_user_to_act", { message: "m", withActivity: null })).toEqual(base);
+    expect(normalizeOpArgs("ask_user_to_act", { message: "m", withActivity: false })).toEqual({ ...base, withActivity: false });
+    expect(() => normalizeOpArgs("ask_user_to_act", { message: "m", withActivity: "false" })).toThrow(expect.objectContaining({ code: "BAD_ARGS" }));
+  });
+
   it("tabId 透传；tabs 的 select/close 必须带 tabId", () => {
     expect(normalizeOpArgs("click", { ref: "e1", tabId: "t2" }).tabId).toBe("t2");
     expect(() => normalizeOpArgs("tabs", { action: "select" })).toThrow(expect.objectContaining({ code: "BAD_ARGS" }));
@@ -546,6 +555,30 @@ describe("manager.dispatch：会话规则", () => {
     expect(s?.getState().askRequest?.message).toBe("请登录");
     s?.answerAsk("done", "好了");
     await expect(pending).resolves.toMatchObject({ outcome: "done", note: "好了", entries: expect.any(Array) });
+    manager.destroy();
+  });
+
+  it("ask_user_to_act 带 withActivity:false（群里非属主轮）：经 dispatch → opAsk → session，结果不带所有者的操作、游标不动；不带该字段的属主轮照常送达", async () => {
+    const { manager } = makeFakes();
+    const click = (ts: number) => ({ type: "click", ts, ai: false, url: "https://a.com/", frame: "main", tabId: "t1", target: { tag: "button", role: "button", name: "提交" }, point: { x: 1, y: 1 } });
+    const group = manager.dispatch("ask_user_to_act", { message: "请登录", withActivity: false }, { taskId: "TG" });
+    await new Promise((res) => setTimeout(res, 20));
+    const sg: any = manager.getSession("TG");
+    sg.activityLog.ingest(click(5));
+    const pendingBefore = sg.activityLog.pendingCount();
+    expect(pendingBefore).toBeGreaterThan(0);
+    sg.answerAsk("done", "好了");
+    await expect(group).resolves.toMatchObject({ outcome: "done", note: "好了", entries: [] });
+    expect(sg.activityLog.pendingCount()).toBe(pendingBefore);
+
+    const owner = manager.dispatch("ask_user_to_act", { message: "请登录" }, { taskId: "TO" });
+    await new Promise((res) => setTimeout(res, 20));
+    const so: any = manager.getSession("TO");
+    so.activityLog.ingest(click(5));
+    so.answerAsk("done");
+    const r: any = await owner;
+    expect(r.entries.length).toBeGreaterThan(0);
+    expect(so.activityLog.pendingCount()).toBe(0);
     manager.destroy();
   });
 

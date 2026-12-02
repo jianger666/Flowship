@@ -59,15 +59,6 @@ export const parseAuthorIdentityIndexFromGitLog = (
   return byDir;
 };
 
-export const parseAuthorIndexFromGitLog = (
-  stdout: string,
-): Record<string, string> =>
-  Object.fromEntries(
-    Object.entries(parseAuthorIdentityIndexFromGitLog(stdout)).map(
-      ([dir, author]) => [dir, author.name],
-    ),
-  );
-
 // ---------- globalThis 缓存（key 含 HEAD sha、防 route-chunk/HMR 分裂） ----------
 
 const AUTHOR_CACHE_KEY = "__flowshipTeamSkillAuthorsV2__";

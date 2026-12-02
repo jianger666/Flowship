@@ -26,6 +26,7 @@ import {
   isSideRunEvent,
   planDoneFrame,
   shouldClearStreamingOnEvent,
+  shouldClearThinkingOnEvent,
 } from "@/lib/owner-run-signal";
 
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-side-run-owner-"));
@@ -83,6 +84,24 @@ describe("owner-run-signal 纯函数", () => {
     expect(shouldClearStreamingOnEvent(ev({ kind: "assistant_message", meta: { groupRun: "t" } }))).toBe(false);
     for (const kind of ["tool_call", "tool_result", "info", "thinking", "user_reply", "error"] as const) {
       expect(shouldClearStreamingOnEvent(ev({ kind }))).toBe(false);
+    }
+  });
+
+  it("shouldClearThinkingOnEvent：属主刚发生的任何落盘事件都清实时思考；旁路的、bootstrap 回放的都不清", () => {
+    for (const kind of [
+      "thinking",
+      "tool_call",
+      "tool_result",
+      "info",
+      "user_reply",
+      "assistant_message",
+      "error",
+    ] as const) {
+      expect(shouldClearThinkingOnEvent(ev({ kind }))).toBe(true);
+      expect(shouldClearThinkingOnEvent(ev({ kind }), { replay: false })).toBe(true);
+      expect(shouldClearThinkingOnEvent(ev({ kind }), { replay: true })).toBe(false);
+      // 旁路群答疑 run 的落盘：属主那段思考与它无关
+      expect(shouldClearThinkingOnEvent(ev({ kind, meta: { groupRun: "t" } }))).toBe(false);
     }
   });
 

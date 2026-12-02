@@ -6,7 +6,8 @@
  * 当时 task 页 `isRunning = runActive || restrictedRunActive`，同一个 isRunning 还被两件「只该看主任务」的事共用：
  *   - D6-02：错误卡「当轮失败」资格 = `!runActive && 最新错误`——主任务因鉴权 / 额度失败后，群里来个提问、
  *     旁路 run 起来，错误卡整张翻篇（「去设置 / 重新推进」消失、样式变灰），旁路结束又弹回来；
- *   - R3-05：状态行槽位 `reserveTaskStatusSlot = !isChat && isRunning`——空闲任务为旁路撑开一个 28px 空槽并动画伸缩。
+ *   - R3-05：状态行槽位 `reserveTaskStatusSlot = !isChat && isRunning`——空闲任务为旁路撑开一个 28px 空槽并动画伸缩
+ *     （现在 chat / task 同一条规则：shouldReserveStatusSlot）。
  *
  * 拆法：EventStream 新增 `mainRunActive`（缺省 = isRunning，chat 没有旁路、两者同值）；
  * 页面传 `mainRunActive={runActive}`；错误卡资格 / 状态行 / 状态槽读它，工具渲染仍读 isRunning。
@@ -15,6 +16,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
+import { shouldReserveStatusSlot } from "../src/lib/chat-pending-display";
 import { isCurrentErrorCard, resolveErrorRecovery } from "../src/lib/chat-turns";
 import { deriveRunFlags } from "../src/lib/owner-run-signal";
 import type { TaskEvent } from "../src/lib/types";
@@ -83,20 +85,36 @@ describe("D6-02：主任务失败后旁路群答疑在飞，错误卡不翻篇",
 
 const read = (rel: string) => readFileSync(path.join(__dirname, "..", rel), "utf8");
 const eventStream = read("src/components/tasks/event-stream.tsx");
-const page = read("src/app/tasks/[id]/page.tsx");
 const errorCard = read("src/components/tasks/event-stream/error-card.tsx");
 
-describe("接线（R3-05 / D6-02）", () => {
-  it("页面：两个运行态都来自 deriveRunFlags，分别传给 isRunning / mainRunActive", () => {
-    expect(page).toContain("deriveRunFlags({ runActive, runStatus: task.runStatus })");
-    expect(page).toContain("isRunning={runFlags.isRunning}");
-    expect(page).toContain("mainRunActive={runFlags.mainRunActive}");
+describe("状态行槽位（R3-05）：只看属主主 run，刚按回车的窗口提前预留", () => {
+  it("空闲任务：没有主 run、没有占位、没在提交 → 不预留", () => {
+    expect(shouldReserveStatusSlot({ mainRunActive: false, hasInflight: false, submitting: false })).toBe(false);
   });
 
-  it("EventStream：状态行 / 状态槽 / 错误卡行读 mainRunActive，缺省 = isRunning", () => {
+  it("主 run 在跑 → 预留（状态行出没时输入框不跳）", () => {
+    expect(shouldReserveStatusSlot({ mainRunActive: true, hasInflight: false, submitting: false })).toBe(true);
+  });
+
+  it("刚按回车、服务端还没受理（有占位 / 在提交）→ 提前预留，受理后不再从无到有地顶一下", () => {
+    expect(shouldReserveStatusSlot({ mainRunActive: false, hasInflight: true, submitting: false })).toBe(true);
+    expect(shouldReserveStatusSlot({ mainRunActive: false, hasInflight: false, submitting: true })).toBe(true);
+  });
+
+  it("旁路群答疑在飞（mainRunActive=false）不撑开空槽：旁路不会进这三个入参里的任何一个", () => {
+    const { mainRunActive } = deriveRunFlags({ runActive: false });
+    expect(shouldReserveStatusSlot({ mainRunActive, hasInflight: false, submitting: false })).toBe(false);
+  });
+});
+
+describe("接线（R3-05 / D6-02）", () => {
+  // 容器侧：两个运行态都来自 deriveRunFlags，在 useConversationLive 里算好、随整份 `live` 必填地交给事件流
+  // （chat / task 同一条路）——行为见 tests/use-conversation-live.test.ts。
+
+  it("EventStream：状态行 / 错误卡行读 mainRunActive，缺省 = isRunning；状态槽走 shouldReserveStatusSlot", () => {
     expect(eventStream).toContain("mainRunActive = isRunning");
     expect(eventStream).toMatch(/const activeStatus = useMemo\(\(\) => \{[\s\S]{0,200}if \(!mainRunActive\) return null;/);
-    expect(eventStream).toContain("const reserveTaskStatusSlot = !isChat && mainRunActive;");
+    expect(eventStream).toMatch(/shouldReserveStatusSlot\(\{\s*mainRunActive,/);
     expect(eventStream).toContain("runActive={mainRunActive}");
   });
 

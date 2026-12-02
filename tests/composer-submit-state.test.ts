@@ -1,12 +1,11 @@
 /**
- * chat 输入岛「回车之后」的状态收口（第三轮 review D7-03 / R5-01 / R3-02）
+ * 对话输入条（chat / task 共用）「回车之后」的状态收口（第三轮 review D7-03 / R5-01 / R3-02）
  *
- * - D7-03：chat 空闲首发，回车 → 服务端受理（热 1.3–2.7s / 冷 4.5–6.7s）整段，`canReply = !isSubmitting`
- *   被折进 `composeEnabled`，编辑器整体灰掉（placeholder「正在发送、稍候」、粘贴 / 拖图短路），
+ * - D7-03：chat 空闲首发，回车 → 服务端受理（热 1.3–2.7s / 冷 4.5–6.7s）整段，编辑器整体灰掉（粘贴 / 拖图短路），
  *   与第二轮 V5-01「提交中编辑器不锁」相反；发送键也没有「发送中」的表达。
- *   → `composeEnabled` 不再被 submitting 关掉（防双发靠提交闩锁 + 发送键 disabled，不靠锁编辑器），
- *     发送键转圈、提示「发送中」。
- * - R5-01：失败恢复整体覆盖，飞行中敲的下一句 / 贴的图 / 路径被快照吞掉 → 复用 task 说话条的合并规则；
+ *   → 编辑器不再有「能不能输入」这个开关（useConversationComposer 不给 useRichInput 传 disabled，
+ *     见 tests/use-conversation-composer.test.ts；防双发靠提交闩锁 + 发送键 disabled），发送键转圈、提示「发送中」。
+ * - R5-01：失败恢复整体覆盖，飞行中敲的下一句 / 贴的图 / 路径被快照吞掉 → 复用合并规则；
  *   受理后的自动聚焦会抢走用户正选着的上一条 AI 回复 → 有非空选区不聚焦。
  * - R3-02：「有后台子代理」被算成 composer 整套运行态（转圈 / 发送键变「排队发送」/ 附件按钮消失）。
  *   → 单独的 stopOnly：只多出停止键，其余不动。
@@ -16,7 +15,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
-  deriveComposeEnabled,
   shouldShowComposerRunning,
   shouldShowComposerStopOnly,
 } from "@/lib/chat-pending-display";
@@ -31,32 +29,6 @@ import { restoreDraftMerged } from "@/lib/talk-draft-merge";
 
 const source = (rel: string) =>
   readFileSync(path.resolve(import.meta.dirname, "..", rel), "utf-8");
-
-describe("deriveComposeEnabled（D7-03）：提交飞行期间编辑器不锁", () => {
-  const base = {
-    awaitingUser: false,
-    awaitingAsk: false,
-    isRunning: false,
-    allowQueueWhileRunning: true,
-    submitting: false,
-  };
-
-  it("空闲首发：回车后到服务端受理前（canReply=false、isRunning 尚假、submitting 真）仍可输入", () => {
-    // 修前：false → 编辑器灰、placeholder「正在发送、稍候」
-    expect(deriveComposeEnabled({ ...base, submitting: true })).toBe(true);
-  });
-
-  it("没有任何理由可输入时仍是 false（失活态 placeholder「agent 当前没有等待你回复」的前提不变）", () => {
-    expect(deriveComposeEnabled(base)).toBe(false);
-  });
-
-  it("原有可输入的几种情形不受影响", () => {
-    expect(deriveComposeEnabled({ ...base, awaitingUser: true })).toBe(true);
-    expect(deriveComposeEnabled({ ...base, awaitingAsk: true })).toBe(true);
-    expect(deriveComposeEnabled({ ...base, isRunning: true })).toBe(true); // chat 运行中可排队
-    expect(deriveComposeEnabled({ ...base, isRunning: true, allowQueueWhileRunning: false })).toBe(false);
-  });
-});
 
 describe("shouldShowComposerRunning / shouldShowComposerStopOnly（R3-02）", () => {
   it("只有后台子代理：不再算 composer 运行态（不转圈、发送键不变「排队发送」、附件按钮不消失）", () => {
@@ -169,7 +141,7 @@ describe("restoreDraftMerged（R5-01）：chat 失败恢复不覆盖飞行中新
     mimeType: "image/png",
   });
 
-  /** 模拟 chat 输入岛：编辑器内容 / 路径 / 图片三份状态 + 与 event-stream.submitVia 相同的 runOptimisticSubmit 接线 */
+  /** 模拟 chat 输入岛：编辑器内容 / 路径 / 图片三份状态 + 与 useConversationComposer.handleSubmit 相同的 runOptimisticSubmit 接线 */
   const makeComposer = (init: { text: string; paths: string[]; images: PendingUploadImage[] }) => {
     const state = { ...init };
     const payload = (): RichInputPayload => ({
@@ -296,26 +268,8 @@ describe("受理后自动聚焦避让非空选区（R5-01 ◐）", () => {
 });
 
 describe("接线契约（补充；行为已由上面的纯函数测试锁住）", () => {
-  const eventStream = source("src/components/tasks/event-stream.tsx");
   const composer = source("src/components/conversation-composer.tsx");
   const chatView = source("src/components/tasks/chat-view.tsx");
-
-  it("event-stream：composeEnabled 走 deriveComposeEnabled 并带上 submitting；composer 另收 stopOnly", () => {
-    expect(eventStream).toMatch(/const composeEnabled = deriveComposeEnabled\(/);
-    expect(eventStream).toMatch(/submitting: !!submitting/);
-    expect(eventStream).toMatch(/stopOnly=\{composerStopOnly\}/);
-    expect(eventStream).toMatch(/shouldShowComposerStopOnly\(/);
-  });
-
-  it("event-stream：失败恢复走 restoreDraftMerged，且读最新的路径 / 图片（ref，不是闭包里的陈旧值）", () => {
-    expect(eventStream).toMatch(/restoreDraftMerged\(/);
-    expect(eventStream).toMatch(/pathsRef\.current/);
-    expect(eventStream).toMatch(/imagesRef\.current/);
-  });
-
-  it("event-stream：自动聚焦走 shouldAutoFocusComposer（避让非空选区）", () => {
-    expect(eventStream).toMatch(/shouldAutoFocusComposer\(/);
-  });
 
   it("composer：右侧动作组走 deriveComposerActions，stopOnly 单独一个 prop", () => {
     expect(composer).toMatch(/deriveComposerActions\(/);

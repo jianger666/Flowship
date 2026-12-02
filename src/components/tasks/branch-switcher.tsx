@@ -196,8 +196,8 @@ export const BranchSwitcher = ({ task, repoPath, variant, warning }: Props) => {
           aria-hidden
           className="flex h-7 max-w-56 items-center gap-1.5 rounded-lg border border-input bg-transparent px-2.5 text-xs text-muted-foreground"
         >
-          <GitBranch className="size-3.5 shrink-0 animate-pulse" />
-          <span className="h-3 w-20 animate-pulse rounded bg-muted" />
+          <GitBranch className="size-3.5 shrink-0 animate-pulse motion-reduce:animate-none" />
+          <span className="h-3 w-20 animate-pulse rounded bg-muted motion-reduce:animate-none" />
         </span>
       </span>
     );

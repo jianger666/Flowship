@@ -164,14 +164,14 @@ export const createDebugTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
     label: "浏览器·调试器",
     description:
       "给页面脚本下断点并调试：action = set_breakpoint / remove_breakpoint / list_breakpoints / pause_on_exception / status / step_over / step_into / step_out / resume / scope。" +
-      "暂停时页面被冻结（其它浏览器工具会失败），用 scope 读局部变量（凭据名变量会被隐藏）、step_* 单步、resume 继续；条件断点与 scope 需要用户授权（与 browser_evaluate 同一道）。",
+      "暂停时页面被冻结（其它浏览器工具会失败），用 scope 读局部变量（凭据名变量会被隐藏）、step_* 单步、resume 继续；条件断点与 scope 与 browser_evaluate 走同一道授权（页面脚本总闸没开时会弹审批卡）。",
     parameters: TBObject({
       action: TBEnum([...DEBUG_TOOL_ACTIONS]),
       url: TBOptional(TBString({ description: "set_breakpoint：脚本的完整 url（browser_sources list 查看）；与 url_regex 二选一" })),
       url_regex: TBOptional(TBString({ description: "set_breakpoint：脚本 url 的正则（≤100 字符，不允许嵌套量词 / 回溯引用）" })),
       line: TBOptional(TBNumber({ description: "set_breakpoint：行号（从 1 开始）" })),
       column: TBOptional(TBNumber({ description: "set_breakpoint：列号（从 1 开始，可选）" })),
-      condition: TBOptional(TBString({ description: "set_breakpoint：条件表达式（≤1000 字符，为真才暂停；在页面里执行，要用户授权）" })),
+      condition: TBOptional(TBString({ description: "set_breakpoint：条件表达式（≤1000 字符，为真才暂停；在页面里执行，授权同 browser_evaluate）" })),
       id: TBOptional(TBString({ description: "remove_breakpoint：set_breakpoint / list_breakpoints 给出的断点 id" })),
       state: TBOptional(TBEnum([...DEBUG_PAUSE_STATES], { description: "pause_on_exception：none / uncaught / all" })),
       frame: TBOptional(TBNumber({ description: "scope：调用栈第几帧（0 = 当前帧，默认 0）" })),

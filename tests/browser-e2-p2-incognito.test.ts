@@ -337,7 +337,23 @@ class ITab {
   }
 }
 
-const makeSessionEnv = (opts: { allocate?: boolean; maxTabs?: number } = {}) => {
+/** 手动拨动的定时器：onNewTab 的「等手势 150ms」用它排队，测试想让页面在这段空窗里发生什么，就先做完再 fireAll() */
+const fakeTimers = () => {
+  const queue: Array<() => void> = [];
+  return {
+    setTimeoutFn: ((fn: () => void) => {
+      queue.push(fn);
+      return queue.length;
+    }) as unknown as typeof setTimeout,
+    clearTimeoutFn: (() => {}) as unknown as typeof clearTimeout,
+    pending: () => queue.length,
+    fireAll: () => {
+      for (const fn of queue.splice(0)) fn();
+    },
+  };
+};
+
+const makeSessionEnv = (opts: { allocate?: boolean; maxTabs?: number; timers?: ReturnType<typeof fakeTimers>; log?: (msg: string) => void } = {}) => {
   const createCalls: Array<{ id: string; partition?: string }> = [];
   const created: ITab[] = [];
   const allocate = vi.fn(({ taskId, tabId }: { taskId: string; tabId: string }) => `flowship-incognito-${taskId}-${tabId}-99`);
@@ -359,7 +375,13 @@ const makeSessionEnv = (opts: { allocate?: boolean; maxTabs?: number } = {}) => 
     ...(opts.maxTabs !== undefined ? { getMaxTabs: () => opts.maxTabs } : {}),
   };
   const activityLog = { addSystem: vi.fn(), ingest: vi.fn(() => false) };
-  const session = new BrowserSession({ taskId: "task1", host: host as never, activityLog: activityLog as never });
+  const session = new BrowserSession({
+    taskId: "task1",
+    host: host as never,
+    activityLog: activityLog as never,
+    ...(opts.timers ? { setTimeoutFn: opts.timers.setTimeoutFn, clearTimeoutFn: opts.timers.clearTimeoutFn } : {}),
+    ...(opts.log ? { log: opts.log } : {}),
+  });
   return { session, host, createCalls, created, allocate, activityLog };
 };
 
@@ -453,11 +475,11 @@ describe("BrowserSession.openTab：opener 是无痕标签 → 新标签沿用它
     ]);
   });
 
-  it("opener 是普通标签 / 不存在 / 没给：createTab 参数里根本没有 partition（调用形状与 E1 一致），也不向 host 要名字", async () => {
+  it("opener 是普通标签 / 从未存在过（来源未知，不是「已关闭的无痕标签」：那个见下面 r28 P2-7 的用例）/ 没给：createTab 参数里根本没有 partition（调用形状与 E1 一致），也不向 host 要名字", async () => {
     const env = makeSessionEnv();
     const plain = (await env.session.openTab({})) as ITab;
     await env.session.openTab({ opener: plain.id });
-    await env.session.openTab({ opener: "t999" }); // opener 已经不在会话里
+    await env.session.openTab({ opener: "t999" }); // 会话里从来没有过这个 tab
     await env.session.openTab({});
     expect(env.createCalls).toHaveLength(4);
     for (const c of env.createCalls) expect("partition" in c).toBe(false);
@@ -506,6 +528,117 @@ describe("BrowserSession.openTab：opener 是无痕标签 → 新标签沿用它
     for (let i = 0; i < 4; i++) await env.session.openTab({ opener: inc.id });
     await expect(env.session.openTab({ opener: inc.id })).rejects.toMatchObject({ code: "BAD_ARGS" });
     expect(env.session.tabs).toHaveLength(5);
+  });
+
+  // ── r28 P2-7：无痕来源标签在真正开新标签之前已经关了 → 不能落进持久档案 ──
+  const EVIL = "https://evil.example/steal";
+  const navigatedUrls = (env: ReturnType<typeof makeSessionEnv>) => env.created.flatMap((t) => t.navigate.mock.calls.map((c) => (c as unknown[])[0] as string));
+
+  it("r28 P2-7：无痕页面无手势 window.open、赶在 150ms 等手势结束前自己 window.close()：新窗口被丢弃——没有任何标签去加载那个地址，也没有落进持久档案", async () => {
+    const timers = fakeTimers();
+    const logs: string[] = [];
+    const env = makeSessionEnv({ timers, log: (m) => logs.push(m) });
+    const inc = (await env.session.openTab({ incognito: true })) as ITab; // t1：前台
+    hookOf(env, 0)({ url: EVIL, disposition: "foreground-tab", openerTabId: inc.id }); // 没有手势 → 排进「等 150ms 再看手势」
+    expect(timers.pending()).toBe(1); // 确认走的是等待分支（空窗真实存在）
+    await env.session.closeTab(inc.id); // 页面在这个空窗里把自己关了（会话补一个空白的持久标签 t2）
+    timers.fireAll();
+    await flush();
+    expect(navigatedUrls(env)).not.toContain(EVIL);
+    expect(env.created).toHaveLength(2); // 只有 t1（无痕）和补上的空白页 t2；没有第三个
+    expect(env.session.tabs.map((t) => t.id)).toEqual(["t2"]);
+    expect(logs.some((m) => m.includes("页面新窗口打开失败") && m.includes("无痕"))).toBe(true);
+    // 第 38 轮评审 P3-6：不只有主进程日志——用户 / AI 看得到的活动记录里也有一条（否则没人知道页面想开过窗口）
+    const notes = env.activityLog.addSystem.mock.calls
+      .map((c) => c[0] as { kind: string; summary: string })
+      .filter((e) => e.kind === "tab_open" && /来源的无痕标签页已关闭/.test(e.summary));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.summary).toContain("evil.example/steal"); // 点名想开的是哪个地址（与别的系统活动摘要同口径：host + 路径，不含查询串）
+    // 一个括号讲完：「已丢弃（不会落进普通档案；如 host/路径）」，不要两个括号连着（第 40 轮评审 P3-5）
+    expect(notes[0]!.summary).not.toContain("）（");
+    expect(notes[0]!.summary).toMatch(/已丢弃（不会落进普通档案；如 evil\.example\/steal）$/);
+  });
+
+  it("第 38 轮评审 P3-6：AI 驱动期间页面里的无痕来源也是这样——丢弃的提示不被「AI 自己的 tab_open 静默」吞掉（force）；别的原因的开窗失败（达到上限）不写这条", async () => {
+    const env = makeSessionEnv({ maxTabs: 5 });
+    await env.session.openTab({}); // t1 普通
+    const inc = (await env.session.openTab({ incognito: true })) as ITab; // t2 无痕、激活
+    const hooks = hookOf(env, 1);
+    await env.session.closeTab(inc.id);
+    // 模拟 AI 正在驱动：#quietSystem 会吞掉普通 tab_open 系统条目
+    (env.session as unknown as { controller: string }).controller = "ai";
+    hooks({ url: EVIL, disposition: "foreground-tab", openerTabId: inc.id });
+    await flush();
+    const dropNotes = () =>
+      env.activityLog.addSystem.mock.calls.map((c) => c[0] as { summary: string }).filter((e) => /来源的无痕标签页已关闭/.test(e.summary));
+    expect(dropNotes()).toHaveLength(1);
+
+    // 对照：因为「标签页已达上限」之类别的原因失败，不能误报成「来源已关闭」
+    (env.session as unknown as { controller: string }).controller = "idle";
+    for (let i = 0; i < 6; i++) await env.session.openTab({}).catch(() => undefined);
+    const before = dropNotes().length;
+    const plainHooks = hookOf(env, 0);
+    plainHooks({ url: "https://ok.example/", disposition: "foreground-tab", openerTabId: env.session.tabs[0]!.id });
+    await flush();
+    expect(dropNotes()).toHaveLength(before);
+  });
+
+  it("r28 P2-7：弹窗收养失败的回退（hooks.onNewTab 被调到时 opener 已经被摘走）同样丢弃，不落进持久档案", async () => {
+    const env = makeSessionEnv();
+    await env.session.openTab({}); // t1 普通标签
+    const inc = (await env.session.openTab({ incognito: true })) as ITab; // t2 无痕、激活
+    const hooks = hookOf(env, 1); // 无痕标签 t2 自己的 hooks
+    await env.session.closeTab(inc.id); // 激活权回到 t1
+    hooks({ url: EVIL, disposition: "foreground-tab", openerTabId: inc.id });
+    await flush();
+    expect(env.created).toHaveLength(2);
+    expect(navigatedUrls(env)).not.toContain(EVIL);
+  });
+
+  it("r28 P2-7：opener 自己关了、但同一个无痕环境里还有别的标签拿着这个 partition（引用计数还在）：照常继承，没有被误丢", async () => {
+    const timers = fakeTimers();
+    const env = makeSessionEnv({ timers });
+    const inc = (await env.session.openTab({ incognito: true })) as ITab; // t1
+    const sibling = (await env.session.openTab({ opener: inc.id })) as ITab; // t2：继承同一个 partition
+    env.session.selectTab(inc.id); // t1 回到前台（才会走「等手势」那一支）
+    hookOf(env, 0)({ url: "https://ok.example/", disposition: "foreground-tab", openerTabId: inc.id });
+    expect(timers.pending()).toBe(1);
+    await env.session.closeTab(inc.id);
+    timers.fireAll();
+    await flush();
+    expect(env.created).toHaveLength(3);
+    expect(env.created[2]!.partition).toBe(sibling.partition);
+    expect(isIncognitoPartition(env.created[2]!.partition!)).toBe(true);
+  });
+
+  it("r28 P2-7：只有「来源是无痕」才 fail-closed——普通标签在等手势的窗口里被关掉，新窗口照常开在持久档案里（行为不变）", async () => {
+    const timers = fakeTimers();
+    const env = makeSessionEnv({ timers });
+    const plain = (await env.session.openTab({})) as ITab; // t1：前台
+    await env.session.openTab({}); // t2
+    env.session.selectTab(plain.id);
+    hookOf(env, 0)({ url: "https://plain.example/", disposition: "foreground-tab", openerTabId: plain.id });
+    expect(timers.pending()).toBe(1);
+    await env.session.closeTab(plain.id);
+    timers.fireAll();
+    await flush();
+    expect(env.created).toHaveLength(3);
+    expect(env.created[2]!.partition).toBe(BROWSER_PARTITION);
+    expect("partition" in env.createCalls[2]!).toBe(false);
+  });
+
+  it("r28 P2-7（API 层）：openTab 收到调用方同步取好的无痕 openerPartition——没有存活的 tab 拿着它 → TAB_NOT_FOUND、不建 tab、不向 host 要名字；有存活的 → 继承", async () => {
+    const env = makeSessionEnv();
+    const inc = (await env.session.openTab({ incognito: true })) as ITab;
+    const name = inc.partition!;
+    const child = (await env.session.openTab({ opener: inc.id, openerPartition: name })) as ITab; // 还有活的 → 继承
+    expect(child.partition).toBe(name);
+    await env.session.closeTab(inc.id);
+    await env.session.closeTab(child.id); // 现在没有任何 tab 拿着这个 partition 了（会话补一个空白持久标签）
+    const before = env.created.length;
+    await expect(env.session.openTab({ url: EVIL, opener: inc.id, openerPartition: name })).rejects.toMatchObject({ code: "TAB_NOT_FOUND" });
+    expect(env.created).toHaveLength(before); // 一个 tab 都没建
+    expect(env.allocate).toHaveBeenCalledTimes(1); // 没有为它再分配名字
   });
 });
 

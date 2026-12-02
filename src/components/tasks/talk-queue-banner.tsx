@@ -18,7 +18,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { QueueBanner, type QueueBannerAdapter, type QueueRow } from "@/components/tasks/queue-banner";
-import { shouldAutoOpenQueue, taskSendNowCopy } from "@/lib/queue-banner";
+import { sendNowCopyFor, shouldAutoOpenQueue } from "@/lib/queue-banner";
 import {
   canEditTalkQueueItem,
   canSendNowTalkQueueItem,
@@ -97,7 +97,8 @@ export const TalkQueueBanner = ({ task, talkQueue }: Props) => {
     },
     // bootArgs（apiKey / model）入队时已随消息存在服务端，不用再传
     prepareSendNow: (row) => () => sendTalkQueueItemNow(taskId, row.id),
-    sendNowCopy: () => taskSendNowCopy(task.runStatus === "running"),
+    sendNowCopy: () =>
+      sendNowCopyFor({ kind: "task", runActive: task.runStatus === "running" }),
   };
 
   return (

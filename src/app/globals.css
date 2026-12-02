@@ -300,7 +300,6 @@
    组件上写 [scrollbar-gutter:auto] 会被 .overflow-y-auto 盖掉（同样 0,1,0，本文件更晚）。
    短列表不滚动也占 8px → 弹层比按钮窄、字比 trigger 更靠左（设置页角色下拉实测）。 */
 [data-slot="popover-content"] .overflow-y-auto,
-[data-slot="select-content"],
 [data-slot="dropdown-menu-content"] {
   scrollbar-gutter: auto;
 }

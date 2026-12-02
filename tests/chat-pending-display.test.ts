@@ -218,6 +218,31 @@ describe("loadingSinceTs / resolveLoadingStart：切走再切回后「已等待�
     ).toBe(2000);
   });
 
+  it("task 的一轮 run 由 action_start 起头：取它和 user_reply 里更晚的那条（不能算成几小时前的 user_reply）", () => {
+    // 1h 前用户说过话，刚刚推进了新 action：「已等待」从推进那一刻数，不是从一小时前
+    expect(
+      loadingSinceTs(
+        [
+          { kind: "user_reply", ts: 1000 },
+          { kind: "assistant_message", ts: 1500 },
+          { kind: "action_start", ts: 3_601_000 },
+          { kind: "__work_group__", ts: 3_601_100 },
+        ],
+        false,
+      ),
+    ).toBe(3_601_000);
+    // 反过来：action 跑着时用户又说了一句、模型还没回 → 取那句 user_reply
+    expect(
+      loadingSinceTs(
+        [
+          { kind: "action_start", ts: 1000 },
+          { kind: "user_reply", ts: 2000 },
+        ],
+        false,
+      ),
+    ).toBe(2000);
+  });
+
   it("有 inflight 占位时不取：流里最近的 user_reply 是上一轮的，取了会一上来就算成几分钟", () => {
     expect(loadingSinceTs([{ kind: "user_reply", ts: 1000 }], true)).toBeUndefined();
   });
@@ -345,27 +370,32 @@ describe("V1-07：chat-view 接线（源码契约）", () => {
     path.resolve(import.meta.dirname, "..", "src/components/tasks/chat-view.tsx"),
     "utf-8",
   );
+  /** 取 [start, end) 之间的源码；任一锚点找不到就让用例失败（别悄悄测一段错位的源码） */
+  const between = (start: string, end: string): string => {
+    const from = src.indexOf(start);
+    expect(from, `找不到起点锚点 ${start}`).toBeGreaterThan(0);
+    const to = src.indexOf(end, from);
+    expect(to, `找不到终点锚点 ${end}`).toBeGreaterThan(from);
+    return src.slice(from, to);
+  };
   // 含 useMemo 上方那段说明注释
-  const memo = src.slice(
-    src.indexOf("// 是否渲染本地占位只看 persistence"),
-    src.indexOf("useTaskWatch(task.id, {"),
-  );
+  const memoSource = () =>
+    between("// 是否渲染本地占位只看 persistence", "// 用户回复：允许 running 时入队（P5）");
 
   it("送进事件流的占位要同时过 persisted 隐藏和「有内容可画」两道滤", () => {
+    const memo = memoSource();
     expect(memo).toContain("shouldHideLocalPlaceholder(p)");
     expect(memo).toMatch(/hasPendingBubbleContent\(p\)/);
   });
 
   it("排队计数（applyLedgerToUi）不过「有内容」滤：重建的占位仍计入，排队条才会出现", () => {
-    const apply = src.slice(
-      src.indexOf("const applyLedgerToUi = useCallback("),
-      src.indexOf("// 切 task：清 streaming 等 UI 态"),
-    );
+    const apply = between("const applyLedgerToUi = useCallback(", "// 订阅到的「实时」dispatch");
     expect(apply).toContain("shouldHideLocalPlaceholder(p)");
     expect(apply.includes("hasPendingBubbleContent")).toBe(false);
   });
 
   it("注释说实话：ledger 是纯内存，刷新后占位来自 bootstrap 重建；不再声称「sessionStorage 恢复」", () => {
+    const memo = memoSource();
     expect(src.includes("sessionStorage")).toBe(false);
     expect(memo).toMatch(/纯内存/);
     expect(memo).toMatch(/bootstrap/);

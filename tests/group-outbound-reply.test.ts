@@ -235,10 +235,9 @@ describe("发累积全文（已收段落 + 当前段，按工具调用分段、�
     await delta("第一段旁白", tag);
     await message("第一段旁白", tag);
     await toolCall(tag);
-    // tool_call 之后：当前段清空，上一段收进 closedSegments（lastSegment 仍记最近一段），待认领列表为空（落盘版已见过）
+    // tool_call 之后：当前段清空，上一段收进 closedSegments，待认领列表为空（落盘版已见过）
     const [entry] = listGroupReplies(TASK);
     expect(entry!.answer).toBe("");
-    expect(entry!.lastSegment).toBe("第一段旁白");
     expect(entry!.closedSegments).toEqual(["第一段旁白"]);
     expect(entry!.awaitingMessages ?? []).toEqual([]);
     await delta("最终", tag);
@@ -287,7 +286,6 @@ describe("发累积全文（已收段落 + 当前段，按工具调用分段、�
     await toolCall(tag);
     const [entry] = listGroupReplies(TASK);
     expect(entry!.answer).toBe("");
-    expect(entry!.lastSegment).toBe("只有落盘版的一段");
     expect(entry!.closedSegments).toEqual(["只有落盘版的一段"]);
   });
 
@@ -509,22 +507,6 @@ describe("@：真人提问人固定 @，机器人不补，agent 自己写的标�
     expect(sentTexts(deps.sendMarkdown)[1]).toBe(
       '<at user_id="ou_anruo">安若流年</at> 字段 a 必填',
     );
-  });
-
-  it("atRequester === false 的旧登记：不补前缀", async () => {
-    const deps = use();
-    const h = rememberGroupReply(TASK, {
-      chatId: CHAT,
-      requesterOpenId: HUMAN.openId,
-      requesterName: HUMAN.name,
-      atRequester: false,
-      kind: "question",
-      channel: "restricted",
-      sourceMessageId: "om_q",
-    })!;
-    await delta("接口周五联调", h.runTag!);
-    await done(true, h.runTag!);
-    expect(sentTexts(deps.sendMarkdown)[0]).toBe("接口周五联调");
   });
 });
 

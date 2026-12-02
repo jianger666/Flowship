@@ -46,8 +46,8 @@ import {
 /** 已退役的 settings localStorage key——启动时删掉防残留脏数据被误读 */
 const LEGACY_SETTINGS_KEY = "fe-ai-flow:settings";
 const API = "/api/settings";
-// CR-01：默认 GET /api/settings 已脱敏（apiKey / gitToken 掩码）、client 初始化
-// 灌 cache 必须拿真值——走专门的全量读取口（仅 loopback、middleware 强制）
+// CR-01：settings 读取只有这一个口（`/api/settings` 只剩 PUT / PATCH、没有 GET，原先脱敏的默认 GET 和 maskSettingsSecrets 已随 A2 删除）：
+// client 初始化灌 cache 要真值（含明文密钥）——走这个全量读取口（仅 loopback、middleware 强制）
 const API_FULL = "/api/settings/full";
 
 export const DEFAULT_SETTINGS: FeAiFlowSettings = {
@@ -92,15 +92,15 @@ export const DEFAULT_SETTINGS: FeAiFlowSettings = {
   feishuGroupBotsEqualRights: false,
   // 团队规范总开关：默认开（日常注入 knowledge）；显式 false 才关
   teamKnowledgeEnabled: true,
-  // 内置浏览器：evaluate / 录输入值都默认关（只认显式 true）
-  browserEvaluateEnabled: false,
-  browserRecordInputValues: false,
-  // 内置浏览器增强包 E2（契约 §15）：登录态读写 / 页面权限 / 高级调试工具组默认关；本机证书放行 / 网络响应体读取默认开；标签上限 20
-  browserStorageAccess: false,
-  browserPagePermissions: false,
+  // 内置浏览器：开关出厂全开（2026-11-27 用户拍板，显式 false 才关）；标签上限 20
+  browserEvaluateEnabled: true,
+  browserRecordInputValues: true,
+  // 内置浏览器增强包 E2（契约 §15）：登录态读写 / 页面权限 / 高级调试工具组 / 本机证书放行 / 网络响应体读取都默认开
+  browserStorageAccess: true,
+  browserPagePermissions: true,
   browserTrustLoopbackCerts: true,
   browserNetworkBodyRead: true,
-  browserAdvancedTools: false,
+  browserAdvancedTools: true,
   browserMaxTabs: 20,
   // 电脑操作：总开关与「锁屏时也能用」都默认关（只认显式 true）；开机密码不在 settings 里、只进系统钥匙串
   computerUse: false,
@@ -309,14 +309,14 @@ export const normalizeSettings = (
     feishuGroupBotsEqualRights: parsed.feishuGroupBotsEqualRights === true,
     // 团队规范总开关：缺省 / 非 false → true（显式 false 才关）
     teamKnowledgeEnabled: parsed.teamKnowledgeEnabled !== false,
-    // 内置浏览器两个开关：只认显式 true（缺省 / 坏值 → 关）
-    browserEvaluateEnabled: parsed.browserEvaluateEnabled === true,
-    browserRecordInputValues: parsed.browserRecordInputValues === true,
-    browserStorageAccess: parsed.browserStorageAccess === true,
-    browserPagePermissions: parsed.browserPagePermissions === true,
+    // 内置浏览器开关：缺省 / 非 false → true（显式 false 才关；与 server 的 parseBrowserSettings 同口径）
+    browserEvaluateEnabled: parsed.browserEvaluateEnabled !== false,
+    browserRecordInputValues: parsed.browserRecordInputValues !== false,
+    browserStorageAccess: parsed.browserStorageAccess !== false,
+    browserPagePermissions: parsed.browserPagePermissions !== false,
     browserTrustLoopbackCerts: parsed.browserTrustLoopbackCerts !== false,
     browserNetworkBodyRead: parsed.browserNetworkBodyRead !== false,
-    browserAdvancedTools: parsed.browserAdvancedTools === true,
+    browserAdvancedTools: parsed.browserAdvancedTools !== false,
     browserMaxTabs:
       typeof parsed.browserMaxTabs === "number" &&
       Number.isInteger(parsed.browserMaxTabs) &&
@@ -443,7 +443,7 @@ export const initSettings = (): Promise<void> => {
       // 忽略：隐私模式 / 配额满等、不影响权威 config 路径
     }
     try {
-      // 全量口（含明文密钥、仅 loopback）——默认 /api/settings 已脱敏、灌 cache 必须真值
+      // 全量口（含明文密钥、仅 loopback）——灌 cache 必须真值；`/api/settings` 本身只收写（PUT / PATCH）、不回传 settings
       const res = await fetch(API_FULL);
       // 非 2xx（含 500 settings_unreadable）必须 throw——不得用默认值整包 PUT 覆盖磁盘
       if (!res.ok) {

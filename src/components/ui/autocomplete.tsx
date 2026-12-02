@@ -3,7 +3,7 @@
 /**
  * Autocomplete（输入框 + 联想下拉）
  *
- * base-ui Autocomplete 的薄封装、结构与 popover.tsx / select.tsx 一致：
+ * base-ui Autocomplete 的薄封装、结构与 popover.tsx 一致：
  * AutocompleteContent 把 Portal + Positioner + Popup 三层包成一个；输入框用本仓库的 <Input> 渲染（外观与别处的输入框一致）。
  *
  * 用法要点（base-ui 的语义，这里不改）：

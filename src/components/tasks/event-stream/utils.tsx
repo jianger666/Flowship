@@ -119,72 +119,8 @@ export const summarize = (text: string, max = 200): string => {
 };
 
 // ===========================================
-// tool_call 合并（V0.5.13 事件流密度优化）
+// user_reply 的 meta 解析（附图 / 附路径）
 // ===========================================
-
-// tool_call 合并后、保留每条子条信息、展开时一行一条
-// id / ts 给 React key + 时间显示用、text 是原 ev.text、name 给展开时显示 tool 类型前缀
-export interface ToolCallBatchItem {
-  id: string;
-  ts: number;
-  text: string;
-  name: string;
-}
-
-// 从 ev.meta 里安全取出 tool name（chat-runner / plan-runner 写入时塞了 meta.name）
-const getToolName = (ev: TaskEvent): string =>
-  typeof ev.meta?.name === "string" ? ev.meta.name : "";
-
-/**
- * @deprecated Phase 1 批 B 起改用 `mergeToolDisplayEvents`（callId 配对 + GB verb-group）。
- * 保留给旧测试 / 临时兼容；新代码勿再调。
- */
-export const mergeAdjacentToolCall = (events: TaskEvent[]): TaskEvent[] => {
-  const out: TaskEvent[] = [];
-  for (const ev of events) {
-    const last = out[out.length - 1];
-    if (
-      ev.kind === "tool_call" &&
-      last &&
-      last.kind === "tool_call" &&
-      last.actionId === ev.actionId
-    ) {
-      const prevBatch = Array.isArray(last.meta?.batch)
-        ? (last.meta.batch as ToolCallBatchItem[])
-        : null;
-      const curItem: ToolCallBatchItem = {
-        id: ev.id,
-        ts: ev.ts,
-        text: ev.text,
-        name: getToolName(ev),
-      };
-      const newBatch: ToolCallBatchItem[] = prevBatch
-        ? [...prevBatch, curItem]
-        : [
-            {
-              id: last.id,
-              ts: last.ts,
-              text: last.text,
-              name: getToolName(last),
-            },
-            curItem,
-          ];
-      out[out.length - 1] = {
-        ...last,
-        text: ev.text,
-        ts: ev.ts,
-        meta: {
-          ...(last.meta ?? {}),
-          batch: newBatch,
-          count: newBatch.length,
-        },
-      };
-    } else {
-      out.push(ev);
-    }
-  }
-  return out;
-};
 
 /**
  * user_reply 事件里 meta.images 的形状（跟 chat-reply route 写入保持一致）

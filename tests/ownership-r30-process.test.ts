@@ -82,7 +82,6 @@ const {
   endChatLifecycle,
 } = await import("@/lib/server/chat-gate");
 const { cleanupChatTaskState } = await import("@/lib/server/chat-pending");
-const { finalizeTask } = await import("@/lib/server/task-runner");
 const { stopTaskAgent } = await import("@/lib/server/stop-task");
 const { getTask, listTasks, deleteTask } = await import("@/lib/server/task-fs");
 const {
@@ -92,7 +91,6 @@ const {
 } = await import("@/lib/server/task-worktrees");
 const {
   getPreviewStatus,
-  hasPreviewStarting,
   startPreview,
   stopAllPreviews,
   stopPreviewsForTask,
@@ -278,41 +276,6 @@ describe("ownership R30 process（R29-2 / R29-3）", () => {
   // ─────────────────────────────────────────────────────────────
   // ② preview × finalize
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R29-3②：preview.beforeSpawn 挂起 × finalize → 不 spawn、无新 pid",
-    async () => {
-      const id = alloc();
-      const repo = mkdtempSync(path.join(TMP_ROOT, "r30-prev-fin-"));
-      initGitRepo(repo);
-      await writeMeta(makeMeta(id, repo));
-      await fs.mkdir(taskDir(id), { recursive: true });
-
-      const hang = installHangingFailpoint("preview.beforeSpawn");
-      const pStart = startPreview({
-        taskId: id,
-        taskTitle: "r30-prev",
-        repoPath: repo,
-        workDir: TMP_ROOT,
-        command: "sleep 60",
-      });
-      await hang.waitHit();
-      expect(hasPreviewStarting(id)).toBe(true);
-
-      // finalize 须在 failpoint 挂起期间完成（stopPreviews 不与队列死锁）
-      await raceExpectSettled(finalizeTask(id, "abandoned"), 15_000);
-      expect((await readMetaV06(id))?.repoStatus).toBe("abandoned");
-
-      hang.release();
-      const result = await raceExpectSettled(pStart, 10_000);
-      expect(result.yielded).toBe(true);
-      expect(
-        getPreviewStatus().filter((s) => s.taskId === id && !s.exited),
-      ).toHaveLength(0);
-      // 无活 pid（yielded 路径不 spawn）
-      expect(result.status.exited).toBe(true);
-    },
-    40_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // ③ preview × DELETE

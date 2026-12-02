@@ -21,14 +21,14 @@ description: ai-flow 项目核心上下文、新对话第 1 步必读
 
 ### 文档分工（V0.5.11 起、避免 HANDOFF 越撑越大）
 
-- **`docs/HANDOFF.md`**（接力第一文件；定稿时 ~300 行，现已长到 ~800 行——按标题 / 文末「关键文件索引」按需跳读、别通读；行数会继续变，以 `wc -l` 为准）：项目定位 + 最小上下文 + 代码层面要点 + **当前架构快照**（V0.6 系列稳定描述、不带版本号）+ **最近演进**（窗口式、保留最近 2 个子版本）+ 关键文件索引
+- **`docs/HANDOFF.md`**（接力第一文件；定稿时 ~300 行，曾长到近 5000 行、2026-11-30 裁回约 560 行——按标题 / 文末「关键文件索引」按需跳读、别通读；行数会继续变，以 `wc -l` 为准）：项目定位 + 最小上下文 + 代码层面要点 + **当前架构快照**（V0.6 系列稳定描述、不带版本号）+ **最近演进**（窗口式、保留最近 2 个子版本）+ 关键文件索引
 - **`docs/CHANGELOG.md`**（历史档案、数千行、按需 grep 别通读）：V0.2 ~ 最新前两版的全部演进细节、时间倒序（新在上）
 
 ### 设计层面变动「下次记账规则」
 
 1. **当前架构变动**（如 action 模型改、保活机制改、新增大组件）→ 改代码 + 同步更新 `HANDOFF.md`「当前架构快照」段
 2. **小步迭代**（同主题连续 .1 / .2 / .3 微调）→ 改代码 + 写到 `HANDOFF.md`「最近演进」段顶部
-3. **再老一轮时**（「最近演进」积压超过 2 个子版本）→ 把最老那段迁到 `docs/CHANGELOG.md` 顶部、HANDOFF.md 始终保持 2 个子版本窗口
+3. **再老一轮时**（「最近演进」积压超过 2 个子版本）→ 把最老那段**直接删掉**（原文在 git 历史里；`docs/CHANGELOG.md` 只按发版补录精简条目、不接收这类修复记录）、HANDOFF.md 始终保持 2 个子版本窗口。⛔ **「原文在 git 历史里」只对已提交的内容成立**：被裁的那段如果还标着「未提交 / 未发布」（只在工作区、HEAD 里没有），删了就永久丢了——**裁前必须先确认那段已经在某个提交里，否则先备份**（`git show HEAD:docs/HANDOFF.md` 里搜不到它，就是还没提交）；宁可让本段暂时超过 2 个子版本，也别删掉唯一的一份。
 4. ⛔ **不要**散落到其它 md 写一份新的演进段
 5. ⛔ **不要**往 HANDOFF.md 中间段插新版本（中间段是「当前架构快照」、不带版本号、改了一定是架构级变动、追加到段尾或刷新对应字段、不是「插一个 V0.X.Y」）
 
@@ -54,10 +54,8 @@ description: ai-flow 项目核心上下文、新对话第 1 步必读
 V0.5 phase chain（`plan → build → review` 固定顺序）已废弃、V0.6.0 重构为 **task 容器 + action 历史**：
 
 - **task** = 单个需求生命周期容器、双状态（`repoStatus` 业务状态 + `runStatus` agent 运行时状态）
-- **action** = 单次动作、6 + 1 种类型：`plan / build / review / ship / test / learn / chat`、任意触发不强制顺序
+- **action** = 单次动作、类型见 `src/lib/types.ts` 的 `ActionType`（`plan / build / review / ship / dev / custom`）、任意触发不强制顺序
 - **artifact** 路径：`data/tasks/<id>/actions/<n>-<type>.md`、N 单调递增
-
-V0.6.0 已实装：plan / build / review / chat；V0.6.1+ 上 ship / test / learn。
 
 V0.5 兼容代码 / 数据彻底删（不写 migration、开发期接受重置 data/tasks/*）。
 
@@ -68,7 +66,7 @@ V0.5 兼容代码 / 数据彻底删（不写 migration、开发期接受重置 d
 
 - Next.js 15 + React 19 + Tailwind 4
 - `@cursor/sdk` 1.0.37（Beta）
-- `@modelcontextprotocol/sdk` 1.29.0（HTTP MCP transport）
+- `@modelcontextprotocol/sdk` ^1.31（HTTP MCP transport）
 - shadcn/ui base-nova（@base-ui/react、不是 Radix）
 - TypeScript strict
 - localStorage 配置（API key + 模型 + 仓库 + MCP）

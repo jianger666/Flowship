@@ -272,6 +272,134 @@ describe("按 prompt 里的命令序列在真 worktree 里跑一遍：主仓本�
   });
 });
 
+describe("提 PR 模式的 __conflict 配方（r37）：命令序列取自 prompt 本行，在真 git 里两种现场都走得通", () => {
+  const ROOT = mkdtempSync(path.join(os.tmpdir(), "fs-dev-conflict-recipe-"));
+  afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
+
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+
+  const recipe = dev.split("\n").find((l) => l.includes("提 PR 模式 + 选 AI 解"));
+
+  it("配方这一行：顺序 = checkout -B → merge -m → diff --check → MERGE_HEAD 守卫 → add → commit → push -f（写全）→ HEAD_SHA → 回 feature → submit_mr", () => {
+    expect(recipe).toBeDefined();
+    const order = [
+      'git checkout -B "${FEATURE}__conflict" "origin/$DEV"',
+      'git merge --no-ff "$FEATURE" -m ',
+      "git diff --check",
+      "git rev-parse -q --verify MERGE_HEAD",
+      "git add -A",
+      "git commit --no-edit",
+      'git push -f origin "${FEATURE}__conflict"',
+      "HEAD_SHA=$(git rev-parse HEAD)",
+      'git checkout "$FEATURE"',
+      "submit_mr",
+    ];
+    let at = -1;
+    for (const frag of order) {
+      const i = recipe!.indexOf(frag, at + 1);
+      expect(i, `「${frag}」要出现在上一步之后`).toBeGreaterThan(at);
+      at = i;
+    }
+    // 没有裸 push -f：每处 `git push -f` 要么后面跟 origin，要么就是那句「别用裸 `git push -f`」的禁止语境
+    const bare = [...recipe!.matchAll(/git push -f(?! origin)/g)].filter((m) => !recipe!.slice(Math.max(0, m.index - 4), m.index).includes("裸"));
+    expect(bare.map((m) => m.index)).toEqual([]);
+    expect(recipe).not.toContain("&&"); // PowerShell 5.x 不支持
+  });
+
+  /** origin(bare) + 同事推到 develop 的提交（可选改同一个文件）+ 任务 worktree 上 feature 的提交（可选改同一个文件） */
+  const setup = (name: string, overlap: boolean) => {
+    const base = path.join(ROOT, name);
+    const origin = path.join(base, "origin.git");
+    const main = path.join(base, "main");
+    const colleague = path.join(base, "colleague");
+    const wt = path.join(base, "task-wt");
+    execFileSync("git", ["init", "--bare", "-b", "develop", origin], { stdio: "pipe" });
+    execFileSync("git", ["clone", origin, main], { stdio: "pipe" });
+    git(main, "symbolic-ref", "HEAD", "refs/heads/develop");
+    writeFileSync(path.join(main, "shared.txt"), "base\n");
+    git(main, "add", "-A");
+    git(main, "commit", "-m", "base");
+    git(main, "push", "-u", "origin", "develop");
+    execFileSync("git", ["clone", origin, colleague], { stdio: "pipe" });
+    git(colleague, "checkout", "develop");
+    writeFileSync(path.join(colleague, overlap ? "shared.txt" : "colleague.txt"), "colleague\n");
+    git(colleague, "add", "-A");
+    git(colleague, "commit", "-m", "colleague edit");
+    git(colleague, "push", "origin", "develop");
+    git(main, "worktree", "add", "-b", "feature/z", wt, "develop");
+    writeFileSync(path.join(wt, overlap ? "shared.txt" : "feature.txt"), "feature\n");
+    git(wt, "add", "-A");
+    git(wt, "commit", "-m", "feature edit");
+    return { origin, wt };
+  };
+
+  /** 配方里 merge 之后的收尾（守卫 → add → commit → push → HEAD_SHA → 回 feature），照 prompt 的写法 */
+  const finish = (wt: string, DEV: string, FEATURE: string): string => {
+    expect(() => git(wt, "diff", "--check")).not.toThrow();
+    let mergeState = true;
+    try {
+      git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD");
+    } catch {
+      mergeState = false;
+    }
+    if (mergeState) {
+      git(wt, "add", "-A");
+      git(wt, "commit", "--no-edit");
+    }
+    git(wt, "push", "-f", "origin", `${FEATURE}__conflict`);
+    const headSha = git(wt, "rev-parse", "HEAD");
+    git(wt, "checkout", FEATURE);
+    void DEV;
+    return headSha;
+  };
+
+  it("有冲突：merge 停在冲突态（返回非 0）→ 解 → 守卫放行 → add + commit → push -f → 回 feature；feature 分支本体没动", () => {
+    const { origin, wt } = setup("overlap", true);
+    const DEV = "develop";
+    const FEATURE = git(wt, "branch", "--show-current");
+    const featureBefore = git(wt, "rev-parse", FEATURE);
+    git(wt, "fetch", "origin", DEV);
+    git(wt, "checkout", "-B", `${FEATURE}__conflict`, `origin/${DEV}`);
+    expect(() => git(wt, "merge", "--no-ff", FEATURE, "-m", `merge ${FEATURE} into ${FEATURE}__conflict（解冲突联调）`)).toThrow();
+    writeFileSync(path.join(wt, "shared.txt"), "colleague+feature\n");
+
+    const headSha = finish(wt, DEV, FEATURE);
+    expect(git(origin, "rev-parse", `${FEATURE}__conflict`)).toBe(headSha);
+    expect(git(origin, "show", `${FEATURE}__conflict:shared.txt`)).toBe("colleague+feature");
+    expect(git(wt, "branch", "--show-current")).toBe(FEATURE);
+    expect(git(wt, "rev-parse", FEATURE)).toBe(featureBefore);
+  });
+
+  it("无重叠（GitLab 报冲突但本地能自动合完）：merge 返回 0、MERGE_HEAD 不在 → 守卫跳过 add / commit，照样 push 并取到 HEAD_SHA；没有守卫的旧写法在这里会 nothing to commit", () => {
+    const { origin, wt } = setup("no-overlap", false);
+    const DEV = "develop";
+    const FEATURE = git(wt, "branch", "--show-current");
+    git(wt, "fetch", "origin", DEV);
+    git(wt, "checkout", "-B", `${FEATURE}__conflict`, `origin/${DEV}`);
+    expect(() => git(wt, "merge", "--no-ff", FEATURE, "-m", `merge ${FEATURE} into ${FEATURE}__conflict（解冲突联调）`)).not.toThrow();
+
+    // 旧写法（无守卫）：add -A 后 commit --no-edit 在这里必失败（git 把 nothing to commit 打在 stdout 上）
+    git(wt, "add", "-A");
+    let commitOutput = "";
+    try {
+      git(wt, "commit", "--no-edit");
+      commitOutput = "（没有失败）";
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string };
+      commitOutput = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+    }
+    expect(commitOutput).toMatch(/nothing to commit|working tree clean/);
+
+    // 新写法：守卫判断「不在 merge 态」→ 跳过；push / HEAD_SHA / 回 feature 照常
+    const headSha = finish(wt, DEV, FEATURE);
+    expect(git(origin, "rev-parse", `${FEATURE}__conflict`)).toBe(headSha);
+    const files = git(origin, "ls-tree", "-r", "--name-only", `${FEATURE}__conflict`).split("\n");
+    expect(files).toEqual(expect.arrayContaining(["shared.txt", "colleague.txt", "feature.txt"]));
+    expect(git(wt, "branch", "--show-current")).toBe(FEATURE);
+  });
+});
+
 describe("当前分支名的取法：不用 `rev-parse --abbrev-ref HEAD`（分支与标签同名时它输出 heads/xxx）", () => {
   const allPrompts = readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"));
 

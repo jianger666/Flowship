@@ -150,10 +150,6 @@ describe("标记不渲染（只滤显示、不滤落盘）", () => {
     expect(isHiddenFromEventStream(ev({ kind: "info", text: "依赖目录已后台克隆完成" }))).toBe(false);
   });
 
-  it("chat 形态同样藏（不依赖 isChat）", () => {
-    expect(isHiddenFromEventStream(marker("c1", "running"), { isChat: true })).toBe(true);
-  });
-
   it("旁路 run 打了 groupRun 的标记照旧被藏（属主主流看不到）", () => {
     expect(
       isHiddenFromEventStream(marker("c1", "running", {}, { groupRun: "grp_1" })),

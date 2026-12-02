@@ -3,7 +3,7 @@
  *
  * 展开的运行中尾组每来一个事件，`task`（每个事件都换新对象）与 `liveToolOutputs`（每个增量都换新对象）都变，
  * 而原先成员行把它们整个透传下去 → 854 个成员每事件整组重渲（约 60ms）。
- * 成员行现在 `memo` + 自定义比较：工具 / verb 成员只认 member / taskId / variant / 自己那一条直播输出；
+ * 成员行现在 `memo` + 自定义比较：工具 / verb 成员只认 member / taskId / layout / 自己那一条直播输出；
  * 事件类成员（thinking / 启动链 info）额外认「它真会读的那几个 task 字段」，不认 task 整体引用、也不认 task.events。
  */
 import { readFileSync } from "node:fs";
@@ -54,7 +54,7 @@ const props = (
   member,
   taskId: "t",
   task,
-  variant: "chat",
+  layout: "centered",
   ...extra,
 });
 
@@ -75,12 +75,12 @@ describe("工具 / verb 成员：不读 task，task 与 liveToolOutputs 整体�
     expect(workGroupMemberPropsEqual(props(b, t, { liveOutput: "a" }), props(b, t, { liveOutput: "a" }))).toBe(true);
   });
 
-  it("member 引用变 / taskId 变 / variant 变 → 不相等", () => {
+  it("member 引用变 / taskId 变 / layout 变 → 不相等", () => {
     const t = mkTask();
     const b = block();
     expect(workGroupMemberPropsEqual(props(b, t), props({ ...b }, t))).toBe(false);
     expect(workGroupMemberPropsEqual(props(b, t), props(b, t, { taskId: "other" }))).toBe(false);
-    expect(workGroupMemberPropsEqual(props(b, t), props(b, t, { variant: "log" }))).toBe(false);
+    expect(workGroupMemberPropsEqual(props(b, t), props(b, t, { layout: "panel" }))).toBe(false);
   });
 });
 
@@ -102,6 +102,7 @@ describe("事件类成员（thinking / 启动链 info）：只认它真会读的
         workCwd: "/w2",
         eventsTruncated: true,
         feishuStoryUrl: "",
+        mode: "chat",
       };
       const t2 = { ...t1, [field]: next[field] } as Task;
       expect(workGroupMemberPropsEqual(props(th, t1), props(th, t2))).toBe(false);
@@ -131,10 +132,10 @@ describe("契约：事件行读的 task 字段都在比较范围内（防以后�
     const allowed = new Set<string>([...EVENT_MEMBER_TASK_FIELDS, "events"]);
     const extra = [...used].filter((f) => !allowed.has(f));
     expect(extra, `EventRow 读了比较范围外的 task 字段：${extra.join(", ")}`).toEqual([]);
-    // isLightweightDailyTask(task) 读的是 feishuStoryUrl：整个 task 传给别人的地方要么是它、要么不存在
+    // hasRequirementGroupEntry(task) 读的是 mode + feishuStoryUrl：整个 task 传给别人的地方要么是它、要么不存在
     const passes = [...body.matchAll(/\(task\)|=\{task\}|, task[,)]/g)].map((m) => m[0]);
     expect(passes.every((p) => p === "(task)")).toBe(true);
-    expect(body).toMatch(/isLightweightDailyTask\(task\)/);
+    expect(body).toMatch(/hasRequirementGroupEntry\(task\)/);
   });
 
   it("成员行接线：WorkGroupMember 是 memo + 自定义比较；tool 成员只收自己那条直播输出", () => {

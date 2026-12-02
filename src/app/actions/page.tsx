@@ -4,7 +4,7 @@
  * 能力页（v1.0.x、用户拍板「skill / MCP / action 等能力集中一个页面配置」）
  *
  * 原 /actions 只管自定义 Action（V0.9）；现升级为「能力中心」、tab 切四块：
- *   - Action：推进动作（内置 + 自定义统一列表：拖拽排序 / 显隐 / 编辑 / 对话创建 / 导入导出）
+ *   - Action：推进动作（内置 + 自定义统一列表：拖拽排序 / 显隐 / 编辑 / 对话创建）
  *   - Skill：技能（自管可增删改、可从 Cursor 导入、对话创建）
  *   - MCP：MCP servers（条目化管理 + 健康 / OAuth + 从 Cursor 导入）
  *   - Rules：规则
@@ -382,8 +382,8 @@ const ActionsPanel = () => {
     }
   };
 
-  // 本地导入 / 导出已下线（2026-07-22 用户拍板：分发统一走共享库、不再需要本地文件包搬运）；
-  // 恢复的话看 git 历史（handleImport / handleExport + exportCustomActionReq / importCustomActionBundleReq）。
+  // 本地导入 / 导出已下线（2026-07-22 用户拍板：分发统一走共享库、不再需要本地文件包搬运），
+  // 页面 / 路由 / 服务端实现已于 2026-11-27 全部删除；要恢复看 git 历史。
 
   // 复制旧格式原内容（供用户拿去建 skill 后重新挂载）
   const handleCopyLegacy = async () => {

@@ -2,8 +2,8 @@
  * 增强包 E2 的工具装配（契约 §15.1）：各切片的工具模块在这里登记。
  *
  * - core：始终注册（storage / permissions / touch / clipboard），能力闸门在 handler 与主进程里按设置再拦；
- * - advanced：「高级调试」组（network_rules / perf / sources / debug / record），由设置 `browserAdvancedTools` 一个开关控制（默认关）；
- *   工具描述每轮都进 prompt（约 6.4k 字符），所以默认不挂，用户在设置里打开后新开始的会话才带上。
+ * - advanced：「高级调试」组（network_rules / perf / sources / debug / record），由设置 `browserAdvancedTools` 一个开关控制（2026-11-27 起默认开；
+ *   此前默认关）。工具描述每轮都进 prompt（约 6.4k 字符），开着就每个新会话都挂；用户在设置里关掉后新开始的会话才不带，进行中的会话由 gateAdvancedTools 实时拒绝。
  */
 import type { FlowshipToolDef } from "../flowship-tools";
 import type { BrowserToolKit } from "./tools";
@@ -24,7 +24,7 @@ export const ADVANCED_TOOLS_OFF_TEXT =
 
 /**
  * 高级组每个工具的 handler 入口**实时**读设置（R6-21）：工具表在会话创建时一次性建好，之后用户关掉开关，进行中的会话仍握着这些工具——
- * 和「evaluate 调用时判断」的口径不一致。只有显式 `true` 才放行（读不到 / 脏值 → 拒绝：fail-closed）。
+ * 和「evaluate 调用时判断」的口径不一致。这里只认显式 `true` 才放行（读不到 / 脏值 → 拒绝：fail-closed）；设置缓存在 settings.ts 里已把「缺省」解析成 true，所以出厂默认照常放行。
  * 主进程不需要独立再判：高级组不是安全边界而是省 token 的装配开关，危险能力（evaluate / 堆快照 / 可执行 mock）在主进程各有自己的闸门。
  */
 export const gateAdvancedTools = (kit: BrowserToolKit, tools: FlowshipToolDef[]): FlowshipToolDef[] =>

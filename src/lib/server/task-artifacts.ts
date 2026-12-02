@@ -7,7 +7,6 @@
  *   - artifact 快照 revisions（snapshotActionArtifact / listActionRevisions /
  *     readActionRevisionContent / pruneIdenticalRevisions /
  *     filterIdenticalTailRevisionsForDisplay）
- *   - artifact 划除 / 恢复（setActionArtifactExcluded、.excluded/ 隐藏目录物理挪移）
  *
  * 依赖方向（保证无环）：只依赖 types / data-root / task-fs-core、不 import task-fs。
  */
@@ -20,12 +19,9 @@ import { getChatLifecycle } from "./chat-gate";
 import { dataRoot } from "./data-root";
 import {
   ACTIONS_DIR,
-  EXCLUDED_SUBDIR,
   MAX_REVISIONS_PER_ACTION,
   REVISIONS_SUBDIR,
-  actionArtifactFilename,
   exists,
-  hydrateTask,
   readMetaV06,
   sanitizeId,
   taskDir,
@@ -532,117 +528,3 @@ export const readCurrentActionArtifact = async (
   if (!action) return null;
   return await readActionArtifactRaw(taskId, action);
 };
-
-// ----------------- artifact 划除 / 恢复（V0.8.16）-----------------
-
-/**
- * 划除 / 恢复单条 action 的 artifact（软删的「物理落地」、V0.8.16）
- *
- * 背景：光翻 ActionRecord.excluded 这个 flag 挡不住 agent——renderActionHistorySection 虽然
- * 不再把划除的 action 列进 prompt、但 artifact 文件还物理躺在 actions/ 目录里。plan prompt 明确
- * 引导 agent「第 N 次 plan 先 read 上一次 plan artifact」、agent 自己 ls actions / 按编号拼
- * `actions/<n>-plan.md` 就能把划除的旧方案翻出来读（用户实测：划掉 #2 后跑 #3、agent 旁白
- * 「已有 2-plan.md 初稿」——划除根本没挡住它）。
- *
- * 治本：划除时把 artifact 物理挪进 actions/.excluded/ 隐藏子目录（agent ls / rg 默认扫不到）、
- * 恢复时移回。同步把 ActionRecord.artifactPath 改成新位置——UI 读 artifact 走 artifactPath 字段
- *（readActionArtifactRaw）、跟着隐藏路径仍能正常查看 / 恢复。文件不存在（agent 没写成）只翻 flag。
- */
-export const setActionArtifactExcluded = async (
-  taskId: string,
-  actionId: string,
-  excluded: boolean,
-): Promise<Task | null> =>
-  withTaskLock(taskId, async () => {
-    const meta = await readMetaV06(taskId);
-    if (!meta) return null;
-    const idx = meta.actions.findIndex((a) => a.id === actionId);
-    if (idx < 0) return null;
-    const action = meta.actions[idx]!;
-
-    let nextArtifactPath = action.artifactPath;
-    // 已经挪过的文件（writeMeta 失败时要挪回去）
-    let moved: { fromAbs: string; toAbs: string } | null = null;
-    // 有 artifact 记录就同步挪文件 + 改字段；目标位置 = 隐藏子目录（划除）或正常目录（恢复）
-    if (action.artifactPath) {
-      const filename = actionArtifactFilename(action.n, action.type);
-      const targetRel = excluded
-        ? `${ACTIONS_DIR}/${EXCLUDED_SUBDIR}/${filename}`
-        : `${ACTIONS_DIR}/${filename}`;
-      if (action.artifactPath !== targetRel) {
-        const fromAbs = path.join(taskDir(taskId), action.artifactPath);
-        const toAbs = path.join(taskDir(taskId), targetRel);
-        // 文件可能不存在（agent 没写成功）——只改字段、不报错。
-        // 「不存在」只认明确 ENOENT：EACCES / EIO 等不能当没有文件，否则 meta 改指新位置、文件却留在原处 =「产出不存在」
-        let fromExists = true;
-        try {
-          await fs.access(fromAbs);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-          fromExists = false;
-        }
-        if (fromExists) {
-          await fs.mkdir(path.dirname(toAbs), { recursive: true });
-          await fs.rename(fromAbs, toAbs);
-          moved = { fromAbs, toAbs };
-        }
-        nextArtifactPath = targetRel;
-      }
-    }
-
-    meta.actions = [
-      ...meta.actions.slice(0, idx),
-      { ...action, excluded, artifactPath: nextArtifactPath },
-      ...meta.actions.slice(idx + 1),
-    ];
-    meta.updatedAt = Date.now();
-    try {
-      await writeMeta(meta);
-    } catch (err) {
-      // meta 没落盘：磁盘上的 artifactPath 还指着老位置，而文件已经挪走了——UI 会显示「产出不存在」、
-      // 文件却躺在 .excluded/ 里。把 rename 回滚，让「文件位置」与「meta」重新一致。
-      if (moved) {
-        try {
-          await fs.rename(moved.toAbs, moved.fromAbs);
-        } catch (rollbackErr) {
-          // 回滚也失败：不能装作没事——记日志并抛明确错误，让上层 / 用户知道文件现在在哪
-          console.error(
-            `[task-artifacts] 划除 / 恢复回滚失败 task=${taskId} action=${actionId}：artifact 留在 ${moved.toAbs}（meta 仍指向 ${moved.fromAbs}）`,
-            rollbackErr,
-          );
-          throw new ArtifactMoveRollbackError(taskId, actionId, moved.toAbs, moved.fromAbs);
-        }
-      }
-      throw err;
-    }
-    return await hydrateTask(meta);
-  });
-
-/**
- * 划除 / 恢复时 meta 写失败、且把 artifact 挪回原处也失败：文件与 meta 此刻不一致，需要人工介入。
- * message 点明文件现在的位置（给日志 / 报错用，不含文件内容）。
- */
-export class ArtifactMoveRollbackError extends Error {
-  readonly taskId: string;
-  readonly actionId: string;
-  /** artifact 文件当前实际所在 */
-  readonly currentPath: string;
-  /** meta 仍然记着的位置（也是应该挪回的位置） */
-  readonly expectedPath: string;
-  constructor(
-    taskId: string,
-    actionId: string,
-    currentPath: string,
-    expectedPath: string,
-  ) {
-    super(
-      `划除 / 恢复失败，且产出文件回滚失败：文件现在在 ${currentPath}，任务记录仍指向 ${expectedPath}，` +
-        "请手动把文件移回去（或重试）",
-    );
-    this.name = "ArtifactMoveRollbackError";
-    this.taskId = taskId;
-    this.actionId = actionId;
-    this.currentPath = currentPath;
-    this.expectedPath = expectedPath;
-  }
-}

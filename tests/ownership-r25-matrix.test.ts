@@ -98,22 +98,18 @@ const { dispatchAskUser } = await import("@/lib/server/flowship-tools");
 const {
   clearChatGate,
   endChatLifecycle,
-  getChatLifecycle,
 } = await import("@/lib/server/chat-gate");
 const { stopTaskAgent } = await import("@/lib/server/stop-task");
 const { handleSdkMessage } = await import("@/lib/server/sdk-message-handler");
 const {
   advanceTask,
   deliverTaskQuestion,
-  finalizeTask,
   buildSessionBridges,
-  startOneShotQuestion,
 } = await import("@/lib/server/task-runner");
 const {
   appendAction,
   getTask,
   listTasks,
-  setTaskRunStatusIfRunOwner,
 } = await import("@/lib/server/task-fs");
 
 if (!taskDir("probe").startsWith(TMP_ROOT)) {
@@ -268,29 +264,6 @@ const installHangingFailpoint = (name: string) => {
   };
 };
 
-/**
- * 仅首次命中挂起——R25-2：route/调用方 getTask 卡住时，finalize 内部后续 getTask 必须放行。
- */
-const installOnceHangingFailpoint = (name: string) => {
-  let hit = false;
-  let used = false;
-  let release!: () => void;
-  const gate = new Promise<void>((r) => {
-    release = r;
-  });
-  setFailpoint(name, async () => {
-    if (used) return;
-    used = true;
-    hit = true;
-    await gate;
-  });
-  return {
-    wasHit: () => hit,
-    release: () => release(),
-    waitHit: () => waitUntil(() => hit),
-  };
-};
-
 const makeSessionAgent = (agentId: string) => {
   const close = vi.fn();
   const cancel = vi.fn().mockResolvedValue(undefined);
@@ -328,7 +301,6 @@ const makeHangingAdvanceAgent = (agentId: string) => {
   });
   return { agentId, close, send, wait, cancel, releaseWait };
 };
-
 
 /** R26-2 管道适配：只装 bridge（不装 session） */
 const registerBridgesForTest = (
@@ -468,73 +440,6 @@ describe("ownership R25 线性化窗口矩阵", () => {
   // ─────────────────────────────────────────────────────────────
   // 2) R25-2：taskread.beforeHydrate × finalize × 陈旧 one-shot
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R25-2 hydrate 窗口：getTask 持旧 meta × finalize 终态 → 陈旧快照不得写回 running / 不起 one-shot（R25-2）",
-    async () => {
-      // 旧实现：getTask 读完 developing meta 后 await hydrate；期间 finalize 写 merged 并释放
-      // lifecycle；route 见 lifecycle=null + 新 gen，裸 setTaskRunStatus(running) 把终态改回
-      // running 再起 one-shot。依赖插桩：taskread.beforeHydrate（仅首次挂起）
-      const id = alloc();
-      await writeMeta(makeMeta(id));
-      expect((await readMetaV06(id))?.repoStatus).toBe("developing");
-
-      let createCalls = 0;
-      mockCreate.mockImplementation(async () => {
-        createCalls += 1;
-        return makeSessionAgent("agent_r25_2_oneshot");
-      });
-
-      const hang = installOnceHangingFailpoint("taskread.beforeHydrate");
-      const pGet = getTask(id);
-      await hang.waitHit();
-
-      // hydrate 窗口内：finalize 写完终态并释放 lifecycle（二次 getTask 不挂）
-      await finalizeTask(id, "merged");
-      expect(getChatLifecycle(id)).toBeNull();
-      expect((await readMetaV06(id))?.repoStatus).toBe("merged");
-
-      hang.release();
-      await raceExpectSettled(pGet, 5000);
-      const staleTask = await pGet;
-      expect(staleTask).not.toBeNull();
-      // 返回值仍是 hydrate 前拍下的旧 developing 快照
-      expect(staleTask!.repoStatus).toBe("developing");
-
-      // runner 层等价 /question one-shot 路径（对齐 route R25-2 修复）：
-      // lifecycle 已空 + 陈旧 developing 快照 → terminal-aware 条件写 running
-      expect(getChatLifecycle(id)).toBeNull();
-      const opGen = getTaskOpGeneration(id);
-      const expectedWaitingStatus = staleTask!.runStatus;
-      const updated = await setTaskRunStatusIfRunOwner(
-        id,
-        "running",
-        () =>
-          getTaskOpGeneration(id) === opGen &&
-          getChatLifecycle(id) === null,
-        undefined,
-        expectedWaitingStatus,
-      );
-      // 终态拒写（route 见 null → 409、不起 one-shot）
-      expect(updated).toBeNull();
-      // 双保险：即便绕过条件写，one-shot 启动边界也必须因盘上终态让位
-      startOneShotQuestion(
-        staleTask!,
-        "R25-2 终态后陈旧 one-shot？",
-        undefined,
-        { apiKey: CREDS.apiKey, model: CREDS.model },
-        undefined,
-        opGen,
-      );
-      await sleep(200);
-
-      expect(createCalls).toBe(0);
-      expect(mockCreate).not.toHaveBeenCalled();
-      const disk = await readMetaV06(id);
-      expect(disk?.repoStatus).toBe("merged");
-      expect(disk?.runStatus).not.toBe("running");
-    },
-    20_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // 3) R25-3：mcp.submitMr.beforeCreateMR × B 重注册

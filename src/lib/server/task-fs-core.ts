@@ -69,9 +69,6 @@ export const WORKSPACE_DIR = "workspace";
 /** 工具超长输出全量落盘目录（Phase 1 tool_result 截断后查看完整输出用、随任务删） */
 export const TOOL_OUTPUTS_DIR = "tool-outputs";
 export const REVISIONS_SUBDIR = ".revisions";
-// 划除（软删）的 artifact 挪进这个隐藏子目录——跟 .revisions / .checks 同风格、
-// agent 的 ls / rg 默认都扫不到、防被按编号拼路径翻出来读（V0.8.16、见 setActionArtifactExcluded）
-export const EXCLUDED_SUBDIR = ".excluded";
 // 单 action 最多保留 10 个 revision、超出 GC 删最早（沿用 V0.5.12 的上限策略）
 export const MAX_REVISIONS_PER_ACTION = 10;
 /**

@@ -10,8 +10,6 @@
  * 修法：渲染期 `effectiveRunActive(latch, runStatus) = latch || runStatus === "running"`；
  * latch 只负责「runStatus 已落下去但流式尾巴还在吐」那一段（语义不变）。
  */
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { deriveRunFlags, effectiveRunActive } from "../src/lib/owner-run-signal";
@@ -97,22 +95,10 @@ describe("D9-03 首帧：在跑的工具块不被画成「已中断」", () => {
   });
 });
 
-describe("接线（源码契约，仅钉位置）", () => {
-  const read = (rel: string) => readFileSync(path.join(__dirname, "..", rel), "utf8");
-
-  it("task 页：运行态来自 deriveRunFlags({…, runStatus: task.runStatus})", () => {
-    const page = read("src/app/tasks/[id]/page.tsx");
-    expect(page).toContain(
-      "deriveRunFlags({ runActive, runStatus: task.runStatus })",
-    );
-    // Q5-01 / Q5-05：旁路不进页面状态；输入条吃 mainRunActive（含 runStatus 补位），不吃裸 latch
-    expect(page).not.toContain("restrictedRunActive");
-    expect(page).toContain("runActive={runFlags.mainRunActive}");
-  });
-
-  it("chat 页：EventStream 的 isRunning 与 latch 初值都吃 task.runStatus", () => {
-    const src = read("src/components/tasks/chat-view.tsx");
-    expect(src).toContain("isRunning={effectiveRunActive(runActive, task.runStatus)}");
-    expect(src).toContain('useState(() => task.runStatus === "running")');
-  });
-});
+// 「latch 初值吃 runStatus / 渲染期合并 runStatus / 切任务重置」的 hook 行为（chat 与 task 同一个 hook）
+// 见 tests/use-conversation-live.test.ts；事件流的运行态由必填的 live prop 保证（tests/event-stream-run-active.test.ts）。
+//
+// 「容器 / Pane 把运行态接成 live.mainRunActive、而不是裸 latch」曾在这里用整文件文本断言钉（只认 JSX 写法，
+// 真正的消费点之一 `useTaskChannel({ isRunning })` 是对象字面量，没人管）。现在：
+//  - 写法无关的 AST 契约：tests/conversation-wiring-contract.test.ts（容器 / Pane 的全部运行态入参）；
+//  - 整树渲染的最终效果（首帧输入条画停止键、状态行在、工具块不被画成「已中断」）：tests/conversation-pane-render.test.ts。

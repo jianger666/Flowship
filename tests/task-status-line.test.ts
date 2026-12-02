@@ -8,8 +8,8 @@
  *   1. 回扫的边界：task 的一轮 run 以 action_start 开头——它和 user_reply 一样是「一轮的起点」，
  *      既要让回扫在它这里收尾（不能越过它去读上一个 action 的尾巴），也要是本轮切片的起点；
  *   2. 本轮切片（sliceCurrentRunEvents）：状态行的输入只取本轮，shell 直播每个 delta 一次重算，
- *      不能每次都扫全量事件（见 docs/HANDOFF.md「踩过的坑」/ event-stream-scroll-contract）。
- * 接线（task 形态确实挂上状态行）是源码契约，在 tests/status-line-contract.test.ts。
+ *      不能每次都扫全量事件。
+ * （task 形态确实挂上状态行的接线契约测试已于 2026-11-30 删除，现在没有测试守。）
  */
 import { describe, expect, it } from "vitest";
 
@@ -48,18 +48,22 @@ const toolResult = (id: string, callId: string, ts: number): TaskEvent =>
   });
 
 describe("action_start：task 一轮 run 的起点（回扫在它这里收尾）", () => {
-  it("action_start 之后只有启动链 info：说「正在启动…」并从 action_start 起走字（流里没有别的计时）", () => {
+  it("action_start 之后只有启动链 info：说「正在启动…」并从 action_start 起走字（流尾没有进度行时它是唯一的计时）", () => {
     const events = [actionStart("a1", 1000), bootInfo("i1", 1100), bootInfo("i2", 1200)];
     expect(deriveActiveStatus(events)).toEqual({
       label: "正在启动…",
       sinceTs: 1000,
+      yieldToTail: true,
     });
   });
 
-  it("不带 yieldToTail：task 形态流尾没有 PendingRow 在计时，状态行不能让位", () => {
-    expect(deriveActiveStatus([actionStart("a1", 1000)])).not.toHaveProperty(
-      "yieldToTail",
-    );
+  it("带 yieldToTail、也保留 sinceTs：流尾挂上「准备环境…」进度行（纯启动组）时状态行让位；没挂时（只有 action_start）仍自己走字", () => {
+    // 让不让位由调用方看流尾有没有进度行决定（yieldStatusToTail，二选一的行为见 chat-boot-tail-loading.test）
+    expect(deriveActiveStatus([actionStart("a1", 1000)])).toEqual({
+      label: "正在启动…",
+      sinceTs: 1000,
+      yieldToTail: true,
+    });
   });
 
   it("不越过 action_start 去读上一个 action 的尾巴（否则新 action 启动时说成「正在分析 shell 的结果」）", () => {
@@ -74,6 +78,7 @@ describe("action_start：task 一轮 run 的起点（回扫在它这里收尾）
     expect(deriveActiveStatus(events)).toEqual({
       label: "正在启动…",
       sinceTs: 5000,
+      yieldToTail: true,
     });
   });
 
@@ -143,13 +148,17 @@ describe("task 形态在窗口里有状态行文案可画（V16-05 报的三个�
     });
   });
 
-  it("「启动过程」组（action_start + 启动链 info）：有文案、有计时起点；静默够久时也有兜底锚", () => {
+  it("「启动过程」组（action_start + 启动链 info）：有文案、有计时起点、标 yieldToTail；不挂静默兜底锚（启动期由流尾「准备环境…已等待 Ns」计时，与 chat 同口径）", () => {
     const events = [actionStart("a1", 1000), bootInfo("i1", 1100)];
-    expect(deriveActiveStatus(events, undefined, { lastActivityTs: 1100 })).toEqual({
+    // 此前这里静默够久会转成「仍在等待 · Ns 暂无新输出」；纯启动组流尾现在挂着同一件事的进度行（两种会话同一条规则），
+    // 状态行让位、「已等待」从同一个 action_start 起走字，静默兜底留给模型开口之后的空等
+    const status = deriveActiveStatus(events, undefined, { lastActivityTs: 1100 });
+    expect(status).toEqual({
       label: "正在启动…",
       sinceTs: 1000,
-      stallSinceTs: 1100,
+      yieldToTail: true,
     });
+    expect(status).not.toHaveProperty("stallSinceTs");
   });
 });
 

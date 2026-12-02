@@ -45,19 +45,14 @@ export const stopConfirmDescription = (opts?: { queuedCount?: number }): string 
  * 停止后写进事件流的 info 文案。
  *
  * @param mode chat 任务无 action、文案走「对话」语境
- * @param trigger `exclude` = 划除某个 action 时自动收尾（不是用户点了「停止」，别写成用户停止）；缺省 / `stop` = 用户停止
  * @param actionLabel 如 ` 出方案 action`（带前导空格；无当前 action 传空串）
  */
 export const stopNoticeText = (opts: {
   mode: string | undefined;
-  trigger?: "stop" | "exclude";
   actionLabel?: string;
 }): string => {
   if (opts.mode === "chat") return `用户停止了对话（agent 已中断、${CHAT_RESUME_HINT}）`;
-  const label = opts.actionLabel ?? "";
-  return opts.trigger === "exclude"
-    ? `划除时自动停止了${label}（agent 已中断、${TASK_RESUME_HINT}）`
-    : `用户停止了${label}（agent 已中断、${TASK_RESUME_HINT}）`;
+  return `用户停止了${opts.actionLabel ?? ""}（agent 已中断、${TASK_RESUME_HINT}）`;
 };
 
 /**

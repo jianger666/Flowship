@@ -218,9 +218,6 @@ export const fireScheduleNow = (
   scheduleId: string,
 ): ReturnType<ScheduleRunner["fireNow"]> => getRunner().fireNow(taskId, scheduleId);
 
-/** 扫一遍（调度器自己的定时器调；测试 / 调试也可手动调） */
-export const tickSchedulesNow = (): Promise<void> => getRunner().tick();
-
 /** 写一条「定时已建立」之类的会话内提示（工具 / API 创建后调；失败吞掉） */
 export const noteScheduleEvent = async (
   taskId: string,

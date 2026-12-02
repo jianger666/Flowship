@@ -141,7 +141,7 @@ export const formatChatHistorySection = (inject: ChatHistoryInject): string[] =>
   const lines: string[] = [
     "## 本窗口已有对话（接续，不是新开）",
     "",
-    "内存会话已回收，或刚换了模型 / 工作目录。下面是最近几轮用户和你的正文（不含工具过程）。不要把当前这句当成新窗口的第一句。",
+    "内存会话已回收，或刚换了模型 / 工作目录。下面是最近几轮用户和你的正文（不含工具过程）。",
     "",
   ];
   for (const turn of inject.turns) {
@@ -149,7 +149,7 @@ export const formatChatHistorySection = (inject: ChatHistoryInject): string[] =>
   }
   if (inject.truncated) {
     lines.push(
-      "更早的对话已省略。需要细节时用 read 读下方事件日志末尾（只要 user_reply / assistant_message）。",
+      "更早的对话已省略。需要细节时 read 上文事件日志末尾（只要 user_reply / assistant_message）。",
       "",
     );
   }

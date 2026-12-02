@@ -21,7 +21,6 @@ import {
   getRepoPreviewCommand,
   getRepoSetupCommand,
   looksLikeSettings,
-  maskSettingsSecrets,
   preserveSecretsOnPut,
   putSettingsFile,
   readSettingsFile,
@@ -57,26 +56,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await fs.rm(TMP_ROOT, { recursive: true, force: true });
-});
-
-describe("maskSettingsSecrets", () => {
-  it("apiKey / gitToken 掩码、不含明文；其它字段原样", async () => {
-    const result = await readSettingsFile();
-    expect(result.status).toBe("ok");
-    if (result.status !== "ok") return;
-    const masked = maskSettingsSecrets(result.settings);
-    expect(masked.apiKey).not.toContain("super-secret");
-    expect(String(masked.apiKey)).toContain("脱敏");
-    expect(masked.gitToken).not.toContain("secret-token");
-    // 非敏感字段不动（client 回填 mcpServers 依赖）
-    expect(masked.mcpServers).toEqual({ feishu: { url: "https://x" } });
-    expect(masked.repos).toEqual(result.settings.repos);
-  });
-
-  it("未配置的密钥掩码为空串（不显示假掩码）", () => {
-    expect(maskSettingsSecrets({ apiKey: "", gitToken: undefined }).apiKey).toBe("");
-    expect(maskSettingsSecrets({}).gitToken).toBe("");
-  });
 });
 
 describe("preserveSecretsOnPut（掩码兜底、清空放行）", () => {

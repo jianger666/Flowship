@@ -25,6 +25,7 @@
     "repair:sdk-store": "node scripts/repair-sdk-store.mjs"
   },
   "dependencies": {
+    "@aiden0z/pptx-renderer": "1.4.0",
     "@base-ui/react": "^1.4.1",
     "@connectrpc/connect-node": "1.7.0",
     "@cursor/sdk": "^1.0.37",
@@ -105,6 +106,9 @@
       "hono": "^4.12.25",
       "qs": "^6.15.2",
       "ip-address": "^10.1.1"
+    },
+    "patchedDependencies": {
+      "@aiden0z/pptx-renderer@1.4.0": "patches/@aiden0z__pptx-renderer@1.4.0.patch"
     }
   }
 }

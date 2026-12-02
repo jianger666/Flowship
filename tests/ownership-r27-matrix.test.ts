@@ -26,7 +26,6 @@ import {
 } from "vitest";
 
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
-import type { Task } from "@/lib/types";
 
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-ownership-r27-"));
 process.env.FLOWSHIP_DATA_DIR = path.join(TMP_ROOT, "data");
@@ -98,10 +97,10 @@ const {
   runTaskAction,
 } = chatPending;
 const { dispatchAskUser } = await import("@/lib/server/flowship-tools");
-const { clearChatGate, endChatLifecycle, getChatLifecycle } = await import(
+const { clearChatGate, endChatLifecycle } = await import(
   "@/lib/server/chat-gate"
 );
-const { deliverTaskQuestion, finalizeTask } = await import(
+const { deliverTaskQuestion } = await import(
   "@/lib/server/task-runner"
 );
 const {
@@ -116,7 +115,7 @@ const {
   hasChatSession,
   resumeChatSession,
 } = await import("@/lib/server/chat-runner");
-const { ensureTaskWorktrees, getTaskWorktreesDir } = await import(
+const { getTaskWorktreesDir } = await import(
   "@/lib/server/task-worktrees"
 );
 
@@ -489,73 +488,6 @@ describe("ownership R27 真实提交点矩阵", () => {
   // ─────────────────────────────────────────────────────────────
   // 2) R27-2：ensure 已进入后 × finalize（降级直测 lease）
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R27-2 ensure 进入后：假 lease 翻 false → 让位/补偿、无新建 worktree（R27-2·降级）",
-    async () => {
-      // 旧实现：prewarm 只在 ensure 前后 stillPrewarm；函数内部 fetch/add 无 lease。
-      // R27-2：resource lease 传入 ensure；失主让位或补偿移除。
-      // 降级理由：完整 git fetch/worktree add mock 面过大——直测
-      // ensureTaskWorktrees(task, lease) + ensure.beforeWorktreeAdd。
-      // 依赖插桩：ensure.beforeWorktreeAdd（未接线 → waitHit 超时红）
-      // race 判赢家：pEnsure settle；断言不进条件分支：createdRepos 空
-      const id = alloc();
-      const meta = makeMeta(id);
-      meta.isolateWorktree = true;
-      meta.repoPaths = [SUBMIT_REPO];
-      meta.repoBaseBranches = { [SUBMIT_REPO]: "master" };
-      await writeMeta(meta);
-      const task = (await getTask(id))!;
-
-      let leaseOk = true;
-      const hang = installHangingFailpoint("ensure.beforeWorktreeAdd");
-
-      type EnsureWithLease = (
-        t: Task,
-        lease: () => boolean,
-      ) => Promise<{
-        infos: unknown[];
-        createdRepos: string[];
-        clonedDeps: unknown[];
-      }>;
-      const ensure = ensureTaskWorktrees as EnsureWithLease;
-      // R28-1：让位抛错（不吞）——catch 收成 Error 断言
-      const pEnsure = ensure(task, () => leaseOk).catch((err: unknown) => err);
-
-      try {
-        // 2s 内未命中 = 修复代理尚未插入 ensure.beforeWorktreeAdd → 明确红
-        const hit = await Promise.race([
-          hang.waitHit().then(() => true as const),
-          sleep(2000).then(() => false as const),
-        ]);
-        if (!hit) {
-          expect.fail(
-            "ensure.beforeWorktreeAdd 未接线（R27-2 依赖修复代理在 ensureTaskWorktrees 内插桩）",
-          );
-        }
-        // R28-1：finalize 先占 finalizing，再翻 lease + release（防 join 死锁 + 保证失主）
-        const pFin = finalizeTask(id, "abandoned");
-        await waitUntil(() => getChatLifecycle(id) === "finalizing", 5000);
-        leaseOk = false;
-        hang.release();
-        await raceExpectSettled(pFin, 20_000);
-        await raceExpectSettled(pEnsure, 15_000);
-        const ensured = await pEnsure;
-        // R28-1：让位必须是显式错误（不再吞成空 createdRepos）
-        expect(ensured).toBeInstanceOf(Error);
-        expect((ensured as Error).name).toBe("WorktreeLeaseLostError");
-        const wtRoot = getTaskWorktreesDir(id);
-        if (await dirExists(wtRoot)) {
-          expect(await fs.readdir(wtRoot)).toHaveLength(0);
-        }
-        expect((await readMetaV06(id))?.gitBranches ?? []).toHaveLength(0);
-      } finally {
-        hang.release();
-        leaseOk = false;
-        await pEnsure;
-      }
-    },
-    25_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // 3) R27-3：resume reject cleanup × B 已落盘锚点

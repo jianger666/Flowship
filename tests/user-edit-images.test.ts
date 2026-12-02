@@ -6,7 +6,9 @@
  *  2. 真渲染 EventRow 的编辑态（服务端渲染首帧）：编辑框按「附件快照 + 用户全删了标记」画缩略图 / 载入中 / 按钮可用性
  *     （含快照被全局 LRU 真实挤掉的回归，评审 R18-03）；
  *     行被虚拟列表卸载再挂回来 = 同样的首帧，所以这里同时钉住「滚走再回来图还在」；
- *  3. 源码接线契约：发送带的是编辑框里最终这组图、取消 / 成功要清、失败要把图放回输入框。
+ *  3. 源码接线契约：取消 / 成功要清快照。
+ *     （「发送带的是编辑框里最终这组图、失败把图合并放回输入框」已迁到真 hook 行为测试：
+ *      tests/use-reply-actions.test.ts + tests/composer-api.test.ts）
  *
  * 做不到的（node 环境没有 DOM）：真点击 / 真粘贴——由 scripts 之外的人工在 App 里确认。
  */
@@ -106,7 +108,7 @@ const render = (ev: TaskEvent) =>
           ev,
           taskId: TASK_ID,
           task,
-          variant: "chat",
+          layout: "centered",
           onEditInPlace: vi.fn(async () => true),
         } as never),
       ),
@@ -481,36 +483,5 @@ describe("接线契约（源码）", () => {
     expect(src).toMatch(/onPaste=\{attach\.onPaste\}/);
     expect(src).toMatch(/onDrop=\{attach\.onDrop\}/);
     expect(src).toMatch(/onChange=\{attach\.onFileInputChange\}/);
-  });
-
-  it("event-stream.handleEditInPlace：把编辑框的图交给 buildResendPayload；发送失败把图合并放回输入框", async () => {
-    const src = await read("src/components/tasks/event-stream.tsx");
-    const start = src.indexOf("const handleEditInPlace = useCallback(");
-    const body = src.slice(start, src.indexOf("// 最后一条用户消息：重发入口挂它", start));
-    expect(body).toMatch(/images\?: ImagePayload\[\]/);
-    expect(body).toMatch(/images !== undefined \? \{ images \} : undefined/);
-    const iFail = body.indexOf("if (sent === false) {");
-    expect(iFail).toBeGreaterThan(0);
-    const fail = body.slice(iFail);
-    // 调用结构：把合并结果写回输入框的图（不是只引用了几个符号）
-    expect(fail).toMatch(
-      /replaceComposerImages\(\s*mergeRestoredList\(\s*uploadPayloadsToPending\(payload\.images\),\s*imagesRef\.current,/,
-    );
-    // 只在真有图时才动输入框的图
-    expect(fail).toMatch(/if \(payload\.images && payload\.images\.length > 0\) \{\s*\/\/[^\n]*\n\s*replaceComposerImages\(/);
-  });
-
-  it("event-stream.handleResend（旧的编辑后追加）：编辑框给了 images 就用它、不再回读原图", async () => {
-    const src = await read("src/components/tasks/event-stream.tsx");
-    const start = src.indexOf("const handleResend = useCallback(");
-    expect(start).toBeGreaterThan(0);
-    const body = src.slice(start, src.indexOf("// 最新的 onUserReply", start));
-    expect(body.length).toBeGreaterThan(200);
-    expect(body).not.toContain("handleEditInPlace");
-    expect(body).toMatch(/imagesOverride\?: ImagePayload\[\]/);
-    expect(body).toMatch(/imagesOverride !== undefined && imagesOverride\.length > 0/);
-    expect(body).toMatch(
-      /imagesOverride !== undefined\s*\?\s*\[\]\s*:\s*extractUserReplyImages\(sourceEv\.meta\)/,
-    );
   });
 });

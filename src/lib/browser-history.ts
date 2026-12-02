@@ -10,7 +10,7 @@
  * 安全口径同收藏夹：只收 http / https、userinfo 剥掉、标题是页面可控文字、入库与展示前都过 clipOneLine。
  * 条数上限 1000，满了淘汰最久没访问的——历史本来就是「记个大概」，和收藏夹「满了拒绝」相反。
  */
-import { displayBookmarkUrl, normalizeBookmarkUrl, BOOKMARK_ID_MAX, type Bookmark } from "./browser-bookmarks";
+import { normalizeBookmarkUrl, BOOKMARK_ID_MAX, type Bookmark } from "./browser-bookmarks";
 import { clipOneLine } from "./one-line";
 
 /** 历史最多放多少条：满了淘汰最久没访问的 */
@@ -38,6 +38,27 @@ export interface HistoryEntry {
 
 /** URL 规整：和收藏夹是同一份（见文件头） */
 export const normalizeHistoryUrl = normalizeBookmarkUrl;
+
+/**
+ * 「清除浏览历史」的结果（服务端回包 `{ ok, removed, other, failed? }` 的数字，前端 store 清洗后原样交出来）。
+ * - removed：清掉了几条能解析出来的记录；
+ * - other：另外清掉了几样「解析不出来的东西」——文件里无效 / 重复 / 超上限被丢弃的条目（或整份文件损坏算 1）、旁边的 `.corrupt-*` 备份与 `.tmp.*` 残留文件。
+ *   单独给出来是为了不对用户说谎：removed 为 0 但 other > 0 时，用户的数据确实被清掉了，不能提示成「没有需要清除的」（第 38 轮评审 P3-7）；
+ * - failed：旁边的备份 / 残留文件里**没能删掉**的个数（不在 other 里）——那里面可能还留着旧历史，不能对用户说「已清除」就算完（第 39 轮评审 P3-5）。
+ *   向后兼容：没有失败时回包与 store 都不带这个键（形状与此前完全一致）；老服务端 / 老回包没有它 = 0。
+ */
+export interface ClearHistoryReport {
+  removed: number;
+  other: number;
+  failed?: number;
+}
+
+/**
+ * 清除回包里的计数：只认正整数，缺字段 / 负数 / 小数 / NaN / 非数字一律当 0（老服务端没有 other / failed）。
+ * store（把回包清洗成 {@link ClearHistoryReport}）与 flow（出 toast 文案）共用这一份：此前两边各写一份、口径差点漂开
+ * （一边放行任意正数、一边要求整数；第 40 轮评审 P3-11），合成一份是为了不再有第二个地方可漂（第 41 轮评审 P3-4）。
+ */
+export const reportCountOf = (n: unknown): number => (typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0);
 
 /** 清洗标题；清洗后为空（没给 / 全是控制字符）→ 用主机名兜底 */
 export const cleanHistoryTitle = (title: unknown, fallbackHost: string): string =>
@@ -161,8 +182,13 @@ export const frecency = (visitCount: number, lastVisitAt: number, now: number): 
   return recency * (1 + Math.log2(Math.max(1, visitCount)));
 };
 
-/** 去协议、去末尾斜杠、去开头的 www.、转小写：联想匹配用（只是匹配口径，打开用的永远是完整的 url） */
-const bareOf = (url: string): string => displayBookmarkUrl(url).toLowerCase().replace(/^www\./, "");
+/**
+ * 去协议、去开头的 www.、转小写：联想匹配用（只是匹配口径，打开用的永远是完整的 url）。
+ * 末尾斜杠保留：根地址规整后是 `https://github.com/`，用户敲完域名顺手补一个 `/`（`github.com/`）时它也得匹配得上——
+ * 以前这里把斜杠一起去掉，输入 `github.com/` 反而让 `github.com` 自己从联想里消失（第 29 轮评审 P3）。
+ * 只会让以斜杠结尾的输入多匹配上，不会让任何原来能匹配的输入匹配不上（匹配只用 startsWith / includes）。
+ */
+const bareOf = (url: string): string => url.replace(/^https?:\/\//i, "").toLowerCase().replace(/^www\./, "");
 
 const hostOf = (url: string): string => {
   try {

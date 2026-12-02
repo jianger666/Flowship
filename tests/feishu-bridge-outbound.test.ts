@@ -45,7 +45,6 @@ vi.mock("@/lib/server/task-stream", async (importOriginal) => {
 vi.mock("@/lib/server/feishu-bridge/bridge-config", () => ({
   isFeishuChatBridgeEnabled: vi.fn(async () => true),
   getBridgeDataDir: async () => "/tmp/feishu-bridge-test",
-  isBridgeTestInstance: () => true,
   isFeishuBridgeKeepAwakeEnabled: async () => true,
   isFeishuBridgeStreamingEnabled: vi.fn(async () => true),
 }));
@@ -136,7 +135,6 @@ const {
   __setFallbackRetryDelayForTest,
   __setFinalizeBudgetForTest,
   handleFeishuOutboundEvent,
-  formatElapsed,
   splitTextForFallback,
   replaceLocalImagesInMarkdown,
   redactToolDetail,
@@ -261,12 +259,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("formatElapsed / replaceLocalImages", () => {
-  it("耗时格式", () => {
-    expect(formatElapsed(5_000)).toBe("5s");
-    expect(formatElapsed(200_000)).toBe("3m20s");
-  });
-
+describe("replaceLocalImages", () => {
   it("finalize 前替换本地图、失败降级", async () => {
     const ok = await replaceLocalImagesInMarkdown(
       "看图 ![](/tmp/a.png) 完",

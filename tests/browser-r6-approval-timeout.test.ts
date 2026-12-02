@@ -38,7 +38,7 @@ const tool = (name: string): FlowshipToolDef => {
 const call = (name: string, args: Record<string, unknown>) => tool(name).handler(args, "caller-token", { taskId: TASK });
 
 beforeEach(() => {
-  __resetBrowserSettingsForTest({ advancedTools: true }); // 高级调试组默认关；这组测的 perf / network_rules / debug 都在高级组里，需显式打开
+  __resetBrowserSettingsForTest({ advancedTools: true }); // 显式打开高级调试组（出厂默认也是开）；这组测的 perf / network_rules / debug 都在高级组里，不依赖默认值
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "info").mockImplementation(() => {});
 });

@@ -55,6 +55,8 @@ const SSE_HEADERS = { "Content-Type": "text/event-stream" };
 
 interface Probe {
   fetchCount: number;
+  /** 真正拿到响应（连上了）的次数；fetch 发出后、响应到达前就被 abort 的不算 */
+  connections: number;
   /** 底层 source 的 cancel 被调用的次数（= 客户端真的把这条连接关了） */
   cancelCount: number;
 }
@@ -119,24 +121,50 @@ const hanging: MakeBody = (probe) =>
 
 const mounted: HookHarness[] = [];
 
-const mountWatch = (callbacks: UseTaskWatchCallbacks, makeBody: MakeBody) => {
-  const probe: Probe = { fetchCount: 0, cancelCount: 0 };
+const mountWatch = (
+  callbacks: UseTaskWatchCallbacks,
+  makeBody: MakeBody,
+  opts: { strictMode?: boolean } = {},
+) => {
+  const probe: Probe = { fetchCount: 0, connections: 0, cancelCount: 0 };
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => {
-      probe.fetchCount += 1;
-      const body = makeBody(probe);
-      if (body instanceof Error) throw body;
-      return new Response(body, {
-        status: 200,
-        headers: SSE_HEADERS,
-      });
-    }),
+    opts.strictMode
+      ? // 守信号的 fetch（真 fetch 的行为）：响应到达前被 abort → 以 AbortError 拒绝、不会连上。
+        // 不守信号的桩会让「cleanup 忘了 abort」的 bug 也看起来正常
+        vi.fn((_url: unknown, init?: RequestInit) => {
+          probe.fetchCount += 1;
+          const signal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve, reject) => {
+            const aborted = () => new DOMException("The operation was aborted.", "AbortError");
+            if (signal?.aborted) return reject(aborted());
+            signal?.addEventListener("abort", () => reject(aborted()), { once: true });
+            queueMicrotask(() => {
+              if (signal?.aborted) return;
+              probe.connections += 1;
+              const body = makeBody(probe);
+              if (body instanceof Error) return reject(body);
+              resolve(new Response(body, { status: 200, headers: SSE_HEADERS }));
+            });
+          });
+        })
+      : vi.fn(async () => {
+          probe.fetchCount += 1;
+          probe.connections += 1;
+          const body = makeBody(probe);
+          if (body instanceof Error) throw body;
+          return new Response(body, {
+            status: 200,
+            headers: SSE_HEADERS,
+          });
+        }),
   );
   const harness = createHookHarness();
   mounted.push(harness);
   harness.render(() => useTaskWatch("t1", callbacks, true, 0));
   harness.flushEffects();
+  // 开发期 StrictMode：装 → 拆 → 再装（Next dev 默认开）。订阅类 effect 必须幂等：拆掉的那条连接要真断、不能残留成第二路订阅
+  if (opts.strictMode) harness.strictRemount();
   return { probe, harness };
 };
 
@@ -331,6 +359,29 @@ describe("useTaskWatch（真跑 hook + 假时钟）：终态流毫秒级关闭 �
     await vi.advanceTimersByTimeAsync(30_000);
     expect(probe.fetchCount).toBe(1);
     expect(onTaskDeleted).toHaveBeenCalledTimes(1);
+    expect(onWatchException).not.toHaveBeenCalled();
+  });
+});
+
+describe("useTaskWatch（真跑 hook + 假时钟）：开发期 StrictMode 双挂载（装 → 拆 → 再装）", () => {
+  it("只剩一路订阅：被拆掉的那条连接真的断开，它的帧不再进回调（否则每个事件在 dev 里处理两遍）", async () => {
+    const onTaskUpdate = vi.fn();
+    const { probe } = mountWatch({ onTaskUpdate }, hanging, { strictMode: true });
+    await vi.advanceTimersByTimeAsync(100);
+
+    // 装了两次 → 发了两次请求；拆掉的第一次必须被 abort（没连上），只留第二条挂着
+    expect(probe.fetchCount).toBe(2);
+    expect(probe.connections).toBe(1);
+    // bootstrap 的 task 帧只来自留下的那条连接
+    expect(onTaskUpdate).toHaveBeenCalledTimes(1);
+    expect(onTaskUpdate).toHaveBeenCalledWith(ACTIVE);
+  });
+
+  it("双挂载不吃预算、不误报：之后连接保持稳定，既不重连也不弹休眠提示", async () => {
+    const onWatchException = vi.fn();
+    const { probe } = mountWatch({ onWatchException }, hanging, { strictMode: true });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(probe.fetchCount).toBe(2);
     expect(onWatchException).not.toHaveBeenCalled();
   });
 });

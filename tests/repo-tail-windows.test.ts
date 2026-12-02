@@ -304,7 +304,7 @@ describe("源码扫描：取仓名只许走 repoTail", () => {
   // 所以用「该写法必须还在」钉住：谁把某一处改回整条路径（`repoTail(p)` → `p`）会让次数对不上
   const SITES: Array<[file: string, snippet: string, count: number]> = [
     ["src/lib/server/task-runner.ts", ".map((p) => repoTail(p))", 2], // 预热 / 创建隔离工作区的事件文案
-    ["src/lib/server/task-runner.ts", "formatWorktreeCleanupNotes(removed, repoTail)", 2], // 停任务 / 终结后的清理文案
+    ["src/lib/server/task-runner.ts", "formatWorktreeCleanupNotes(removed, repoTail)", 1], // 归档后的清理文案（finalizeTask 的那一处 2026-11-30 随它删除）
     ["src/lib/server/task-runner.ts", "${repoTail(c.repoPath)}", 4], // 依赖准备结果文案
     ["src/components/tasks/workspace-actions.tsx", "{repoTail(c.repoPath)}", 1], // 任务页工作区卡片
   ];

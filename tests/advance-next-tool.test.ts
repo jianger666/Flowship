@@ -191,16 +191,12 @@ describe("advance_next：登记成功路径", () => {
     expect(chain.peekAdvanceChain(TASK)?.actionType).toBe("build");
   });
 
-  it("dev 带了 dev_push_mode / build 带批次 → 记进链里", async () => {
-    await userSays("做完联调直推，build 批次 b1");
+  it("dev 带了 dev_push_mode → 记进链里", async () => {
+    await userSays("做完联调直推");
     expect(
       (await call({ action: "dev", user_words: "做完联调直推", dev_push_mode: "direct" })).ok,
     ).toBe(true);
     expect(chain.peekAdvanceChain(TASK)).toMatchObject({ actionType: "dev", devPushMode: "direct" });
-    expect(
-      (await call({ action: "build", user_words: "build 批次 b1", batch_ids: ["b1"] })).ok,
-    ).toBe(true);
-    expect(chain.peekAdvanceChain(TASK)?.batchIds).toEqual(["b1"]);
   });
 
   it("user_words 可选：不带也能登记；提示事件如实说是 AI 判断的，不编造用户原话", async () => {
@@ -380,6 +376,124 @@ describe("advance_next：拒绝路径（都不登记）", () => {
       });
       expect(r.ok).toBe(true);
       expect(listSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("对不上 / 漏填 custom_action_id：报错附当前可推进的清单（模型只知道用户嘴里的名字，光说「不存在」它只会放弃）", () => {
+    const fixBug = { id: "app:fix-bug", label: "改bug", skill: "fix-bug" };
+    const releaseReview = {
+      id: "app:release-review",
+      label: "上线审查",
+      skill: "release-review",
+    };
+    const legacy = { id: "ca_old", label: "老流程", skill: "", legacyPlaybook: "旧正文" };
+
+    it("名字对不上（「改 bug」≠「改bug」）→ 报错列出清单（label + 完整 id）和「重试一次」指引；旧格式不在清单里；不登记", async () => {
+      await userSays("改 bug 一下");
+      vi.spyOn(customActionFs, "listCustomActions").mockResolvedValue([
+        fixBug,
+        releaseReview,
+        legacy,
+      ] as never);
+      const r = await call({
+        action: "custom",
+        custom_action_id: "改 bug",
+        user_words: "改 bug 一下",
+      });
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("不存在");
+      expect(r.error).toContain("「改bug」(app:fix-bug)");
+      expect(r.error).toContain("「上线审查」(app:release-review)");
+      expect(r.error).toContain("重试一次");
+      expect(r.error).not.toContain("老流程");
+      expectNotRegistered();
+    });
+
+    it("照清单里的 id 重试一次 → 登记成功（报错 → 重试 的完整闭环）", async () => {
+      await userSays("改 bug 一下");
+      vi.spyOn(customActionFs, "listCustomActions").mockResolvedValue([fixBug, releaseReview] as never);
+      vi.spyOn(customActionFs, "getCustomAction").mockImplementation((async (id: string) =>
+        id === fixBug.id ? fixBug : null) as never);
+      const first = await call({
+        action: "custom",
+        custom_action_id: "改 bug",
+        user_words: "改 bug 一下",
+      });
+      expect(first.ok).toBe(false);
+      expectNotRegistered();
+
+      const second = await call({
+        action: "custom",
+        custom_action_id: "app:fix-bug",
+        user_words: "改 bug 一下",
+      });
+      expect(second.ok).toBe(true);
+      expect(chain.peekAdvanceChain(TASK)?.customActionId).toBe("app:fix-bug");
+    });
+
+    it("清单是空的 → 明说当前没有可推进的自定义 action、让它别再试", async () => {
+      await userSays("上线审查一下");
+      vi.spyOn(customActionFs, "listCustomActions").mockResolvedValue([legacy] as never);
+      const r = await call({
+        action: "custom",
+        custom_action_id: "上线审查",
+        user_words: "上线审查一下",
+      });
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("当前没有可推进的自定义 action");
+      expect(r.error).toContain("不用重试");
+      expectNotRegistered();
+    });
+
+    it("清单读不出来（读盘失败）→ 只给原话，绝不说「当前没有」（不能把读盘故障说成没配置）", async () => {
+      await userSays("上线审查一下");
+      vi.spyOn(customActionFs, "listCustomActions").mockRejectedValue(new Error("EIO"));
+      const r = await call({
+        action: "custom",
+        custom_action_id: "上线审查",
+        user_words: "上线审查一下",
+      });
+      expect(r.ok).toBe(false);
+      expect(r.error).toBe("自定义 action 定义不存在：上线审查");
+      expectNotRegistered();
+    });
+
+    it("action=custom 漏填 custom_action_id → 报错同样附清单", async () => {
+      await userSays("跑一下自定义流程");
+      vi.spyOn(customActionFs, "listCustomActions").mockResolvedValue([fixBug, releaseReview] as never);
+      const r = await call({ action: "custom", user_words: "跑一下自定义流程" });
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("custom_action_id");
+      expect(r.error).toContain("「改bug」(app:fix-bug)");
+      expect(r.error).toContain("「上线审查」(app:release-review)");
+      expectNotRegistered();
+    });
+
+    it("别的入参错误（即便 action=custom 也没填 id）不附清单：只有「漏填 id」那条报错才附", async () => {
+      await userSays("跑一下自定义流程");
+      vi.spyOn(customActionFs, "listCustomActions").mockResolvedValue([fixBug] as never);
+      const r = await call({ action: "custom", user_words: "x".repeat(301) });
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("user_words");
+      expect(r.error).not.toContain("当前可推进的自定义 action");
+      expectNotRegistered();
+    });
+
+    it("命中多个（歧义）的报错保持原样、不附清单（它已经列了候选 id）", async () => {
+      await userSays("上线审查一下");
+      vi.spyOn(customActionFs, "listCustomActions").mockResolvedValue([
+        releaseReview,
+        { id: "team:release-review-2", label: "上线审查", skill: "release-review-2" },
+      ] as never);
+      const r = await call({
+        action: "custom",
+        custom_action_id: "上线审查",
+        user_words: "上线审查一下",
+      });
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("对上了多个");
+      expect(r.error).not.toContain("当前可推进的自定义 action");
+      expectNotRegistered();
     });
   });
 

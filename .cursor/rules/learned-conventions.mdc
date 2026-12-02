@@ -29,6 +29,7 @@ alwaysApply: true
     2. `node scripts/assemble-electron-server.mjs`——从 standalone 重组 `dist/app-server`（内部先 rm 再 cp + 补 SDK 平台包）
     3. `pnpm electron:dist:test`——afterPack（`scripts/electron-after-pack.mjs`）把 `dist/app-server` 拷进「FlowshipTest.app」（productName 带 test）+ ad-hoc 签名
     ⚠️ `electron:dist:test` **只拷不组**：afterPack 源固定是 `dist/app-server`、自己不 build / 不 assemble。漏掉第 1、2 步 → 打进包的是上一次的旧 `dist/app-server`（产物 mtime 会骗你说是新的、但内容是旧的）。核验：`grep -c <本次新增/删除的文案> "dist/electron/mac-arm64/FlowshipTest.app/Contents/Resources/app-server/.next/server/app/index.html"`。
+    ⚠️ **打包必须走 pnpm**（依赖用 `pnpm install` 装、构建用 `pnpm build`）：否则 pptx 渲染引擎的安全补丁（pnpm 的 `patchedDependencies`）不应用——npm / yarn 装出来的是没补丁的原版。上面第 2 步的脚本（`assembleServerLayout`）开头有第 0 步，会按产物里的代码形状校验补丁真的在、缺补丁拒绝产出（一个文件都不拷）；可单独跑 `node scripts/verify-pptx-patch-bundle.mjs`（默认查 `.next/static`）。
   - 壳探测到名字带 test（或 env `FLOWSHIP_TEST=1`、旧名 FE_AI_FLOW_TEST 已改）自动切：端口 **8776**、数据目录 **fe-ai-flow-test**（目录名不改、用户数据在里面）、单实例锁天然独立（按 userData 算）
   - 要关 / 删的话（用户主动说时）动的也是「FlowshipTest」（名字带 test）、不会误伤正式应用
 - 验证写法：`open dist/electron/mac-arm64/FlowshipTest.app` + `curl 127.0.0.1:8776/...`。**验完默认不关窗、不删包**（见下条）。

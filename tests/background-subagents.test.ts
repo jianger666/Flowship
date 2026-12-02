@@ -617,20 +617,9 @@ describe("接线契约：客户端", () => {
     expect(block).toContain("callbacksRef.current.onBackgroundSubagents?.(jobs)");
   });
 
-  it("ChatView：订阅整份快照、同值不 setState、切任务清空，并传给 EventStream", () => {
-    const source = readSrc("components", "tasks", "chat-view.tsx");
-    expect(source).toContain("onBackgroundSubagents: (jobs) =>");
-    expect(source).toContain("backgroundSubagentJobsEqual(prev, jobs) ? prev : jobs");
-    // 切任务：上个任务的后台子代理不能串到新任务
-    const reset = sliceFrom(source, "// 切 task：清 streaming 等 UI 态", "return subscribeChatOp");
-    expect(reset).toContain("setBackgroundSubagents(NO_BACKGROUND_SUBAGENTS)");
-    const tagStart = source.indexOf("<EventStream");
-    const tag = source.slice(tagStart, source.indexOf("/>", tagStart));
-    expect(tag).toContain("backgroundSubagents={backgroundSubagents}");
-    // 与 run 状态无关：条不能被 runActive 门住（主 AI 说完一轮后它才是重点）
-    const onDone = sliceFrom(source, "onDone: (t) => {", "// 正文开始流");
-    expect(onDone).not.toContain("setBackgroundSubagents");
-  });
+  // 客户端订阅（整份快照 / 同值不 setState / 切任务清空 / done 不动清单 / 传给事件流）已是 chat 与 task 共用的实时层：
+  // 前三项见 tests/conversation-live.test.ts（帧语义）与 tests/use-conversation-live.test.ts（切任务重置、done 不动清单），
+  // 「传给事件流」由 SmoothEventStream 必填的 `live` prop 在类型层保证——两个容器都不可能漏传。
 
   it("EventStream：条画在状态行槽位之后、输入岛之前", () => {
     const source = readSrc("components", "tasks", "event-stream.tsx");

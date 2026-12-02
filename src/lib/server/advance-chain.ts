@@ -48,6 +48,13 @@ export const ADVANCE_CHAIN_INSTRUCTION_MAX = 4000;
 /** 依据（user_words，可选）长度上限（字符；写依据的那一句，不是整段粘贴） */
 export const ADVANCE_CHAIN_WORDS_MAX = 300;
 
+/** 报错 / 提示词里最多逐个列出几个自定义 action（再多只报总数，别把一屏清单塞进工具返回） */
+export const ADVANCE_CHAIN_ROSTER_MAX = 20;
+
+/** action=custom 却没给 custom_action_id 的报错原文（handler 据此精确识别、给它附上清单；不靠字符串前缀猜） */
+export const ADVANCE_CHAIN_CUSTOM_ID_MISSING_ERROR =
+  "action=custom 必须带 custom_action_id";
+
 /** 自动推进允许的目标（含 custom；dev / custom 还有额外必填，见 {@link parseAdvanceNextArgs}） */
 export const ADVANCE_CHAIN_ACTIONS = [
   "plan",
@@ -62,7 +69,6 @@ export interface AdvanceChainTarget {
   actionType: ActionType;
   customActionId?: string;
   devPushMode?: DevPushMode;
-  batchIds?: string[];
 }
 
 export interface AdvanceChain extends AdvanceChainTarget {
@@ -102,7 +108,6 @@ const asTrimmedString = (v: unknown): string =>
  *
  * - `action`：plan / build / review / ship / dev / custom；custom 必须带 `custom_action_id`
  * - `dev`（联调）会往远端推代码：必须显式 `dev_push_mode`（direct / mr），**不替用户默认选直推**
- * - `batch_ids` 只对 build 有意义，别的类型传了忽略
  * - `user_words` 可选：AI 自述的依据（用户的哪句话让它判断要推进），只展示、不核对；超长拒绝
  */
 export const parseAdvanceNextArgs = (
@@ -137,7 +142,7 @@ export const parseAdvanceNextArgs = (
 
   if (actionType === "custom") {
     const id = asTrimmedString(args.custom_action_id);
-    if (!id) return { ok: false, error: "action=custom 必须带 custom_action_id" };
+    if (!id) return { ok: false, error: ADVANCE_CHAIN_CUSTOM_ID_MISSING_ERROR };
     target.customActionId = id;
   }
 
@@ -153,14 +158,60 @@ export const parseAdvanceNextArgs = (
     target.devPushMode = mode;
   }
 
-  if (actionType === "build" && Array.isArray(args.batch_ids)) {
-    const ids = (args.batch_ids as unknown[])
-      .map(asTrimmedString)
-      .filter((x) => x.length > 0);
-    if (ids.length > 0) target.batchIds = ids;
-  }
-
   return { ok: true, target, instruction, userWords };
+};
+
+// ---------------------------------------------------------------------------
+// 自定义 action 清单文案（纯函数）
+// ---------------------------------------------------------------------------
+
+/** 清单里的一项：id 是 `custom_action_id` 的规范写法，label 是用户在面板上看到的名字 */
+export interface CustomActionRosterItem {
+  id: string;
+  label: string;
+}
+
+/**
+ * 逐个列「label」(id)，超过 {@link ADVANCE_CHAIN_ROSTER_MAX} 只列前面的并报总数（调用方保证非空）。
+ * 报错与 one-shot 提示词共用，格式只有一个源。label 是用户起的名字：去掉换行，不让它撑成多行。
+ */
+export const formatCustomActionRosterItems = (
+  roster: readonly CustomActionRosterItem[],
+): string => {
+  const shown = roster
+    .slice(0, ADVANCE_CHAIN_ROSTER_MAX)
+    .map((r) => `「${r.label.replace(/\s*\n\s*/g, " ")}」(${r.id})`)
+    .join("、");
+  return roster.length > ADVANCE_CHAIN_ROSTER_MAX
+    ? `${shown}……等共 ${roster.length} 个`
+    : shown;
+};
+
+/**
+ * 「当前可推进的自定义 action」文案：`advance_next` 对不上 / 漏填 `custom_action_id` 时拼进报错，
+ * 让 AI 当场照清单挑、不用再去文件系统里猜（它只知道用户嘴里的名字，没有 id 清单就不敢调——2026-11 实例）。
+ *
+ * - `roster === null`：清单没读出来（读盘失败）→ 返回空串，**不能说「没有」**，免得把读盘故障说成没配置；
+ * - 空清单：明说没有，并让 AI 别再试（再试也是同一个结果）；
+ * - 非空：{@link formatCustomActionRosterItems} 的清单 + 「照清单重试一次」的指引。
+ */
+export const describeCustomActionRoster = (
+  roster: readonly CustomActionRosterItem[] | null,
+): string => {
+  if (roster === null) return "";
+  if (roster.length === 0) {
+    return "当前没有可推进的自定义 action（能力页里把 skill 挂成 action、且没被关闭的才算），不用重试，收尾里如实告诉用户「需要你自己推进下一步」";
+  }
+  return `当前可推进的自定义 action：${formatCustomActionRosterItems(roster)}。只挑用户点名的那个（名字对得上的 label 或完整 id）填进 custom_action_id 重试一次；清单里没有名字对得上的就**不要**推别的——授权只到用户说的那一步，提测 / 发布这类带外部副作用的 action 不能拿名字相近的顶替——收尾里如实告诉用户「需要你自己推进下一步」`;
+};
+
+/** 报错原话 + 清单（清单读不出来 = 空串 → 原话不变）。`head` 不带句号，这里补 */
+export const appendCustomActionRoster = (
+  head: string,
+  roster: readonly CustomActionRosterItem[] | null,
+): string => {
+  const tail = describeCustomActionRoster(roster);
+  return tail ? `${head}。${tail}` : head;
 };
 
 // ---------------------------------------------------------------------------

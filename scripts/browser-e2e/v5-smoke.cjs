@@ -9,7 +9,7 @@
  * 临时 userData、窗口 show:false、本地 http fixture（127.0.0.1 随机端口）；不碰 Flowship / FlowshipTest 与 8676/8776/8876。
  *
  * 关于原生对话框：启动器 bootstrap 把 dialog.showMessageBox 桩成「立刻返回」，等于 Electron 原生框瞬间被点掉，页面不会被阻塞，
- * 测不出挂起行为。这里换成「永不返回」来模拟生产里「原生框弹着、没人点」的真实状态（探针 v5-dialog-probe.cjs 同款）。
+ * 测不出挂起行为。这里换成「永不返回」来模拟生产里「原生框弹着、没人点」的真实状态。
  */
 const { app, BrowserWindow, WebContentsView, session, ipcMain, nativeImage, dialog } = require("electron");
 const http = require("node:http");

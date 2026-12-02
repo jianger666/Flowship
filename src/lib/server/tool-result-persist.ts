@@ -613,7 +613,6 @@ const FLOWSHIP_OWN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "ask_user",
   "submit_mr",
   "set_feishu_testers",
-  "set_plan_batches",
   "create_custom_action",
   "share_to_group",
   "notify_group_testers",

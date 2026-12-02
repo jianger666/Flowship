@@ -1,8 +1,8 @@
 /**
  * 编辑已发送的消息（Codex / Cursor IDE 式：替换这条及之后的对话、从这里重跑）——客户端侧：
  *   - planEditRewind / editRewindConfirmCopy（纯函数）：会删多少、会不会还原文件、要不要先停、要不要弹确认；
- *   - 接线契约（源码）：任意一条用户消息都有编辑入口、发送走「确认 → 停 → 回退(mode:edit) → 发新消息」、
- *     回退成功但没发出去时文字放回输入框、没接 onEditRewind 就退回旧的「编辑后追加」语义。
+ *   - 接线契约（源码，只剩渲染侧）：任意一条用户消息都有编辑入口、没接 onEditInPlace 就退回旧的「编辑后追加」语义。
+ *     发送链路（确认 → 停 → 回退(mode:edit) → 发新消息 / 失败放回输入框）是行为测试，见 edit-rewind-flow / use-reply-actions。
  */
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -155,6 +155,9 @@ describe("editRewindConfirmCopy", () => {
   });
 });
 
+// 编辑流程的行为测试：
+//  - 回退那一半（确认 → 停 → 回退 → 应用，409 短重试）：tests/edit-rewind-flow.test.ts
+//  - 回退成功后「回读图 → 回退 → 让一拍 → 发新消息；失败放回输入框」+ 只有 chat 才有 editInPlace：tests/use-reply-actions.test.ts
 describe("接线契约", () => {
   it("rows：传了 onEditInPlace → 编辑入口走它、文案说明会替换；没传 → 退回旧「编辑后重发（原消息保留）」", async () => {
     const src = await read("src/components/tasks/event-stream/rows.tsx");
@@ -174,68 +177,6 @@ describe("接线契约", () => {
     expect(src).toMatch(
       /onResend &&\s*(?:!isScheduleMsg &&\s*)?(?:!isNonOwnerGroupMsg &&\s*)?\{\s*key: "resend"/,
     );
-  });
-
-  it("event-stream：onEditInPlace 只在 chat + 能发消息 + 接了 onEditRewind 时给，且不再限制最后一条", async () => {
-    const src = await read("src/components/tasks/event-stream.tsx");
-    expect(src).toMatch(
-      /onEditInPlace=\{\s*isChat && canCompose && onEditRewind\s*\?\s*handleEditInPlace\s*:\s*undefined\s*\}/,
-    );
-    // 旧的「重发」入口仍只给最后一条
-    expect(src).toMatch(/isChat && canCompose && item\.id === lastUserReplyId/);
-  });
-
-  it("event-stream.handleEditInPlace 的顺序：先回读图 → 回退 → 让一拍 → 发新消息；失败放回输入框", async () => {
-    const src = await read("src/components/tasks/event-stream.tsx");
-    const start = src.indexOf("const handleEditInPlace = useCallback(");
-    expect(start).toBeGreaterThan(0);
-    const body = src.slice(start, src.indexOf("// 最后一条用户消息：重发入口挂它", start));
-    const iPayload = body.indexOf("await buildResendPayload(");
-    const iRewind = body.indexOf("await onEditRewind(sourceEv)");
-    const iYield = body.indexOf("setTimeout(r, 50)");
-    const iSend = body.indexOf("onUserReplyRef.current?.(");
-    expect(iPayload).toBeGreaterThan(0);
-    expect(iRewind).toBeGreaterThan(iPayload); // 回退会删事件：图要在删之前取
-    expect(iYield).toBeGreaterThan(iRewind);
-    expect(iSend).toBeGreaterThan(iYield);
-    // 发的是编辑后的文本，不是原文
-    expect(body).toMatch(/\{\s*\.\.\.sourceEv,\s*text\s*\}/);
-    expect(body).toMatch(/onUserReplyRef\.current\?\.\(\s*text,/);
-    // 回退没成功不发
-    expect(body).toMatch(/if \(rewound !== "ok"\) return false;/);
-    // 发送失败：文字放回输入框（旧消息已经被删）
-    expect(body).toMatch(/if \(sent === false\) \{[\s\S]*setDraft\(/);
-    // 同一把锁防连点
-    expect(body).toContain("resendLockRef");
-  });
-
-  it("chat-view.handleEditRewind：会丢东西才确认 → 在跑先停 → mode:edit 回退（409 短重试）→ 应用回退标记与新 task", async () => {
-    const src = await read("src/components/tasks/chat-view.tsx");
-    const start = src.indexOf("const handleEditRewind = useCallback(");
-    expect(start).toBeGreaterThan(0);
-    const body = src.slice(start, src.indexOf("// C：待发送气泡直改", start));
-    const iPlan = body.indexOf("planEditRewind(");
-    const iConfirm = body.indexOf("await confirm(");
-    const iStop = body.indexOf("await stopAgentCore()");
-    const iRewind = body.indexOf("rewindChatToEvent(");
-    expect(iPlan).toBeGreaterThan(0);
-    expect(iConfirm).toBeGreaterThan(iPlan);
-    expect(iStop).toBeGreaterThan(iConfirm); // 确认之前不能先把当前回复停了
-    expect(iRewind).toBeGreaterThan(iStop);
-    expect(body).toMatch(/if \(plan\.needsConfirm\) \{/);
-    expect(body).toMatch(/if \(plan\.needsStop && !\(await stopAgentCore\(\)\)\) return "failed";/);
-    expect(body).toMatch(/mode: "edit"/);
-    expect(body).toMatch(/err\.status === 409/);
-    expect(body).toMatch(/onRewoundRef\.current\?\.\(result\.rewound\)/);
-    expect(body).toMatch(/onTaskUpdateRef\.current\(result\.task\)/);
-    // 取消 / 失败都不让上层继续发送
-    expect(body).toContain('return "cancelled"');
-    expect(body).toContain('return "failed"');
-    // 稳定回调：读 ref 里的最新 task，不把 task 放进依赖
-    expect(body).toContain("latestTaskRef.current");
-    expect(body).toMatch(/\[confirm, stopAgentCore\]/);
-    // 接到 EventStream
-    expect(src).toMatch(/onEditRewind=\{handleEditRewind\}/);
   });
 
   it("task-store：rewindChatToEvent 带 mode 才把它写进请求体；缺省体不变", async () => {

@@ -21,16 +21,10 @@ import { fingerprintFromChatSendArgs } from "@/lib/chat-payload-fingerprint";
 import {
   emptyChatOpState,
   findReusableUncertainOperation,
-  normalizeLedgerOutcome,
   reduceChatOperation,
   type ChatOperation,
 } from "@/lib/chat-pending-reconcile";
-import {
-  MESSAGE_OP_FAILURE_OUTCOMES,
-  MESSAGE_OP_OUTCOMES,
-  decodeMessageOpOutcome,
-  normalizeWireOutcomeToLedger,
-} from "@/lib/message-op-schema";
+
 import {
   __resetTaskTerminalForTests,
   classifyWatchHttpStatus,
@@ -55,62 +49,6 @@ const op = (
 });
 
 describe("R37-① outcome 全枚举表驱动 server→JSON→client", () => {
-  it("除 delivered 外全部 failed；未知 fail-closed", () => {
-    for (const outcome of MESSAGE_OP_OUTCOMES) {
-      // 模拟 server→JSON→client
-      const wire = JSON.parse(JSON.stringify({ outcome })) as {
-        outcome: string;
-      };
-      const decoded = decodeMessageOpOutcome(wire.outcome);
-      expect(decoded.known).toBe(true);
-      if (!decoded.known) continue;
-      const ledger = normalizeWireOutcomeToLedger(wire.outcome);
-      if (outcome === "delivered") {
-        expect(ledger).toBe("delivered");
-      } else {
-        expect(MESSAGE_OP_FAILURE_OUTCOMES).toContain(outcome);
-        expect(ledger).toBe("failed");
-      }
-      // HTTP settled / queue_state 同入口
-      let state = emptyChatOpState();
-      state = reduceChatOperation(state, {
-        type: "register",
-        op: op({
-          itemId: `cq_${outcome}`,
-          payloadFingerprint: "fp",
-          displayText: outcome,
-        }),
-      }).state;
-      state = reduceChatOperation(state, {
-        type: "http_settled",
-        itemId: `cq_${outcome}`,
-        outcome: wire.outcome,
-      }).state;
-      expect(state.outcomes[`cq_${outcome}`]).toBe(
-        outcome === "delivered" ? "delivered" : "failed",
-      );
-    }
-
-    // Codex 6/6 反例：曾被启发式当成 delivered
-    for (const bad of [
-      "stopped",
-      "error",
-      "no_session",
-      "task_gone",
-      "rewound",
-      "deleted",
-      "flush_error",
-    ] as const) {
-      expect(normalizeLedgerOutcome(bad)).toBe("failed");
-    }
-
-    // 未知值绝不默认 delivered
-    expect(decodeMessageOpOutcome("weird_new_reason").known).toBe(false);
-    expect(normalizeLedgerOutcome("weird_new_reason")).toBe("unknown");
-    expect(normalizeLedgerOutcome(undefined)).toBe("unknown");
-    expect(normalizeLedgerOutcome("")).toBe("unknown");
-  });
-
   it("queue_state recentSettled 与 http_settled 同结果", () => {
     const itemId = "cq_qs_align";
     let viaHttp = emptyChatOpState();

@@ -64,9 +64,6 @@ export const findOccurrenceRanges = (
   return ranges;
 };
 
-export const countOccurrences = (text: string, query: string): number =>
-  findOccurrenceRanges(text, query).length;
-
 export interface SearchOccurrence {
   globalIndex: number;
   ownerId: string;

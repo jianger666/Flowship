@@ -223,6 +223,11 @@ export interface PickedElement {
 /** `clearBrowsingData` 的结果：被终止并重新加载的已打开标签数（无痕 / 空白页 / 非 http(s) 的标签不计） */
 export interface ClearBrowsingDataResult {
   reloadedTabs: number;
+  /**
+   * 没能让页面停下、页面还停在原地的标签数（页面在等用户回答 alert / confirm、渲染进程卡死……）——它们里的 JS 仍可能把登录态写回。
+   * 只在 > 0 时才有这个字段；老壳没有它（当 0 处理）
+   */
+  skippedTabs?: number;
 }
 
 /** preload 暴露给渲染进程的浏览器桥（契约 §5） */

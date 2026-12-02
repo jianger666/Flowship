@@ -23,7 +23,6 @@ import {
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
 import type { Task } from "@/lib/types";
 import {
-  applyUserReplyTerminal,
   dropPendingByItemId,
   markPendingUncertain,
   reconcilePendingWithQueueState,
@@ -75,7 +74,7 @@ const { setFailpoint, clearFailpoints } = await import(
   "@/lib/server/failpoints"
 );
 const taskFsCore = await import("@/lib/server/task-fs-core");
-const { clearEventSeqCounter, readEvents, taskDir, writeMeta } = taskFsCore;
+const { clearEventSeqCounter, taskDir, writeMeta } = taskFsCore;
 const {
   closeChatSessionUnconditional,
   hasChatSession,
@@ -456,111 +455,6 @@ describe("R34-4：QueueOperation 幂等受理", () => {
     expect(body.outcome).toBe("stopped");
     // 禁止再 append
     expect(listChatQueueItemIds(TASK_ID)).not.toContain(clientItemId);
-  });
-});
-
-describe("R34-6：direct user_reply 带 clientItemId", () => {
-  it("③ 两 tab 同文案：direct 带 id 只清 A，B 保留到自己终态", async () => {
-    // 无会话 → chat-reply 走起新会话 direct 路径
-    mockCreate.mockResolvedValue({
-      agentId: "agent_direct_r35",
-      close: vi.fn(),
-      send: vi.fn().mockResolvedValue(makeFakeRun()),
-    });
-
-    const tabA = "cq_tab_a_direct";
-    const tabB = "cq_tab_b_queued";
-    const sameText = "same-copy-r35";
-
-    // A：direct 200
-    const resA = await chatReplyPost(
-      new Request(`http://local/api/tasks/${TASK_ID}/chat-reply`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: sameText,
-          clientItemId: tabA,
-          bootArgs: BOOT,
-        }),
-      }),
-      { params: Promise.resolve({ id: TASK_ID }) },
-    );
-    expect([200, 202]).toContain(resA.status);
-
-    const events = await readEvents(TASK_ID);
-    const directReply = events.find(
-      (e) =>
-        e.kind === "user_reply" &&
-        e.meta &&
-        (e.meta as { queueItemId?: string }).queueItemId === tabA,
-    );
-    // 若走了 202 队列优先，至少保证有带 id 的 user_reply；direct 路径必有
-    if (resA.status === 200) {
-      expect(directReply).toBeTruthy();
-      expect(directReply!.meta).toMatchObject({ queueItemId: tabA });
-    }
-
-    // 前端两 tab pending
-    let pendingA: Array<{
-      itemId: string;
-      displayText: string;
-      persistence?: "sending" | "persisted"; terminalKnowledge?: "none" | "unknown"; networkUncertain?: boolean;
-    }> = [{ itemId: tabA, displayText: sameText }];
-    let pendingB: Array<{
-      itemId: string;
-      displayText: string;
-      persistence?: "sending" | "persisted"; terminalKnowledge?: "none" | "unknown"; networkUncertain?: boolean;
-    }> = [{ itemId: tabB, displayText: sameText }];
-    let settledA: string[] = [];
-    let settledB: string[] = [];
-
-    // 用带 id 的 direct 事件对账（R34-6 契约）
-    const ev = {
-      text: sameText,
-      meta: { queueItemId: tabA },
-    };
-    const a1 = applyUserReplyTerminal(pendingA, settledA, ev);
-    pendingA = a1.pending;
-    settledA = a1.settled;
-    const b1 = applyUserReplyTerminal(pendingB, settledB, ev);
-    pendingB = b1.pending;
-    settledB = b1.settled;
-    // R36-2：user_reply → 标 persisted，不摘 pending / 不记 settled
-    expect(pendingA).toHaveLength(1);
-    expect(pendingA[0]?.persistence).toBe("persisted");
-    expect(settledA).not.toContain(tabA);
-    expect(pendingB).toEqual([{ itemId: tabB, displayText: sameText }]);
-
-    // B 自己的 user_reply → 同样 persisted
-    const b2 = applyUserReplyTerminal(pendingB, settledB, {
-      text: sameText,
-      meta: { queueItemId: tabB },
-    });
-    expect(b2.pending).toHaveLength(1);
-    expect(b2.pending[0]?.persistence).toBe("persisted");
-    expect(b2.settled).not.toContain(tabB);
-  });
-
-  it("③ 无 id 旧事件仍可按 displayText 兜底（兼容）", () => {
-    const prev: Array<{
-      itemId: string;
-      displayText: string;
-      persistence?: "sending" | "persisted"; terminalKnowledge?: "none" | "unknown"; networkUncertain?: boolean;
-    }> = [
-      { itemId: "old_1", displayText: "legacy" },
-      { itemId: "old_2", displayText: "legacy" },
-    ];
-    const next = applyUserReplyTerminal(prev, [], {
-      text: "legacy",
-      meta: null,
-    });
-    // R36-2：只把第一条文案匹配标为 persisted
-    expect(next.pending[0]?.persistence).toBe("persisted");
-    expect(next.pending[0]?.itemId).toBe("old_1");
-    expect(next.pending[1]).toEqual({
-      itemId: "old_2",
-      displayText: "legacy",
-    });
   });
 });
 

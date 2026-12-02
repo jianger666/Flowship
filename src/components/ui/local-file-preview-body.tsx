@@ -9,7 +9,7 @@
  * 类型 → viewer：
  *   code / text → CodeViewer（行号 / 着色 / 查找 / 编辑）；json → JsonViewer（树 / 源码）
  *   markdown → MarkdownViewer（预览 + 目录 + 查找 / 源码）   csv → CsvViewer（表格 / 源码）
- *   xlsx → TableViewer（多 sheet）   docx → DocumentPane（目录 + 查找）   pptx → SlidesViewer（文字大纲）
+ *   xlsx → TableViewer（多 sheet）   docx → DocumentPane（目录 + 查找）   pptx → SlidesViewer（按原样渲染版式，浏览器内解析）
  *   image → ImageViewer   svg → SvgViewer（图像 / 源码）   archive → ArchiveViewer   pdf → 浏览器内置 PDF 查看器
  * HTML / HTM 不在这里：一律交给系统浏览器（resolveLocalFileOpenTarget），不自己渲染。
  */
@@ -55,7 +55,7 @@ const noopDirty = () => {};
 const noopSaved = () => {};
 const noopReload = () => {};
 
-/** 图片通道的缓存键：文件被改写后同一个 URL 也要重新取（本机通道是 no-cache，但 <img> 对同 src 不会重新发起） */
+/** 本机字节通道的缓存键：文件被改写后同一个 URL 也要重新取（通道是 no-cache，但 <img> 对同 src 不会重新发起；pptx 查看器则靠它判断「该重新渲染了」） */
 const withVersion = (url: string, mtimeMs: number): string => `${url}${url.includes("?") ? "&" : "?"}v=${Math.round(mtimeMs)}`;
 
 const Centered = ({ children }: { children: ReactNode }) => (
@@ -195,8 +195,8 @@ export const LocalFilePreviewBody = ({
       return <CsvViewer {...codeProps(data)} table={data.table} />;
 
     case "pptx":
-      if (!data.slides) break;
-      return <SlidesViewer slides={data.slides} slideCount={data.slideCount} />;
+      if (!data.mediaPath) break;
+      return <SlidesViewer src={withVersion(data.mediaPath, data.mtimeMs)} />;
 
     case "archive":
       if (!data.entries) break;

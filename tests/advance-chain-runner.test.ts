@@ -194,17 +194,11 @@ describe("done 帧 → 触发", () => {
     expect(h.events).toEqual([]);
   });
 
-  it("dev / custom / build 的附加参数原样透传", async () => {
+  it("dev / custom 的附加参数原样透传", async () => {
     registerAdvanceChain(mkChain({ actionType: "dev", devPushMode: "mr" }));
     handleAdvanceChainFrame(T, done(true));
     await flush();
     expect(h.advance.mock.calls[0]![0]).toMatchObject({ actionType: "dev", devPushMode: "mr" });
-
-    h.advance.mockClear();
-    registerAdvanceChain(mkChain({ actionType: "build", batchIds: ["b1"] }));
-    handleAdvanceChainFrame(T, done(true));
-    await flush();
-    expect(h.advance.mock.calls[0]![0]).toMatchObject({ requestedBatchIds: ["b1"] });
 
     h.advance.mockClear();
     registerAdvanceChain(mkChain({ actionType: "custom", customActionId: "ca_1" }));

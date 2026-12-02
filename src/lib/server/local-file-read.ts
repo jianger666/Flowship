@@ -25,7 +25,6 @@ import {
   withSoftTimeout,
 } from "@/lib/server/office-zip-guard";
 import { MAX_EDIT_BYTES } from "@/lib/server/local-file-write";
-import { extractPptxSlides } from "@/lib/server/pptx-extract";
 
 /**
  * 文本类最多读 512KB；字符展示再截到 20 万（查看器按行虚拟化渲染，几千行不卡；
@@ -46,8 +45,6 @@ export const MAX_CELL_CHARS = 2000;
 export const MAX_ARCHIVE_PREVIEW_BYTES = 100 * 1024 * 1024;
 /** 压缩包预览最多带回的条目数 */
 export const MAX_ARCHIVE_PREVIEW_ENTRIES = 5000;
-/** pptx 抽文本软超时 */
-export const PPTX_EXTRACT_TIMEOUT_MS = 15_000;
 
 /**
  * docx / xlsx 预览的文件大小上限（压缩包本身的大小）。
@@ -257,18 +254,17 @@ export const readLocalFileForPreview = async (
       };
     }
     assertOfficePreviewSize(stat.size);
-    const buf = await fs.readFile(real);
-    if (!looksLikeZip(buf)) {
+    // 版式渲染在浏览器里做（slides-viewer 把字节交给 @aiden0z/pptx-renderer 解 zip → DOM）：
+    // 这里不解析内容，只做大小上限 + zip 魔数两道前置检查，非 zip 直接给明确原因；
+    // 真正把字节交出去的 local-file-bytes 路由会再过 zip bomb 守卫（浏览器取字节的唯一入口）
+    if (!looksLikeZip(await readHead(real, 4))) {
       return { ...base, previewable: false, reason: "文件不是有效的 pptx（不是 zip 容器）" };
     }
-    // 与 docx / xlsx 同一套守卫：先挡 zip bomb，再读条目
-    await assertSafeOfficeZipDeep(buf, "pptx");
-    const { slides, slideCount } = await withSoftTimeout(
-      extractPptxSlides(buf),
-      PPTX_EXTRACT_TIMEOUT_MS,
-      `pptx 解析超时（>${PPTX_EXTRACT_TIMEOUT_MS / 1000}s），文件可能过于复杂，请用系统应用打开`,
-    );
-    return { ...base, previewable: true, slides, slideCount };
+    return {
+      ...base,
+      previewable: true,
+      mediaPath: `/api/system/local-file-bytes?path=${encodeURIComponent(real)}`,
+    };
   }
 
   if (kind === "archive") {

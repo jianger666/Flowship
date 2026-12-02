@@ -1,5 +1,5 @@
 /**
- * task 说话条：发送 POST 期间编辑器不再锁灰（第二轮 review V5-01）
+ * 输入条：发送 POST 期间编辑器不再锁灰（第二轮 review V5-01；chat / task 共用）
  *
  * 旧：`disabled={submitting}` + `useRichInput({ disabled: submitting })`——整个发送 POST
  * （长会话下 resume 要一两分钟）期间编辑器灰着不可编辑，POST 返回后不重新聚焦，
@@ -12,20 +12,13 @@
  * - POST 返回后把焦点还回编辑器（只在焦点掉到 body / 停在输入条内按钮上时；用户已去别处不抢）；
  * - 因为发送期间输入框可能已经有新内容，**失败恢复**不能再整个覆盖：原文放前、新敲的接后。
  *
- * 纯函数测试 + 接线源码契约（UI 在 node 下跑不起来，见 vitest.config.ts）。
+ * 这里是纯函数测试；接线（编辑器不锁、同步闩防双发、发送后补焦、失败合并恢复）在
+ * tests/use-conversation-composer.test.ts 里用真 hook 测行为——输入条 chat / task 现在是同一份。
  */
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { shouldRefocusComposerAfterSend } from "@/lib/composer-refocus";
 import { mergeRestoredList, mergeRestoredText } from "@/lib/talk-draft-merge";
-
-const readSrc = (...seg: string[]): string =>
-  readFileSync(
-    path.resolve(import.meta.dirname, "..", "src", ...seg),
-    "utf-8",
-  );
 
 const node = (name: string, inside: unknown[] = []) => ({
   name,
@@ -181,49 +174,5 @@ describe("mergeRestoredList：路径 / 图片失败恢复合并", () => {
     const dup = { id: "2", data: "AAA" };
     const b = { id: "3", data: "BBB" };
     expect(mergeRestoredList([a], [dup, b], (i) => i.data, 6)).toEqual([a, b]);
-  });
-});
-
-describe("接线源码契约", () => {
-  const src = readSrc("components", "tasks", "task-talk-composer.tsx");
-
-  it("useRichInput 选项里不再有 disabled（附件 handler 也不因发送中被短路）", () => {
-    const start = src.indexOf("useRichInput({");
-    const block = src.slice(start, src.indexOf("});", start));
-    expect(start).toBeGreaterThan(0);
-    expect(block).not.toMatch(/disabled/);
-  });
-
-  it("ConversationComposer 不再给编辑器 disabled={submitting}；发送键仍靠 submitting={submitting}", () => {
-    expect(src).not.toMatch(/disabled=\{submitting\}/);
-    expect(src).toContain("submitting={submitting}");
-  });
-
-  it("提交闩锁用 ref：先于 state 判断、先于去重 toast，finally 里释放", () => {
-    expect(src).toContain("submitLatchRef");
-    const handle = src.slice(src.indexOf("const handleSubmit = async"));
-    const latchCheck = handle.indexOf("submitLatchRef.current");
-    expect(latchCheck).toBeGreaterThan(0);
-    expect(latchCheck).toBeLessThan(handle.indexOf("getPendingQuestionSend(task.id)"));
-    expect(handle).toMatch(/finally\s*\{[\s\S]*submitLatchRef\.current = false/);
-  });
-
-  it("POST 返回后还焦点：走 shouldRefocusComposerAfterSend、调 rich.focus、放在 finally 里（成功 / 失败 / 排队都覆盖）", () => {
-    expect(src).toContain("shouldRefocusComposerAfterSend(");
-    const fin = src.slice(src.lastIndexOf("finally {"));
-    expect(fin).toContain("submitLatchRef.current = false");
-    expect(fin).toMatch(/refocus\w*\(/);
-    expect(src).toMatch(/rich\.focus\(\)/);
-  });
-
-  it("失败恢复走合并（原文在前、新敲的在后）；不再无脑 setValue 覆盖", () => {
-    expect(src).toContain("mergeRestoredText(");
-    expect(src).toContain("mergeRestoredList(");
-    expect(src).not.toMatch(/\(t\) => rich\.setValue\(t\)/);
-  });
-
-  it("切模型 / 切提供方在发送飞行中仍禁用（busy 含 submitting）——那是另一回事、不随编辑器解锁", () => {
-    expect(src).toMatch(/const busy = submitting \|\| isRunning/);
-    expect(src).toMatch(/disabled=\{busy \|\| savingProvider/);
   });
 });

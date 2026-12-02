@@ -281,11 +281,6 @@ describe("N5 回放里比本地窗口首条还早的事件不再被接到末尾"
     expect(cur.events.some((e) => e.id === local.events[299]!.id)).toBe(false);
   });
 
-  it("契约：page.tsx 把 meta.replay 透传给 appendTaskEvent、ChatView 把 meta 透传给 onEventAppend", () => {
-    const root = path.resolve(import.meta.dirname, "..");
-    const page = readFileSync(path.join(root, "src/app/tasks/[id]/page.tsx"), "utf-8");
-    const chat = readFileSync(path.join(root, "src/components/tasks/chat-view.tsx"), "utf-8");
-    expect(page).toMatch(/appendTaskEvent\(prev, ev, \{ replay: meta\?\.replay === true \}\)/);
-    expect(chat).toContain("onEventAppendRef.current(ev, meta);");
-  });
+  // 接线：task / chat 两种形态的 SSE 落盘事件都经 lib/conversation-live 交给同一个 sink.appendEvent（meta 原样透传，
+  // 回放标记不丢——见 tests/conversation-live.test.ts「meta 原样透传」），页面的 appendStreamEvent 再带着 replay 调 appendTaskEvent。
 });

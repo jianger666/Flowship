@@ -583,19 +583,19 @@ const SettingsPage = () => {
             </CardHeader>
             <CardContent>
               <BrowserSection
-                evaluateEnabled={settings.browserEvaluateEnabled === true}
+                evaluateEnabled={settings.browserEvaluateEnabled !== false}
                 onEvaluateEnabledChange={(v) =>
                   saveFieldValue("browserEvaluateEnabled", v)
                 }
-                recordInputValues={settings.browserRecordInputValues === true}
+                recordInputValues={settings.browserRecordInputValues !== false}
                 onRecordInputValuesChange={(v) =>
                   saveFieldValue("browserRecordInputValues", v)
                 }
-                storageAccess={settings.browserStorageAccess === true}
+                storageAccess={settings.browserStorageAccess !== false}
                 onStorageAccessChange={(v) =>
                   saveFieldValue("browserStorageAccess", v)
                 }
-                pagePermissions={settings.browserPagePermissions === true}
+                pagePermissions={settings.browserPagePermissions !== false}
                 onPagePermissionsChange={(v) =>
                   saveFieldValue("browserPagePermissions", v)
                 }
@@ -607,7 +607,7 @@ const SettingsPage = () => {
                 onNetworkBodyReadChange={(v) =>
                   saveFieldValue("browserNetworkBodyRead", v)
                 }
-                advancedTools={settings.browserAdvancedTools === true}
+                advancedTools={settings.browserAdvancedTools !== false}
                 onAdvancedToolsChange={(v) =>
                   saveFieldValue("browserAdvancedTools", v)
                 }

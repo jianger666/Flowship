@@ -3,7 +3,7 @@
  *   A. readDiskReading（statfs 注入）：分级边界、量不到、目录不存在逐级向上找、不死循环、只读不写
  *   B. GET 路由（真实 statfs）：形状、no-store、数据目录还没建也能量、响应里没有路径、statfs 抛了不报 500
  *   C. 路由源码契约：量的是数据根（dataRoot）不是 tasks 子目录、不接收任何输入、no-store
- * 页面怎么用它见 low-disk-poller.test.ts / low-disk-wiring.test.ts；与壳侧口径的对账见 low-disk.test.ts。
+ * 页面怎么用它见 low-disk-poller.test.ts；与壳侧口径的对账见 low-disk.test.ts。
  * ⚠ 没有在真的写满的盘上跑过；「量不到」用注入 / mock 的 statfs 模拟。
  */
 import fs from "node:fs";

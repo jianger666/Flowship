@@ -196,11 +196,6 @@ export const buildRunNotFinishedError = (
 const TRANSIENT_AUTH_RE =
   /Authentication error.*try logging out and back in/i;
 
-export const isTransientAuthError = (rawMessage: string, err: unknown): boolean => {
-  const summary = summarizeRunFailure(rawMessage, err);
-  return TRANSIENT_AUTH_RE.test(summary.detail);
-};
-
 /**
  * run 失败是否值得自动重连（V0.13.x、用户拍板「网络波动断了要自动重连 5 次」）：
  * - 裸 status=error 无诊断（isConnectionDrop：长连接断 / 额度用完 SDK 层不可分——

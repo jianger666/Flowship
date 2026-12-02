@@ -674,12 +674,39 @@ export const sendCardMessageToChat = async (
   return extractSendResult(rec);
 };
 
-/** 建卡实体 → 发到群聊（需求群分享用） */
+/**
+ * 「建卡实体」那一步抛出的错误登记簿（第 40 轮评审 P3-2）。
+ *
+ * 往群里发一张卡是两步：① {@link createCardEntity}（`POST cardkit/v1/cards`，只产出一个 card_id，**不会**往任何群里落消息）→
+ * ② {@link sendCardMessageToChat}（按 card_id 发 interactive 消息）。两步失败，对「消息有没有可能已经落群」是两回事：
+ * ① 失败（lark-cli 超时 / 飞书拒收 / win32 命令行预检 `ARGV_TOO_LONG` / 回包缺 card_id…）= **一定没发**，最多留下一个没人引用的孤儿卡片实体；
+ * ② 失败（超时 / 回包丢了 / 缺 message_id）= 结果不明，飞书可能已经把消息落了群。
+ * 提测 @ 的防重占位要靠它把前者从后者里分出来（见 feishu-group `shareToRequirementGroup`）。
+ *
+ * 用 WeakSet 登记、不往错误上挂字段：`LarkApiError` 的形状不变，`instanceof` / `code` / `raw` / `toEqual` / 序列化 / 日志都看不到这个记号；
+ * 抛出去的仍是同一个错误对象。只记「建卡」这一步——发消息那一步的错**不**记：证明不了没发出去，调用方没有记号就按结果不明处理（保守）。
+ */
+const cardCreateStageErrors = new WeakSet<object>();
+
+/** 这个错是不是 {@link sendInteractiveCardToChat} 在「建卡实体」那一步抛的——是 = 一条消息都没发出去 */
+export const isCardCreateStageError = (err: unknown): boolean =>
+  typeof err === "object" && err !== null && cardCreateStageErrors.has(err);
+
+/**
+ * 建卡实体 → 发到群聊（需求群分享用）。
+ * 建卡那一步抛的错会被 {@link isCardCreateStageError} 认出来（一定没发）；发消息那一步抛的错不带记号（结果不明）。
+ */
 export const sendInteractiveCardToChat = async (
   chatId: string,
   cardJson: unknown,
 ): Promise<SendMessageResult & { card_id: string }> => {
-  const created = await createCardEntity(cardJson);
+  let created: { card_id: string };
+  try {
+    created = await createCardEntity(cardJson);
+  } catch (err) {
+    if (typeof err === "object" && err !== null) cardCreateStageErrors.add(err);
+    throw err;
+  }
   const sent = await sendCardMessageToChat(chatId, created.card_id);
   return { ...sent, card_id: created.card_id };
 };
@@ -1139,32 +1166,6 @@ export const downloadMessageResource = async (
 };
 
 /**
- * `+messages-mget` 回包解析（纯函数）。字段名锁死：`data.messages[].content / msg_type`
- * （16:03 线上实包实证；`messages` 列表接口走的是 `data.items`，别混）。
- */
-export const parseMgetMessages = (
-  rec: unknown,
-): Array<{ content: string; msgType: string }> => {
-  const raw = rec as { data?: unknown } | null | undefined;
-  const data =
-    raw?.data !== undefined
-      ? (raw.data as Record<string, unknown>)
-      : (rec as Record<string, unknown>);
-  const msgs = Array.isArray(data?.messages)
-    ? (data.messages as Array<Record<string, unknown>>)
-    : [];
-  return msgs.map((m) => ({
-    content: typeof m.content === "string" ? m.content : "",
-    msgType:
-      typeof m.msg_type === "string"
-        ? m.msg_type
-        : typeof m.message_type === "string"
-          ? (m.message_type as string)
-          : "",
-  }));
-};
-
-/**
  * `+messages-mget` 单条详情（引用消息用）：正文 + 类型 + 发送人 + 所在群。
  *
  * 字段形态与 `+chat-messages-list`（parseHistoryResponse）同源（lark-cli 同一套 compact 转换）：
@@ -1192,7 +1193,7 @@ export interface InboundMessageDetail {
 
 const mgetStr = (v: unknown): string => (typeof v === "string" ? v : "");
 
-/** `+messages-mget` 回包 → 详情数组（纯函数；与 parseMgetMessages 同一份 data 抽取口径） */
+/** `+messages-mget` 回包 → 详情数组（纯函数） */
 export const parseMgetMessageDetails = (rec: unknown): InboundMessageDetail[] => {
   const raw = rec as { data?: unknown } | null | undefined;
   const data =
@@ -1274,18 +1275,6 @@ export const fetchInboundMessageDetail = async (
   }
 };
 
-/**
- * 按 message_id 单条取消息正文（关联消费：空 @ 指回卡片时把被指内容取回来）。
- * 语义同 {@link fetchInboundMessageDetail}，只返回正文 + 类型。
- */
-export const fetchInboundMessageText = async (
-  messageId: string,
-  timeoutMs = 15_000,
-): Promise<{ text: string; msgType: string } | null> => {
-  const d = await fetchInboundMessageDetail(messageId, timeoutMs);
-  return d ? { text: d.text, msgType: d.msgType } : null;
-};
-
 /** 给消息加表情回执 */
 export const addReaction = async (
   messageId: string,
@@ -1306,22 +1295,6 @@ export const addReaction = async (
     (typeof data.reactionId === "string" && data.reactionId) ||
     "";
   return { reaction_id: reactionId };
-};
-
-/** 撤掉自己点的表情 */
-export const removeReaction = async (
-  messageId: string,
-  reactionId: string,
-): Promise<void> => {
-  await runLark([
-    "im",
-    "reactions",
-    "delete",
-    "--message-id",
-    messageId,
-    "--reaction-id",
-    reactionId,
-  ]);
 };
 
 // ----------------- auth status（本机凭据快照、零网络零 scope） -----------------

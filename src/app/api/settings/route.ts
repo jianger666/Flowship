@@ -4,7 +4,7 @@
  * 落 `dataRoot()/config.json`（跟 FLOWSHIP_DATA_DIR、Electron 下在 userData/data）：
  * 明文 JSON、不绑 origin、主进程也能读、备份 / 同步 test 直接拷文件。
  *
- * 读配置走 `/api/settings/full`（仅 loopback、拿真值）；本 route 只保留 PUT。
+ * 读配置走 `/api/settings/full`（仅 loopback、拿真值）；本 route 只写、不读：PUT = 整份写，PATCH = 字段级补丁（第三轮 D1-01，见下）。
  */
 import { NextResponse } from "next/server";
 
@@ -26,10 +26,11 @@ import { DEFAULT_MEEGLE_PROJECT } from "@/lib/types";
 export const runtime = "nodejs";
 
 /**
- * 写配置：PUT /api/settings、body = 整份 settings 对象、返 { ok, settings: 最终盘上内容 }
+ * 写配置：PUT /api/settings、body = 整份 settings 对象、成功返 `{ ok: true }`（**不回传 settings**：客户端 putSettings 从不读响应体，
+ * 原来回传的「脱敏版」只遮了 apiKey / gitToken / provider key，公司环境密码、MCP env / headers 仍是原文——声称脱敏实际没脱，第三轮 D1-09；
+ * 所以 CR-01「响应里的 settings 也脱敏」已不适用，响应里根本没有 settings）。
  * 原子写（tmp + rename）防写一半损坏（沿用 task-fs 的 meta 落盘方式）。
  *
- * CR-01：响应里的 settings 也脱敏。
  * CR-08：读改写串行化在 settings-fs.putSettingsFile（globalThis 写链）——
  * 两个快速 PUT 不会乱序互相覆盖。
  * 读失败（error）拒绝写入，避免用客户端缓存覆盖损坏但可能可修复的原文件。
@@ -131,7 +132,7 @@ const finishWrite = async (
       err instanceof Error ? err.message : err,
     );
   }
-  // 不再回传 settings：客户端（putSettings）从不读响应体，而 maskSettingsSecrets 只遮 apiKey / gitToken / provider key，
+  // 不再回传 settings：客户端（putSettings）从不读响应体；原来回传的「脱敏版」只遮 apiKey / gitToken / provider key，
   // 响应里的公司环境密码、MCP env / headers 仍是原文——「声称脱敏、实际没脱」（第三轮 D1-09）。回 { ok } 就够了
   return NextResponse.json({ ok: true });
 };

@@ -35,6 +35,7 @@ import type {
   FlowshipToolDef,
   FlowshipToolResult,
 } from "../flowship-tools";
+import { isGroupNonOwnerTurnActive } from "../non-owner-turn-guard";
 import { onWaitsCancelled } from "../session-wait";
 import { hasOpenDesktopSession, markDesktopSessionClosed } from "../desktop/open-sessions";
 import { appendUserActivity, fetchPendingUserActivity, TOOL_ACTIVITY_HEADER } from "./activity";
@@ -416,7 +417,18 @@ const run = async <R>(ctx: FlowshipToolContext | undefined, spec: RunSpec<R>): P
     track(ctx, -1);
   }
 
-  if (spec.attachActivity !== false && !(isError && NO_ACTIVITY_CODES.has(code))) {
+  // 群里非属主触发的一轮（含「提示词开关关着的同权轮」与「属主轮里引用了外来内容」）不附「用户刚才的操作」：
+  // 这段摘要含所有者在浏览器里键入的非敏感字段内容（出厂默认开「记录输入」之后每台机器都有），这一轮是别人在驱动、回复还会发到群里。
+  // 红线按「谁在驱动这一轮」划，不按「回复发到哪」：属主本人在群里说的话是属主自己的指令（`OWNER_GROUP_NOTE` 写明「同他在输入条里说的一样对待」），
+  // 算属主轮、照常附带——这一轮 AI 本来就能 browser_read / snapshot 读整页，摘要与之同级，不单列成新的暴露面
+  //（第 38 轮评审 P3-1 的取舍，口径见 BROWSER-AUTOMATION §10；`tests/browser-tools.test.ts` 的「属主本人的群消息」用例钉着）。
+  // 消息尾部那条通路（activity.ts 的 `shouldAttachBrowserNote`）只看 source、分不出属主与非属主，对 feishu_group 一律不附——
+  // 是更保守的超集，不是同一条判据。这里不能拉：一拉就 markSeen，摘要会被这一轮吞掉、所有者下一轮看不到；不拉则它原样留给所有者自己的下一轮。
+  if (
+    spec.attachActivity !== false &&
+    !(isError && NO_ACTIVITY_CODES.has(code)) &&
+    !isGroupNonOwnerTurnActive(taskId)
+  ) {
     const pending = await fetchPendingUserActivity(taskId);
     if (pending) {
       appendUserActivity(b, pending.entries, {
@@ -1273,28 +1285,43 @@ const askTool: FlowshipToolDef = {
   parameters: TBObject({ message: TBString() }),
   handler: guarded(async (args, ctx) => {
     const message = reqStr(args, "message").trim().slice(0, 500);
+    // 群里非属主触发的一轮（同权轮 / 引用外来内容的轮）：这一轮是别人在驱动、回复会发到群里，所有者在浏览器里做过什么
+    // （含「记录输入」记下的字段内容）不能随这次返回送进来——与 run() 里自动附带那条通路同一条判据（属主本人的群消息算属主轮，口径见 run() 的注释）。
+    // 真正的送达点在壳侧 session.#finishAsk（返回 entries 的同时 markSeen），只在这里的 render 里跳过拦不住——它已经把摘要标成已读了，
+    // 所以请求里明说 withActivity:false，壳侧既不返回也不标已读（摘要原样留给所有者自己的下一轮）。属主轮的参数形状不变（不带这个字段）。
+    const groupTurn = !!ctx?.taskId && isGroupNonOwnerTurnActive(ctx.taskId);
     return run<AskResult>(ctx, {
       op: "ask_user_to_act",
-      args: { message, timeoutMs: ASK_DEFAULT_TIMEOUT_MS },
+      args: { message, timeoutMs: ASK_DEFAULT_TIMEOUT_MS, ...(groupTurn ? { withActivity: false } : {}) },
       timeoutMs: ASK_DEFAULT_TIMEOUT_MS + WAITING_SLACK_MS,
       attachActivity: false,
       render: (r, b) => {
         const note = typeof r?.note === "string" && r.note.trim() ? r.note.trim() : "";
-        const entries = (r?.entries ?? []).filter((e) => e.actor === "user" || e.actor === "system");
+        // 等待最长 30 分钟，期间这一轮的性质可能变（属主轮里中途并入了群里别人写的内容）；渲染时再看一次，任何一次是群轮都不渲染（宁可丢也不外送）
+        const showActivity = !groupTurn && !(ctx?.taskId && isGroupNonOwnerTurnActive(ctx.taskId));
+        const entries = showActivity ? (r?.entries ?? []).filter((e) => e.actor === "user" || e.actor === "system") : [];
+        // 壳侧 #finishAsk 对 done / skipped / timeout 三种结局都返回条目并标已读（只有 cancelled 不返回、不标）——三种都得渲染，
+        // 否则条目被消耗了却没给到 AI（第 38 轮评审 P3-3：此前只有 done 渲染，用户中途做了什么、放弃前试过什么就这样丢了）
+        const appendEntries = () => {
+          if (entries.length > 0) appendUserActivity(b, entries, { header: TOOL_ACTIVITY_HEADER });
+        };
         switch (r?.outcome) {
           case "done":
             b.trusted("用户已完成操作。");
             // note 来自 app 界面里用户亲手填的话，不来自网页，所以按可信文本给；但交还消息（source: browser）不算「用户又说话了」，不会取消自动推进链
             if (note) b.trusted(`用户留言：${note}`);
-            if (entries.length > 0) appendUserActivity(b, entries, { header: TOOL_ACTIVITY_HEADER });
+            appendEntries();
             b.trusted("请先 browser_snapshot 查看现状，再继续。");
             return;
           case "skipped":
             b.trusted("用户选择放弃这一步。不要再重复请求同一件事；无法继续就如实告诉用户，或用 ask_user 问他想怎么办。");
             if (note) b.trusted(`用户留言：${note}`);
+            appendEntries();
             return;
           case "timeout":
-            b.trusted("等待用户操作超时（用户一直没有响应）。可以结束本轮并告诉用户需要他在浏览器里完成什么。");
+            // 「没响应」不一定：超时前用户可能在页面里操作过（条目就在下面），所以只说「没点完成 / 放弃」
+            b.trusted("等待用户操作超时（用户一直没有点「完成」或「放弃」）。可以结束本轮并告诉用户需要他在浏览器里完成什么。");
+            appendEntries();
             return;
           default:
             b.trusted("这次请求已被取消（任务被停止或用户打断）。请结束本轮。");

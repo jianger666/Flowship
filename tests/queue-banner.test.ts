@@ -32,8 +32,10 @@ import {
   queueAutoOpenOnProjection,
   queueEditKeyAction,
   sendNowCopy,
+  sendNowCopyFor,
   shouldAutoOpenQueue,
   shouldWaitForQueueArrival,
+  taskSendNowCopy,
 } from "@/lib/queue-banner";
 
 const source = (rel: string) =>
@@ -146,6 +148,32 @@ describe("predictSendNowMode / sendNowCopy：「立即发送」会不会打断�
       const all = [c.tooltip, c.confirm?.title, c.confirm?.description, c.confirm?.confirmLabel].join("|");
       expect(all).not.toMatch(/steer|provider|pi\b|SDK|send_now|drain|requeue/i);
     }
+  });
+});
+
+describe("sendNowCopyFor：能不能插话看能力登记表，两个适配器走同一个入口", () => {
+  it("chat（能插话）：按 provider 预判——Cursor 不确认，自定义 provider 打断重发并确认", () => {
+    expect(sendNowCopyFor({ kind: "chat", provider: "cursor", runActive: true })).toEqual(
+      sendNowCopy("steer"),
+    );
+    expect(sendNowCopyFor({ kind: "chat", provider: "cp_abc123", runActive: true })).toEqual(
+      sendNowCopy("interrupt"),
+    );
+  });
+
+  it("chat 的文案不看 runActive（排队条本来就只在 run 进行中出现）", () => {
+    expect(sendNowCopyFor({ kind: "chat", provider: "cursor", runActive: false })).toEqual(
+      sendNowCopyFor({ kind: "chat", provider: "cursor", runActive: true }),
+    );
+  });
+
+  it("task（不能插话）：只有打断重发——agent 在跑要确认并如实提示，没在跑直接发；provider 不影响", () => {
+    const running = sendNowCopyFor({ kind: "task", runActive: true });
+    expect(running).toEqual(taskSendNowCopy(true));
+    expect(running.confirm).not.toBeNull();
+    expect(sendNowCopyFor({ kind: "task", provider: "cursor", runActive: true })).toEqual(running);
+    expect(sendNowCopyFor({ kind: "task", runActive: false })).toEqual(taskSendNowCopy(false));
+    expect(sendNowCopyFor({ kind: "task", runActive: false }).confirm).toBeNull();
   });
 });
 
@@ -309,7 +337,7 @@ describe("接线契约（补充；行为已由上面的纯函数测试锁住）"
   });
 
   it("立即发送按预判分流：会打断时先 confirm", () => {
-    expect(banner).toMatch(/predictSendNowMode\(/);
+    expect(banner).toMatch(/sendNowCopyFor\(/);
     expect(banner).toMatch(/await confirm\(/);
   });
 

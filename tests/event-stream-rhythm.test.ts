@@ -4,7 +4,7 @@
  * 用户 2026-10-12 反馈「右边时间流每条之间看着都没间隔了、分辨力太低」。实测旧数值下
  * 组内（说话 → 工作过程）19px、组间（工作过程 → 下一条说话）27px，比值 1.42，整列几乎等距。
  * 所以这里不只钉具体数值，还钉**档与档之间的关系**——数值以后可以调，
- * 但「组间必须明显大于组内」「chat 与 task 一致」这两条不能被调没了。
+ * 但「组间必须明显大于组内」「两种版式（居中列 / task 右栏）一致」这两条不能被调没了。
  */
 import { describe, expect, it } from "vitest";
 
@@ -16,8 +16,8 @@ import {
   rhythmTier,
   type RhythmFacts,
   type RhythmTier,
-  type RhythmVariant,
 } from "@/lib/event-stream-rhythm";
+import type { StreamLayout } from "@/lib/stream-layout";
 
 const TALK: RhythmFacts = { talk: true, process: false };
 const PROCESS: RhythmFacts = { talk: false, process: true };
@@ -34,7 +34,7 @@ const px = (cls: string): number => {
   return Number(m[1]) * 4;
 };
 
-const VARIANTS: RhythmVariant[] = ["chat", "log"];
+const LAYOUTS: StreamLayout[] = ["centered", "panel"];
 
 describe("rhythmTier：节奏档判定", () => {
   it("列表第一条永远是 first——不管它是对话、过程还是卡片（它没有上文、只管离顶部的呼吸）", () => {
@@ -68,33 +68,33 @@ describe("rhythmTier：节奏档判定", () => {
 });
 
 describe("rhythmPaddingTop / rhythmPaddingBottom：数值钉住", () => {
-  it("first：chat 窄列居中给足呼吸（pt-6）、log 小一档（pt-4）", () => {
-    expect(rhythmPaddingTop("chat", "first")).toBe("pt-6");
-    expect(rhythmPaddingTop("log", "first")).toBe("pt-4");
+  it("first：居中列给足呼吸（pt-6）、panel 小一档（pt-4）", () => {
+    expect(rhythmPaddingTop("centered", "first")).toBe("pt-6");
+    expect(rhythmPaddingTop("panel", "first")).toBe("pt-4");
   });
 
   it("对话 pt-7（28px）、紧跟对话的过程行 pt-1（4px）、紧跟对话的卡片 pt-2（8px）、连续过程行 pt-0.5（2px）", () => {
-    for (const variant of VARIANTS) {
-      expect(rhythmPaddingTop(variant, "conversation")).toBe("pt-7");
-      expect(rhythmPaddingTop(variant, "process-after-talk")).toBe("pt-1");
-      expect(rhythmPaddingTop(variant, "card-after-talk")).toBe("pt-2");
-      expect(rhythmPaddingTop(variant, "process")).toBe("pt-0.5");
+    for (const layout of LAYOUTS) {
+      expect(rhythmPaddingTop(layout, "conversation")).toBe("pt-7");
+      expect(rhythmPaddingTop(layout, "process-after-talk")).toBe("pt-1");
+      expect(rhythmPaddingTop(layout, "card-after-talk")).toBe("pt-2");
+      expect(rhythmPaddingTop(layout, "process")).toBe("pt-0.5");
     }
   });
 
-  it("最后一条的底部留白：chat pb-6、log pb-4", () => {
-    expect(rhythmPaddingBottom("chat")).toBe("pb-6");
-    expect(rhythmPaddingBottom("log")).toBe("pb-4");
+  it("最后一条的底部留白：居中列 pb-6、panel pb-4", () => {
+    expect(rhythmPaddingBottom("centered")).toBe("pb-6");
+    expect(rhythmPaddingBottom("panel")).toBe("pb-4");
   });
 });
 
 describe("档与档之间的关系：别让整列又变回等距", () => {
   it("层级严格递减：对话 > 卡片 > 紧跟对话的过程行 > 连续过程行……", () => {
-    for (const variant of VARIANTS) {
-      const conv = px(rhythmPaddingTop(variant, "conversation"));
-      const card = px(rhythmPaddingTop(variant, "card-after-talk"));
-      const afterProcess = px(rhythmPaddingTop(variant, "process-after-talk"));
-      const process = px(rhythmPaddingTop(variant, "process"));
+    for (const layout of LAYOUTS) {
+      const conv = px(rhythmPaddingTop(layout, "conversation"));
+      const card = px(rhythmPaddingTop(layout, "card-after-talk"));
+      const afterProcess = px(rhythmPaddingTop(layout, "process-after-talk"));
+      const process = px(rhythmPaddingTop(layout, "process"));
       expect(conv).toBeGreaterThan(card);
       expect(card).toBeGreaterThan(afterProcess);
       expect(afterProcess).toBeGreaterThan(process);
@@ -102,22 +102,22 @@ describe("档与档之间的关系：别让整列又变回等距", () => {
   });
 
   it("组间（对话档）至少是组内（紧跟对话的过程行）的 5 倍——旧数值只有 2 倍（16 / 8），整列几乎等距", () => {
-    for (const variant of VARIANTS) {
-      const between = px(rhythmPaddingTop(variant, "conversation"));
-      const within = px(rhythmPaddingTop(variant, "process-after-talk"));
+    for (const layout of LAYOUTS) {
+      const between = px(rhythmPaddingTop(layout, "conversation"));
+      const within = px(rhythmPaddingTop(layout, "process-after-talk"));
       expect(between / within).toBeGreaterThanOrEqual(5);
     }
   });
 
   it("组内别压死：紧跟对话的过程行至少留 4px（贴死会读成上一段话的脚注残片）", () => {
-    for (const variant of VARIANTS) {
+    for (const layout of LAYOUTS) {
       expect(
-        px(rhythmPaddingTop(variant, "process-after-talk")),
+        px(rhythmPaddingTop(layout, "process-after-talk")),
       ).toBeGreaterThanOrEqual(4);
     }
   });
 
-  it("chat 与 task(log) 除了首条，每一档数值都一样（用户拍板「task 和 chat 保持一致」）", () => {
+  it("两种版式除了首条，每一档数值都一样（用户拍板「task 和 chat 保持一致」）", () => {
     const shared: RhythmTier[] = [
       "conversation",
       "process-after-talk",
@@ -125,11 +125,13 @@ describe("档与档之间的关系：别让整列又变回等距", () => {
       "process",
     ];
     for (const tier of shared) {
-      expect(rhythmPaddingTop("chat", tier)).toBe(rhythmPaddingTop("log", tier));
+      expect(rhythmPaddingTop("centered", tier)).toBe(
+        rhythmPaddingTop("panel", tier),
+      );
     }
-    // 首条：形态不同才不同
-    expect(rhythmPaddingTop("chat", "first")).not.toBe(
-      rhythmPaddingTop("log", "first"),
+    // 首条：版式不同才不同
+    expect(rhythmPaddingTop("centered", "first")).not.toBe(
+      rhythmPaddingTop("panel", "first"),
     );
   });
 
@@ -141,11 +143,11 @@ describe("档与档之间的关系：别让整列又变回等距", () => {
       "card-after-talk",
       "process",
     ];
-    for (const variant of VARIANTS) {
+    for (const layout of LAYOUTS) {
       for (const tier of tiers) {
-        expect(rhythmPaddingTop(variant, tier)).toMatch(/^pt-\d+(\.\d+)?$/);
+        expect(rhythmPaddingTop(layout, tier)).toMatch(/^pt-\d+(\.\d+)?$/);
       }
-      expect(rhythmPaddingBottom(variant)).toMatch(/^pb-\d+(\.\d+)?$/);
+      expect(rhythmPaddingBottom(layout)).toMatch(/^pb-\d+(\.\d+)?$/);
     }
   });
 });
@@ -193,8 +195,8 @@ describe("rhythmShowsGroupDivider：AI 新一段话的开头画渐隐细线（�
 
   it("线落在对话档留白的正中：top 偏移 = 对话档 padding-top 的一半（改一个必须改另一个）", () => {
     const top = px(RHYTHM_GROUP_DIVIDER_TOP.replace(/^top-/, "pt-"));
-    for (const variant of VARIANTS) {
-      expect(top * 2).toBe(px(rhythmPaddingTop(variant, "conversation")));
+    for (const layout of LAYOUTS) {
+      expect(top * 2).toBe(px(rhythmPaddingTop(layout, "conversation")));
     }
     expect(RHYTHM_GROUP_DIVIDER_TOP).toMatch(/^top-\d+(\.\d+)?$/);
   });

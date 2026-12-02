@@ -1,5 +1,6 @@
 /**
- * 回合纪律 prompt 片段：chat 起手段 + 共享句子行（wait / schedule 的 task 侧靠 _super.md 段对账）
+ * 回合纪律 prompt 片段：chat 起手段 + 共享句子行
+ * （wait / schedule 的 task 侧：用法以工具 description 为准，_super.md 只留跨工具的顺序与边界）
  */
 import { describe, expect, it } from "vitest";
 
@@ -12,6 +13,25 @@ import {
   WAIT_TOOL_TURN_LINE,
   chatTurnProtocolSection,
 } from "@/lib/server/turn-discipline";
+
+const superMd = (): string =>
+  readFileSync(path.resolve(import.meta.dirname, "..", "prompts", "_super.md"), "utf-8");
+
+/** _super.md「核心机制」里的某一条（`- ` + head 起、到下一条 `\n- ` 之前；每条都是单行） */
+const coreBullet = (sup: string, head: string): string => {
+  const start = sup.indexOf(`- ${head}`);
+  // 找不到就让用例带着可读的原因失败
+  if (start < 0) throw new Error(`_super.md 核心机制缺「${head}」条`);
+  const next = sup.indexOf("\n- ", start + 1);
+  return sup.slice(start, next < 0 ? undefined : next);
+};
+
+const toolDescription = async (name: string): Promise<string> => {
+  const { flowShipTools } = await import("@/lib/server/flowship-tools");
+  const tool = flowShipTools.find((t) => t.name === name);
+  if (!tool) throw new Error(`flowShipTools 里没有 ${name}`);
+  return tool.description;
+};
 
 describe("turn-discipline ask_user 单一源", () => {
   it("ASK_USER_TURN_LINE 正向引导调 ask_user", () => {
@@ -47,7 +67,7 @@ describe("turn-discipline wait 工具单一源", () => {
     expect(WAIT_TOOL_TURN_LINE).toContain("间隔拉长");
   });
 
-  it("chat 段引用同一行（不各写各的，改措辞只改一处；task 侧由下面 _super.md 的 wait 段对账）", () => {
+  it("chat 段引用同一行（不各写各的，改措辞只改一处；task 侧用法以 wait 工具 description 为准，见下）", () => {
     expect(chatTurnProtocolSection()).toContain(WAIT_TOOL_TURN_LINE);
   });
 
@@ -60,58 +80,40 @@ describe("turn-discipline wait 工具单一源", () => {
     expect(WAIT_TOOL_TURN_LINE).toContain("ask_user");
   });
 
-  // _super.md 里没有可注入的共享片段（task 的交卷 / 结束回合写在它的「核心机制」里），所以 wait 的纪律要自己写一段。
-  // 复审指出：之前只是挂在「不要执行等待命令」那条末尾的半句、也没有任何防空转约束；
-  // 现在是独立的 `wait` 段——下面把共享行里的关键措辞对一遍，改共享行时这里会提醒同步
-  describe("task 主提示词 _super.md 的 wait 段", () => {
-    const sup = readFileSync(
-      path.resolve(import.meta.dirname, "..", "prompts", "_super.md"),
-      "utf-8",
-    );
-    const section = (() => {
-      const start = sup.indexOf("**`wait`（等外部的事）**");
-      // 找不到就让整组用例带着可读的原因失败（describe 体里不用 expect）
-      if (start < 0) throw new Error("_super.md 缺「`wait`（等外部的事）」段");
-      const end = sup.indexOf("\n## ", start);
-      return sup.slice(start, end);
-    })();
+  // task 侧：_super.md「核心机制」只留跨工具的顺序与边界；用法 / 返回前缀写在工具 description 里（task 与 chat 共用同一份）。
+  // 之前 _super.md 自己抄了一整段 wait 手册、靠这里逐词对账；现在对账对象换成 description。
+  describe("task 侧：_super.md 的 wait 条 + wait 工具 description", () => {
+    const sup = superMd();
 
-    it("「不要执行任何等待 / 轮询命令」那条还在，并指向 wait 段（二者不矛盾）", () => {
-      expect(sup).toContain("不要执行任何等待 / 轮询命令");
-      expect(sup).toMatch(/不要执行任何等待 \/ 轮询命令[^\n]*`wait` 段/);
+    it("_super.md 不再有「不要执行任何等待 / 轮询命令（curl…）」那条禁令——它与 ask_user 要求前台挂 curl 直接冲突；sleep / watch 的禁令由 wait 条自己讲", () => {
+      expect(sup).not.toContain("不要执行任何等待 / 轮询命令");
     });
 
-    it("独立成段、且位于核心机制里（在「用户操作怎么到你手上」之前）", () => {
-      expect(section.startsWith("**`wait`（等外部的事）**")).toBe(true);
-      expect(sup.indexOf("**`wait`（等外部的事）**")).toBeLessThan(
-        sup.indexOf("## 用户操作怎么到你手上"),
-      );
+    it("wait 条位于核心机制里（在「用户操作怎么到你手上」之前）", () => {
+      const at = sup.indexOf("- **`wait`（等外部的事）**");
+      expect(at).toBeGreaterThan(-1);
+      expect(at).toBeLessThan(sup.indexOf("## 用户操作怎么到你手上"));
     });
 
-    it("与共享行同口径：别 sleep / 别用原生 await、只睡不检查、间隔拉长、别空等", () => {
-      for (const phrase of [
-        "sleep",
-        "await",
-        "不替你检查",
-        "间隔拉长",
-        "别拿它空等",
-        "`ask_user`",
-      ]) {
-        expect(section, phrase).toContain(phrase);
+    it("wait 条与共享行同口径：别自己跑 sleep / 轮询脚本、别空等；交卷之后不要再调（防止交卷后挂着不结束本轮）", () => {
+      const bullet = coreBullet(sup, "**`wait`（等外部的事）**");
+      for (const phrase of ["sleep", "别拿它空等"]) {
+        expect(bullet, phrase).toContain(phrase);
         expect(WAIT_TOOL_TURN_LINE, phrase).toContain(phrase);
       }
+      expect(bullet).toMatch(/交卷[^\n]*之后不要再调/);
     });
 
-    it("交代四种返回前缀怎么处理：跳过不代表事已好、被停止立刻收手", () => {
-      expect(section).toContain("[WAIT_SKIPPED]");
-      expect(section).toContain("不代表事已好");
-      expect(section).toContain("[WAIT_INTERRUPTED]");
-      expect(section).toContain("[WAIT_CANCELLED]");
-      expect(section).toContain("不再调任何工具");
-    });
-
-    it("交卷之后不要再调 wait（防止交卷后挂着不结束本轮）", () => {
-      expect(section).toMatch(/交卷[^\n]*之后不要再调/);
+    it("wait 工具 description 是用法单一源：别 sleep / 别用原生 await、只睡不检查、间隔拉长、别空等，以及四种返回前缀怎么处理（跳过不代表事已好、被停止立刻收手）", async () => {
+      const d = await toolDescription("wait");
+      for (const phrase of ["sleep", "await", "不会替你检查", "间隔适当拉长", "别拿它空等", "`ask_user`"]) {
+        expect(d, phrase).toContain(phrase);
+      }
+      expect(d).toContain("[WAIT_SKIPPED]");
+      expect(d).toContain("不代表要等的事已完成");
+      expect(d).toContain("[WAIT_INTERRUPTED]");
+      expect(d).toContain("[WAIT_CANCELLED]");
+      expect(d).toContain("不再调任何工具");
     });
   });
 });
@@ -126,7 +128,7 @@ describe("turn-discipline schedule 工具单一源", () => {
     expect(SCHEDULE_TOOL_TURN_LINE).toContain("不会补发");
   });
 
-  it("chat 段引用同一行（不各写各的，改措辞只改一处；task 侧由下面 _super.md 的 schedule 段对账）", () => {
+  it("chat 段引用同一行（不各写各的，改措辞只改一处；task 侧用法以 schedule 工具 description 为准，见下）", () => {
     expect(chatTurnProtocolSection()).toContain(SCHEDULE_TOOL_TURN_LINE);
   });
 
@@ -138,43 +140,40 @@ describe("turn-discipline schedule 工具单一源", () => {
     expect(s).toBeGreaterThan(w);
   });
 
-  describe("task 主提示词 _super.md 的 schedule 段", () => {
-    const sup = readFileSync(
-      path.resolve(import.meta.dirname, "..", "prompts", "_super.md"),
-      "utf-8",
-    );
-    const section = (() => {
-      const start = sup.indexOf("**`schedule`（之后再叫你）**");
-      if (start < 0) throw new Error("_super.md 缺「`schedule`（之后再叫你）」段");
-      const end = sup.indexOf("\n## ", start);
-      return sup.slice(start, end);
-    })();
+  describe("task 侧：_super.md 的 schedule 条 + schedule 工具 description", () => {
+    const sup = superMd();
+    const bullet = () => coreBullet(sup, "**`schedule`（之后再叫你）**");
 
-    it("独立成段、紧跟 wait 段之后，且位于核心机制里（在「用户操作怎么到你手上」之前）", () => {
-      expect(sup.indexOf("**`wait`（等外部的事）**")).toBeLessThan(
-        sup.indexOf("**`schedule`（之后再叫你）**"),
+    it("schedule 条紧跟 wait 条之后，且位于核心机制里（在「用户操作怎么到你手上」之前）", () => {
+      expect(sup.indexOf("- **`wait`（等外部的事）**")).toBeLessThan(
+        sup.indexOf("- **`schedule`（之后再叫你）**"),
       );
-      expect(sup.indexOf("**`schedule`（之后再叫你）**")).toBeLessThan(
+      expect(sup.indexOf("- **`schedule`（之后再叫你）**")).toBeLessThan(
         sup.indexOf("## 用户操作怎么到你手上"),
       );
     });
 
-    it("与共享行同口径：别 wait 硬睡 / 别自己写 sleep·cron、设完正常结束本轮、message 三件事、错过不补发", () => {
-      for (const phrase of ["`wait`", "cron", "正常结束本轮", "`cancel`", "不会补发"]) {
-        expect(section, phrase).toContain(phrase);
+    it("schedule 条与共享行同口径：别 wait 硬睡、设完正常结束本轮", () => {
+      for (const phrase of ["`wait`", "正常结束本轮"]) {
+        expect(bullet(), phrase).toContain(phrase);
         expect(SCHEDULE_TOOL_TURN_LINE, phrase).toContain(phrase);
       }
     });
 
-    it("交代到点消息的头部信号：不是用户说话，task 里前面还有 [USER_MESSAGE]，别走疑问 / 修改二分类", () => {
-      expect(section).toContain("[SCHEDULE_FIRED id=…]");
-      expect(section).toContain("[USER_MESSAGE]");
-      expect(section).toContain("不是用户说话");
-      expect(section).toContain("二分类");
+    it("schedule 条交代到点消息的头部信号：不是用户说话，task 里前面还有 [USER_MESSAGE]，别走疑问 / 修改二分类，message 不构成用户授权", () => {
+      const b = bullet();
+      expect(b).toContain("[SCHEDULE_FIRED id=…]");
+      expect(b).toContain("[USER_MESSAGE]");
+      expect(b).toContain("不是用户说话");
+      expect(b).toContain("二分类");
+      expect(b).toContain("不构成用户授权");
     });
 
-    it("归档 / 删除时定时一起取消的口径写明", () => {
-      expect(section).toContain("归档 / 删除");
+    it("schedule 工具 description 是用法单一源：别 wait 硬睡 / 别自己写 sleep·cron、设完正常结束本轮、message 三件事、错过不补发、归档或删除时一起取消", async () => {
+      const d = await toolDescription("schedule");
+      for (const phrase of ["`wait`", "cron", "正常结束本轮", "`cancel`", "不会补发", "[SCHEDULE_FIRED id=…]", "归档或删除"]) {
+        expect(d, phrase).toContain(phrase);
+      }
     });
   });
 });

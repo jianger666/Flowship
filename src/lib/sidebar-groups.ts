@@ -106,18 +106,6 @@ export const normalizeRepoPath = (p: string): string =>
   p.replace(/[/\\]+$/, "").toLowerCase();
 
 /**
- * 任务落入哪个仓库组 key。
- * 多仓取 repoPaths[0]（chat 通常单仓；与 grok cwd 第一公民对齐）。
- */
-export const repoGroupKeyFor = (
-  task: Pick<TaskSummary, "repoPaths">,
-): Exclude<SidebarGroupKey, "pinned"> => {
-  const first = task.repoPaths?.[0]?.trim();
-  if (!first) return "unbound";
-  return `repo:${normalizeRepoPath(first)}`;
-};
-
-/**
  * 置顶区按 view-memory 里的 id 序重排；未出现在 order 里的追加到末尾（按 updatedAt 倒序）。
  * order 里的幽灵 id（已删）忽略。
  */
@@ -136,35 +124,6 @@ export const applyPinnedOrder = (
   }
   const rest = sortByUpdatedAtDesc([...byId.values()]);
   return [...ordered, ...rest];
-};
-
-/**
- * 置顶列表内上/下移一位。返回新 order（仅含仍存在的 pinned id）。
- * 越界 / 找不到 → 返回规范化后的当前序（order 优先、其余按 pinnedIds 原序追加）。
- *
- * @deprecated 置顶行内排序 UI 已下线（2026-09-09，箭头跟标题挤在一起被点名去掉）；
- * 仅单测还在覆盖，生产代码不再调用，不要复活它。
- */
-export const movePinnedId = (
-  pinnedIds: readonly string[],
-  order: readonly string[],
-  id: string,
-  direction: "up" | "down",
-): string[] => {
-  const idSet = new Set(pinnedIds);
-  const current = [
-    ...order.filter((x) => idSet.has(x)),
-    ...pinnedIds.filter((x) => !order.includes(x)),
-  ];
-  const idx = current.indexOf(id);
-  if (idx < 0) return current;
-  const swapWith = direction === "up" ? idx - 1 : idx + 1;
-  if (swapWith < 0 || swapWith >= current.length) return current;
-  const next = [...current];
-  const tmp = next[idx]!;
-  next[idx] = next[swapWith]!;
-  next[swapWith] = tmp;
-  return next;
 };
 
 /**

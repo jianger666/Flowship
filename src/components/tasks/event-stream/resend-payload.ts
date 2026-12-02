@@ -10,8 +10,8 @@
  * 图片存在 uploads 静态目录、发送接口要 base64——这里负责回读并转码；取不到的图跳过、
  * 由调用方决定是否提示（重发一半图比整条发不出去强）。
  *
- * ⚠️ event-stream.tsx 里 `handleResend` 目前还有一份同逻辑的内联实现（该文件当时被
- * 并行改动占用、没能一起收口）。以本模块为准、那份内联实现应迁移过来。
+ * 重发 / 重新生成 / 原地编辑 / 错误卡重试 / task 与 chat 两种会话形态，现在都经这里复建载荷
+ * （调用方是 hooks/use-reply-actions；事件流里原先那份内联实现已迁移删除）。
  */
 
 import { fetchSkills, resolveSkillReferences } from "@/components/slash-skills";
@@ -64,7 +64,7 @@ export interface ResendPayload {
  */
 export const loadUserReplyImages = async (
   taskId: string,
-  ev: TaskEvent,
+  ev: Pick<TaskEvent, "meta">,
 ): Promise<{ images: ImagePayload[]; partial: boolean }> => {
   const imgs = extractUserReplyImages(ev.meta);
   if (imgs.length === 0) return { images: [], partial: false };
@@ -91,7 +91,8 @@ export interface BuildResendPayloadOptions {
  */
 export const buildResendPayload = async (
   taskId: string,
-  ev: TaskEvent,
+  /** 只用 text（可以是编辑后的文本）和 meta（带回原图 / 原附件）；没有来源事件的纯文本重发传 `{ text }` */
+  ev: Pick<TaskEvent, "text" | "meta">,
   opts?: BuildResendPayloadOptions,
 ): Promise<ResendPayload> => {
   const text = ev.text;

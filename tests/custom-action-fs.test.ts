@@ -16,12 +16,9 @@ const TMP_ROOT = path.join(os.tmpdir(), `fe-custom-action-${Date.now()}`);
 process.env.FLOWSHIP_DATA_DIR = TMP_ROOT;
 
 import {
-  appActionIdFor,
   createCustomAction,
   CustomActionFsError,
-  exportCustomAction,
   getCustomAction,
-  importCustomActionBundle,
   listCustomActions,
   migrateCustomActionsToSkillHosted,
   parseFlowshipActionMeta,
@@ -269,7 +266,7 @@ ${opts.playbook}
     await expect(fs.access(flat)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("legacy 不可编辑 / 不可导出", async () => {
+  it("legacy 不可编辑", async () => {
     await writeLegacyAction("frozen", {
       label: "Frozen",
       playbook: "冻结正文",
@@ -277,11 +274,6 @@ ${opts.playbook}
     await expect(
       updateCustomAction("frozen", { label: "改名" }),
     ).rejects.toThrow(/旧格式/);
-    const target = path.join(TMP_ROOT, "export-legacy");
-    await fs.mkdir(target, { recursive: true });
-    await expect(exportCustomAction("frozen", target)).rejects.toThrow(
-      /旧格式/,
-    );
   });
 });
 
@@ -450,163 +442,6 @@ describe("迁移 custom-actions → skill 托管", () => {
     // 非 legacy 不进 list
     const list = await listCustomActions();
     expect(list.find((a) => a.id === "orphan")).toBeUndefined();
-  });
-});
-
-describe("custom-action 导出 / 导入", () => {
-  it("导出：拷 skill + 写 json（含 requiresKnowledge）", async () => {
-    await seedSkill("export-me", "导出用方法论");
-    const created = await createCustomAction({
-      label: "导出测",
-      skill: "export-me",
-      output: "要一份报告",
-      placeholder: "贴链接",
-      requiresKnowledge: true,
-    });
-
-    const target = path.join(TMP_ROOT, "export-out");
-    await fs.mkdir(target, { recursive: true });
-    const { skillDir, skillName } = await exportCustomAction(
-      created.id,
-      target,
-    );
-    expect(skillName).toBe("export-me");
-    expect(skillDir).toBe(path.join(target, "export-me"));
-
-    const meta = JSON.parse(
-      await fs.readFile(path.join(skillDir, ".flowship-action.json"), "utf-8"),
-    ) as Record<string, unknown>;
-    expect(meta.label).toBe("导出测");
-    expect(meta.requiresKnowledge).toBe(true);
-    expect(meta).not.toHaveProperty("id");
-  });
-
-  it("导出：主 skill 本机找不到 → 报错", async () => {
-    // 手写 json 但 SKILL.md 名对不上加载链——用假目录名直接 create 需要 skill 存在；
-    // 这里 seed 后删 SKILL 不可见：删整个目录外的 find 失败场景用 team id 不便；
-    // 改为 seed 后用 get 不到的 id
-    await seedSkill("gone-soon");
-    await createCustomAction({ label: "将丢", skill: "gone-soon" });
-    await fs.rm(path.join(getAppSkillsDir(), "gone-soon"), {
-      recursive: true,
-      force: true,
-    });
-    const target = path.join(TMP_ROOT, "export-fail");
-    await fs.mkdir(target, { recursive: true });
-    await expect(
-      exportCustomAction(appActionIdFor("gone-soon"), target),
-    ).rejects.toThrow(/不存在|找不到/);
-  });
-
-  it("导入：保留 .flowship-action.json、派生 app action", async () => {
-    const pack = path.join(TMP_ROOT, "import-pack", "import-me");
-    await fs.mkdir(pack, { recursive: true });
-    await fs.writeFile(
-      path.join(pack, "SKILL.md"),
-      `---\nname: import-me\ndescription: 导入测\n---\n\n导入正文\n`,
-      "utf-8",
-    );
-    await fs.writeFile(
-      path.join(pack, ".flowship-action.json"),
-      JSON.stringify({
-        label: "导入挂壳",
-        output: "产出一份清单",
-        summary: "旧简介该忽略",
-        exportedAt: Date.now(),
-      }),
-      "utf-8",
-    );
-
-    const r = await importCustomActionBundle(pack);
-    expect(r.skillName).toBe("import-me");
-    expect(r.action?.id).toBe("app:import-me");
-    expect(r.action?.label).toBe("导入挂壳");
-    expect(r.action?.origin).toBe("app-skill");
-    expect(r.actionError).toBeUndefined();
-
-    await expect(
-      fs.access(
-        path.join(getAppSkillsDir(), "import-me", ".flowship-action.json"),
-      ),
-    ).resolves.toBeUndefined();
-  });
-
-  it("导入：无 json → 只进 skill、不挂壳", async () => {
-    const pack = path.join(TMP_ROOT, "import-pack", "skill-only");
-    await fs.mkdir(pack, { recursive: true });
-    await fs.writeFile(
-      path.join(pack, "SKILL.md"),
-      `---\nname: skill-only\ndescription: 仅 skill\n---\n\n只有方法论\n`,
-      "utf-8",
-    );
-    const r = await importCustomActionBundle(pack);
-    expect(r.action).toBeNull();
-  });
-
-  it("导入：同名 skill 已存在 → 报错不覆盖", async () => {
-    await seedSkill("dup-skill", "旧内容");
-    const pack = path.join(TMP_ROOT, "import-pack", "dup-skill");
-    await fs.mkdir(pack, { recursive: true });
-    await fs.writeFile(
-      path.join(pack, "SKILL.md"),
-      `---\nname: dup-skill\ndescription: 新\n---\n\n新内容别覆盖\n`,
-      "utf-8",
-    );
-    await expect(importCustomActionBundle(pack)).rejects.toThrow(
-      /同名 skill 已存在/,
-    );
-  });
-
-  it("导入：缺 SKILL.md / description / name 不一致 → 报错", async () => {
-    const noMd = path.join(TMP_ROOT, "import-pack", "no-skill-md");
-    await fs.mkdir(noMd, { recursive: true });
-    await expect(importCustomActionBundle(noMd)).rejects.toThrow(/SKILL\.md/);
-
-    const noDesc = path.join(TMP_ROOT, "import-pack", "no-desc");
-    await fs.mkdir(noDesc, { recursive: true });
-    await fs.writeFile(
-      path.join(noDesc, "SKILL.md"),
-      `---\nname: no-desc\n---\n\n没 description\n`,
-      "utf-8",
-    );
-    await expect(importCustomActionBundle(noDesc)).rejects.toThrow(
-      /缺 description|格式不合法/,
-    );
-
-    const mismatch = path.join(TMP_ROOT, "import-pack", "name-mismatch");
-    await fs.mkdir(mismatch, { recursive: true });
-    await fs.writeFile(
-      path.join(mismatch, "SKILL.md"),
-      `---\nname: other-name\ndescription: 名字对不上\n---\n\n正文\n`,
-      "utf-8",
-    );
-    await expect(importCustomActionBundle(mismatch)).rejects.toThrow(/不一致/);
-  });
-
-  it("导入：bundle 内 symlink 一律删除", async () => {
-    const pack = path.join(TMP_ROOT, "import-pack", "with-symlink");
-    await fs.mkdir(pack, { recursive: true });
-    await fs.writeFile(
-      path.join(pack, "SKILL.md"),
-      `---\nname: with-symlink\ndescription: 带链\n---\n\n正文\n`,
-      "utf-8",
-    );
-    const outside = path.join(TMP_ROOT, "secret-outside.txt");
-    await fs.writeFile(outside, "secret\n", "utf-8");
-    await fs.symlink(outside, path.join(pack, "leak"));
-    const nested = path.join(pack, "scripts");
-    await fs.mkdir(nested, { recursive: true });
-    await fs.symlink(outside, path.join(nested, "also-leak"));
-
-    const r = await importCustomActionBundle(pack);
-    expect(r.skillName).toBe("with-symlink");
-    const dest = path.join(getAppSkillsDir(), "with-symlink");
-    await expect(fs.lstat(path.join(dest, "leak"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    await expect(
-      fs.lstat(path.join(dest, "scripts", "also-leak")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 

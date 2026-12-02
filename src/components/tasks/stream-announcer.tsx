@@ -28,7 +28,6 @@ import type { TaskEvent } from "@/lib/types";
 interface StreamAnnouncerProps {
   taskId: string;
   events: readonly TaskEvent[];
-  isChat: boolean;
   /** 状态行当前 label；没在跑 = 空串 */
   statusLabel: string;
 }
@@ -36,10 +35,9 @@ interface StreamAnnouncerProps {
 const StreamAnnouncerImpl = ({
   taskId,
   events,
-  isChat,
   statusLabel,
 }: StreamAnnouncerProps) => {
-  const announcement = useStreamAnnouncement(taskId, events, isChat);
+  const announcement = useStreamAnnouncement(taskId, events);
   return (
     <div
       className="sr-only"

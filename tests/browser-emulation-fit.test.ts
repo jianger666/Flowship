@@ -3190,7 +3190,6 @@ describe("BrowserTab：截图与设备模拟 / 视图矩形互斥（并发截图
         "e2-c6-maxtabs.cjs",
         "e2-c7-closed-shadow.cjs",
         "e2-c8-headless.cjs",
-        "e2-p1-notif-probe.cjs",
         "e2-p1-permissions-net.cjs",
         "e2-p2-popup-incognito.cjs",
         "e2-p3-storage-evaluate.cjs",
@@ -3214,11 +3213,15 @@ describe("BrowserTab：截图与设备模拟 / 视图矩形互斥（并发截图
         "v2-smoke.cjs",
         "v3-smoke.cjs",
         "v4-smoke.cjs",
-        "v5-dialog-probe.cjs",
         "v5-smoke.cjs",
       ].map((f) => [f, NOT_CLEANED_ON_FATAL]),
     );
-    /** 第十八轮评审 R-1 点名的 12 个脚本：正常收尾 + FATAL / 早退路径都清 */
+    /**
+     * 第十八轮评审 R-1 点名的 12 个脚本：正常收尾 + FATAL / 早退路径都清。
+     * exit-chain-e2e / v4-devtools-probe 2026-11-27 曾被当「一次性探针」删掉、第 32 轮评审 P2-1 后恢复：它们是真机回归哨兵
+     * （exit-chain-e2e 验 main.js 退出链的 Electron 语义假设：停车场窗口活着时关光用户窗口不会自己发 window-all-closed；
+     * v4-devtools-probe 验内置浏览器与 webContents.debugger 并存），Electron 升级后靠人重跑，删了就没有别的手段发现。
+     */
     const R1_SCRIPTS = [
       "e2-p5b-emulate-touch.cjs",
       "exit-chain-e2e.cjs",
@@ -3299,12 +3302,22 @@ describe("BrowserTab：截图与设备模拟 / 视图矩形互斥（并发截图
       if (!fatalClean.has(f)) bad.push(`${f}：2026-11-25 新增的脚本，FATAL 出口必须在 exit 之前清理（不能登记进 FATAL_NO_CLEANUP_ALLOWLIST）`);
       if (f in FATAL_NO_CLEANUP_ALLOWLIST) bad.push(`${f}：不能在 FATAL_NO_CLEANUP_ALLOWLIST 里`);
     }
+    // 2026-11-27：r22-slides-viewer（pptx 查看器的真 Chromium e2e）两条退出路径（正常收尾 / 抛错）同样共用 cleanupTmp（先销毁窗口、再清 TMP），新脚本从一开始就不进白名单
+    for (const f of ["r22-slides-viewer.cjs"]) {
+      // 同 R22-5：新文件漏 `git add` 时本机目录里仍有、这条不会红，只有干净检出才红——先报「文件不存在」
+      if (!files.includes(f)) {
+        bad.push(`${f}：脚本文件不存在（新文件要手动 git add，漏 add 的干净检出会在这里红）`);
+        continue;
+      }
+      if (!fatalClean.has(f)) bad.push(`${f}：2026-11-27 新增的脚本，FATAL 出口必须在 exit 之前清理（不能登记进 FATAL_NO_CLEANUP_ALLOWLIST）`);
+      if (f in FATAL_NO_CLEANUP_ALLOWLIST) bad.push(`${f}：不能在 FATAL_NO_CLEANUP_ALLOWLIST 里`);
+    }
     expect(bad).toEqual([]);
     // 精确对账（第十六轮评审 P3-B3：此前 `>= 30` 容忍丢 4 处）。新增 / 删除脚本或清理点要同步改这几个数；匹配写坏了也会在这里红，而不是「没扫到 = 没问题」
-    expect(sites, "e2e 脚本里 fs.rmSync( 的调用点总数（r7-local-html 有 2 处：TMP + 两个小文件的循环；r14-mock-fulfill-probe 的 cleanupTmp 只有 1 处定义、3 处调用（两个正常收尾 + FATAL）；第十八轮 B5 新增 bg-override-reattach 1 处；第十八轮 R-1 给 12 个脚本加 FATAL 清理走各自的 cleanupTmp、没有新增站点；第二十一轮新增 r21-mic-prompt 1 处，在 cleanupAll 里；2026-11-25 新增 clear-login-data / user-incognito-tab / history-signals 各 1 处，在各自的 cleanupTmp 里）").toBe(52);
-    expect(withSites.size, "含 fs.rmSync( 的脚本数").toBe(51);
-    expect(mkdtempUsers.size, "用 mkdtempSync 的脚本数（都在上面的清理名单里）").toBe(51);
-    expect(fatalClean.size, "FATAL 出口会在 exit 之前清理的脚本数 = R-1 的 12 个 + capture-emulation-race + bg-override-reattach + r7-local-html（R20-19）+ r21-mic-prompt（第二十一轮，三条退出路径共用 cleanupAll）+ clear-login-data + user-incognito-tab + history-signals（2026-11-25，正常收尾 / 抛错两条出口共用 cleanupTmp）（其余 32 个登记在 FATAL_NO_CLEANUP_ALLOWLIST）").toBe(19);
+    expect(sites, "e2e 脚本里 fs.rmSync( 的调用点总数（r7-local-html 有 2 处：TMP + 两个小文件的循环；r14-mock-fulfill-probe 的 cleanupTmp 只有 1 处定义、3 处调用（两个正常收尾 + FATAL）；第十八轮 B5 新增 bg-override-reattach 1 处；第十八轮 R-1 给 12 个脚本加 FATAL 清理走各自的 cleanupTmp、没有新增站点（2026-11-27 删了一次性探针 e2-p1-notif-probe / v5-dialog-probe，各减 1 处；同批误删的 exit-chain-e2e / v4-devtools-probe 第 32 轮评审后已恢复）；第二十一轮新增 r21-mic-prompt 1 处，在 cleanupAll 里；2026-11-25 新增 clear-login-data / user-incognito-tab / history-signals 各 1 处，在各自的 cleanupTmp 里；2026-11-27 新增 r22-slides-viewer 1 处，在 cleanupTmp 里）").toBe(51);
+    expect(withSites.size, "含 fs.rmSync( 的脚本数").toBe(50);
+    expect(mkdtempUsers.size, "用 mkdtempSync 的脚本数（都在上面的清理名单里）").toBe(50);
+    expect(fatalClean.size, "FATAL 出口会在 exit 之前清理的脚本数 = R-1 的 12 个 + capture-emulation-race + bg-override-reattach + r7-local-html（R20-19）+ r21-mic-prompt（第二十一轮，三条退出路径共用 cleanupAll）+ clear-login-data + user-incognito-tab + history-signals（2026-11-25，正常收尾 / 抛错两条出口共用 cleanupTmp）+ r22-slides-viewer（2026-11-27，同样共用 cleanupTmp）（其余 30 个登记在 FATAL_NO_CLEANUP_ALLOWLIST）").toBe(20);
     expect(Object.keys(FATAL_NO_CLEANUP_ALLOWLIST).length + fatalClean.size, "FATAL 白名单 + 会清的 = 全部建临时目录的脚本").toBe(mkdtempUsers.size);
     // R-1 的两处不在 `.catch` 里的提前失败出口，机器认不全，单独钉：manager-pick 的「找不到 view」早退、page-scripts 的 watchdog 超时——都要先清再 exit，退出码不变
     const mgrPick = readSource("scripts/browser-e2e/manager-pick-e2e.cjs");

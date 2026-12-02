@@ -784,6 +784,23 @@ export const endTalkQueueSendNow = (
   stopDrainTimerIfIdle(taskId);
 };
 
+/**
+ * 新来的这条消息（来源 `source`）前面，待送达队列里还有没有人排着——注入链据此判「能不能直送」（见 task-question-inject 的公平性判定），
+ * 有就得排在他们后面、不许越过去。对应 chat 的「`getChatQueueCount > 0 || isChatQueueDraining`」。两种情况算「有」：
+ * - 队首此刻正在被送：drain 已把那一条摘出队、还没送达（重放里），或「立即发送」窗口占着锁（暂存的其余条不在 `queues` 里）——
+ *   这时 `queues` 可能是空的，但前面仍有消息在路上；
+ * - 队里排着不比它靠后的条目：drain 让群里非属主（group_other）垫后（属主 / app / 回执先走，见 drainOnce），
+ *   所以属主一方的新消息不必等 group_other 的条目——只有新消息自己也是 group_other 时才把它们算进去。
+ * 只看本模块的队列，不含群模块自己的只答疑队列（它不经注入链、不占主会话的次序）。
+ */
+export const hasTalkQueueAhead = (taskId: string, source: TalkQueueOwnedSource): boolean => {
+  const st = getState();
+  if (st.drainInFlight.has(taskId)) return true;
+  const q = st.queues.get(taskId);
+  if (!q || q.length === 0) return false;
+  return source === "group_other" || q.some((e) => e.source !== "group_other");
+};
+
 /** 本模块队列条目（不含 group_question） */
 export const listTalkQueue = (taskId: string): TalkQueueItem[] => {
   const st = getState();

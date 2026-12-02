@@ -491,6 +491,44 @@ describe("askUserToAct", () => {
     expect(session.getState().askRequest).toBeNull();
   });
 
+  // 第 39 轮评审 P3-3：壳侧 #finishAsk 对 done / skipped / timeout 三种结局都「返回条目 + 标已读」，server 的 render 也对三种都渲染（browser-tools.test 用假 bridge 钉的）；
+  // 这一层只钉壳这一半（以前只断言了 done 带 entries、skipped / timeout 只看 outcome）；两半串起来的那条在 browser-tools.test.ts 的「跨层」组——
+  // 那里 ask_user_to_act 直接委托真 session，条目由真 activityLog 产出、过真 bridge 进 server 渲染（第 40 轮评审 P3-4：此前这里自称「跨层的另一半」，其实两边各测各的）
+  it.each(["skipped", "timeout"] as const)(
+    "属主轮 %s：与 done 一样返回 ask 之前 + 等待期间的浏览器操作，并标已读（不会在下一次 user_activity / 自动附带里再送一遍）",
+    async (outcome) => {
+      const { session, clock, activityLog } = makeSession();
+      await session.openTab({});
+      activityLog.ingest(userClick(1_500)); // ask 之前就有的未读
+      const p = session.askUserToAct({ message: "请登录", timeoutMs: 5_000, signal: undefined });
+      activityLog.ingest(userClick(2_000)); // 等待期间用户做的
+      expect(activityLog.pendingCount()).toBeGreaterThanOrEqual(2);
+      if (outcome === "skipped") session.answerAsk("skipped", "不想登录");
+      else clock.advance(5_000);
+      const r = await p;
+      expect(r).toMatchObject({ outcome });
+      expect(r.entries.filter((e: { kind: string }) => e.kind === "click")).toHaveLength(2);
+      expect(activityLog.pendingCount()).toBe(0);
+      expect(activityLog.unseenUserEntries()).toEqual([]);
+    },
+  );
+
+  it("cancelled（被新 ask 顶替的旧 ask）既不返回条目、也不标已读：条目留给真正被答复的那一次", async () => {
+    const { session, activityLog } = makeSession();
+    await session.openTab({});
+    const old = session.askUserToAct({ message: "旧", timeoutMs: 60_000, signal: undefined });
+    activityLog.ingest(userClick(2_000));
+    const before = activityLog.pendingCount();
+    expect(before).toBeGreaterThan(0);
+    const fresh = session.askUserToAct({ message: "新", timeoutMs: 60_000, signal: undefined });
+    await expect(old).resolves.toMatchObject({ outcome: "cancelled", entries: [] });
+    expect(activityLog.pendingCount()).toBe(before); // 顶替不标已读
+    session.answerAsk("done");
+    const r = await fresh;
+    expect(r.entries.filter((e: { kind: string }) => e.kind === "click")).toHaveLength(1);
+    expect(activityLog.pendingCount()).toBe(0);
+  });
+
   it("cancelWaits：挂起 ask 以 CANCELLED 拒绝、清 askRequest、回 idle；无 ask 时 no-op", async () => {
     const { session } = makeSession();
     await session.openTab({});
@@ -500,6 +538,64 @@ describe("askUserToAct", () => {
     await expect(p).rejects.toMatchObject({ code: "CANCELLED" });
     expect(session.getState().askRequest).toBeNull();
     expect(session.controller).toBe("idle");
+  });
+
+  describe("withActivity:false（群里非属主触发的一轮：这一轮的回复会发到群里）", () => {
+    it.each(["done", "skipped"] as const)(
+      "%s：不返回所有者的浏览器操作（含「记录输入」记下的字段内容）、也不标已读——摘要原样留给所有者自己的下一次送达；留言照常给",
+      async (outcome) => {
+        const { session, activityLog } = makeSession();
+        await session.openTab({});
+        activityLog.ingest(userClick(1_500)); // ask 之前就有的未读
+        const p = session.askUserToAct({ message: "请登录", timeoutMs: 60_000, signal: undefined, withActivity: false });
+        activityLog.ingest(userClick(2_000)); // 等待期间用户做的
+        const before = activityLog.pendingCount();
+        expect(before).toBeGreaterThanOrEqual(2);
+        session.answerAsk(outcome, "好了");
+        const r = await p;
+        expect(r).toMatchObject({ outcome, note: "好了", entries: [] });
+        // 没标已读：条目还在，所有者自己的下一轮（普通 ask / user_activity / 自动附带）照常拿得到
+        expect(activityLog.pendingCount()).toBe(before);
+        expect(session.controller).toBe("idle");
+
+        const p2 = session.askUserToAct({ message: "属主轮", timeoutMs: 60_000, signal: undefined }); // 不带 withActivity = 属主轮，行为不变
+        session.answerAsk("done");
+        const r2 = await p2;
+        expect(r2.entries.filter((e: { kind: string }) => e.kind === "click")).toHaveLength(2);
+        expect(activityLog.pendingCount()).toBe(0);
+      },
+    );
+
+    it("timeout 同样不送：到点返回 timeout，条目留着", async () => {
+      const { session, clock, activityLog } = makeSession();
+      await session.openTab({});
+      const p = session.askUserToAct({ message: "请操作", timeoutMs: 5_000, signal: undefined, withActivity: false });
+      activityLog.ingest(userClick(2_000));
+      clock.advance(5_000);
+      await expect(p).resolves.toMatchObject({ outcome: "timeout", entries: [] });
+      expect(activityLog.pendingCount()).toBeGreaterThan(0);
+    });
+
+    it("ask 挂着时用户点「交还给 AI」（handback 等价于 answerAsk(done)）：同样不送、不标已读", async () => {
+      const { session, activityLog } = makeSession();
+      await session.openTab({});
+      const p = session.askUserToAct({ message: "请登录", timeoutMs: 60_000, signal: undefined, withActivity: false });
+      activityLog.ingest(userClick(2_000));
+      session.handback("登好了");
+      await expect(p).resolves.toMatchObject({ outcome: "done", note: "登好了", entries: [] });
+      expect(activityLog.pendingCount()).toBeGreaterThan(0);
+    });
+
+    it("withActivity 缺省 / true：照旧送达并标已读（属主轮不受影响）", async () => {
+      const { session, activityLog } = makeSession();
+      await session.openTab({});
+      const p = session.askUserToAct({ message: "请登录", timeoutMs: 60_000, signal: undefined, withActivity: true });
+      activityLog.ingest(userClick(2_000));
+      session.answerAsk("done");
+      const r = await p;
+      expect(r.entries.map((e: { kind: string }) => e.kind)).toContain("click");
+      expect(activityLog.pendingCount()).toBe(0);
+    });
   });
 
   it("外部 signal abort：以该 reason 拒绝并回 idle；新 ask 顶替旧 ask（旧的 cancelled 返回）", async () => {

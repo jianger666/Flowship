@@ -10,14 +10,17 @@
  *     · 文件不存在 = 空列表；读不出来（EACCES / EIO…）向上抛，**不当空列表**——否则下一次写会把读不出来的历史覆盖掉；
  *     · 文件坏了（JSON 不合法 / 根结构不对 / 版本不认识）：读路径当空列表、不动文件；写路径先把坏文件改名 `.corrupt-<时间戳>` 留证据再写新的；
  *     · 单条坏数据（没 id / 地址不合法…）逐条丢弃，不连累其它记录。
- * - 与 AI 无关：这是用户给自己的敲网址捷径，刻意不暴露成 AI 工具（页面里的指令没法借 AI 往里塞东西、也读不到用户去过哪些站）。
- * - 「清除」是真删：直接删文件（连坏文件也一起删，不留 `.corrupt` 备份——用户要清的就是这些内容）。
+ * - 与 AI 无关：这是用户给自己的敲网址捷径，刻意不暴露成 AI 工具（页面里的指令没法借 AI 工具往里塞东西）。
+ *   注意这不是访问控制：agent 自带的 shell / 读文件能力读得到数据目录里的这个文件，也能 curl 本机接口——与另一份用户数据文件同口径（第 28 轮 P3 / 第 29 轮 P2-B 评审）。
+ * - 「清除」是真删：直接删文件（连坏文件也一起删，不留 `.corrupt` 备份——用户要清的就是这些内容）；
+ *   文件旁边的残留也一起清：以前坏文件的改名备份（`.corrupt-<时间戳>`，降级后文件版本不认识时，完整历史就在里面）与原子写崩溃留下的
+ *   临时文件（`.tmp.<pid>.<随机>`）——不清它们，「清除浏览历史」之后历史其实还留在磁盘上（第 29 轮评审 P3）。
  */
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-import { normalizeHistoryUrl, parseHistoryList, removeVisit, upsertVisit, type HistoryEntry } from "@/lib/browser-history";
+import { normalizeHistoryUrl, parseHistoryList, removeVisit, upsertVisit, type ClearHistoryReport, type HistoryEntry } from "@/lib/browser-history";
 
 import { dataRoot, stripBom, writePrivateFileAtomic } from "./data-root";
 
@@ -60,6 +63,8 @@ interface Loaded {
   history: HistoryEntry[];
   /** 文件在但不能信（JSON 不合法 / 根结构不对 / 版本不认识）。写路径据此先备份再写 */
   corrupt: boolean;
+  /** 文件里读出来却没留下的东西：整份损坏算 1，数组里被丢弃的条目（无效 / 重复 / 超上限）按条数。只给「清除」报告用 */
+  dropped: number;
 }
 
 const CORRUPT_WARN_INTERVAL_MS = 60_000;
@@ -77,7 +82,7 @@ const load = async (): Promise<Loaded> => {
   try {
     raw = await fs.readFile(historyPath(), "utf-8");
   } catch (err) {
-    if (isNotFound(err)) return { history: [], corrupt: false };
+    if (isNotFound(err)) return { history: [], corrupt: false, dropped: 0 };
     throw err;
   }
   try {
@@ -89,11 +94,13 @@ const load = async (): Promise<Loaded> => {
       (parsed as { v?: unknown }).v !== FILE_VERSION ||
       !Array.isArray((parsed as { history?: unknown }).history)
     ) {
-      return { history: [], corrupt: true };
+      return { history: [], corrupt: true, dropped: 1 };
     }
-    return { history: parseHistoryList((parsed as { history: unknown }).history), corrupt: false };
+    const rawList = (parsed as { history: unknown[] }).history;
+    const history = parseHistoryList(rawList);
+    return { history, corrupt: false, dropped: Math.max(0, rawList.length - history.length) };
   } catch {
-    return { history: [], corrupt: true };
+    return { history: [], corrupt: true, dropped: 1 };
   }
 };
 
@@ -111,6 +118,38 @@ const backupCorrupt = async (): Promise<void> => {
 
 const write = async (history: readonly HistoryEntry[]): Promise<void> => {
   await writePrivateFileAtomic(historyPath(), `${JSON.stringify({ v: FILE_VERSION, history }, null, 2)}\n`);
+};
+
+/** 历史文件旁边的残留：坏文件的改名备份（backupCorrupt）与原子写崩溃时留下的临时文件（data-root 的 writePrivateFileAtomic） */
+const LEFTOVER_PATTERN = new RegExp(`^${HISTORY_FILE.replace(/\./g, "\\.")}\\.(?:corrupt-\\d+|tmp\\..+)$`);
+
+/**
+ * 清掉历史文件旁边的残留，返回删掉了几个、没删掉几个。尽力而为：目录读不了 / 某个删不掉只记日志、不挡「清除」（主文件已经删了，残留下次清除时再来）。
+ * 某个残留删不掉要数出来（failed）交给调用方：那里面可能还留着旧历史，上层不能对用户说「已清除」就算完（第 39 轮评审 P3-5）。
+ * 读不了目录（非「不存在」）仍只记日志、不计数——那时连有没有残留都不知道，没有可数的个数。
+ */
+const removeLeftovers = async (): Promise<{ removed: number; failed: number }> => {
+  const dir = path.dirname(historyPath());
+  let names: string[];
+  try {
+    names = await fs.readdir(dir);
+  } catch (err) {
+    if (!isNotFound(err)) console.warn(`[browser-history] 读目录失败、没清残留：${err instanceof Error ? err.message : String(err)}`);
+    return { removed: 0, failed: 0 };
+  }
+  let removed = 0;
+  let failed = 0;
+  for (const name of names) {
+    if (!LEFTOVER_PATTERN.test(name)) continue;
+    try {
+      await fs.rm(path.join(dir, name), { force: true });
+      removed += 1;
+    } catch (err) {
+      failed += 1;
+      console.warn(`[browser-history] 删残留 ${name} 失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { removed, failed };
 };
 
 /** 写路径的「读」：坏文件先备份，再当空列表往下走 */
@@ -170,11 +209,17 @@ export const removeHistoryEntry = (id: unknown): Promise<boolean> => {
   });
 };
 
-/** 清空全部记录，返回清掉了几条（本来就是空 = 0、不碰文件）。坏文件也一并删掉。读不出来（权限 / IO）会抛 */
-export const clearHistory = (): Promise<number> =>
+/**
+ * 清空全部记录，返回 `{ removed, other }`：清掉了几条能解析的记录，以及另外清掉了几样解析不出来的东西（被丢弃的无效条目 / 损坏的主文件 / 旁边的残留，见 ClearHistoryReport）。
+ * 坏文件、旁边的 `.corrupt-*` 备份与 `.tmp.*` 残留也一并删掉。读不出来（权限 / IO）会抛，什么都不删。
+ * 不按「解析出来是不是空」提前返回：文件里只剩被解析丢弃的无效条目时，用户要清的也包括它们（`force` 删不存在的文件无事、不会建文件）；
+ * 这种情况 removed 是 0、other 不是 0——调用方据此别对用户说「没有需要清除的」（第 38 轮评审 P3-7）。
+ * 旁边的某个残留删不掉：不挡「清除」（主文件已经删了），但回包多带 `failed: 删不掉几个`（不计入 other）——只在 > 0 时才带，没有失败时形状与此前完全一致（第 39 轮评审 P3-5）。
+ */
+export const clearHistory = (): Promise<ClearHistoryReport> =>
   serialize(async () => {
-    const { history, corrupt } = await load();
-    if (history.length === 0 && !corrupt) return 0;
+    const { history, dropped } = await load(); // 读不出来就抛在这里：先于任何删除，别为了「清空」去动读不了的东西
     await fs.rm(historyPath(), { force: true });
-    return history.length;
+    const leftovers = await removeLeftovers();
+    return { removed: history.length, other: dropped + leftovers.removed, ...(leftovers.failed > 0 ? { failed: leftovers.failed } : {}) };
   });

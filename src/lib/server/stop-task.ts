@@ -2,16 +2,14 @@
  * 停止 task 的共享收尾（单一源）：
  *   1) cancelTaskRun / cancelChatRun：abort SDK Run + 关跨 run 会话
  *   2) cleanupChatTaskState / abortRunningCheck / reapTaskOrphans：清进程级状态与孤儿
- *   3) running action 标 cancelled（awaiting_ack 已交卷的保留、仅划除 exclude 一并收成 cancelled，R14 Q7a-05）、作废未答 ask
+ *   3) running action 标 cancelled（awaiting_ack 已交卷的保留，R14 Q7a-05）、作废未答 ask
  *   4) runStatus 回 idle + 落停止事件 + publish
  *
  * 调用方：
  *   - /api/tasks/[id]/stop 路由（用户点「停止」按钮）
- *   - /api/tasks/[id]/action-exclude（awaiting_user 态划除时自动收尾——该态顶栏
- *     没有「停止」按钮、409 让用户先停止是死胡同、划除即隐含「这个 action 不要了」）
  *
  * 调用方分析（未加 allowWithinLifecycle）：
- *   - DELETE / finalizeTask **不**调 stopTaskAgent——各自 begin deleting/finalizing + 自管收尾
+ *   - DELETE / 归档 **不**调 stopTaskAgent——各自 begin deleting/finalizing + 自管收尾
  *   - 故 begin("stopping") 在 deleting/finalizing 下返 false → 直接 join 返回即可，
  *     无需 opts.allowWithinLifecycle 给 owner 显式委托
  */
@@ -61,10 +59,7 @@ type StopResult = { hadAgent: boolean; task: Task };
  * 停止指定 task 的 agent（幂等：无活 agent 也完成状态收尾）。
  * 同 task 并发 stop 合并为单次 in-flight（后到者 await 同一 Promise）。
  */
-export const stopTaskAgent = (
-  task: Task,
-  opts: { trigger?: "stop" | "exclude" } = {},
-): Promise<StopResult> => {
+export const stopTaskAgent = (task: Task): Promise<StopResult> => {
   const id = task.id;
   const inflightMap = (() => {
     const g = globalThis as unknown as {
@@ -79,17 +74,14 @@ export const stopTaskAgent = (
   if (existing) return existing;
 
   // finally 回调异步执行、const 绑定届时已完成赋值（无 TDZ 风险）
-  const promise: Promise<StopResult> = runStopTaskAgent(task, opts).finally(() => {
+  const promise: Promise<StopResult> = runStopTaskAgent(task).finally(() => {
     if (inflightMap.get(id) === promise) inflightMap.delete(id);
   });
   inflightMap.set(id, promise);
   return promise;
 };
 
-const runStopTaskAgent = async (
-  task: Task,
-  opts: { trigger?: "stop" | "exclude" },
-): Promise<StopResult> => {
+const runStopTaskAgent = async (task: Task): Promise<StopResult> => {
   const id = task.id;
 
   // 收尾有多段 await——先占 stopping，挡住窗口内覆盖 cancelled lease 起新 Agent。
@@ -181,11 +173,11 @@ const runStopTaskAgent = async (
     // （与 appendAction 的 prepare→commit 共享 withTaskLock，必见刚提交的 running action）
     // R14 Q7a-05：用户「停止」不丢已交卷的产物——agent 交卷后 check 先于 run 结束落 awaiting_ack（runStatus 刻意保持 running、
     // 收尾旁白还在流），此时点停止只该停旁白，不该把已通过 check 的 action 打成 cancelled（推进按钮 / 「再聊聊」的 ack 上下文随之消失、
-    // 产物只能重跑）。awaiting_ack 留给用户之后 ack（与归档同口径）；划除（trigger=exclude）是用户明说「这个 action 不要了」，仍一并收成 cancelled。
+    // 产物只能重跑）。awaiting_ack 留给用户之后 ack（与归档同口径）。
     const live =
       (await finalizeStaleAndIdleLocked(id, {
         toStatus: "cancelled",
-        leaveAwaitingAck: opts.trigger !== "exclude",
+        leaveAwaitingAck: true,
       })) ?? task;
 
     // 作废旧 agent 没答完的孤儿 ask（停止后旧 agent 已断、不清掉前端会弹失效的旧问题弹窗、
@@ -202,15 +194,13 @@ const runStopTaskAgent = async (
       null;
 
     // 4) 落事件让用户在事件流看到这次停止
-    // chat task 无 action、文案走「对话」语境（「再发消息」不是「推进」）；
-    // 划除触发的自动收尾按实际操作措辞、别写成用户点了「停止」（review 提出）
+    // chat task 无 action、文案走「对话」语境（「再发消息」不是「推进」）
     const actionLabel = current
       ? ` ${ACTION_LABEL[current.type] ?? current.type} action`
       : "";
     // 「停止之后怎么继续」文案单一来源：lib/stop-copy（D8-06；确认框 / 本事件 / boot-recovery 同一说法）
     const stopText = stopNoticeText({
       mode: live.mode,
-      trigger: opts.trigger,
       actionLabel,
     });
     // 用户 stop 操作——无条件 writeEventAndPublish（不带 lease）

@@ -1,7 +1,7 @@
 /**
  * 公司环境配置（companyEnv）纯函数
  *
- * 用途：设置页结构化表单 + 导入/导出/模板；运行时打平为 FS_ENV_*（供 skill 脚本读）。
+ * 用途：设置页结构化表单 + 导入/导出/模板；运行时落成 `<dataRoot>/company-env.json`（供 skill 脚本读）。
  * 凭据不进 prompt——只进 config.json / `<dataRoot>/company-env.json`。
  * note / readonly 落文件；brief 只枚举子系统 + 只读软约束文案，不落密码 / note 正文。
  */
@@ -271,7 +271,7 @@ const normalizeXxl = (
   };
 };
 
-/** 多实例小节的公共标识字段（env 允许留空；空 = 不带环境段） */
+/** 多实例小节的公共标识字段（env 允许留空、不丢半填的数据；但留空的实例 `--env` 选不中，见 types.ts CompanyEnvPg） */
 const instanceEnv = (o: Record<string, unknown>): string =>
   asTrimmedString(o.env) ?? "";
 
@@ -660,139 +660,6 @@ export const isCompanyEnvConfigured = (env: CompanyEnv | undefined): boolean => 
   if (env.sls.some((s) => s.endpoint.trim() && s.project.trim())) return true;
   if ((env.httpApis ?? []).some((h) => h.url.trim())) return true;
   return false;
-};
-
-/** env 名 → 环境变量段（只留 A-Z0-9_） */
-const envSegment = (raw: string): string =>
-  raw
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "") || "UNKNOWN";
-
-/**
- * 多实例子系统的环境变量前缀：`FS_ENV_<子系统>[_<环境段>][_序号]`。
- * env 留空 → 不带环境段（旧单实例配置升上来的那条正好还是 `FS_ENV_PG_*` 老键名）；
- * 同一环境段第 2 条起加 `_2` / `_3`，与 xxljob / httpApis 的现成规则一致。
- * counter 由调用方按子系统各持一个，跨子系统不互相影响。
- */
-const instanceVarPrefix = (
-  subsystem: string,
-  env: string,
-  counter: Map<string, number>,
-): string => {
-  const seg = env.trim() ? `_${envSegment(env)}` : "";
-  const n = (counter.get(seg) ?? 0) + 1;
-  counter.set(seg, n);
-  return `FS_ENV_${subsystem}${seg}${n === 1 ? "" : `_${n}`}`;
-};
-
-/** 仅非空字符串才写入 */
-const put = (
-  out: Record<string, string>,
-  key: string,
-  value: string | number | undefined | null,
-): void => {
-  if (value == null) return;
-  const s = typeof value === "number" ? String(value) : value;
-  if (!s) return;
-  out[key] = s;
-};
-
-/**
- * CompanyEnv → FS_ENV_* 扁平环境变量。
- * 未配置（空串 / 缺省小节）的项不注入。
- */
-export const companyEnvToEnvVars = (
-  env: CompanyEnv | undefined | null,
-): Record<string, string> => {
-  const out: Record<string, string> = {};
-  if (!env) return out;
-
-  const serverCount = new Map<string, number>();
-  for (const s of env.servers) {
-    const seg = s.env.trim() ? envSegment(s.env) : "";
-    const n = (serverCount.get(seg) ?? 0) + 1;
-    serverCount.set(seg, n);
-    const suffix = n === 1 ? "" : `_${n}`;
-    const prefix = seg ? `FS_ENV_${seg}_SSH${suffix}` : `FS_ENV_SSH${suffix}`;
-    put(out, `${prefix}_HOST`, s.host.trim());
-    put(out, `${prefix}_PORT`, s.port);
-    put(out, `${prefix}_USER`, s.user.trim());
-    put(out, `${prefix}_PASSWORD`, s.password);
-  }
-
-  const pgCount = new Map<string, number>();
-  for (const p of env.pg) {
-    const prefix = instanceVarPrefix("PG", p.env, pgCount);
-    put(out, `${prefix}_HOST`, p.host.trim());
-    put(out, `${prefix}_PORT`, p.port);
-    put(out, `${prefix}_USER`, p.user.trim());
-    put(out, `${prefix}_PASSWORD`, p.password);
-    put(out, `${prefix}_READONLY`, p.readonly !== false ? "1" : "0");
-  }
-
-  const redisCount = new Map<string, number>();
-  for (const r of env.redis) {
-    const prefix = instanceVarPrefix("REDIS", r.env, redisCount);
-    put(out, `${prefix}_HOST`, r.host.trim());
-    put(out, `${prefix}_PORT`, r.port);
-    put(out, `${prefix}_DB`, r.db);
-    put(out, `${prefix}_PASSWORD`, r.password);
-    put(out, `${prefix}_READONLY`, r.readonly !== false ? "1" : "0");
-  }
-
-  const xxlCount = new Map<string, number>();
-  for (const x of env.xxljob) {
-    const prefix = instanceVarPrefix("XXLJOB", x.env, xxlCount);
-    put(out, `${prefix}_BASE_URL`, x.baseUrl.trim());
-    put(out, `${prefix}_USERNAME`, x.username.trim());
-    put(out, `${prefix}_PASSWORD`, x.password);
-    put(out, `${prefix}_READONLY`, x.readonly !== false ? "1" : "0");
-  }
-
-  const nacosCount = new Map<string, number>();
-  for (const n of env.nacos) {
-    const prefix = instanceVarPrefix("NACOS", n.env, nacosCount);
-    put(out, `${prefix}_BASE_URL`, n.baseUrl.trim());
-    put(out, `${prefix}_USERNAME`, n.username.trim());
-    put(out, `${prefix}_PASSWORD`, n.password);
-    put(out, `${prefix}_READONLY`, n.readonly !== false ? "1" : "0");
-    if (n.namespaces.length > 0) {
-      put(out, `${prefix}_NAMESPACES`, n.namespaces.join("\n"));
-    }
-  }
-
-  const elkCount = new Map<string, number>();
-  for (const e of env.elk) {
-    const prefix = instanceVarPrefix("ELK", e.env, elkCount);
-    put(out, `${prefix}_BASE_URL`, e.baseUrl.trim());
-    put(out, `${prefix}_USERNAME`, e.username.trim());
-    put(out, `${prefix}_PASSWORD`, e.password);
-    put(out, `${prefix}_DATA_VIEW`, e.dataView.trim());
-  }
-
-  const slsCount = new Map<string, number>();
-  for (const s of env.sls) {
-    const prefix = instanceVarPrefix("SLS", s.env, slsCount);
-    put(out, `${prefix}_ENDPOINT`, s.endpoint.trim());
-    put(out, `${prefix}_PROJECT`, s.project.trim());
-    put(out, `${prefix}_ACCESS_KEY_ID`, s.accessKeyId.trim());
-    put(out, `${prefix}_ACCESS_KEY_SECRET`, s.accessKeySecret);
-  }
-
-  const httpCount = new Map<string, number>();
-  for (const h of env.httpApis ?? []) {
-    const seg = envSegment(h.env || "API");
-    const n = (httpCount.get(seg) ?? 0) + 1;
-    httpCount.set(seg, n);
-    const suffix = n === 1 ? "" : `_${n}`;
-    const prefix = `FS_ENV_HTTPAPI_${seg}${suffix}`;
-    put(out, `${prefix}_URL`, h.url.trim());
-    if (h.note?.trim()) put(out, `${prefix}_NOTE`, h.note.trim());
-  }
-
-  return out;
 };
 
 /** 深拷贝（settings clone / dirty 比较前防共享引用） */

@@ -1,9 +1,9 @@
 /**
  * R26 接线波定向测试（第二十六轮·业务路径接线）
  *
- * 八组：resume 终态拒 / prewarm × finalize / reconnect 失主关闭 /
- * submit_work 不杀 B check / set_plan_batches null 返失败 /
- * stop 后 MCP 立即拒 / createMR 后失主跳过 closeOpenMR / 普通 done 失主不发。
+ * 七组：resume 终态拒 / prewarm × finalize / reconnect 失主关闭 /
+ * submit_work 不杀 B check / stop 后 MCP 立即拒 /
+ * createMR 后失主跳过 closeOpenMR / 普通 done 失主不发。
  *
  * 不动 ownership-r26-matrix（另一代理维护）。
  */
@@ -80,7 +80,7 @@ vi.mock("@/lib/server/task-worktrees", async (importOriginal) => {
 });
 
 const taskFsCore = await import("@/lib/server/task-fs-core");
-const { readEvents, taskDir, writeMeta } = taskFsCore;
+const { taskDir, writeMeta } = taskFsCore;
 const {
   agentSessions,
   allocTaskRunInstanceId,
@@ -107,13 +107,11 @@ const {
   setChatAwaitingNotifier,
   setChatTaskActionHandler,
 } = await import("@/lib/server/chat-pending");
-const { clearChatGate, getChatLifecycle } = await import("@/lib/server/chat-gate");
+const { clearChatGate } = await import("@/lib/server/chat-gate");
 const { stopTaskAgent } = await import("@/lib/server/stop-task");
 const {
   buildSessionBridges,
   deliverAskReply,
-  finalizeTask,
-  prewarmTaskWorkspace,
   resumeTaskSession,
 } = await import("@/lib/server/task-runner");
 const { getTask, listTasks } = await import("@/lib/server/task-fs");
@@ -182,18 +180,6 @@ const makeMeta = (id: string): TaskMetaV06 =>
   }) as unknown as TaskMetaV06;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-const waitUntil = async (
-  pred: () => boolean | Promise<boolean>,
-  ms = 5000,
-): Promise<void> => {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (await pred()) return;
-    await sleep(20);
-  }
-  throw new Error(`waitUntil 超时 ${ms}ms`);
-};
 
 const raceExpectSettled = async <T>(
   p: Promise<T>,
@@ -319,41 +305,6 @@ describe("ownership R26 wiring", () => {
     10_000,
   );
 
-  // 2) prewarm × finalize
-  it(
-    "R26-1 prewarm：beforeWorktreeAdd × finalize → ensure 不调、无预热 info（R26-1）",
-    async () => {
-      const id = alloc();
-      const meta = makeMeta(id);
-      meta.isolateWorktree = true;
-      meta.repoPaths = [SUBMIT_REPO];
-      await writeMeta(meta);
-
-      const hang = installHangingFailpoint("prewarm.beforeWorktreeAdd");
-      prewarmTaskWorkspace(id);
-      await hang.waitHit();
-      expect(mockEnsureTaskWorktrees).not.toHaveBeenCalled();
-
-      // R28-1：等 finalizing 再 release——stillPrewarm 必假；starting 随后归零、join 不空等
-      const pFin = finalizeTask(id, "abandoned", "r26w prewarm");
-      await waitUntil(() => getChatLifecycle(id) === "finalizing", 5000);
-      hang.release();
-      await pFin;
-      await sleep(200);
-      expect(mockEnsureTaskWorktrees).not.toHaveBeenCalled();
-      const events = await readEvents(id);
-      expect(
-        events.filter(
-          (e) =>
-            e.kind === "info" &&
-            typeof e.text === "string" &&
-            e.text.includes("后台预热"),
-        ),
-      ).toHaveLength(0);
-    },
-    15_000,
-  );
-
   // 3) reconnect 失主关闭（直测 resume 返回后失主关 agent）
   it(
     "R26-2 resume 失主：resume.beforeInstall × claim → 关 A agent、不装 session（R26-2）",
@@ -455,67 +406,7 @@ describe("ownership R26 wiring", () => {
     15_000,
   );
 
-  // 5) set_plan_batches null 返失败
-  it(
-    "R26-4 set_plan_batches：非 current/running/plan → ok:false、无成功事件（R26-4）",
-    async () => {
-      const id = alloc();
-      const meta = makeMeta(id);
-      // current 是 build running——plan batches 应拒
-      meta.currentActionId = "act_b";
-      meta.actions = [
-        {
-          id: "act_a",
-          n: 1,
-          type: "plan",
-          status: "completed",
-          userInstruction: "",
-          artifactPath: "actions/1-plan.md",
-          startedAt: Date.now() - 1000,
-          endedAt: Date.now() - 500,
-        },
-        {
-          id: "act_b",
-          n: 2,
-          type: "build",
-          status: "running",
-          userInstruction: "",
-          artifactPath: "actions/2-build.md",
-          startedAt: Date.now(),
-          endedAt: null,
-        },
-      ] as TaskMetaV06["actions"];
-      await writeMeta(meta);
-      const task = (await getTask(id))!;
-      const token = String(allocTaskRunInstanceId());
-      registerBridgesForTest(task, { callerToken: token });
-
-      const result = await runTaskAction(
-        id,
-        {
-          kind: "set_plan_batches",
-          actionId: "act_a",
-          batches: [
-            { id: "b1", title: "批1", testStrategy: "none", taskRefs: [] },
-          ],
-        },
-        token,
-      );
-      expect(result).toMatchObject({ ok: false });
-      const events = await readEvents(id);
-      expect(
-        events.filter(
-          (e) =>
-            e.kind === "info" &&
-            typeof e.text === "string" &&
-            e.text.includes("批次"),
-        ),
-      ).toHaveLength(0);
-    },
-    10_000,
-  );
-
-  // 6) stop 后 MCP 立即拒
+  // 5) stop 后 MCP 立即拒
   it(
     "R26-4 stop：begin stopping 后首个 await 前 invalidateCallerToken → MCP 立即拒（R26-4）",
     async () => {
@@ -540,11 +431,9 @@ describe("ownership R26 wiring", () => {
       const mr = await runTaskAction(
         id,
         {
-          kind: "set_plan_batches",
+          kind: "set_feishu_testers",
           actionId: "act_a",
-          batches: [
-            { id: "b1", title: "x", testStrategy: "none", taskRefs: [] },
-          ],
+          userKeys: [],
         },
         token,
       );
@@ -558,7 +447,7 @@ describe("ownership R26 wiring", () => {
     15_000,
   );
 
-  // 7) createMR 后失主跳过 closeOpenMR
+  // 6) createMR 后失主跳过 closeOpenMR
   it(
     "R26-4 createMR 后：beforeCloseOpenMR × 换主 → 不调 closeOpenMR（R26-4）",
     async () => {
@@ -641,7 +530,7 @@ describe("ownership R26 wiring", () => {
     15_000,
   );
 
-  // 8) 普通 done 失主不发
+  // 7) 普通 done 失主不发
   it(
     "R26-5 普通 done：consume.beforeDone × claim → 无 done envelope（R26-5）",
     async () => {

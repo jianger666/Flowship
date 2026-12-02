@@ -185,25 +185,66 @@ describe("removeHistoryEntry", () => {
 describe("clearHistory", () => {
   it("清空：返回清掉了几条，文件被删（不是留一个空壳），之后读 = 空", async () => {
     for (const n of ["a", "b", "c"]) await recordHistoryVisit({ url: `https://${n}.example/` });
-    expect(await clearHistory()).toBe(3);
+    expect(await clearHistory()).toEqual({ removed: 3, other: 0 });
     expect(existsSync(file())).toBe(false);
     expect(await listHistory()).toEqual([]);
     expect(readdirSync(dir)).toEqual([]);
   });
 
   it("本来就是空 → 0，不建文件；清空后还能继续记", async () => {
-    expect(await clearHistory()).toBe(0);
+    expect(await clearHistory()).toEqual({ removed: 0, other: 0 });
     expect(existsSync(file())).toBe(false);
     await recordHistoryVisit({ url: "https://a.example/" });
-    expect(await clearHistory()).toBe(1);
+    expect(await clearHistory()).toEqual({ removed: 1, other: 0 });
     expect((await recordHistoryVisit({ url: "https://b.example/" })).created).toBe(true);
     expect(await listHistory()).toHaveLength(1);
   });
 
   it("文件坏了：也清（直接删，不留 .corrupt 备份——用户要清的就是这些内容）", async () => {
     writeFileSync(file(), "{ broken but may still hold https://secret.example/", "utf-8");
-    expect(await clearHistory()).toBe(0);
+    expect(await clearHistory()).toEqual({ removed: 0, other: 1 }); // 整份损坏的主文件算「另清掉的 1 样」：不能让上层提示成「没有需要清除的」
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("合法 JSON 但版本 / 根结构不认识（降级后的新版文件）：同样整份删，other 记 1（不是「没有需要清除的」）", async () => {
+    writeFileSync(file(), JSON.stringify({ v: 99, history: [{ url: "https://secret.example/" }] }), "utf-8");
+    expect(await clearHistory()).toEqual({ removed: 0, other: 1 });
+    expect(existsSync(file())).toBe(false);
+    writeFileSync(file(), JSON.stringify([{ url: "https://secret.example/" }]), "utf-8"); // 根是数组
+    expect(await clearHistory()).toEqual({ removed: 0, other: 1 });
+    expect(existsSync(file())).toBe(false);
+  });
+
+  // 第 29 轮评审 P3：清除不删 `.corrupt-<ts>` 备份与崩溃残留的 `.tmp.*`——降级后文件版本不认识时，完整历史就留在 .corrupt 里
+  it("文件旁边的残留也清：坏文件的 .corrupt-<ts> 备份、原子写崩溃留下的 .tmp.*（那里可能就是完整的历史）；别的文件不碰", async () => {
+    await recordHistoryVisit({ url: "https://a.example/" });
+    await recordHistoryVisit({ url: "https://b.example/" });
+    writeFileSync(`${file()}.corrupt-1700000000000`, JSON.stringify({ v: 99, history: [{ url: "https://secret.example/" }] }), "utf-8");
+    writeFileSync(`${file()}.tmp.4242.abcdef`, "{ half written https://secret2.example/", "utf-8");
+    writeFileSync(path.join(dir, "bookmarks.json"), "{}", "utf-8"); // 收藏夹不是历史：清历史不能连它一起删
+    writeFileSync(path.join(dir, `${HISTORY_FILE}.keep`), "x", "utf-8"); // 名字像但不是残留
+    writeFileSync(path.join(dir, `old-${HISTORY_FILE}.corrupt-1`), "x", "utf-8"); // 前缀不同
+    expect(await clearHistory()).toEqual({ removed: 2, other: 2 }); // 2 条记录 + 两个残留文件（.corrupt-* / .tmp.*）；名字像但不是残留的不算
+    expect(readdirSync(dir).sort()).toEqual([`${HISTORY_FILE}.keep`, "bookmarks.json", `old-${HISTORY_FILE}.corrupt-1`].sort());
+  });
+
+  it("主文件已经没了、只剩残留：照样清残留（removed 是 0 条记录，other 记着清掉了几个残留）", async () => {
+    writeFileSync(`${file()}.corrupt-5`, "{ old https://secret.example/", "utf-8");
+    expect(await clearHistory()).toEqual({ removed: 0, other: 1 });
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("文件里只剩被解析丢弃的无效条目：解析出来是 0 条，但文件照样删掉（用户要清的也包括它们）", async () => {
+    seed([{ nonsense: true }, { id: "x", url: "javascript:alert(1)", title: "bad", visitCount: 1, lastVisitAt: 1, createdAt: 1 }]);
+    expect(await listHistory()).toEqual([]);
+    expect(await clearHistory()).toEqual({ removed: 0, other: 2 }); // 被丢弃的 2 条无效条目算 other（第 38 轮评审 P3-7：toast 不能说「没有需要清除的」）
+    expect(existsSync(file())).toBe(false);
+  });
+
+  it("数据目录不存在：不抛、不建目录", async () => {
+    rmSync(dir, { recursive: true, force: true });
+    expect(await clearHistory()).toEqual({ removed: 0, other: 0 });
+    expect(existsSync(dir)).toBe(false);
   });
 
   it("与并发的记录串行：先排进队的记录被清掉，后排进队的留下", async () => {
@@ -213,11 +254,13 @@ describe("clearHistory", () => {
     expect((await listHistory()).map((e) => e.url)).toEqual(["https://after.example/"]);
   });
 
-  it("读不出来（目录占位）→ 抛错，原样保留，不会为了「清空」去删它", async () => {
+  it("读不出来（目录占位）→ 抛错，原样保留，不会为了「清空」去删它；旁边的残留也先不动（失败 = 什么都没删，用户重试即可）", async () => {
     mkdirSync(file());
     writeFileSync(path.join(file(), "precious.txt"), "do not touch", "utf-8");
+    writeFileSync(`${file()}.corrupt-9`, "leftover", "utf-8");
     await expect(clearHistory()).rejects.toThrow();
     expect(readFileSync(path.join(file(), "precious.txt"), "utf-8")).toBe("do not touch");
+    expect(readFileSync(`${file()}.corrupt-9`, "utf-8")).toBe("leftover");
   });
 });
 

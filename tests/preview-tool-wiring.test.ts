@@ -130,12 +130,9 @@ describe("提示词口径", () => {
   it("「什么时候自动清理」的说法与代码一致：终结 / 归档 / 删除才停预览，点「停止」不停（三处文案都不能再写「任务停止时自动清理」）", () => {
     // 代码事实：谁会停预览。停任务（stop-task）不在其中——停的是 agent 这一轮，dev server 继续占着端口
     const runner = read("src/lib/server/task-runner.ts");
-    const finalizeAt = runner.indexOf("export const finalizeTask = async (");
-    const archiveAt = runner.indexOf("export const archiveTaskWithCleanup = async (");
+    const archiveAt = runner.indexOf("export const archiveTaskWithReport = async (");
     // 函数名 / 形式变了这条会先挂：到时按新位置改断言，而不是放过
-    expect(finalizeAt).toBeGreaterThan(0);
     expect(archiveAt).toBeGreaterThan(0);
-    expect(runner.slice(finalizeAt, archiveAt)).toContain("stopPreviewsForTask(taskId)");
     expect(runner.slice(archiveAt)).toContain("stopPreviewsForTask(taskId)");
     expect(read("src/lib/server/task-fs.ts")).toContain("stopPreviewsForTask(id)");
     expect(read("src/lib/server/stop-task.ts")).not.toContain("stopPreviewsForTask");

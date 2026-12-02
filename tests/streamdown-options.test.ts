@@ -143,7 +143,7 @@ describe("V15-08 / V14-04 Streamdown 控件文案走中文", () => {
   it("对话框关闭钮：dialog.tsx 的 sr-only 文案与 DialogFooter 可见文案是「关闭」（对照 sheet.tsx），不再有英文 Close", () => {
     const dialog = read("src/components/ui/dialog.tsx");
     expect(dialog).not.toMatch(/sr-only">Close</);
-    expect(dialog.match(/sr-only">关闭</g)).toHaveLength(2);
+    expect(dialog.match(/sr-only">关闭</g)).toHaveLength(1);
     expect(dialog).toMatch(
       /<DialogPrimitive\.Close render=\{<Button variant="outline" \/>\}>\s*关闭\s*<\/DialogPrimitive\.Close>/,
     );

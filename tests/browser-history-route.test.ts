@@ -159,16 +159,23 @@ describe("DELETE ?id=", () => {
 });
 
 describe("DELETE ?all=1（清除浏览历史）", () => {
-  it("清空 → 200 { ok:true, removed:N }，之后 GET = 空", async () => {
+  it("清空 → 200 { ok:true, removed:N, other:0 }，之后 GET = 空", async () => {
     for (const n of ["a", "b", "c"]) await post({ url: `https://${n}.example/` });
     const res = await del("?all=1");
     expect(res.status).toBe(200);
-    expect(await json(res)).toEqual({ ok: true, removed: 3 });
+    expect(await json(res)).toEqual({ ok: true, removed: 3, other: 0 });
     expect(await json(await GET())).toEqual({ history: [] });
   });
 
-  it("本来就是空 → 200 removed:0", async () => {
-    expect(await json(await del("?all=1"))).toEqual({ ok: true, removed: 0 });
+  it("本来就是空 → 200 removed:0 other:0", async () => {
+    expect(await json(await del("?all=1"))).toEqual({ ok: true, removed: 0, other: 0 });
+  });
+
+  it("只有备份 / 无效条目可清（没有一条能显示的记录）→ removed:0 但 other 记着清掉了几样（第 38 轮评审 P3-7：前端据此不说「没有需要清除的」）", async () => {
+    writeFileSync(`${file()}.corrupt-1700000000000`, "{ old", "utf-8");
+    const res = await del("?all=1");
+    expect(res.status).toBe(200);
+    expect(await json(res)).toEqual({ ok: true, removed: 0, other: 1 });
   });
 
   it("all 只认 1：?all=0 / ?all=true / ?all= 都不会清空（没给 id → 400），记录原样", async () => {
@@ -183,7 +190,7 @@ describe("DELETE ?all=1（清除浏览历史）", () => {
     const a = (await json(await post({ url: "https://a.example/" }))) as { entry: HistoryEntry };
     await post({ url: "https://b.example/" });
     const res = await del(`?all=1&id=${a.entry.id}`);
-    expect(await json(res)).toEqual({ ok: true, removed: 2 });
+    expect(await json(res)).toEqual({ ok: true, removed: 2, other: 0 });
   });
 
   it("落盘出意外错误 → 500 clear_failed，只回固定文案（不会为了清空去动读不出来的文件）", async () => {

@@ -14,6 +14,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
+import { assertPptxPatchInBundle } from "./pptx-patch-bundle.mjs";
+
 const exists = async (p) => fs.access(p).then(() => true, () => false);
 
 // verbatimSymlinks: true——standalone 的 node_modules 是 pnpm symlink 拓扑
@@ -316,6 +318,11 @@ export const assembleServerLayout = async (rootDir, destDir) => {
   if (!(await exists(standaloneDir))) {
     throw new Error("缺 .next/standalone——先跑 BUILD_STANDALONE=1 pnpm build");
   }
+
+  // ---------- 0. pptx 渲染引擎的补丁必须真的在产物里（先于任何拷贝：不通过就别动 destDir） ----------
+  // 补丁只在 `pnpm install` 时才会打到依赖上、npm / yarn 装的是没补丁的原版；而且生产产物里注释会被压缩器删光，
+  // 不能靠 grep flowship-patch 确认——这里按压缩后仍在的代码形状核对（见 pptx-patch-bundle.mjs 头注释）。
+  await assertPptxPatchInBundle(path.join(rootDir, ".next", "static"));
 
   // ---------- 1. standalone 产物 ----------
   await fs.rm(destDir, { recursive: true, force: true });

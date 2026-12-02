@@ -10,8 +10,7 @@
  * 谁在用（层次）：
  *   RichInput（本文件）
  *     ├─ ConversationComposer（会话壳：发送 / 停止 / 排队 / 模型 / 工作目录）
- *     │    ├─ event-stream.tsx（chat 输入岛 + task 事件流输入条同一个组件）
- *     │    └─ task-talk-composer.tsx（task「跟 AI 说」条）
+ *     │    └─ conversation-dock.tsx（chat 输入岛 + task「跟 AI 说」条：同一个组件、两种摆法）
  *     ├─ advance-dialog.tsx（推进弹窗「指令」——不要发送 / 排队那套、提交走弹窗按钮）
  *     └─ ask-user-inline.tsx（答题卡每题的「自定义回答」框）
  *

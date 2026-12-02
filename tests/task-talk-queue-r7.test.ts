@@ -155,6 +155,17 @@ const queueApp = (taskId: string, itemId: string, text?: string) =>
     { queueIfBusy: { source: "app", clientItemId: itemId } },
   );
 
+/**
+ * 直送（不带 queueIfBusy）：调用方不接受 202——老客户端 / 错误卡重试这类。
+ * 带 queueIfBusy 的新消息遇到「前面已有人排着（含它自己的排队副本）」会被排到队尾 / 回同一条的 202，不会直送
+ *（见 task-question-inject-fairness.test.ts）；这里要的是「同一句话的直送成功 / 失败 / 在途」，所以走不带标记的调用。
+ */
+const sendDirect = (taskId: string, itemId: string, text?: string) =>
+  handleTaskQuestionInject(
+    taskId,
+    body({ clientItemId: itemId, ...(text !== undefined ? { text } : {}) }),
+  );
+
 beforeEach(() => {
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
@@ -281,7 +292,7 @@ describe("K2-05：直送成功时顺手摘掉队列里同一条（delivered 表�
     // run 结束；用户没收到 202（响应丢了）、按回车重发同一条 → 直送成功
     runningTasks.clear();
     status = "idle";
-    const direct = await queueApp(taskId, "c-k5");
+    const direct = await sendDirect(taskId, "c-k5");
     expect(direct.status).toBe(200);
     expect(deliver).toHaveBeenCalledTimes(1);
     // 同一条已经送达：队列里那份不该再留着
@@ -313,7 +324,7 @@ describe("K2-05：直送成功时顺手摘掉队列里同一条（delivered 表�
     runningTasks.clear();
     status = "idle";
     // 直送的是同 id 但正文不同的 A：B 从没送达过，不能被摘掉
-    expect((await queueApp(taskId, "c-k5b", "直送的 A")).status).toBe(200);
+    expect((await sendDirect(taskId, "c-k5b", "直送的 A")).status).toBe(200);
     expect(listTalkQueue(taskId).map((e) => e.preview)).toEqual(["排队的 B"]);
 
     await __tickTalkQueueDrainForTest(taskId);
@@ -331,7 +342,7 @@ describe("K2-05：直送成功时顺手摘掉队列里同一条（delivered 表�
     runningTasks.clear();
     status = "idle";
     deliver.mockResolvedValueOnce("stale" as DeliverResult);
-    expect((await queueApp(taskId, "c-k5c")).status).toBe(409);
+    expect((await sendDirect(taskId, "c-k5c")).status).toBe(409);
     expect(listTalkQueue(taskId)).toHaveLength(1);
 
     await __tickTalkQueueDrainForTest(taskId);
@@ -371,7 +382,7 @@ describe("K2-03：忙类 409 带结构化标记，重放遇它放回队首而不
     status = "idle";
     const g = gate<DeliverResult>();
     deliver.mockImplementationOnce((() => g.promise) as never);
-    const pDirect = queueApp(taskId, "c-k3");
+    const pDirect = sendDirect(taskId, "c-k3");
     await untilCalled(deliver, 1);
 
     // drain 此刻重放同一条：同 key 在途 → 等；等满 WAIT_MAX 回 409「还在处理中」

@@ -8,7 +8,10 @@
  *
  * 夹具按探针里实测的 Chromium 行为拟真：
  *  - 页面带 beforeunload（有用户激活）时，`loadURL("about:blank")` 没人 `preventDefault` 就 ERR_ABORTED、页面原地不动（探针 C1）；
- *  - 导航会截掉当前下标之后的历史（前进栈丢失，探针 C4）；`removeEntryAtIndex` 不能删当前条目。
+ *  - 导航会截掉当前下标之后的历史（前进栈丢失，探针 C4）；`removeEntryAtIndex` 不能删当前条目；
+ *  - 历史栈有上限（Chromium `kMaxSessionHistoryEntries` = 50）：满了再提交一条就挤掉一条旧的（夹具简化为挤最旧的一条；真 Chromium 先挤最老的「可跳过」条目、
+ *    没有才挤最老的，落点相同；第 39 轮评审 P3-1；真 Electron 里 `clear-login-data.cjs` 的 `full-stack-armed` 钉着这个值）。
+ *  - 夹具开关 `emitNavigateOnCommit`（提交后发 did-navigate）/ `asyncRestoreCommit`（恢复导航异步提交）默认关，用例按需打开（第 40 轮评审 P3-1）。
  * 「登出态真的不被写回」这件事只有真 Electron 能证明，见 scripts/browser-e2e/clear-login-data.cjs。
  */
 import { EventEmitter } from "node:events";
@@ -16,10 +19,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   collectClearTargets,
+  countUnhaltedTabs,
+  expectedLandingIndex,
   haltTabsForClear,
   isClearTarget,
+  MAX_NAV_ENTRIES,
   pruneClearHistory,
   resumeTabsAfterClear,
+  watchLateLanding,
 } from "../electron-app/browser/clear-data.mjs";
 import { createBrowserManager } from "../electron-app/browser/index.mjs";
 import { BROWSER_PARTITION } from "../electron-app/browser/tab.mjs";
@@ -46,6 +53,31 @@ class FakeWc extends EventEmitter {
   blockWhile: () => boolean = () => false;
   /** 恢复（loadURL 原地址）：已提交但 Promise 永不 resolve（慢站点） */
   hangRestore = false;
+  /**
+   * 挂着没落地的导航目标（hangHalt 时记着 about:blank）：真 Chromium 里渲染进程在忙（长任务 / 断点暂停）时，
+   * 浏览器侧发起的导航会一直悬着，等页面缓过来才落地（真机探针：约 4 秒后落到 about:blank；`wc.stop()` 取消不了它）——审代码 r28 P2-5
+   */
+  pendingNav: string | null = null;
+  /** 页面缓过来：悬着的导航此刻落地，并像真 wc 一样发 did-navigate */
+  unblock() {
+    if (this.pendingNav === null) return;
+    const url = this.pendingNav;
+    this.pendingNav = null;
+    this.commit(url);
+    this.emit("did-navigate", {}, url);
+  }
+  /**
+   * Chromium 每个标签的历史条目上限：满了再提交一条就挤掉一条旧的（夹具简化为挤最旧的一条；真 Chromium 先挤最老的「可跳过」条目、没有才挤最老的，落点相同）。
+   * 此前夹具不裁头、测不到满栈——第 39 轮评审 P3-1
+   */
+  maxEntries = MAX_NAV_ENTRIES;
+  /** 为真：每次提交导航后同步发 did-navigate（真 Electron 就是这样；夹具默认不发，落地事件由用例的 `unblock()` / `emit` 自己安排——第 40 轮评审 P3-1） */
+  emitNavigateOnCommit = false;
+  /**
+   * 为真：恢复导航（loadURL 非 about:blank）到下一个微任务才提交——真 Electron 里发起导航到提交之间 `getURL()` 还是旧值（about:blank），期间别的监听看到的仍是空白页；
+   * 夹具默认同步提交，第二条监听看见 url 已变就不动了，证明不了「同一次落地被恢复了两遍」（第 40 轮评审 P3-1）
+   */
+  asyncRestoreCommit = false;
   loads: string[] = [];
   /** 终止那一刻 will-prevent-unload 监听数（证明「终止期间确实挂了」） */
   listenersDuringHalt: number[] = [];
@@ -63,13 +95,20 @@ class FakeWc extends EventEmitter {
     this.entries.splice(this.active + 1); // 导航截掉前进栈
     this.entries.push({ url });
     this.active = this.entries.length - 1;
+    while (this.entries.length > this.maxEntries) {
+      this.entries.shift();
+      this.active -= 1;
+    }
   }
 
   loadURL = vi.fn((url: string): Promise<void> => {
     this.loads.push(url);
     if (url === BLANK) {
       this.listenersDuringHalt.push(this.listenerCount("will-prevent-unload"));
-      if (this.hangHalt) return new Promise<void>(() => {});
+      if (this.hangHalt) {
+        this.pendingNav = BLANK;
+        return new Promise<void>(() => {});
+      }
       if (this.blockWhile() || this.failHaltTimes > 0) {
         if (this.failHaltTimes > 0) this.failHaltTimes -= 1;
         return Promise.reject(Object.assign(new Error("ERR_FAILED (-2)"), { code: "ERR_FAILED" }));
@@ -80,9 +119,17 @@ class FakeWc extends EventEmitter {
         if (!ev.prevented) return Promise.reject(Object.assign(new Error("ERR_ABORTED (-3)"), { code: "ERR_ABORTED" }));
       }
       this.commit(url);
+      if (this.emitNavigateOnCommit) this.emit("did-navigate", {}, url);
       return Promise.resolve();
     }
+    if (this.asyncRestoreCommit) {
+      return Promise.resolve().then(() => {
+        this.commit(url);
+        if (this.emitNavigateOnCommit) this.emit("did-navigate", {}, url);
+      });
+    }
     this.commit(url);
+    if (this.emitNavigateOnCommit) this.emit("did-navigate", {}, url);
     return this.hangRestore ? new Promise<void>(() => {}) : Promise.resolve();
   });
 
@@ -132,6 +179,20 @@ describe("夹具自检：与探针实测的 Chromium 行为一致", () => {
     wc.hasBeforeUnload = true;
     await expect(wc.loadURL(BLANK)).rejects.toMatchObject({ code: "ERR_ABORTED" });
     expect(wc.getURL()).toBe(`${ORIGIN}/`);
+  });
+
+  it("历史栈有上限：满了再提交一条，最旧的从头部挤掉、新条目的下标停在 49（不是前一条 + 1）；没满时下标 = 前一条 + 1（第 39 轮评审 P3-1）", () => {
+    const full = new FakeWc(Array.from({ length: MAX_NAV_ENTRIES }, (_, i) => `${ORIGIN}/n${i}`));
+    expect(full.active).toBe(MAX_NAV_ENTRIES - 1);
+    full.commit(BLANK);
+    expect(full.entries).toHaveLength(MAX_NAV_ENTRIES);
+    expect(full.active).toBe(MAX_NAV_ENTRIES - 1);
+    expect(urls(full)[0]).toBe("/n1"); // 最旧的 n0 被挤掉
+    expect(full.getURL()).toBe(BLANK);
+    const notFull = new FakeWc([`${ORIGIN}/a`, `${ORIGIN}/b`]);
+    notFull.commit(BLANK);
+    expect(notFull.active).toBe(2);
+    expect(notFull.entries).toHaveLength(3);
   });
 
   it("导航截掉前进栈（探针 C4）；removeEntryAtIndex 不能删当前条目", () => {
@@ -217,6 +278,42 @@ describe("haltTabsForClear：让页面停下", () => {
     expect(wc.listenerCount("will-prevent-unload")).toBe(0);
   });
 
+  it("r28 P2-5（探针新发现）：页面正挂着 alert / confirm / prompt → 不终止：一次 loadURL 都不发（真机实测硬终止会让对话框再也答不了），记 dialog-pending，页面原地不动，也绝不替用户答它", async () => {
+    for (const type of ["alert", "confirm", "prompt"]) {
+      const wc = typical();
+      const tab = new FakeTab(wc);
+      tab.pendingDialog = { type };
+      const log = vi.fn();
+      const [rec] = await haltTabsForClear([tab], { log });
+      expect(rec, type).toMatchObject({ url: `${ORIGIN}/`, idx: 3, outcome: "dialog-pending" });
+      expect(wc.loadURL, type).not.toHaveBeenCalled();
+      expect(wc.listenerCount("will-prevent-unload"), type).toBe(0);
+      expect(wc.getURL(), type).toBe(`${ORIGIN}/`);
+      expect(tab.answerDialog, type).not.toHaveBeenCalled();
+      expect(log.mock.calls.some(([m]) => String(m).includes(type)), type).toBe(true);
+    }
+  });
+
+  it("挂着的是 beforeunload 不算：它本来就是「离开页面」的确认，照旧先确认掉再终止（不进 dialog-pending）", async () => {
+    const wc = typical();
+    const tab = new FakeTab(wc);
+    tab.pendingDialog = { type: "beforeunload" };
+    const [rec] = await haltTabsForClear([tab]);
+    expect(rec.outcome).toBe("ok");
+    expect(tab.answerDialog).toHaveBeenCalledWith(true, undefined, { by: "user" });
+    expect(wc.getURL()).toBe(BLANK);
+  });
+
+  it("挂着对话框的标签不挡其它标签：同一批里别的页面照常终止", async () => {
+    const stuckWc = typical();
+    const stuck = new FakeTab(stuckWc);
+    stuck.pendingDialog = { type: "confirm" };
+    const goodWc = typical();
+    const recs = await haltTabsForClear([stuck, new FakeTab(goodWc)]);
+    expect(recs.map((r) => r.outcome)).toEqual(["dialog-pending", "ok"]);
+    expect(goodWc.getURL()).toBe(BLANK);
+  });
+
   it("loadURL 被拒（页面仍在原地）：记 error，不抛，其它标签不受影响", async () => {
     const bad = typical();
     bad.loadURL.mockImplementationOnce(() => Promise.reject(Object.assign(new Error("x"), { code: "ERR_BLOCKED_BY_CLIENT" })));
@@ -245,7 +342,7 @@ describe("haltTabsForClear：让页面停下", () => {
       expect(wc.getURL()).toBe(BLANK);
     });
 
-    it("挂着的是页面的 confirm / alert / prompt → 绝不替用户点（可能是「确定删除全部？」），终止失败、页面原地不动", async () => {
+    it("挂着的是页面的 confirm / alert / prompt → 绝不替用户点（可能是「确定删除全部？」）、也不去发终止导航（真机实测会让它再也答不了），页面原地不动", async () => {
       for (const type of ["confirm", "alert", "prompt"]) {
         const wc = typical();
         const tab = new FakeTab(wc);
@@ -253,7 +350,8 @@ describe("haltTabsForClear：让页面停下", () => {
         wc.blockWhile = () => tab.pendingDialog !== null;
         const [rec] = await haltTabsForClear([tab], { timeoutMs: 80, retryDelaysMs: [5, 5] });
         expect(tab.answerDialog, type).not.toHaveBeenCalled();
-        expect(rec.outcome, type).toBe("error:ERR_FAILED");
+        expect(wc.loadURL, type).not.toHaveBeenCalled();
+        expect(rec.outcome, type).toBe("dialog-pending");
         expect(wc.getURL(), type).toBe(`${ORIGIN}/`);
       }
     });
@@ -342,6 +440,330 @@ describe("haltTabsForClear：让页面停下", () => {
 
 // ───────────────────────── 恢复 + 修剪 ─────────────────────────
 
+describe("countUnhaltedTabs（r28 P2-6）：终止没成功、页面还停在原地的标签——它们里的 JS 没停，登录态仍可能被写回", () => {
+  it("终止成功 → 不算；超时 / 被拒 / 挂着对话框没去终止，且页面还在原地 → 算", async () => {
+    const ok = new FakeTab(typical());
+    const hung = typical();
+    hung.hangHalt = true;
+    const hungTab = new FakeTab(hung);
+    const rejected = typical();
+    rejected.loadURL.mockImplementationOnce(() => Promise.reject(Object.assign(new Error("x"), { code: "ERR_BLOCKED_BY_CLIENT" })));
+    const rejectedTab = new FakeTab(rejected);
+    const dialogTab = new FakeTab(typical());
+    dialogTab.pendingDialog = { type: "alert" };
+    const halted = await haltTabsForClear([ok, hungTab, rejectedTab, dialogTab], { timeoutMs: 15 });
+    expect(halted.map((r) => r.outcome)).toEqual(["ok", "timeout", "error:ERR_BLOCKED_BY_CLIENT", "dialog-pending"]);
+    expect(countUnhaltedTabs(halted)).toBe(3);
+  });
+
+  it("不算：已停在 about:blank（回执晚到，恢复阶段会补救）/ 用户在这期间自己换了页 / 标签已销毁 / 取 url 抛错", async () => {
+    const mk = () => {
+      const wc = typical();
+      wc.hangHalt = true;
+      return new FakeTab(wc);
+    };
+    const landed = mk();
+    const navigatedAway = mk();
+    const dead = mk();
+    const throwing = mk();
+    const halted = await haltTabsForClear([landed, navigatedAway, dead, throwing], { timeoutMs: 15 });
+    landed.wc.commit(BLANK);
+    navigatedAway.wc.commit(`${ORIGIN}/elsewhere`);
+    dead.destroyed = true;
+    Object.defineProperty(throwing, "url", {
+      get() {
+        throw new Error("boom");
+      },
+    });
+    expect(countUnhaltedTabs(halted)).toBe(0);
+  });
+
+  it("入参缺失 / 记录里没有地址（取地址时就失败了）→ 0，不抛", () => {
+    expect(countUnhaltedTabs(undefined as any)).toBe(0);
+    expect(countUnhaltedTabs([{ tab: new FakeTab(typical()), url: "", outcome: "error:x" }])).toBe(0);
+  });
+});
+
+describe("watchLateLanding（r28 P2-5）：终止超时、导航悬着的标签——迟到落到 about:blank 时补一次恢复", () => {
+  const hung = async () => {
+    const wc = typical();
+    wc.hangHalt = true;
+    const tab = new FakeTab(wc);
+    const halted = await haltTabsForClear([tab], { timeoutMs: 15 });
+    return { wc, tab, halted };
+  };
+
+  it("迟到的导航落到 about:blank → 回到原地址，历史修剪成与清除前一致（后退栈原样）；监听用完即摘", async () => {
+    const { wc, tab, halted } = await hung();
+    expect(halted[0].outcome).toBe("timeout");
+    expect(resumeTabsAfterClear(halted)).toBe(0); // 恢复阶段它还在原地、没落地
+    expect(watchLateLanding(halted)).toBe(1);
+    expect(wc.listenerCount("did-navigate")).toBe(1);
+    wc.unblock(); // 页面缓过来：悬着的 about:blank 终于落地
+    expect(tab.loadUrlByUser).toHaveBeenCalledWith(`${ORIGIN}/`);
+    await flush();
+    expect(wc.getURL()).toBe(`${ORIGIN}/`);
+    expect(urls(wc)).toEqual([BLANK, "/p1", "/p2", "/"]);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it("落到的不是 about:blank（用户 / 页面自己又导航了，旧文档已不在）→ 不碰；监听同样摘掉", async () => {
+    const { wc, tab, halted } = await hung();
+    watchLateLanding(halted);
+    wc.pendingNav = null; // 悬着的导航被新导航顶掉了
+    wc.commit(`${ORIGIN}/elsewhere`);
+    wc.emit("did-navigate", {}, `${ORIGIN}/elsewhere`);
+    expect(tab.loadUrlByUser).not.toHaveBeenCalled();
+    expect(wc.getURL()).toBe(`${ORIGIN}/elsewhere`);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it("用户在这期间手动回退到更早的初始空白条目（也是 did-navigate、也停在 about:blank，但不是我们那次导航的落地）→ 不把用户拉回原页；监听摘掉（第 38 轮评审 P3-5）", async () => {
+    const { wc, tab, halted } = await hung();
+    const log = vi.fn();
+    watchLateLanding(halted, { log });
+    wc.pendingNav = null; // 用户的回退把悬着的导航顶掉了
+    wc.active = 0; // 回到 Tab 的初始空白条目（清除前页面在下标 3，我们的 about:blank 落地应在下标 4）
+    wc.emit("did-navigate", {}, BLANK);
+    expect(tab.loadUrlByUser).not.toHaveBeenCalled();
+    expect(wc.getURL()).toBe(BLANK);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+    expect(log.mock.calls.some(([m]) => String(m).includes("不是我们那次 about:blank 的迟到落地"))).toBe(true);
+  });
+
+  /** 历史栈已满的卡死页：50 条、当前在最后一条（下标 49），终止的 about:blank 导航悬着 */
+  const fullHung = async () => {
+    const wc = new FakeWc([BLANK, ...Array.from({ length: MAX_NAV_ENTRIES - 2 }, (_, i) => `${ORIGIN}/n${i}`), `${ORIGIN}/`]);
+    wc.hangHalt = true;
+    const tab = new FakeTab(wc);
+    const halted = await haltTabsForClear([tab], { timeoutMs: 15 });
+    return { wc, tab, halted };
+  };
+
+  it("expectedLandingIndex：没满 = idx + 1；栈中间也是 idx + 1；满栈且在最后一条（idx = 49）= 49（最旧一条被挤掉）", () => {
+    expect(expectedLandingIndex(0)).toBe(1);
+    expect(expectedLandingIndex(3)).toBe(4);
+    expect(expectedLandingIndex(MAX_NAV_ENTRIES - 2)).toBe(MAX_NAV_ENTRIES - 1);
+    expect(expectedLandingIndex(MAX_NAV_ENTRIES - 1)).toBe(MAX_NAV_ENTRIES - 1);
+  });
+
+  it("历史栈已满（50 条、当前在最后一条）：迟到的 about:blank 把最旧一条挤掉、落地下标仍是 49（= idx）——照样是我们那次导航，要恢复，不能停在空白页（第 39 轮评审 P3-1）", async () => {
+    const { wc, tab, halted } = await fullHung();
+    expect(halted[0]).toMatchObject({ outcome: "timeout", idx: MAX_NAV_ENTRIES - 1 });
+    const log = vi.fn();
+    expect(watchLateLanding(halted, { log })).toBe(1);
+    wc.unblock(); // 落地：50 条栈再提交一条，最旧的 BLANK 被挤掉，about:blank 在 49
+    expect(wc.active).toBe(MAX_NAV_ENTRIES - 1);
+    expect(tab.loadUrlByUser).toHaveBeenCalledWith(`${ORIGIN}/`);
+    expect(log.mock.calls.some(([m]) => String(m).includes("不是我们那次 about:blank 的迟到落地"))).toBe(false);
+    await flush();
+    expect(wc.getURL()).toBe(`${ORIGIN}/`);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it("满栈时用户手动回退到更早的条目（下标 0，不是 49）→ 仍然不把用户拉回原页", async () => {
+    const { wc, tab, halted } = await fullHung();
+    watchLateLanding(halted);
+    wc.pendingNav = null; // 用户的回退把悬着的导航顶掉了
+    wc.active = 0; // 栈里最旧的条目恰好是 about:blank（Tab 的初始空白）
+    wc.emit("did-navigate", {}, BLANK);
+    expect(tab.loadUrlByUser).not.toHaveBeenCalled();
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it("同一个标签连清两次、第一次的监听还没摘：后来者顶掉前一条——监听数仍是 1，同一次落地只恢复一次（第 39 轮评审 P3-1；第 40 轮评审 P3-1：用异步提交证明真的只发了一次恢复导航，不只看监听数）", async () => {
+    const { wc, tab, halted } = await hung();
+    expect(watchLateLanding(halted)).toBe(1);
+    expect(watchLateLanding(halted)).toBe(1); // 第二次清除：同一个标签又盯一遍
+    expect(wc.listenerCount("did-navigate")).toBe(1);
+    // 真 Electron 里提交晚于发起：第二条监听若还在，看到的仍是空白页、会再发一次恢复。夹具默认同步提交，第二条看见 url 已变就不动，
+    // 回退去重只会让上面的监听数变 2，证明不了「同一次落地真被恢复了两遍」——所以这里用异步提交
+    wc.asyncRestoreCommit = true;
+    wc.unblock();
+    expect(tab.loadUrlByUser).toHaveBeenCalledTimes(1);
+    expect(wc.loads.filter((u) => u !== BLANK)).toEqual([`${ORIGIN}/`]);
+    await flush();
+    expect(urls(wc)).toEqual([BLANK, "/p1", "/p2", "/"]);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+    // 摘干净之后再盯：登记已清，不会拆到别人的监听
+    const again = await hung();
+    expect(watchLateLanding(again.halted)).toBe(1);
+    expect(again.wc.listenerCount("did-navigate")).toBe(1);
+  });
+
+  it("连清两次、第二次页面缓过来（终止一次就成）：旧监听在新一轮终止之前就拆掉——第二轮自己的 about:blank 提交不会触发它、在清存储之前把页面拉回原址（第 40 轮评审 P3-1）", async () => {
+    const { wc, tab, halted } = await hung(); // 第一轮：页面忙、终止超时，清除前下标 3
+    expect(watchLateLanding(halted)).toBe(1);
+    expect(wc.listenerCount("did-navigate")).toBe(1);
+    // 第二次清除：页面缓过来，悬着的那次导航被新一轮的终止顶掉、不会再单独落地；真 Chromium 每次提交导航都发 did-navigate
+    wc.hangHalt = false;
+    wc.pendingNav = null;
+    wc.emitNavigateOnCommit = true;
+    const halted2 = await haltTabsForClear([tab]);
+    expect(halted2[0]).toMatchObject({ outcome: "ok", idx: 3 });
+    expect(wc.getURL()).toBe(BLANK);
+    // 此刻（终止刚成功、还没清存储）：旧监听若还在，已经在上面那次 about:blank 提交时——下标 4 = 旧 idx + 1，对得上——把页面拉回了原址
+    expect(tab.loadUrlByUser).not.toHaveBeenCalled();
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+    // 清存储之后才由本轮的恢复阶段还回去：恰好一次
+    expect(resumeTabsAfterClear(halted2)).toBe(1);
+    expect(tab.loadUrlByUser).toHaveBeenCalledTimes(1);
+    expect(wc.getURL()).toBe(`${ORIGIN}/`);
+    // 第二轮终止成功 = 第一轮悬着的那次导航已被顶掉、不会再单独落地：不再盯（staleWatch 只给「没能顶掉」的结局续命；第 41 轮评审 P3-3）
+    expect(halted2[0]).toMatchObject({ staleWatch: true });
+    expect(watchLateLanding(halted2)).toBe(0);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it.each<[string, { outcome: string; blank?: boolean; noOn?: boolean }]>([
+    ["终止成功（ok）", { outcome: "ok" }],
+    ["页面挂着对话框、没去终止（dialog-pending）", { outcome: "dialog-pending" }],
+    ["终止被拒（error:…）", { outcome: "error:ERR_BLOCKED_BY_CLIENT" }],
+    ["终止超时、但此刻标签已在空白页", { outcome: "timeout", blank: true }],
+    ["wc 没有 on（取不到事件接口）", { outcome: "timeout", noOn: true }],
+  ])("上一轮留下的监听，本轮不盯这个标签也必须拆掉——不能因为 continue 把它漏在那里：%s（第 40 轮评审 P3-1）", async (_label, opt) => {
+    const { wc, tab, halted } = await hung();
+    expect(watchLateLanding(halted)).toBe(1);
+    expect(wc.listenerCount("did-navigate")).toBe(1);
+    if (opt.blank) {
+      wc.pendingNav = null;
+      wc.commit(BLANK); // 导航已经落地：标签此刻就在空白页
+    }
+    if (opt.noOn) (wc as unknown as { on: unknown }).on = undefined;
+    // 直接喂一条本轮记录给 watchLateLanding（绕开 haltTabsForClear 开头的拆除，单独钉它自己这一步）
+    expect(watchLateLanding([{ tab, url: `${ORIGIN}/`, idx: 3, outcome: opt.outcome }])).toBe(0);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it.each<[string, "dialog" | "rejected"]>([
+    ["第二轮页面挂着 alert、没去终止（dialog-pending）", "dialog"],
+    ["第二轮终止被拒（error:ERR_BLOCKED_BY_CLIENT）", "rejected"],
+  ])(
+    "连清两次、第二轮没能顶掉第一轮悬着的导航：它之后才落地——第二轮接着盯，落地后恢复原址、恰好一次，不留空白页：%s（第 41 轮评审 P3-3）",
+    async (_label, kind) => {
+      const { wc, tab, halted } = await hung(); // 第一轮：页面忙、终止超时、导航悬着，清除前下标 3
+      expect(watchLateLanding(halted)).toBe(1);
+      // 第二轮：那次导航仍悬着（页面还没缓过来），这一轮自己没能 / 没去终止
+      if (kind === "dialog") tab.pendingDialog = { type: "alert" };
+      else wc.loadURL.mockImplementationOnce(() => Promise.reject(Object.assign(new Error("x"), { code: "ERR_BLOCKED_BY_CLIENT" })));
+      const halted2 = await haltTabsForClear([tab], { timeoutMs: 15 });
+      expect(halted2[0]).toMatchObject({
+        idx: 3,
+        outcome: kind === "dialog" ? "dialog-pending" : "error:ERR_BLOCKED_BY_CLIENT",
+        staleWatch: true, // 开头拆掉了第一轮留下的监听
+      });
+      expect(wc.listenerCount("did-navigate")).toBe(0); // 旧监听在第二轮开头就拆了（免得第二轮自己的提交误触发它）
+      expect(resumeTabsAfterClear(halted2)).toBe(0); // 页面还在原地（悬着的导航没落地）
+      // 第二轮不是超时，但上一轮留过监听 → 接着盯同一次落地（此前这里不盯：监听已拆、本轮又不挂新的，导航之后落地就永远停在空白页）
+      expect(watchLateLanding(halted2)).toBe(1);
+      expect(wc.listenerCount("did-navigate")).toBe(1);
+      // 对话框随旧文档卸载而消失（真 Tab 靠 CDP 的 closed 事件摘掉）；页面缓过来，第一轮悬着的 about:blank 落地
+      tab.pendingDialog = null;
+      wc.unblock();
+      expect(tab.loadUrlByUser).toHaveBeenCalledTimes(1);
+      expect(tab.loadUrlByUser).toHaveBeenCalledWith(`${ORIGIN}/`);
+      await flush();
+      expect(wc.getURL()).toBe(`${ORIGIN}/`);
+      expect(urls(wc)).toEqual([BLANK, "/p1", "/p2", "/"]);
+      expect(wc.listenerCount("did-navigate")).toBe(0);
+    },
+  );
+
+  it("第二轮也没发起终止、但上一轮压根没留监听（第一轮就是 dialog-pending / 被拒，没有悬着的导航）：不盯——staleWatch 缺省就不续命（第 41 轮评审 P3-3）", async () => {
+    const wc = typical();
+    const tab = new FakeTab(wc);
+    tab.pendingDialog = { type: "alert" };
+    const halted = await haltTabsForClear([tab]); // 第一轮：dialog-pending，没发导航、没挂监听
+    expect(halted[0].outcome).toBe("dialog-pending");
+    expect(halted[0].staleWatch).toBeUndefined();
+    const halted2 = await haltTabsForClear([tab]); // 第二轮：同样 dialog-pending；这回开头也没有旧监听可拆
+    expect(halted2[0].staleWatch).toBeUndefined();
+    expect(watchLateLanding(halted2)).toBe(0);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it("下标核对只在能取到下标时才做：取不到（假 wc 没有 getActiveIndex）行为同以前——落在 about:blank 就恢复", async () => {
+    const { wc, tab, halted } = await hung();
+    watchLateLanding(halted);
+    // 去掉 getActiveIndex：activeIndexOf 取到 -1，不做下标核对（恢复经 loadUrlByUser 发起，历史修剪另算）
+    (wc.navigationHistory as { getActiveIndex?: unknown }).getActiveIndex = undefined;
+    wc.unblock();
+    expect(tab.loadUrlByUser).toHaveBeenCalledWith(`${ORIGIN}/`);
+  });
+
+  it("落地 / 恢复时标签挂着页面自己的 alert / confirm / prompt → 不硬发导航（终止那一步只在开头查过一次对话框）；beforeunload 不算，照常恢复", async () => {
+    for (const type of ["alert", "confirm", "prompt"]) {
+      const { wc, tab, halted } = await hung();
+      watchLateLanding(halted);
+      tab.pendingDialog = { type };
+      wc.unblock();
+      expect(tab.loadUrlByUser, type).not.toHaveBeenCalled();
+      expect(wc.listenerCount("did-navigate")).toBe(0);
+    }
+    // 恢复阶段同一个函数：已经停在 about:blank 的标签挂着对话框，也不去硬导航
+    const landed = typical();
+    const dlgTab = new FakeTab(landed);
+    const halted = await haltTabsForClear([dlgTab]);
+    expect(landed.getURL()).toBe(BLANK); // 终止生效
+    dlgTab.pendingDialog = { type: "confirm" };
+    expect(resumeTabsAfterClear(halted)).toBe(0);
+    expect(dlgTab.loadUrlByUser).not.toHaveBeenCalled();
+    // beforeunload 不是页面在等用户回答的对话框，不拦
+    dlgTab.pendingDialog = { type: "beforeunload" };
+    expect(resumeTabsAfterClear(halted)).toBe(1);
+  });
+
+  it("只盯「终止超时」的：终止成功 / 被拒 / 挂着对话框没去终止的，都不挂监听", async () => {
+    const ok = typical();
+    const rejected = typical();
+    rejected.loadURL.mockImplementationOnce(() => Promise.reject(Object.assign(new Error("x"), { code: "ERR_BLOCKED_BY_CLIENT" })));
+    const dlgWc = typical();
+    const dlgTab = new FakeTab(dlgWc);
+    dlgTab.pendingDialog = { type: "alert" };
+    const halted = await haltTabsForClear([new FakeTab(ok), new FakeTab(rejected), dlgTab]);
+    expect(watchLateLanding(halted)).toBe(0);
+    for (const w of [ok, rejected, dlgWc]) expect(w.listenerCount("did-navigate")).toBe(0);
+  });
+
+  it("已经停在 about:blank 的（resume 会处理）/ 标签已销毁 → 不盯", async () => {
+    const landed = await hung();
+    landed.wc.commit(BLANK);
+    const dead = await hung();
+    dead.tab.destroyed = true;
+    expect(watchLateLanding([...landed.halted, ...dead.halted])).toBe(0);
+  });
+
+  it("到时限仍没落地：监听摘掉，不无限挂着", async () => {
+    const { wc, halted } = await hung();
+    vi.useFakeTimers();
+    try {
+      expect(watchLateLanding(halted, { watchMs: 1000 })).toBe(1);
+      expect(wc.listenerCount("did-navigate")).toBe(1);
+      vi.advanceTimersByTime(999);
+      expect(wc.listenerCount("did-navigate")).toBe(1);
+      vi.advanceTimersByTime(1);
+      expect(wc.listenerCount("did-navigate")).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("补救出错（loadUrlByUser 抛）只记日志、不外抛，监听照样摘掉；fake wc 没有 on / removeListener 就跳过", async () => {
+    const { wc, tab, halted } = await hung();
+    tab.loadUrlByUser.mockImplementation(() => {
+      throw new Error("boom");
+    });
+    const log = vi.fn();
+    watchLateLanding(halted, { log });
+    expect(() => wc.unblock()).not.toThrow();
+    expect(log.mock.calls.some(([m]) => String(m).includes("迟到落地后恢复页面出错"))).toBe(true);
+    expect(wc.listenerCount("did-navigate")).toBe(0);
+    const bare = { tab: { id: "x", destroyed: false, partition: BROWSER_PARTITION, incognito: false, url: "http://x.test/", wc: { isDestroyed: () => false } }, url: "http://x.test/", idx: 0, outcome: "timeout" };
+    expect(watchLateLanding([bare])).toBe(0);
+    expect(watchLateLanding(undefined as any)).toBe(0);
+  });
+});
+
 describe("resumeTabsAfterClear：回到原地址，后退栈原样", () => {
   it("终止 → 恢复 → 修剪：历史栈与当前下标复原（探针 C3）；经 loadUrlByUser 发起（登记浏览器发起令牌）", async () => {
     const wc = typical();
@@ -353,6 +775,21 @@ describe("resumeTabsAfterClear：回到原地址，后退栈原样", () => {
     expect(urls(wc)).toEqual([BLANK, "/p1", "/p2", "/"]);
     expect(wc.active).toBe(3);
     expect(wc.navigationHistory.length()).toBe(4);
+  });
+
+  it("历史栈已满：终止与恢复各挤掉最旧的一条，栈长对不上 idx + 3 → 不修剪（宁可多留 about:blank 与旧同址两条，也不删错）；页面照样回到原地址（第 39 轮评审 P3-1）", async () => {
+    const wc = new FakeWc([BLANK, ...Array.from({ length: MAX_NAV_ENTRIES - 2 }, (_, i) => `${ORIGIN}/n${i}`), `${ORIGIN}/`]);
+    const tab = new FakeTab(wc);
+    const halted = await haltTabsForClear([tab]);
+    expect(halted[0]).toMatchObject({ outcome: "ok", idx: MAX_NAV_ENTRIES - 1 });
+    expect(resumeTabsAfterClear(halted)).toBe(1);
+    await flush();
+    expect(wc.getURL()).toBe(`${ORIGIN}/`);
+    expect(wc.entries).toHaveLength(MAX_NAV_ENTRIES);
+    expect(wc.active).toBe(MAX_NAV_ENTRIES - 1);
+    // 栈尾是 [旧页, about:blank, 新页]（没被修剪）；最旧的两条（BLANK、n0）被上限挤掉了
+    expect(urls(wc).slice(-3)).toEqual(["/", BLANK, "/"]);
+    expect(urls(wc)[0]).toBe("/n1");
   });
 
   it("带 beforeunload 的页面也能走完整个流程", async () => {
@@ -386,7 +823,7 @@ describe("resumeTabsAfterClear：回到原地址，后退栈原样", () => {
     expect(urls(wc)).toEqual([BLANK, "/p1", "/p2", "/"]);
   });
 
-  it("终止超时、页面稍后才进入 about:blank：恢复阶段补救，不让标签停在空白页", async () => {
+  it("终止超时、但页面在恢复开始前进入了 about:blank：恢复阶段补救，不让标签停在空白页", async () => {
     const wc = typical();
     wc.hangHalt = true;
     const tab = new FakeTab(wc);
@@ -658,6 +1095,70 @@ describe("browser:clearBrowsingData（真 manager + 假 electron）：终止 →
     await flush();
     const inner = env.tabsOf("T1")[0].wc.inner;
     expect(urls(inner).map((u) => u.replace("https://a.example", ""))).toEqual([BLANK, "/"]); // 历史修剪后与清除前一致
+  });
+
+  it("r28 P2-6：有页面没能停下 → 结果里带 skippedTabs（没停下的页面不被说成已处理）；全部停下时结果形状不变（没有 skippedTabs 键）", async () => {
+    const env = makeManager();
+    await env.dispatch("navigate", { url: "https://a.example/" });
+    const [stuck] = env.tabsOf("T1");
+    stuck.wc.loadURL.mockImplementationOnce(() => Promise.reject(Object.assign(new Error("x"), { code: "ERR_BLOCKED_BY_CLIENT" })));
+    await env.dispatch("tabs", { action: "new" });
+    await env.dispatch("navigate", { url: "https://b.example/" });
+    // 第一个标签的终止被拒（页面原地不动）；第二个正常终止并恢复
+    await expect(env.clear()).resolves.toEqual({ reloadedTabs: 1, skippedTabs: 1 });
+    expect(stuck.wc.getURL()).toBe("https://a.example/");
+    // 下一次清除这一个正常了：结果回到常规形状
+    await expect(env.clear()).resolves.toEqual({ reloadedTabs: 2 });
+  });
+
+  it("r28 P2-6：清点在恢复之前——终止超时、但迟到的导航在超时前落了地（页面其实已在 about:blank）：它是被补救重载的，不是「没停下」", async () => {
+    const env = makeManager();
+    await env.dispatch("navigate", { url: "https://a.example/" });
+    const [tab] = env.tabsOf("T1");
+    tab.wc.inner.hangHalt = true;
+    vi.useFakeTimers();
+    try {
+      const p = env.clear();
+      await vi.advanceTimersByTimeAsync(1000);
+      tab.wc.inner.commit(BLANK); // 迟到的导航在 3 秒时限之前落地
+      await vi.advanceTimersByTimeAsync(3500);
+      // 恢复之后这个标签的地址又变回了原地址：要是先恢复再清点，它会被误数成「没停下」
+      await expect(p).resolves.toEqual({ reloadedTabs: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("r28 P2-5（探针新发现）：页面正挂着 alert → 清除不碰它（一次 about:blank 导航都不发，用户之后还能答这个对话框），结果带 skippedTabs", async () => {
+    const env = makeManager();
+    await env.dispatch("navigate", { url: "https://a.example/" });
+    const [tab] = env.tabsOf("T1") as any[];
+    tab.pendingDialog = { type: "alert", message: "hold", url: "https://a.example/", since: 0 };
+    env.order.length = 0;
+    await expect(env.clear()).resolves.toEqual({ reloadedTabs: 0, skippedTabs: 1 });
+    expect(env.order).not.toContain("load:about:blank");
+    expect(tab.wc.getURL()).toBe("https://a.example/");
+  });
+
+  it("r28 P2-5：终止超时的标签，迟到的导航落到空白页 → 经 manager 接线（resume 之后盯着）补一次恢复，不永远停在空白页", async () => {
+    const env = makeManager();
+    await env.dispatch("navigate", { url: "https://a.example/" });
+    const [tab] = env.tabsOf("T1");
+    tab.wc.inner.hangHalt = true;
+    vi.useFakeTimers();
+    try {
+      const p = env.clear();
+      await vi.advanceTimersByTimeAsync(3500);
+      await expect(p).resolves.toEqual({ reloadedTabs: 0, skippedTabs: 1 }); // 恢复阶段它还没落地、仍在原地
+      expect(tab.wc.getURL()).toBe("https://a.example/");
+      tab.wc.inner.unblock(); // 页面缓过来：悬着的 about:blank 落地（inner 是历史栈夹具；did-navigate 要发在 tab 的 wc 上）
+      expect(tab.wc.getURL()).toBe(BLANK);
+      tab.wc.emit("did-navigate", {}, BLANK);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(tab.wc.getURL()).toBe("https://a.example/");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("清除步骤失败：照样把页面还回去（不能让标签停在空白页），错误仍抛给渲染进程", async () => {

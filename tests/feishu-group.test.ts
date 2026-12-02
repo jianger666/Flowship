@@ -2,10 +2,11 @@
  * feishu-group：幂等查群 / 建群 bind（含按注册表拉人拉 bot）/ 并发双建收敛 /
  * bot 不在群引导。全部 mock 外部调用——禁止真调飞书建群 / 发消息。
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
-import type { LarkAuthStatus } from "@/lib/server/feishu-bridge/lark-api";
+import { __setLarkPlatformForTest, type LarkAuthStatus } from "@/lib/server/feishu-bridge/lark-api";
 import { LarkApiError } from "@/lib/server/feishu-bridge/types";
+import { MeegleError } from "@/lib/server/meegle-cli";
 import type { Task } from "@/lib/types";
 import {
   __resetUnpersistedGroupsForTest,
@@ -21,7 +22,6 @@ import {
   resolveBotDisplayLabel,
   resolveShareAts,
   shareToRequirementGroup,
-  composePostShareMarkdown,
   truncateShareContent,
 } from "@/lib/server/feishu-group";
 import {
@@ -33,6 +33,20 @@ import {
   GROUP_MEMBERS_VERSION,
   type GroupMemberRegistry,
 } from "@/lib/server/feishu-group-registry";
+import {
+  AUTH_STATUS_BOT_UNAVAILABLE,
+  type CardCliReply,
+  type FakeCardCli,
+  installFakeCardCli,
+  type SpawnErrorCode,
+} from "./helpers/fake-lark-card-cli";
+
+// ensureRequirementGroup 建群成功后会动态 import group-route（它连着 task-runner，模块图很重）去清群反查缓存。
+// 冷导入在整机高负载时（全量并行跑 / 别的任务占着 CPU，实测 load 50 上下）能超过单条用例默认的 5 秒，
+// 表现为「建群那几条偶发 Test timed out」——先在 beforeAll 里热好（给足时间），用例本身只测逻辑。
+beforeAll(async () => {
+  await import("@/lib/server/feishu-bridge/group-route");
+}, 120_000);
 
 afterEach(() => {
   __setFeishuGroupDepsForTest(null);
@@ -1707,82 +1721,355 @@ describe("分享正文口径 / 选中段载荷", () => {
   });
 });
 
-describe("format: post / composePostShareMarkdown", () => {
-  it("mentions 搁正文前、空 mentions 原样", () => {
-    expect(composePostShareMarkdown("已提测", [{ userId: "ou_zhang", userIdKind: "open_id", name: "张三" }])).toBe(
-      '<at user_id="ou_zhang">张三</at>\n已提测',
-    );
-    // union_id 拼标签行为不变（值原样进 user_id）
-    expect(composePostShareMarkdown("已提测", [{ userId: "on_abc", userIdKind: "union_id", name: "李四" }])).toBe(
-      '<at user_id="on_abc">李四</at>\n已提测',
-    );
-    expect(composePostShareMarkdown("  hello  ")).toBe("hello");
-  });
-
-  it("发 post 不走卡片、不跟 md 文件；mentions 由方法拼 <at>", async () => {
-    const sendPost = vi.fn().mockResolvedValue({
-      chat_id: "oc_exist",
-      message_id: "om_post",
+/**
+ * 第 39 轮评审 P3-2：提测 @ 的「外层超时之后才抛的错能不能退防重占位」要知道卡片有没有可能已落群。
+ * 以前靠错误码白名单（漏掉 `meegle_*` / `lark_permission`，还把「发卡片之前读群信息失败的 `lark_error`」一刀切成结果不明）；
+ * 现在 `shareToRequirementGroup` 自己按「错误出自哪一步」给抛出的错误标 `maybeDelivered`，提测侧直接用。
+ */
+describe("shareToRequirementGroup 抛出的错误带 maybeDelivered：按「错误出自哪一步」标，不看错误码", () => {
+  const authOk = async (): Promise<LarkAuthStatus> => ({ appId: "cli_self", userOpenId: "ou_me", botAvailable: true });
+  /** 已绑群的标准桩；用例只覆盖它要弄坏的那一步 */
+  const wire = (over: Partial<FeishuGroupDeps> = {}) =>
+    __setFeishuGroupDepsForTest({
+      ...noRegistryDeps,
+      sendDoc: stubDoc(),
+      fetchGroupType: async () => ({ value: "bind", groupId: "oc_exist" }),
+      decodeUrl: async () => ({ workItemId: "10001", simpleName: "space" }),
+      fetchWorkitemName: async () => "登录优化",
+      resolveSenderName: async () => "测试用户",
+      getBotInfo: async () => ({ appId: "cli_self", ownerOpenId: "ou_me" }),
+      probeAuthStatus: authOk,
+      sendCard: vi.fn().mockResolvedValue({ chat_id: "oc_exist", message_id: "om_1", card_id: "c1" }),
+      ...over,
     });
+  const share = () => shareToRequirementGroup(baseTask(), { kind: "message", content: "x" }, { allowCreate: false });
+
+  it.each<[string, Partial<FeishuGroupDeps>, FeishuGroupError["code"]]>([
+    ["读群类型时 meegle 没装", { fetchGroupType: async () => { throw new MeegleError("not_installed", "x"); } }, "meegle_not_installed"],
+    ["读群类型时 meegle 没登录", { fetchGroupType: async () => { throw new MeegleError("not_authed", "x"); } }, "meegle_not_authed"],
+    ["读群类型时 meegle 报错", { fetchGroupType: async () => { throw new MeegleError("error", "boom"); } }, "meegle_error"],
+    ["没绑群且不许建群", { fetchGroupType: async () => ({ value: "disabled" }) }, "no_group"],
+    // 同一个 lark_error：发卡片之前读发送人名字挂了——一定没发出去，不能被「lark_error = 结果不明」一刀切
+    ["拼卡片前取发送人名字挂了（普通 Error → lark_error）", { resolveSenderName: async () => { throw new Error("lark-cli exploded"); } }, "lark_error"],
+  ])("发卡片之前就失败——%s → maybeDelivered === false（一定没发出去），sendCard 没被调", async (_label, over, code) => {
     const sendCard = vi.fn();
-    const sendDoc = stubDoc();
-    __setFeishuGroupDepsForTest({
-      ...noRegistryDeps,
-      fetchGroupType: async () => ({ value: "bind", groupId: "oc_exist" }),
-      decodeUrl: async () => ({ workItemId: "10001", simpleName: "space" }),
-      sendPost,
-      sendCard,
-      sendDoc,
-    });
-
-    const r = await shareToRequirementGroup(
-      baseTask(),
-      {
-        format: "post",
-        content: "已提测，请验收：\n- MR · crm-web https://example/mr/1",
-        mentions: [{ userId: "ou_zhang", userIdKind: "open_id", name: "张三" }],
-      },
-      { allowCreate: false },
+    wire({ ...over, sendCard });
+    const err = await share().then(
+      () => null,
+      (e: unknown) => e as FeishuGroupError,
     );
-    expect(r).toMatchObject({
-      chatId: "oc_exist",
-      messageId: "om_post",
-      created: false,
-    });
-    expect(r.docMessageId).toBeUndefined();
+    expect(err).toBeInstanceOf(FeishuGroupError);
+    expect(err!.code).toBe(code);
+    expect(err!.maybeDelivered).toBe(false);
     expect(sendCard).not.toHaveBeenCalled();
-    expect(sendDoc).not.toHaveBeenCalled();
-    expect(sendPost).toHaveBeenCalledTimes(1);
-    expect(sendPost.mock.calls[0]).toEqual([
-      "oc_exist",
-      '<at user_id="ou_zhang">张三</at>\n已提测，请验收：\n- MR · crm-web https://example/mr/1',
-    ]);
   });
 
-  it("post 发 230002 → bot_not_in_group，和卡片同一套码", async () => {
+  it.each<[string, unknown]>([
+    ["lark-cli 子进程超时 / 回执丢了（普通 Error）", new Error("lark-cli timed out")],
+    // 传输层错误证明不了没发：请求可能已经到了飞书、只是回执没回来
+    ["请求发出之后连接被掐断（EOF：飞书可能已经收下）", new LarkApiError('API call failed: Post "https://open.feishu.cn/open-apis/im/v1/messages": EOF')],
+    // 官方错误码表里的 230049「消息正在发送中」：同一请求撞上了在途那条，消息很可能马上落群——
+    // 业务码不等于「一定没发」，所以不能一刀切成「带 code 的错 = 拒收」（第 40 轮评审 P3-2：只认明确拒收的 230025）
+    ["飞书回「消息正在发送中」（230049，在途那条随后会落群）", new LarkApiError("The message is being sent", { code: 230049 })],
+    // 没被点名、也没有真机样例的业务码：拿不准 = 保守（宁可挡一次重调，也不双 @）
+    ["飞书回了一个没收进拒收清单的业务码（230099）", new LarkApiError("Failed to create card content", { code: 230099 })],
+    ["发成功但回执缺 message_id", new LarkApiError("send ok but no message_id in response")],
+    // 只认结构化的 `code`，不从 message 文本里抠数字：文本里带 230025 的普通 Error 证明不了任何事
+    ["普通 Error，message 里碰巧写着 230025", new Error("lark-cli exited: code 230025 (maybe)")],
+  ])("发卡片那一步结果不明——%s → lark_error + maybeDelivered === true（卡片可能已落群）", async (_label, sendError) => {
+    wire({ sendCard: vi.fn().mockRejectedValue(sendError) });
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: true });
+  });
+
+  // 第 40 轮评审 P3-2：以前这条被钉成「可能已发出」。230025 是飞书发消息接口的请求校验失败（HTTP 400，消息体超长：文本 150 KB / 卡片·富文本 30 KB），
+  // 消息一条都没创建——和 bot 不在群 / 权限不足同属「明确拒收」。lark-cli 的 JSON 里 code 可能是数字也可能是字符串，两种都要认。
+  it.each<[string, number | string]>([
+    ["数字 230025", 230025],
+    ["字符串 \"230025\"", "230025"],
+  ])("发卡片被飞书对请求体明确拒收——消息体超长（%s，HTTP 400 请求校验失败、消息没创建）→ lark_error + maybeDelivered === false", async (_label, code) => {
+    const sendCard = vi.fn().mockRejectedValue(new LarkApiError("The length of the message content reaches its limit", { code }));
+    wire({ sendCard });
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: false });
+    // 确实走进了发卡片那一步（不是「发之前就挂」得来的 false）：拒收是 sendCard 抛的
+    expect(sendCard).toHaveBeenCalledTimes(1);
+  });
+
+  it("发卡片被飞书明确拒收——bot 不在群（230002）/ 权限不足 / bot 没登录 → maybeDelivered === false（没落群）", async () => {
+    wire({ sendCard: vi.fn().mockRejectedValue(new LarkApiError("The bot can not be outside the group", { code: 230002 })) });
+    await expect(share()).rejects.toMatchObject({ code: "bot_not_in_group", maybeDelivered: false });
+
+    wire({ sendCard: vi.fn().mockRejectedValue(new LarkApiError("Access denied", { code: 99991672, permissionViolations: ["im:message"] })) });
+    await expect(share()).rejects.toMatchObject({ code: "lark_permission", maybeDelivered: false });
+
+    // bot 没登录要「错误本身就明说没登录」（lark-cli 的措辞）才算明确拒收。以前这里用 `new LarkApiError("boom")` + auth status 说 bot 不可用也断言 false——
+    // 那恰是第 41 轮评审 (c) 指出的缺陷（仅凭事后查出来的「没登录」证明不了发送那一刻的事），见下面「lark_not_authed 的证据来源」那组用例
+    wire({
+      sendCard: vi.fn().mockRejectedValue(new LarkApiError("not logged in: run `lark-cli auth login` first")),
+      probeAuthStatus: async () => ({ appId: "cli_self", userOpenId: "", botAvailable: false }),
+    });
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: false });
+  });
+
+  // 第 41 轮评审 (c)：事后查 auth status 才判出来的 lark_not_authed（错误本身只是个认不出的失败），证明不了发送那一刻的事——码照给（用户仍看到「去授权」），但结果不明
+  it("注入的 sendCard 抛了个认不出的错（boom）、事后 auth status 说 bot 不可用 → 码仍是 lark_not_authed，但 maybeDelivered === true（不能当明确拒收）", async () => {
+    wire({
+      sendCard: vi.fn().mockRejectedValue(new LarkApiError("boom")),
+      probeAuthStatus: async () => ({ appId: "cli_self", userOpenId: "", botAvailable: false }),
+    });
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: true });
+  });
+
+  it("成功时不抛、返回值里也没有这个标记（它只挂在错误上）", async () => {
+    wire();
+    const r = await share();
+    expect(r.messageId).toBe("om_1");
+    expect(r).not.toHaveProperty("maybeDelivered");
+  });
+
+  it("内容为空在入口就被拒（invalid_input）：不经 try，标记留空——调用方按错误码兜底", async () => {
+    wire();
+    await expect(shareToRequirementGroup(baseTask(), { kind: "message", content: "  " })).rejects.toMatchObject({ code: "invalid_input" });
+    const err = await shareToRequirementGroup(baseTask(), { kind: "message", content: "" }).then(
+      () => null,
+      (e: unknown) => e as FeishuGroupError,
+    );
+    expect(err).toBeInstanceOf(FeishuGroupError);
+    expect(err!.maybeDelivered).toBeUndefined();
+  });
+});
+
+/**
+ * 第 40 轮评审 P3-2：默认 sendCard = 「建卡实体 → 发消息」两步。建卡那一步只产出 card_id、不往任何群里落消息——它失败 = 一定没发；
+ * 发消息那一步失败才是结果不明。以前 `sendStarted` 在整个 sendCard 调用前就置位：建卡失败、win32 命令行预检（ARGV_TOO_LONG）也被一并标成
+ * 「可能已发出」，提测 @ 外层超时之后重调会被占位挡成 skipped_duplicate，而实际一条没发。
+ *
+ * 这里**不注入 sendCard**、走真的默认实现，只把 lark-cli 子进程换成假的（tests/helpers/fake-lark-card-cli.ts），按「哪条命令、第几次」编排
+ * 成功 / 拒收 / 超时——验的是整条链：默认实现给建卡阶段的错打了记号 → shareToRequirementGroup 认得出 → maybeDelivered 标对；
+ * 而不是各自注入一个整体 reject 的 sendCard（那样分不出错出在哪一步）。
+ */
+describe("默认 sendCard（真 lark-api + 假 lark-cli）：按「建卡 / 发消息」两步标 maybeDelivered（第 40 轮评审 P3-2）", () => {
+  let cli: FakeCardCli | undefined;
+  afterEach(() => {
+    cli?.restore();
+    cli = undefined;
+  });
+
+  /** 已绑群的标准桩，**不**桩 sendCard——走 defaultDeps 里真的那条 */
+  const wireDefaultSend = () =>
     __setFeishuGroupDepsForTest({
       ...noRegistryDeps,
+      sendDoc: stubDoc(),
       fetchGroupType: async () => ({ value: "bind", groupId: "oc_exist" }),
       decodeUrl: async () => ({ workItemId: "10001", simpleName: "space" }),
-      getBotName: async () => "Flowship·甲",
-      sendPost: vi.fn().mockRejectedValue(
-        new LarkApiError("The bot can not be outside the group", {
-          code: 230002,
-        }),
-      ),
-      sendCard: vi.fn(),
+      fetchWorkitemName: async () => "登录优化",
+      resolveSenderName: async () => "测试用户",
+      getBotInfo: async () => ({ appId: "cli_self", ownerOpenId: "ou_me" }),
+      probeAuthStatus: async (): Promise<LarkAuthStatus> => ({ appId: "cli_self", userOpenId: "ou_me", botAvailable: true }),
     });
+  const share = () => shareToRequirementGroup(baseTask(), { kind: "message", content: "x" }, { allowCreate: false });
 
-    await expect(
-      shareToRequirementGroup(
-        baseTask(),
-        { format: "post", content: "已提测" },
-        { allowCreate: false },
-      ),
-    ).rejects.toMatchObject({
-      code: "bot_not_in_group",
-      botLabel: "Flowship·甲",
-      chatId: "oc_exist",
+  it("两步都成功：先建卡、再发消息，回执带 message_id，没有 maybeDelivered", async () => {
+    cli = await installFakeCardCli();
+    wireDefaultSend();
+    const r = await share();
+    expect(r.messageId).toBe("om_fake_1");
+    expect(r).not.toHaveProperty("maybeDelivered");
+    expect(cli.calls).toEqual(["create", "send"]);
+  });
+
+  it.each<[string, CardCliReply]>([
+    ["lark-cli 超时被杀", { kind: "killed" }],
+    ["飞书拒收卡片（200860 卡片内容超限）", { kind: "reject", error: { code: 200860, message: "card content exceeds limit" } }],
+    ["建卡「成功」但回包缺 card_id", { kind: "ok", data: {} }],
+  ])("建卡那一步失败——%s → lark_error + maybeDelivered === false（建卡不落消息），发消息那一步根本没发生", async (_label, reply) => {
+    cli = await installFakeCardCli({ create: [reply] });
+    wireDefaultSend();
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: false });
+    expect(cli.calls).toEqual(["create"]);
+  });
+
+  it("win32 命令行预检拒收（卡片太大，ARGV_TOO_LONG）→ lark_error + maybeDelivered === false：lark-cli 连起都没起", async () => {
+    cli = await installFakeCardCli();
+    __setLarkPlatformForTest("win32");
+    wireDefaultSend();
+    // 链接按钮封顶 10 个、label 截 20 字，但 URL 不截：10 条各 4000 字的长链接 → 整张卡 JSON 远超 Windows 命令行上限
+    const links = Array.from({ length: 10 }, (_, i) => ({ label: `MR ${i + 1}`, url: `https://gitlab.example.com/mr/${i}?${"q".repeat(4000)}` }));
+    const err = await shareToRequirementGroup(baseTask(), { kind: "message", content: "x", links }, { allowCreate: false }).then(
+      () => null,
+      (e: unknown) => e as FeishuGroupError,
+    );
+    expect(err).toBeInstanceOf(FeishuGroupError);
+    expect(err!.code).toBe("lark_error");
+    expect(err!.maybeDelivered).toBe(false);
+    expect(cli.calls).toEqual([]);
+  });
+
+  it.each<[string, CardCliReply]>([
+    ["lark-cli 超时（回执丢了，消息可能已落群）", { kind: "killed" }],
+    ["发成功但回包缺 message_id", { kind: "ok", data: { chat_id: "oc_exist" } }],
+    // 同一张错误码表里的 230049「消息正在发送中」——业务码不等于没发出去
+    ["飞书回「消息正在发送中」（230049）", { kind: "reject", error: { code: 230049, message: "The message is being sent" } }],
+  ])("发消息那一步失败——%s → lark_error + maybeDelivered === true；建卡那一步已经成功", async (_label, reply) => {
+    cli = await installFakeCardCli({ send: [reply] });
+    wireDefaultSend();
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: true });
+    expect(cli.calls).toEqual(["create", "send"]);
+  });
+
+  it("发消息那一步被飞书明确拒收（bot 不在群 230002）→ bot_not_in_group + maybeDelivered === false（原有口径不变）", async () => {
+    cli = await installFakeCardCli({ send: [{ kind: "reject", error: { code: 230002, message: "The bot can not be outside the group" } }] });
+    wireDefaultSend();
+    await expect(share()).rejects.toMatchObject({ code: "bot_not_in_group", maybeDelivered: false });
+    expect(cli.calls).toEqual(["create", "send"]);
+  });
+
+  // 第 41 轮评审（b）：230025 以前只通过「注入的 sendCard」测——这里走真的 lark-api 链：假 lark-cli 在发消息那一步返回业务码 →
+  // 真 `runLark` 归一错误 → 真 `sendInteractiveCardToChat`（发消息一步不打阶段记号）→ 真 `shareToRequirementGroup` 的 `provesNotDelivered`。
+  // 它的对照 230049「消息正在发送中」的真链用例就是上面那组 it.each 里的一行（与超时 / 缺 message_id 并列、断言 true）。
+  // lark-cli 的 JSON 里 code 可能是数字也可能是字符串，两种都要认。
+  it.each<[string, number | string]>([
+    ["数字 230025", 230025],
+    ["字符串 \"230025\"", "230025"],
+  ])("发消息那一步被飞书对请求体明确拒收（消息体超长，%s）→ lark_error + maybeDelivered === false；建卡那一步已经成功", async (_label, code) => {
+    cli = await installFakeCardCli({ send: [{ kind: "reject", error: { code, message: "The length of the message content reaches its limit" } }] });
+    wireDefaultSend();
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: false });
+    // 确实走进了发消息那一步（建卡已成功、消息被拒收）：这个 false 不是「发之前就挂」得来的
+    expect(cli.calls).toEqual(["create", "send"]);
+    expect(cli.invocations[1]!.args).toEqual(expect.arrayContaining(["--chat-id", "oc_exist", "--msg-type", "interactive"]));
+  });
+
+  // 第 41 轮评审（b）：lark-cli 起不来（二进制不存在 / 没有执行权限）。夹具的错取自 Node 实测形状（message `spawn <bin> ENOENT`、code 是字符串、无 killed）。
+  // 建卡那一步起不来 = 一条消息都没发；发消息那一步起不来 = 保守，与超时同口径（结果不明）——不因「进程没起来」就放宽成「一定没发」（见 lark-api-card-stage.test.ts 的说明）。
+  const SPAWN_CASES: Array<[string, SpawnErrorCode]> = [
+    ["二进制不存在", "ENOENT"],
+    ["没有执行权限", "EACCES"],
+  ];
+
+  it.each(SPAWN_CASES)("建卡那一步 lark-cli 起不来（%s，spawn %s）→ lark_error + maybeDelivered === false；发消息那一步根本没发生", async (_label, code) => {
+    cli = await installFakeCardCli({ create: [{ kind: "spawn_error", code }] });
+    wireDefaultSend();
+    const err = await share().then(
+      () => null,
+      (e: unknown) => e as FeishuGroupError,
+    );
+    expect(err).toBeInstanceOf(FeishuGroupError);
+    expect(err!.code).toBe("lark_error");
+    expect(err!.maybeDelivered).toBe(false);
+    // 报错里带得出原因（用户照着装 lark-cli / 给执行权限）
+    expect(err!.message).toContain(code);
+    expect(cli.calls).toEqual(["create"]);
+  });
+
+  it.each(SPAWN_CASES)("发消息那一步 lark-cli 起不来（%s，spawn %s）→ lark_error + maybeDelivered === true（保守，与超时同口径）；建卡那一步已经成功", async (_label, code) => {
+    cli = await installFakeCardCli({ send: [{ kind: "spawn_error", code }] });
+    wireDefaultSend();
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: true });
+    expect(cli.calls).toEqual(["create", "send"]);
+  });
+
+  it("阶段记号跟着错误对象走、不是全局状态：同一进程里先后两次分享各判各的", async () => {
+    cli = await installFakeCardCli({ create: [{ kind: "killed" }], send: [{ kind: "killed" }] });
+    wireDefaultSend();
+    await expect(share()).rejects.toMatchObject({ maybeDelivered: false }); // 第一次：建卡就超时
+    await expect(share()).rejects.toMatchObject({ maybeDelivered: true }); // 第二次：建卡成功、发消息超时
+    expect(cli.calls).toEqual(["create", "create", "send"]);
+  });
+});
+
+/**
+ * 第 41 轮评审 (c)：`lark_not_authed` 的证据来源——只有「错误本身就是拒收」才算没落群。
+ *
+ * `mapExternalError` 对**任何** `LarkApiError`（不分哪一步、不看错误是什么）都会先**事后**去查一次 `auth status`（本机凭据快照）：
+ * bot 不可用 → 一律映射成 `lark_not_authed`。而 `lark_not_authed` 在 `SEND_REFUSED_CODES` 里（= 飞书明确拒收、没落群）。于是：
+ * 发消息那一步超时 / 回执丢了（结果不明，卡片可能已经落群）、而这时本机凭据恰好失效 → 被判成「明确拒收」→ `maybeDelivered=false` →
+ * 提测 @ 退防重占位 → agent 重调 → 若那条其实已落群，群里就是两条 @（窗口极窄，但从第 39 轮起就在）。
+ *
+ * 修法：`lark_not_authed` 只有**错误本身**就是明确拒收（措辞明说没登录 / 带权限违规字段）才算没落群；仅凭事后查 auth status 判出来的，
+ * 发送那一步的结果仍然不明，保守按 `maybeDelivered=true`。**码不变**（仍是 `lark_not_authed`）——用户照样看到「飞书机器人未登录，去授权」的提示，只是不再据此放行重调。
+ *
+ * 这里走真链：不注入 `sendCard`、也不注入 `probeAuthStatus`——默认 sendCard（真 `sendInteractiveCardToChat`）+ 事后查凭据走真 `probeLarkAuthStatus` → 真 `runLark` →
+ * 假 lark-cli（tests/helpers/fake-lark-card-cli.ts 的 `auth_status` 剧本）。`cli.calls` 里 `auth_status` 排在失败的那一步**之后**，即「错误之后再去查」的时序证据。
+ * 全程不起真子进程、不联网（夹具 restore 之后 lark-api 的默认 exec 是 deny 闸）。
+ */
+describe("lark_not_authed 的证据来源：只有错误本身就是拒收才算「没落群」（第 41 轮评审 (c)）", () => {
+  let cli: FakeCardCli | undefined;
+  afterEach(() => {
+    cli?.restore();
+    cli = undefined;
+  });
+
+  /** 已绑群的标准桩；`sendCard` / `probeAuthStatus` 都不桩——走 defaultDeps 里真的那两条 */
+  const wireRealProbe = () =>
+    __setFeishuGroupDepsForTest({
+      ...noRegistryDeps,
+      sendDoc: stubDoc(),
+      fetchGroupType: async () => ({ value: "bind", groupId: "oc_exist" }),
+      decodeUrl: async () => ({ workItemId: "10001", simpleName: "space" }),
+      fetchWorkitemName: async () => "登录优化",
+      resolveSenderName: async () => "测试用户",
+      getBotInfo: async () => ({ appId: "cli_self", ownerOpenId: "ou_me" }),
     });
+  const share = () => shareToRequirementGroup(baseTask(), { kind: "message", content: "x" }, { allowCreate: false });
+
+  /** 本机凭据恰好失效：事后查 auth status 读到 bot 不可用 */
+  const botGone: CardCliReply = { kind: "ok", data: AUTH_STATUS_BOT_UNAVAILABLE };
+  /** lark-cli 明说没登录（错误**本身**就是认证失败） */
+  const notLoggedIn: CardCliReply = { kind: "reject", error: { message: "not logged in: run `lark-cli auth login` first" } };
+
+  it.each<[string, CardCliReply]>([
+    ["lark-cli 超时（回执丢了，消息可能已落群）", { kind: "killed" }],
+    ["发成功但回包缺 message_id", { kind: "ok", data: { chat_id: "oc_exist" } }],
+    ["飞书回「消息正在发送中」（230049，在途那条随后会落群）", { kind: "reject", error: { code: 230049, message: "The message is being sent" } }],
+  ])("发消息那一步结果不明（%s）、事后查出 bot 不可用 → 码仍是 lark_not_authed，但 maybeDelivered === true（不能当明确拒收）", async (_label, reply) => {
+    cli = await installFakeCardCli({ send: [reply], auth_status: [botGone] });
+    wireRealProbe();
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: true });
+    // 「错误之后再去查」：auth status 排在失败的发消息那一步之后；建卡那一步是成功的
+    expect(cli.calls).toEqual(["create", "send", "auth_status"]);
+  });
+
+  it("对照：bot 可用时发消息那一步超时 → lark_error + maybeDelivered === true（bot 可用就一定不是未登录；与改前一致）", async () => {
+    cli = await installFakeCardCli({ send: [{ kind: "killed" }], auth_status: [] });
+    wireRealProbe();
+    await expect(share()).rejects.toMatchObject({ code: "lark_error", maybeDelivered: true });
+    expect(cli.calls).toEqual(["create", "send", "auth_status"]);
+  });
+
+  it("错误本身明说没登录、auth status 也说 bot 不可用（双证据）→ lark_not_authed + maybeDelivered === false（明确拒收，没落群）", async () => {
+    cli = await installFakeCardCli({ send: [notLoggedIn], auth_status: [botGone] });
+    wireRealProbe();
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: false });
+    expect(cli.calls).toEqual(["create", "send", "auth_status"]);
+  });
+
+  it("错误本身明说没登录、auth status 读不到（退关键词）→ lark_not_authed + maybeDelivered === false", async () => {
+    // 读不到用 reject（非瞬时、不会被 lark-api 当幂等命令重试成功）：auth status 失败 → probeLarkAuthStatus 返回 null → 退措辞判断
+    cli = await installFakeCardCli({
+      send: [notLoggedIn],
+      auth_status: [{ kind: "reject", error: { message: "auth status: credential store unreadable" } }],
+    });
+    wireRealProbe();
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: false });
+    expect(cli.calls).toEqual(["create", "send", "auth_status"]);
+  });
+
+  // 同一个错误（飞书以权限违规拒收）不该因为事后查到的凭据状态不同，就在「落没落群」上给出两种答案：
+  // bot 可用时它是 lark_permission（明确拒收 → false，已有用例）；bot 恰好不可用时码被盖成 lark_not_authed，但错误本身仍是明确拒收 → 照样 false
+  it("错误自带权限违规（飞书明确拒收）、auth status 恰好也说 bot 不可用 → lark_not_authed + maybeDelivered === false（不退化）", async () => {
+    cli = await installFakeCardCli({
+      send: [{ kind: "reject", error: { code: 99991672, message: "Access denied", permission_violations: [{ subject: "im:message" }] } }],
+      auth_status: [botGone],
+    });
+    wireRealProbe();
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: false });
+    expect(cli.calls).toEqual(["create", "send", "auth_status"]);
+  });
+
+  it("建卡那一步失败（一定没发出）、事后查出 bot 不可用 → lark_not_authed + maybeDelivered === false：与事后探测无关，发消息那一步根本没发生", async () => {
+    cli = await installFakeCardCli({ create: [{ kind: "killed" }], auth_status: [botGone] });
+    wireRealProbe();
+    await expect(share()).rejects.toMatchObject({ code: "lark_not_authed", maybeDelivered: false });
+    expect(cli.calls).toEqual(["create", "auth_status"]);
   });
 });

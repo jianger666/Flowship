@@ -410,9 +410,9 @@ describe("ownership R24 wave2", () => {
     const mrReject = await runTaskAction(
       id,
       {
-        kind: "set_plan_batches",
+        kind: "set_feishu_testers",
         actionId: "act_shared",
-        batches: [],
+        userKeys: [],
       },
       tokenA,
     );

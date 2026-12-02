@@ -12,14 +12,20 @@
  *   - 历史栈复原（后退栈原样、当前下标不变），终止期间挂的 will-prevent-unload 监听不留尾巴；
  *   - 无痕标签不碰（页面没被重载、自己的登录 cookie 还在）；空白页标签不碰；reloadedTabs 只数真正重载的；
  *   - 清除步骤失败：照样把页面还回去（不能让标签停在空白页），错误仍抛给调用方；
- *   - 单飞：并发的两次调用只清一轮。
+ *   - 单飞：并发的两次调用只清一轮；
+ *   - 页面正挂着 alert：**不去终止它**（探针实测：对这种页面发 about:blank 导航会让它永久卡死——CDP 报 "Not attached to an active page"，
+ *     对话框再也答不了）；清除之后用户仍能答这个 alert（审代码 r28 P2-5 查证时发现）；结果带 `skippedTabs`，没停下的页面不被说成已处理（r28 P2-6）；
+ *   - 渲染进程在忙（长任务）：终止超时、about:blank 导航悬着，页面缓过来后落地——落在恢复之后。`wc.stop()` 取消不了它（探针实测），
+ *     所以盯着它落地、落到 about:blank 就补一次恢复：标签不会永远停在空白页（r28 P2-5）；
+ *   - 同样的忙页面，但**历史栈已满**（Chromium 每个标签最多 50 条）：落地时挤掉一条旧的（先挤最老的「可跳过」条目、没有才挤最老的；本用例的条目都不可跳过）、新条目的下标停在 49 而不是「原页下标 + 1」，
+ *     下标核对得按这个来，否则把我们自己的落地当成用户手动后退拒绝、标签永远停在空白页（第 39 轮评审 P3-1）；先实测证明 50 这个上限（`full-stack-armed`）。
  *
  * 只能经启动器运行（AGENTS.md「跑无头 Electron 脚本必须走启动器」）：
  *   node scripts/browser-e2e/run.mjs scripts/browser-e2e/clear-login-data.cjs --timeout 150
  *
  * 临时 userData、窗口 show:false、本地 http fixture（127.0.0.1 随机端口）；不碰 Flowship / FlowshipTest 与 8676/8776/8876。
  */
-const { app, BrowserWindow, WebContentsView, session, ipcMain, nativeImage } = require("electron");
+const { app, BrowserWindow, WebContentsView, session, ipcMain, nativeImage, dialog } = require("electron");
 const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -327,6 +333,74 @@ const main = async () => {
   await sleep(500);
   const finalSnap = await snap(t1);
   check("final-logged-out", "单飞那一轮之后同样登出、没被写回", loggedOut(finalSnap), finalSnap);
+
+  // ───────── 页面正挂着 alert：不去终止它（硬终止会让对话框再也答不了）+ 结果如实带 skippedTabs ─────────
+  // 启动器把 dialog.showMessageBox 桩成「立刻返回」，等于 Electron 原生框瞬间被点掉、页面不会被阻塞（v5-smoke.cjs 头注释同款说明）：
+  // 这一节要的恰恰是「页面被 alert 卡住」，所以临时换成永不返回，收尾再还原
+  const origShowMessageBox = dialog.showMessageBox;
+  dialog.showMessageBox = () => new Promise(() => {});
+  await call("tabs", { action: "new" }, T2);
+  const t2list = await call("tabs", { action: "list" }, T2);
+  const alertInfo = t2list.tabs.find((t) => t.id !== "t1");
+  const alertTab = tabOf(T2, alertInfo.id);
+  await call("navigate", { url: ORIGIN + "/p1" }, T2);
+  await waitFor(() => loaded(alertTab, ORIGIN + "/p1"));
+  await alertTab.wc.executeJavaScript("setTimeout(function () { alert('hold'); }, 0); 0", true); // alert 在下一拍弹出，不阻塞这次 executeJavaScript 的返回
+  const alertUp = await waitFor(() => alertTab.pendingDialog && alertTab.pendingDialog.type === "alert", 5000);
+  check("alert-armed", "准备：页面真的挂着一个未回答的 alert（Tab 上的 pendingDialog 是 alert）", !!alertUp, { dialog: alertTab.pendingDialog && alertTab.pendingDialog.type });
+  await t1.wc.executeJavaScript("window.__login()", true);
+  const alertClearStarted = Date.now();
+  const alertResult = await ipcCall("browser:clearBrowsingData");
+  const alertClearMs = Date.now() - alertClearStarted;
+  check("alert-skipped-result", "清除返回里带 skippedTabs: 1（只有挂着 alert 的页面没停下；其它页面照常终止并重载），且没有为它白等终止时限", !!alertResult && alertResult.skippedTabs === 1 && alertResult.reloadedTabs >= 1 && alertClearMs < 2500, { alertResult, alertClearMs });
+  check("alert-tab-in-place", "清除刚返回时，挂着 alert 的标签还在原地址（没被留在空白页）", alertTab.wc.getURL() === ORIGIN + "/p1", alertTab.wc.getURL());
+  const answered = await alertTab.answerDialog(true, undefined, { by: "user" });
+  const alive = await waitFor(async () => (await alertTab.wc.executeJavaScript("1 + 1")) === 2, 4000);
+  check("alert-still-answerable", "清除之后用户仍能回答这个 alert（handled 为真）、页面恢复响应且仍在原地址——要是发过终止导航，这里是 Not attached to an active page、页面永久卡死", answered.handled === true && !!alive && alertTab.wc.getURL() === ORIGIN + "/p1", { handled: answered.handled, error: answered.error, url: alertTab.wc.getURL() });
+  await call("tabs", { action: "close", tabId: alertInfo.id }, T2);
+  dialog.showMessageBox = origShowMessageBox;
+
+  // ───────── 渲染进程在忙：终止超时、导航悬着 → 迟到落到 about:blank 后被补一次恢复，不永远停在空白页 ─────────
+  await call("tabs", { action: "new" }, T2);
+  const t2list2 = await call("tabs", { action: "list" }, T2);
+  const busyInfo = t2list2.tabs.find((t) => t.id !== "t1");
+  const busyTab = tabOf(T2, busyInfo.id);
+  await call("navigate", { url: ORIGIN + "/p1" }, T2);
+  await waitFor(() => loaded(busyTab, ORIGIN + "/p1"));
+  const navSeen = [];
+  busyTab.wc.on("did-navigate", (_e, u) => navSeen.push(String(u)));
+  await busyTab.wc.executeJavaScript("setTimeout(function () { var e = Date.now() + 6500; while (Date.now() < e) {} }, 0); 0", true); // 渲染进程忙 6.5 秒
+  await sleep(300);
+  const busyClearStarted = Date.now();
+  const busyResult = await ipcCall("browser:clearBrowsingData");
+  const busyClearMs = Date.now() - busyClearStarted;
+  check("busy-skipped-result", "清除返回里带 skippedTabs: 1，且为终止时限等了约 3 秒（忙页面的 about:blank 导航悬着，超时放弃）", !!busyResult && busyResult.skippedTabs === 1 && busyClearMs >= 2500 && busyClearMs < 9000, { busyResult, busyClearMs });
+  // 页面缓过来后悬着的导航落地（探针：约 4 秒后落到 about:blank），随后应被补救回原地址
+  const restoredBusy = await waitFor(() => navSeen.includes("about:blank") && loaded(busyTab, ORIGIN + "/p1") && navSeen[navSeen.length - 1] === ORIGIN + "/p1", 20000, 200);
+  check("busy-late-landing-restored", "忙页面缓过来后确实落到了 about:blank（迟到导航真实存在），随后被补救回原地址——标签不永远停在空白页", !!restoredBusy, { navSeen, url: busyTab.wc.getURL() });
+  await call("tabs", { action: "close", tabId: busyInfo.id }, T2);
+
+  // ───────── 历史栈已满 + 渲染进程在忙：迟到落地的下标是 49（挤掉一条旧的），不是「原页下标 + 1」——照样要被认出是我们那次导航并恢复（第 39 轮评审 P3-1）─────────
+  await call("tabs", { action: "new" }, T2);
+  const t2list3 = await call("tabs", { action: "list" }, T2);
+  const fullInfo = t2list3.tabs.find((t) => t.id !== "t1");
+  const fullTab = tabOf(T2, fullInfo.id);
+  await call("navigate", { url: ORIGIN + "/p1" }, T2);
+  await waitFor(() => loaded(fullTab, ORIGIN + "/p1"));
+  // 60 次 pushState 把历史栈撑满（同文档导航也各占一条；有用户激活，不会被「历史操纵干预」标成可跳过）
+  await fullTab.wc.executeJavaScript("(function () { for (var i = 0; i < 60; i++) history.pushState({}, '', '/p1?n=' + i); return 0; })()", true);
+  const fullNav = fullTab.wc.navigationHistory;
+  const fullUrl = fullTab.wc.getURL();
+  check("full-stack-armed", "准备：历史栈确实满了——Chromium 每个标签最多 50 条（长度 50、当前在最后一条 49，最旧的已被挤掉），页面停在最后一次 pushState 的地址", fullNav.length() === 50 && fullNav.getActiveIndex() === 49 && fullUrl === ORIGIN + "/p1?n=59", { len: fullNav.length(), idx: fullNav.getActiveIndex(), fullUrl });
+  const fullNavSeen = [];
+  fullTab.wc.on("did-navigate", (_e, u) => fullNavSeen.push(String(u)));
+  await fullTab.wc.executeJavaScript("setTimeout(function () { var e = Date.now() + 6500; while (Date.now() < e) {} }, 0); 0", true); // 渲染进程忙 6.5 秒
+  await sleep(300);
+  const fullResult = await ipcCall("browser:clearBrowsingData");
+  check("full-stack-skipped-result", "满栈的忙页面：清除返回里带 skippedTabs: 1（终止超时放弃，导航悬着）", !!fullResult && fullResult.skippedTabs === 1, { fullResult });
+  const restoredFull = await waitFor(() => fullNavSeen.includes("about:blank") && fullNavSeen[fullNavSeen.length - 1] === fullUrl && loaded(fullTab, fullUrl), 20000, 200);
+  check("full-stack-late-landing-restored", "满栈时迟到的 about:blank 落地（下标 49，不是原页下标 + 1）也被认出是我们那次导航，补救回原地址——标签不永远停在空白页", !!restoredFull, { fullNavSeen, url: fullTab.wc.getURL(), len: fullTab.wc.navigationHistory.length(), idx: fullTab.wc.navigationHistory.getActiveIndex() });
+  await call("tabs", { action: "close", tabId: fullInfo.id }, T2);
 
   ses.clearStorageData = origClear;
   manager.destroy();

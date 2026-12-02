@@ -11,7 +11,6 @@ import {
   canReconcileChatOrder,
   HOME_GROUP_LABEL,
   isSidebarAlwaysShowItem,
-  movePinnedId,
   normalizeRepoPath,
   pickVisibleGroupItems,
   reconcileChatListOrder,
@@ -187,7 +186,7 @@ describe("repoPathsForGroupCreate", () => {
   });
 });
 
-describe("applyPinnedOrder / movePinnedId", () => {
+describe("applyPinnedOrder", () => {
   it("applyPinnedOrder 按序排列并追加未收录", () => {
     const pinned = [
       task({ id: "a", title: "a", pinned: true, updatedAt: 1 }),
@@ -201,13 +200,6 @@ describe("applyPinnedOrder / movePinnedId", () => {
     ]);
   });
 
-  it("上/下移交换相邻项，越界不变", () => {
-    const ids = ["a", "b", "c"];
-    expect(movePinnedId(ids, ids, "b", "up")).toEqual(["b", "a", "c"]);
-    expect(movePinnedId(ids, ids, "b", "down")).toEqual(["a", "c", "b"]);
-    expect(movePinnedId(ids, ids, "a", "up")).toEqual(["a", "b", "c"]);
-    expect(movePinnedId(ids, ids, "c", "down")).toEqual(["a", "b", "c"]);
-  });
 });
 
 describe("reconcileChatListOrder", () => {

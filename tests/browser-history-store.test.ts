@@ -273,19 +273,32 @@ describe("remove", () => {
 });
 
 describe("clear（清除浏览历史）", () => {
-  it("已加载：DELETE ?all=1，成功后本地清空，返回服务端清掉的条数，不发 GET", async () => {
-    const { store, calls, gets } = await readyHistoryStore([hist(1), hist(2), hist(3)], () => reply(200, { ok: true, removed: 3 }));
-    expect(await store.clear()).toBe(3);
+  it("已加载：DELETE ?all=1，成功后本地清空，返回服务端清掉的条数与另清掉的东西（other），不发 GET", async () => {
+    const { store, calls, gets } = await readyHistoryStore([hist(1), hist(2), hist(3)], () => reply(200, { ok: true, removed: 3, other: 2 }));
+    expect(await store.clear()).toEqual({ removed: 3, other: 2 });
     expect(calls).toEqual([{ url: `${HISTORY_API}?all=1`, method: "DELETE", body: undefined, cache: undefined }]);
     expect(store.getSnapshot()).toMatchObject({ status: "ready", history: [] });
     expect(gets()).toHaveLength(0);
   });
 
-  it("回包里没有合法的 removed → 返回 0，但本地照样清空", async () => {
-    for (const body of [{ ok: true }, { ok: true, removed: "3" }, { ok: true, removed: Number.NaN }, "not json"]) {
+  it("回包里没有合法的 removed / other → 各自按 0，但本地照样清空（老服务端没有 other 字段也兼容）", async () => {
+    for (const body of [{ ok: true }, { ok: true, removed: "3", other: "2" }, { ok: true, removed: Number.NaN, other: -1 }, { ok: true, removed: 1.5, other: 2.5 }, "not json"]) {
       const { store } = await readyHistoryStore([hist(1)], () => reply(200, body));
-      expect(await store.clear()).toBe(0);
+      expect(await store.clear()).toEqual({ removed: 0, other: 0 });
       expect(ids(store)).toEqual([]);
+    }
+    const old = await readyHistoryStore([hist(1)], () => reply(200, { ok: true, removed: 5 }));
+    expect(await old.store.clear()).toEqual({ removed: 5, other: 0 });
+  });
+
+  it("回包里的 failed（旁边的备份文件没能删掉的个数）：只在正整数时才带这个键、不计入 other；0 / 负数 / 小数 / 非数字一律当没有——与 flow 的计数口径一致（第 40 轮评审 P3-11）", async () => {
+    const withFailed = await readyHistoryStore([hist(1)], () => reply(200, { ok: true, removed: 2, other: 1, failed: 3 }));
+    expect(await withFailed.store.clear()).toEqual({ removed: 2, other: 1, failed: 3 });
+    for (const failed of [0, -1, 1.5, Number.NaN, "3", null]) {
+      const { store } = await readyHistoryStore([hist(1)], () => reply(200, { ok: true, removed: 2, other: 1, failed }));
+      const report = await store.clear();
+      expect(report, String(failed)).toEqual({ removed: 2, other: 1 });
+      expect("failed" in report, String(failed)).toBe(false);
     }
   });
 
@@ -303,7 +316,7 @@ describe("clear（清除浏览历史）", () => {
   it("还没加载成功过：清除成功后改为重拉（服务端说了算），不凭空把快照当成已加载的空列表", async () => {
     const h = makeFetch((call) => (call.method === "DELETE" ? reply(200, { ok: true, removed: 4 }) : reply(200, { history: [] })));
     const store = createHistoryStore(h.fetchImpl);
-    expect(await store.clear()).toBe(4);
+    expect(await store.clear()).toEqual({ removed: 4, other: 0 });
     await vi.waitFor(() => expect(store.getSnapshot().status).toBe("ready"));
     expect(h.gets()).toHaveLength(1);
   });

@@ -1,0 +1,37 @@
+---
+description: chat / task 对话层（事件流 / 输入区 / 排队 / 停止 / 实时态）改动守则：功能只写一份、差异必须登记
+globs: src/components/conversation-*.tsx,src/components/composer-session.tsx,src/components/tasks/chat-view.tsx,src/components/tasks/event-stream.tsx,src/components/tasks/event-stream/**,src/components/tasks/smooth-event-stream.tsx,src/components/tasks/stream-announcer.tsx,src/components/tasks/stream-outline-rail.tsx,src/components/tasks/queue-banner.tsx,src/components/tasks/chat-queue-banner.tsx,src/components/tasks/talk-queue-banner.tsx,src/components/tasks/task-talk-leading.tsx,src/hooks/use-conversation-*.ts,src/hooks/use-reply-actions.ts,src/hooks/use-stop-control.ts,src/hooks/use-stream-event-append.ts,src/hooks/use-stream-announcement.ts,src/hooks/use-stream-follow.ts,src/hooks/use-task-channel.ts,src/hooks/use-talk-model.ts,src/lib/conversation-*.ts,src/lib/composer-api.ts,src/lib/edit-rewind-flow.ts,src/lib/event-stream-hidden.ts,src/lib/event-stream-rhythm.ts,src/lib/event-stream-search.ts,src/lib/chat-pending-display.ts,src/lib/chat-stream-display.ts,src/lib/chat-turns.ts,src/lib/error-classify.ts,src/lib/stop-copy.ts,src/lib/owner-run-signal.ts,src/lib/scroll-follow.ts,src/lib/advance-guard.ts,src/lib/queue-banner.ts,src/lib/talk-queue.ts,src/lib/stream-*.ts,src/lib/server/user-turn.ts,src/lib/server/chat-inject.ts,src/lib/server/task-question-inject.ts,src/app/tasks/**
+alwaysApply: false
+---
+
+# chat / task 对话层一致性守则（2026-12-01 用户拍板）
+
+用户原话：「每次 chat 加了功能结果 task 没有，我希望他们保持一致」。设计说明与文件地图见 `docs/conversation-core.md`。
+
+## 一句话
+
+对话里用户能用到的功能（事件流怎么画、输入区、排队 / 立即发送、停止、重发 / 引用、实时态）**只写一份、写在共享层**；`ChatView` 与任务页只是两个容器，只传各自独有的那几项。
+
+## 「两边不一样」只有三种合法写法
+
+1. **功能有无** → 在 `src/lib/conversation-capabilities.ts` 登记 `{ chat, task, why }`，共享层读 `capabilitiesOf(kind)`。`why` 只收两类理由：由 task 的 action 体系决定；或服务端只实现了一边且写清卡在哪 / 什么条件下可补。**「忘了接」不是理由，是要补的洞。**
+2. **数据驱动** → 事件在就画、容器给了回调就出按钮；不看会话形态。
+3. **跟着页面形态走的呈现** → `StreamLayout`（`centered | panel`）/ `ConversationDockLayout`（`island | footer`）。管栏宽 / 字号 / 版式，**以及少数跟页面形态走的呈现与交互**（panel 下 AI 回复多一行元信息头与折叠、输入岛才自动聚焦——见 `docs/conversation-core.md` §3「版式也管的几件事」）。不准用它决定「有没有某个功能」。
+
+## 禁止
+
+- ⛔ 在事件流 / Dock / Pane / 共享 hook 里写 `isChat`、`kind === "chat"`、`task.mode === "chat"` 来决定「有没有某功能」。
+- ⛔ 在 `chat-view.tsx` 与 `page.tsx` 里各复制一份事件流 / 输入区装配——只经 `ConversationPane`。
+- ⛔ 给 `isHiddenFromEventStream`、`deriveAnnouncements`、`EventRow` 之类加回「会话形态」参数。
+- ⛔ chat / task 的注入链各自内联拼用户消息文本——只经 `src/lib/server/user-turn.ts`。
+- ⛔ 因为「task 页没接」就只给 chat 加功能：要么两边一起有，要么登记差异。
+
+## 谁在守（机制，不是自觉）
+
+- `tests/conversation-no-kind-branches.test.ts`：用 TypeScript AST 扫共享层（清单在该文件的 `SHARED_LAYER`），发现拿 `kind / mode / conversationKind` 跟 `"chat"` / `"task"` 比较、`switch` 的形态 `case`、`isChat` / `variant="log"` 就变红。**确有合理的形态分支**（形态 → 版式的唯一映射、错误卡按形态给的文案 / 入口）只能进它的 `ALLOWED` 白名单、且必须写理由；白名单只能往下走（多 / 少一条都红）。新增共享文件要补进 `SHARED_LAYER`（漏补时：文件里已经有形态判断的话，同一个测试的「兜底」反查会红、逼你二选一——补进 `SHARED_LAYER`，或在 `NON_SHARED_BRANCH_FILES` 登记〔写理由 + 处数，多 / 少一处都红〕；文件里还没有判断时漏补不会红，所以仍要自己补）。往本规则的 `globs` 里加文件同理：「对账」一组要求 globs 展开后的每个文件都在 `SHARED_LAYER` / `NON_SHARED_BRANCH_FILES` / `PARITY_GLOB_NOT_SHARED`（各自的容器 / 通道适配器 / 服务端注入链）三者之一，否则红。**反过来**也有人拦：`SHARED_LAYER` 展开后的每个文件都必须被本规则的 `globs` 命中（否则改它时守则不会被加载）、`globs` 里每一条至少命中一个文件（写错 / 点名的文件改名后规则不会悄悄失效——Cursor 不会报错）、`SHARED_LAYER` 的每个文件都要写进 `docs/conversation-core.md` §7 文件地图。所以**新增共享文件要同时补三处**：`SHARED_LAYER`、本规则的 `globs`、§7。**拿不准一个文件共不共享**：grep 它的调用方，看是不是事件流 / 输入区的共享件（EventStream、Dock、共享 hook）在用它——是就属于对话层、要进清单（只给一边接的功能走登记表，承载它的代码也算，如 `edit-rewind-flow.ts`）；只被 `chat-view.tsx` 或任务页自己用的页面功能才是各自容器的独有件；名字里带 chat 不算依据；对账只拿「已在某份清单里的文件」去对另几份，四份清单（`globs` / `SHARED_LAYER` / `NON_SHARED_BRANCH_FILES` / `PARITY_GLOB_NOT_SHARED`）里都没有、又没有形态判断的文件，机器发现不了（第 41 轮评审的 5 个事件流共享件就是这样漏的）。服务端（`src/lib/server`、`src/app/api`）整体不在兜底反查范围内，只有 `user-turn.ts` 放进了 `SHARED_LAYER`；两条注入链（`chat-inject.ts` / `task-question-inject.ts`）各有一处入口处的 `task.mode` 判断（走错路由就 409），服务端不扫所以不红、也不登记。
+- `tests/conversation-capabilities.test.ts`：登记表的形状 / 理由 / 差异清单（棘轮，拦登记表内的增减）。
+- `tests/conversation-wiring-contract.test.ts`：用 AST 钉接线（`ConversationDock` / `SmoothEventStream` 只在 Pane 里渲染、Pane 恰两个调用点且都整份传 `live`、能力接线跟登记表走、`EventStream.isRunning` 等必填 prop 不能变可选、`ScheduleChip` 只由 Dock 挂、「现在能不能推进」只有 `planAdvanceBlock` / `planFixBugDeepLink` 一份判定…）。**新增接线约束优先写成 AST / 行为测试，不要再加读源码文本的 `toContain` 钉子。**
+
+## 新增差异时要一起改
+
+登记表 + `tests/conversation-capabilities.test.ts` 的差异清单（棘轮）+ `docs/conversation-core.md` 第 4 节（登记表差异）；若是形态分支白名单，改 `tests/conversation-no-kind-branches.test.ts` 的 `ALLOWED` + 第 5 节（债务）。做完用真页面两边各看一眼（chat 对话页 + task 详情页右栏）。

@@ -127,20 +127,13 @@ export const buildBrowserActivityNote = async (taskId: string): Promise<string |
 
 /**
  * 哪些 user_reply 来源可以附浏览器摘要：只有「用户本人」从 app 输入条 / 飞书私聊发的话（无 source 与 feishu）。
- * 群里别人的话（feishu_group）、定时到点（schedule）、交还消息本身（browser，已自带摘要）都不附——
- * 附了等于把属主的浏览器操作细节喂给陌生人触发的那一轮，或者重复送达。
+ * 群里的话（feishu_group）、定时到点（schedule）、交还消息本身（browser，已自带摘要）都不附：
+ * - feishu_group：这里只看 source，分不出「属主本人在群里说的」和「非属主 / 引用了别人的话」，所以一律不附（宁可少附）——
+ *   附了就可能把属主的浏览器操作细节喂给陌生人触发的那一轮。属主本人的群消息不会因此丢摘要：属主轮里 AI 下一次调浏览器工具时，
+ *   tools.ts 的 run() 照常附带（那条通路按「这一轮是不是别人在驱动」的标记判，不按 source；口径见 BROWSER-AUTOMATION §10，第 38 轮评审 P3-1）；
+ * - schedule / browser：没有人在场说话 / 重复送达。
  */
 export const shouldAttachBrowserNote = (meta: Record<string, unknown> | undefined): boolean => {
   const source = meta?.source;
   return source === undefined || source === "feishu";
 };
-
-/** 给「交还」用：把 note + 摘要拼成一整段（handback.ts 用） */
-export const wrapActivityEntriesForHandback = (
-  entries: BrowserActivityEntry[],
-  page?: { title?: string | null; url?: string | null },
-): string =>
-  formatUserActivity(entries, {
-    header: "[浏览器·用户交还了操作权] 用户刚才在浏览器里做了：",
-    page,
-  });

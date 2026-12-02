@@ -28,7 +28,6 @@ const EMPTY: StreamAnnouncementState = { id: 0, text: "" };
 export const useStreamAnnouncement = (
   taskId: string,
   events: readonly TaskEvent[],
-  isChat: boolean,
 ): StreamAnnouncementState => {
   const baselineRef = useRef<{ taskId: string; seq: number } | null>(null);
   const [announcement, setAnnouncement] = useState<StreamAnnouncementState>(EMPTY);
@@ -52,9 +51,7 @@ export const useStreamAnnouncement = (
       setAnnouncement(EMPTY);
       return;
     }
-    const derived = deriveAnnouncements(baselineRef.current.seq, events, {
-      isChat,
-    });
+    const derived = deriveAnnouncements(baselineRef.current.seq, events);
     baselineRef.current.seq = derived.nextSeq;
     // 失败 / 待答 / 完成：立刻播
     if (derived.urgentText) {
@@ -72,7 +69,7 @@ export const useStreamAnnouncement = (
         setAnnouncement((prev) => ({ id: prev.id + 1, text: REPLY_ANNOUNCEMENT }));
       }, REPLY_ANNOUNCE_QUIET_MS);
     }
-  }, [taskId, events, isChat]);
+  }, [taskId, events]);
 
   return announcement;
 };

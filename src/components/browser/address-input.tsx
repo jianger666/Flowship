@@ -6,7 +6,8 @@
  * 联想是什么：敲字时按「已访问过的网址 + 收藏夹」匹配地址与标题，常去 / 刚去过 / 收藏过的排前面（匹配与排序在 lib/browser-history.ts 的 suggestAddresses，
  * 调用方算好传进来）。这里只管输入框与下拉的交互：
  * - ↑ ↓ 选择、Enter 打开高亮项（没有高亮项 = 照旧提交输入框里的文字）、Esc：下拉开着时第一下只收下拉，再按才退出编辑；
- * - 鼠标点一项 = 打开；历史项右端的「×」（或高亮后按 Shift+Delete / Shift+Backspace）= 从记忆里删掉这一条，下拉不关；
+ *   输入法组词期间的 Esc / Shift+Backspace 归输入法（取消拼音不会丢草稿），按键判定见 history-flow 的 addressKeyAction；
+ * - 鼠标点一项 = 打开；纯历史项右端的「×」（或高亮后按 Shift+Delete / Shift+Backspace）= 从记忆里删掉这一条，下拉不关（已收藏的行不给删：那是一条收藏，见 canRemoveSuggestion）；
  * - 刻意不做行内补全（输入框里自动补出后半截网址）：它和输入法组词冲突（中文输入法敲拼音时会被补全打断）。
  *
  * 输入框的值始终由调用方说了算（聚焦编辑时是草稿，其余时候是当前页地址）：base-ui 在选中项 / Esc 时想改输入值的请求一律忽略，
@@ -22,7 +23,7 @@ import { Autocomplete, AutocompleteContent, AutocompleteInput, AutocompleteItem,
 import { displayBookmarkUrl } from "@/lib/browser-bookmarks";
 import type { AddressSuggestion } from "@/lib/browser-history";
 
-import { removeSuggestionLabel, suggestionLabel } from "./history-flow";
+import { addressKeyAction, canRemoveSuggestion, removeSuggestionLabel, suggestionLabel } from "./history-flow";
 
 export interface AddressInputProps {
   /** 输入框里显示的文字 */
@@ -37,7 +38,7 @@ export interface AddressInputProps {
   suggestions: readonly AddressSuggestion[];
   /** 选中一条联想：调用方负责打开它 */
   onPick: (suggestion: AddressSuggestion) => void;
-  /** 删掉一条历史联想（只会传 historyId 非空的） */
+  /** 删掉一条历史联想（只会传 `canRemoveSuggestion` 为真的：纯历史行；合并了收藏的行不给删） */
   onRemove: (suggestion: AddressSuggestion) => void;
   /** 下拉的定位参照：整条工具栏——下拉与它同宽、贴着它的下沿（窄面板里不会缩成输入框那么窄） */
   anchorRef: RefObject<HTMLElement | null>;
@@ -65,7 +66,7 @@ export const SuggestionRow = ({
     )}
     <span className="max-w-[55%] shrink-0 truncate font-medium">{suggestionLabel(suggestion)}</span>
     <span className="min-w-0 flex-1 truncate text-muted-foreground">{displayBookmarkUrl(suggestion.url)}</span>
-    {suggestion.historyId !== null && (
+    {canRemoveSuggestion(suggestion) && (
       <button
         type="button"
         tabIndex={-1}
@@ -127,23 +128,27 @@ export const AddressInput = ({ value, onTextChange, onFocus, onBlur, onEscape, s
           onBlur();
         }}
         onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            if (open) {
+          // 判定在 history-flow 的 addressKeyAction（纯函数、含输入法组词期间一律不算）；这里只执行副作用
+          const action = addressKeyAction({
+            event: e,
+            open,
+            highlighted: highlightedRef.current !== undefined ? byUrl.get(highlightedRef.current) : undefined,
+          });
+          switch (action.type) {
+            case "dismiss":
               // 第一下 Esc 只收下拉：别让全局的 Esc 处理（关面板 / 退出放大）也跟着响应
               e.stopPropagation();
               setDismissed(true);
               return;
-            }
-            onEscape(e.currentTarget);
-            return;
-          }
-          // 键盘上删一条历史联想：Shift+Delete（Mac 键盘上常是 Shift+Backspace）作用在当前高亮项上
-          if (open && e.shiftKey && (e.key === "Delete" || e.key === "Backspace")) {
-            const target = highlightedRef.current !== undefined ? byUrl.get(highlightedRef.current) : undefined;
-            if (target && target.historyId !== null) {
+            case "escape":
+              onEscape(e.currentTarget);
+              return;
+            case "remove":
               e.preventDefault();
-              onRemove(target);
-            }
+              onRemove(action.target);
+              return;
+            case "none":
+              return;
           }
         }}
       />

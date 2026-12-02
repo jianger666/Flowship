@@ -72,12 +72,12 @@ describe("server 形状 ↔ 前端渐进单行契约", () => {
     publishTaskStreamEvent.mockReset();
   });
 
-  it("四个阶段都被前端识别为 boot 行，且 chat 事件流里不渲染它们", () => {
+  it("四个阶段都被前端识别为 boot 行，且事件流里不渲染它们（由底部状态行单独呈现）", () => {
     for (const stage of ["mcp", "resume", "create", "send"] as const) {
       publishBootProgress("t_1", stage, "x");
       const e = lastPublished();
       expect(isBootStageInfo(e)).toBe(true);
-      expect(isHiddenFromEventStream(e, { isChat: true })).toBe(true);
+      expect(isHiddenFromEventStream(e)).toBe(true);
     }
   });
 

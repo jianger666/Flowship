@@ -6,7 +6,7 @@
  * 渲染任务的 action 历史、按时间从左到右展示。每个 chip：
  *   - 文案：`N <ACTION_LABEL>`、如 `1 plan`
  *   - 点击切换 selected 状态、父组件控制 selectedActionId
- *   - 只高亮 selected（当前正在看的产物、走全局 bg-selected + ring）和 excluded（已划除、不进 agent 上下文）
+ *   - 只高亮 selected（当前正在看的产物、走全局 bg-selected + ring）
  *   - 不展示 action status / latest / stale 视觉：长 shell 等用户导致历史状态容易误导，
  *     timeline 在这里退回纯导航条
  *
@@ -19,7 +19,6 @@
  */
 
 import { useState } from "react";
-import { RotateCcw, X } from "lucide-react";
 
 import { ChoiceButton } from "@/components/ui/choice-button";
 import { EmptyHint } from "@/components/ui/empty-hint";
@@ -30,18 +29,13 @@ import {
 } from "@/components/ui/popover";
 import { Tooltip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { actionDisplayLabel, getActionExcludeBlockReason } from "@/lib/task-display";
+import { actionDisplayLabel } from "@/lib/task-display";
 import type { ActionRecord } from "@/lib/types";
 
 interface Props {
   actions: ActionRecord[];
   selectedActionId: string | null;
   onSelectAction: (actionId: string) => void;
-  /**
-   * 划除 / 恢复某个 action（软删）——父组件实现二次确认 + 调 API。
-   * 不传则不渲染划除按钮。
-   */
-  onToggleExclude?: (action: ActionRecord) => void;
 }
 
 const RECENT_ACTION_LIMIT = 6;
@@ -50,95 +44,45 @@ interface ActionChipProps {
   action: ActionRecord;
   selectedActionId: string | null;
   onSelectAction: (actionId: string) => void;
-  onToggleExclude?: (action: ActionRecord) => void;
 }
 
 const ActionChip = ({
   action,
   selectedActionId,
   onSelectAction,
-  onToggleExclude,
 }: ActionChipProps) => {
   const isSelected = action.id === selectedActionId;
-  const isExcluded = action.excluded === true;
-  // 进行中的 action 不能划除（服务端 409）：非空 = 按钮置灰并说明原因
-  const excludeBlockReason = getActionExcludeBlockReason(action);
-  // timeline 只表达「正在查看」和「是否划除」：
-  // action 运行状态会被长 shell 等待放大成噪音，不在导航条里再额外染色。
+  // timeline 只表达「正在查看」：action 运行状态会被长 shell 等待放大成噪音，
+  // 不在导航条里再额外染色。
   return (
-    <div className="group/chip relative inline-flex items-center">
-      {/* 主 chip 不再包 tooltip——chip 上的文字本身就是标签、悬停提示冗余 */}
-      <ChoiceButton
-        shape="tab"
-        selected={isSelected}
-        onClick={() => onSelectAction(action.id)}
+    // 主 chip 不再包 tooltip——chip 上的文字本身就是标签、悬停提示冗余
+    <ChoiceButton
+      shape="tab"
+      selected={isSelected}
+      onClick={() => onSelectAction(action.id)}
+      className={cn(
+        // 文字层级不靠透明度（事件流 v2 / 规范「文字层级不靠透明度」）：正文一律语义 token
+        "flex items-center gap-1 text-foreground hover:bg-muted/50",
+        // 当前查看 = ring 描边 + 正文色提亮（底色由 ChoiceButton tab 的 bg-selected 给）。
+        // 原来这里单独引了一套靛蓝、是全站唯一的第三种彩色体系，收编回全局选中态规范。
+        // ring 是 box-shadow、不占盒模型；不加 border / 不改 padding / 不改字重 ⇒
+        // 选中前后宽高完全一致、点击切换不抖动（这个结构决策保留不动）。
+        isSelected && "text-foreground ring-1 ring-ring/70",
+      )}
+    >
+      <span
         className={cn(
-          // 文字层级不靠透明度（事件流 v2 / 规范「文字层级不靠透明度」）：正文一律语义 token——
-          // 常态 text-foreground（原 text-foreground/85）、已划除 text-muted-foreground（原整个 chip 压 opacity-60）
-          "flex items-center gap-1 text-foreground hover:bg-muted/50",
-          // 已划除 = 删除线 + 弱化文字色；删除线本身就是「被划掉」的信号，不需要再整体压透明
-          isExcluded && "text-muted-foreground line-through",
-          // 当前查看 = ring 描边 + 正文色提亮（底色由 ChoiceButton tab 的 bg-selected 给）。
-          // 原来这里单独引了一套靛蓝、是全站唯一的第三种彩色体系，收编回全局选中态规范。
-          // ring 是 box-shadow、不占盒模型；不加 border / 不改 padding / 不改字重 ⇒
-          // 选中前后宽高完全一致、点击切换不抖动（这个结构决策保留不动）。
-          // 放在 isExcluded 之后：又选中又划除时文字回到 foreground（选中底 bg-selected 上 muted 字对比不够）
-          isSelected && "text-foreground ring-1 ring-ring/70",
+          "text-[11px] text-muted-foreground",
+          isSelected && "text-foreground",
         )}
       >
-        <span
-          className={cn(
-            "text-[11px] text-muted-foreground",
-            isSelected && "text-foreground",
-          )}
-        >
-          #{action.n}
-        </span>
-        {/* 注意：选中态不改 font-weight——medium 比 normal 宽、会让 chip 变宽触发抖动 */}
-        <span>{actionDisplayLabel(action, "short")}</span>
-      </ChoiceButton>
-      {onToggleExclude && (
-        <Tooltip
-          content={
-            excludeBlockReason ??
-            (isExcluded
-              ? "恢复这个 action（重新纳入 agent 上下文）"
-              : "划除（把这个 action 排出 agent 上下文、可恢复）")
-          }
-        >
-          <button
-            type="button"
-            // 不用原生 disabled：disabled 按钮收不到鼠标事件，Tooltip 就说不出「为什么不能划」
-            aria-disabled={excludeBlockReason ? true : undefined}
-            // 纯图标钮要有名字（× / ↺ 读屏什么都读不出）；不可划除的原因走 Tooltip
-            aria-label={isExcluded ? "恢复这个 action" : "划除这个 action"}
-            onClick={(e) => {
-              e.stopPropagation();
-              // 进行中的 action 服务端会 409（V18-05）：前端先拦住、给原因，不弹确认框再失败
-              if (excludeBlockReason) return;
-              onToggleExclude(action);
-            }}
-            className={cn(
-              "ml-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors",
-              isExcluded
-                ? "opacity-100 hover:text-primary"
-                : "opacity-0 group-focus-within/chip:opacity-100 group-hover/chip:opacity-100 hover:text-destructive",
-              excludeBlockReason &&
-                "cursor-not-allowed hover:text-muted-foreground group-hover/chip:opacity-60",
-            )}
-          >
-            {isExcluded ? (
-              <RotateCcw className="size-3" />
-            ) : (
-              <X className="size-3" />
-            )}
-          </button>
-        </Tooltip>
-      )}
-    </div>
+        #{action.n}
+      </span>
+      {/* 注意：选中态不改 font-weight——medium 比 normal 宽、会让 chip 变宽触发抖动 */}
+      <span>{actionDisplayLabel(action, "short")}</span>
+    </ChoiceButton>
   );
 };
-
 const EllipsisChip = ({ title }: { title: string }) => (
   <Tooltip content={title}>
     <span className="inline-flex h-7 items-center rounded px-1.5 text-xs text-muted-foreground">
@@ -151,7 +95,6 @@ export const ActionTimeline = ({
   actions,
   selectedActionId,
   onSelectAction,
-  onToggleExclude,
 }: Props) => {
   // 「查看全部」弹层开关；选中弹层里的 action 后关闭，避免用户还停在历史列表上迷路。
   const [allOpen, setAllOpen] = useState(false);
@@ -200,7 +143,6 @@ export const ActionTimeline = ({
                     onSelectAction(actionId);
                     setAllOpen(false);
                   }}
-                  onToggleExclude={onToggleExclude}
                 />
               ))}
             </div>
@@ -215,7 +157,6 @@ export const ActionTimeline = ({
           action={selectedAction}
           selectedActionId={selectedActionId}
           onSelectAction={onSelectAction}
-          onToggleExclude={onToggleExclude}
         />
       )}
       {needsCollapse && (
@@ -233,7 +174,6 @@ export const ActionTimeline = ({
           action={action}
           selectedActionId={selectedActionId}
           onSelectAction={onSelectAction}
-          onToggleExclude={onToggleExclude}
         />
       ))}
     </div>

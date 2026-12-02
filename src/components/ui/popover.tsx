@@ -3,7 +3,7 @@
 /**
  * Popover（V0.6.24 抽）
  *
- * base-ui Popover 的薄封装、对齐 select.tsx 的 Portal/Positioner/Popup 结构。
+ * base-ui Popover 的薄封装、Portal/Positioner/Popup 结构同 autocomplete.tsx。
  * PopoverContent 把 Portal + Positioner + Popup 三层包成一个、调用方只写 <PopoverContent>。
  * 受控开关走 <Popover open onOpenChange>（Root 透传）。
  */

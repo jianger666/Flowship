@@ -6,11 +6,10 @@
  * 视觉 / 交互约定：对比度、层级、状态色语义、动效收敛、键盘可达、task 与 chat 同一套外观。
  * UI 组件在 node 环境跑不起来（见 vitest.config.ts），只能走源码契约。
  *
- * 这个文件只守 v2 新立的约定；老契约（消息级 UI / ask 跳过 / 状态行接线 / 布局溢出）
- * 各自的测试文件仍然有效，其中 tests/event-stream-message-ui-contract.test.ts 的两条断言
- * 随「log 的 AI 回复并入 chat 共用分支」做过结构性改写，改动原因写在那两条 it 的注释里。
+ * 这个文件只守 v2 新立的约定；老契约（消息级 UI / ask 跳过 / 状态行接线 / 布局溢出）的源码钉子测试
+ * 已于 2026-11-30 随文本钉子测试清理删除。
  *
- * 每个 describe 对应一类「回归了用户会立刻看出来」的问题；依据（含对比度实测数据）见 docs/HANDOFF.md「事件流 v2」。
+ * 每个 describe 对应一类「回归了用户会立刻看出来」的问题；依据（含对比度实测数据）见 docs/HANDOFF.md「事件流 v2」（已裁，见 git 历史）。
  */
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -239,20 +238,20 @@ describe("task(log) 与 chat 对话外观统一", () => {
 
   it("AI 回复 / 用户消息在 chat 与 log 共用同一段分支（log 只放对话类事件进来）", () => {
     expect(eventRow).toContain(
-      'if (variant === "chat" || isAssistant || isUser)',
+      'if (layout === "centered" || isAssistant || isUser)',
     );
     // 不许再有 log 专属的第二套 assistant / user 渲染：EventRow 里的 MarkdownText 只有两处，
     // 都在这段共用分支里——AI 回复正文（text={ev.text}）、飞书群机器人的用户气泡（text={displayText}，chat / log 同一处）
     expect(countOf(eventRow, "<MarkdownText")).toBe(2);
     // （正文外面包了一层 MediaMessageScope——音视频对比组 + 媒体条——所以缩进比原来深一层）
-    expect(countOf(eventRow, "<MarkdownText\n            size={isLog")).toBe(1);
+    expect(countOf(eventRow, "<MarkdownText\n            size={isPanel")).toBe(1);
     expect(countOf(eventRow, "<MarkdownText text={displayText}")).toBe(1);
   });
 
   it("log 的 AI 回复只多一个可折叠的元信息头：aria-expanded + 共享行按钮 + 共享 chevron", () => {
     const logHeader = between(
       eventRow,
-      "{isLog &&",
+      "{isPanel &&",
       "{showBody && !streaming && (",
     );
     expect(logHeader).toContain("aria-expanded={!collapsed}");
@@ -262,10 +261,10 @@ describe("task(log) 与 chat 对话外观统一", () => {
   });
 
   it("log 的用户消息：同一个气泡 + 气泡上方右对齐的元信息行（action 归属标 + 时间）", () => {
-    expect(eventRow).toContain("if (!isLog) return bubble;");
+    expect(eventRow).toContain("if (!isPanel) return bubble;");
     const metaRow = between(
       eventRow,
-      "if (!isLog) return bubble;",
+      "if (!isPanel) return bubble;",
       'if (ev.kind === "ask_user_reply" && images.length > 0)',
     );
     expect(metaRow).toContain("justify-end");
@@ -311,7 +310,7 @@ describe("task(log) 与 chat 对话外观统一", () => {
     // 流式头与定稿头同高（h-7）：它们是同一个节点原地切换，高度差 = 吐完字整段往下顶一截
     const logHeader = between(
       eventRow,
-      "{isLog &&",
+      "{isPanel &&",
       "{showBody && !streaming && (",
     );
     expect(countOf(logHeader, "h-7")).toBe(2);
@@ -322,7 +321,7 @@ describe("task(log) 与 chat 对话外观统一", () => {
     expect(logHeader).not.toContain("bg-info/5");
     // 流式中：不挂 hover 动作条 / 选区引用，log 头强制展开
     expect(eventRow).toContain("{showBody && !streaming && (");
-    expect(eventRow).toContain("const showBody = !isLog || !collapsed || streaming;");
+    expect(eventRow).toContain("const showBody = !isPanel || !collapsed || streaming;");
     expect(eventRow).toContain("onMouseUp={streaming ? undefined : onAssistantMouseUp}");
   });
 
@@ -339,7 +338,7 @@ describe("task(log) 与 chat 对话外观统一", () => {
     // 上一条取 items[idx - 1]、第一条传 null（rhythmTier 靠它区分「紧跟对话」）
     expect(wrapper).toContain("idx > 0 ? rhythmFacts(items[idx - 1]) : null");
     expect(eventStream).toContain(
-      "idx === items.length - 1 && rhythmPaddingBottom(variant)",
+      "idx === items.length - 1 && rhythmPaddingBottom(layout)",
     );
     // wrapper 的 className 里不许再有硬编码的上下留白（数值只在一处改）
     expect(wrapper).not.toMatch(/"p[tb]-\d/);
@@ -379,7 +378,7 @@ describe("task(log) 与 chat 对话外观统一", () => {
     );
     // 同一份 tier 同时喂给 padding 和分隔线判定——两边各算一遍迟早会算岔
     expect(wrapper).toContain("const tier = rhythmTier(idx, facts, prevFacts);");
-    expect(wrapper).toContain("rhythmPaddingTop(variant, tier)");
+    expect(wrapper).toContain("rhythmPaddingTop(layout, tier)");
     expect(wrapper).toContain(
       "rhythmShowsGroupDivider(tier, facts, prevFacts)",
     );
@@ -391,8 +390,8 @@ describe("task(log) 与 chat 对话外观统一", () => {
       "pointer-events-none absolute h-px bg-gradient-to-r from-transparent via-border to-transparent",
     );
     expect(wrapper).toContain("aria-hidden");
-    // 横向与内容区同边距：log px-4、chat px-6
-    expect(wrapper).toContain('isChat ? "inset-x-6" : "inset-x-4"');
+    // 横向与内容区同边距：panel px-4、centered px-6
+    expect(wrapper).toContain('centered ? "inset-x-6" : "inset-x-4"');
   });
 });
 

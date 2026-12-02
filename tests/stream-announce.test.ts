@@ -15,8 +15,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { analyzingToolLabel } from "@/lib/chat-turns";
-import { announceStatusLabel, deriveAnnouncements, maxEventSeq } from "@/lib/stream-announce";
+import { deriveAnnouncements, maxEventSeq } from "@/lib/stream-announce";
 import type { TaskEvent } from "@/lib/types";
 
 let nextId = 0;
@@ -172,11 +171,12 @@ describe("deriveAnnouncements：哪些算关键事件、怎么说", () => {
     expect(r.nextSeq).toBe(2);
   });
 
-  it("chat 里启动进度类 info 不播（opts.isChat 与 isHiddenFromEventStream 同口径）", () => {
-    // 复用单一隐藏闸：这里只确认 isChat 被透传——普通 info 在 chat / task 下都不播
-    const events = [ev({ kind: "info", seq: 1, text: "启动中" })];
-    expect(deriveAnnouncements(0, events, { isChat: true }).text).toBe("");
-    expect(deriveAnnouncements(0, events, { isChat: false }).text).toBe("");
+  it("启动进度类 info 不播（与 isHiddenFromEventStream 同一道闸，没有形态参数）", () => {
+    const events = [
+      ev({ kind: "info", seq: 1, text: "启动中" }),
+      ev({ kind: "info", seq: 2, text: "正在恢复对话…", meta: { bootStage: true } }),
+    ];
+    expect(deriveAnnouncements(0, events).text).toBe("");
   });
 
   it("一批里有多种：失败优先、其次待答、再是完成，用「；」连起来", () => {
@@ -262,14 +262,13 @@ describe("播报区接线契约", () => {
 
   it("event-stream.tsx：播报区挂在列表外（状态行槽位之后），statusLabel 取自 activeStatus", () => {
     expect(stream).toContain('import { StreamAnnouncer } from "./stream-announcer"');
-    const iSlot = stream.indexOf('reserveTaskStatusSlot ? "h-7" : "h-0"');
+    const iSlot = stream.indexOf('reserveStatusSlot ? "h-7" : "h-0"');
     const iAnnouncer = stream.indexOf("<StreamAnnouncer");
     expect(iSlot).toBeGreaterThan(-1);
     expect(iAnnouncer).toBeGreaterThan(iSlot);
     const tag = stream.slice(iAnnouncer, stream.indexOf("/>", iAnnouncer) + 2);
     expect(tag).toContain("taskId={task.id}");
     expect(tag).toContain("events={task.events}");
-    expect(tag).toContain("isChat={isChat}");
     expect(tag).toContain("statusLabel={activeStatus?.label");
     // 只挂一份
     expect(stream.split("<StreamAnnouncer").length - 1).toBe(1);
@@ -296,24 +295,9 @@ describe("列表卡片里不加 live 属性（error-card.tsx 头注释的禁令�
   });
 });
 
-
 describe("R8-03：播报不外露工具名；工具之间的叙述句不念「AI 有新回复」", () => {
   const ev = (seq: number, kind: TaskEvent["kind"]): TaskEvent =>
     ({ id: `e${seq}`, taskId: "t", kind, text: "x", ts: seq, seq }) as unknown as TaskEvent;
-
-  it("announceStatusLabel：真实状态行文案（含 analyzingToolLabel）里的工具名被粗化，其它原样", () => {
-    expect(announceStatusLabel("正在执行 shell")).toBe("正在执行工具");
-    expect(announceStatusLabel("正在执行 mcp__feishu__search")).toBe("正在执行工具");
-    expect(announceStatusLabel(analyzingToolLabel("read"))).toBe("正在分析工具结果");
-    expect(announceStatusLabel(analyzingToolLabel("some long tool name"))).toBe("正在分析工具结果");
-    for (const l of ["思考中", "等待中", "等你回答", "正在回复…", "正在启动…", "处理中…", "子代理工作中", ""]) {
-      expect(announceStatusLabel(l)).toBe(l);
-    }
-  });
-
-  it("连续换工具：粗化后文案相同（播报区文本不变 → 读屏不重念）", () => {
-    expect(announceStatusLabel("正在执行 shell")).toBe(announceStatusLabel("正在执行 grep"));
-  });
 
   it("批内最后是回复 → 念；叙述句后面还跟着工具调用 → 不念", () => {
     expect(deriveAnnouncements(0, [ev(1, "assistant_message")]).text).toBe("AI 有新回复");
@@ -360,7 +344,7 @@ describe("Q8-05：逐事件喂入「叙述 → tool_call → tool_result」不�
     let spoken = 0; // 计时器真正走完才念：这里统计「到达静默窗口」的次数
     for (const batch of batches) {
       all.push(...batch);
-      const d = deriveAnnouncements(baseline, all, { isChat: true });
+      const d = deriveAnnouncements(baseline, all);
       baseline = d.nextSeq;
       const action = nextReplyTimerAction(d, armed);
       if (action === "restart") armed = true;
@@ -393,21 +377,20 @@ describe("Q8-05：逐事件喂入「叙述 → tool_call → tool_result」不�
   });
 
   it("同一批里既有工具往返又以回复收尾 → 计时器重启（旧行为保留：批内最后一个相关事件是回复才念）", () => {
-    const d = deriveAnnouncements(0, [ev(1, "tool_call"), ev(2, "assistant_message", "好了")], { isChat: true });
+    const d = deriveAnnouncements(0, [ev(1, "tool_call"), ev(2, "assistant_message", "好了")]);
     expect(d.replyPending).toBe(true);
     expect(d.text).toContain(REPLY_ANNOUNCEMENT);
     expect(d.urgentText).toBe(""); // 回复不再混进要立刻播的那句
-    const d2 = deriveAnnouncements(0, [ev(1, "assistant_message", "叙述"), ev(2, "tool_call")], { isChat: true });
+    const d2 = deriveAnnouncements(0, [ev(1, "assistant_message", "叙述"), ev(2, "tool_call")]);
     expect(d2.replyPending).toBe(false);
     expect(d2.toolActivity).toBe(true);
   });
 
   it("失败 / 待答仍立刻播（urgentText），不被回复的 trailing 节流拖住", () => {
-    const d = deriveAnnouncements(
-      0,
-      [ev(1, "assistant_message", "x"), { ...ev(2, "ask_user_request", "要不要继续？") }],
-      { isChat: true },
-    );
+    const d = deriveAnnouncements(0, [
+      ev(1, "assistant_message", "x"),
+      { ...ev(2, "ask_user_request", "要不要继续？") },
+    ]);
     expect(d.urgentText).toContain("AI 在等你回答");
     expect(nextReplyTimerAction(d, false)).toBe("restart");
   });

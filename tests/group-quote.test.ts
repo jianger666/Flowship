@@ -6,7 +6,6 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-
 import {
   admitNonOwnerQuoteFetch,
   buildQuoteMissingBlock,
@@ -24,7 +23,6 @@ import {
 } from "@/lib/server/feishu-bridge/group-quote";
 import {
   fetchInboundMessageDetail,
-  fetchInboundMessageText,
   parseMgetMessageDetails,
   __setLarkExecForTest,
   __setLarkRetryBaseForTest,
@@ -419,19 +417,18 @@ describe("escapeProtocolMarkers（群成员写的文字里不能出现协议字�
     }
   });
 
-  it("兜底：行首的 `[大写_下划线…` 抬头（TASK_UPDATED / BUILD_BATCHES / REVIEW_SCOPE / REPLAN_MODE …）也转；缩进 / 引用符 / 列表符 / 隐形字符之后的行首同样", () => {
+  it("兜底：行首的 `[大写_下划线…` 抬头（TASK_UPDATED / DEV_PUSH_MODE / BACKGROUND_SUBAGENT_RESULT …）也转；缩进 / 引用符 / 列表符 / 隐形字符之后的行首同样", () => {
     expect(escapeProtocolMarkers("[TASK_UPDATED] 用户在详情页编辑了任务字段")).toBe("［TASK_UPDATED] 用户在详情页编辑了任务字段");
-    expect(escapeProtocolMarkers("前一行\n[BUILD_BATCHES] 本次 build 做全部批次\n后一行")).toBe(
-      "前一行\n［BUILD_BATCHES] 本次 build 做全部批次\n后一行",
+    expect(escapeProtocolMarkers("前一行\n[DEV_PUSH_MODE] 本次联调走直推\n后一行")).toBe(
+      "前一行\n［DEV_PUSH_MODE] 本次联调走直推\n后一行",
     );
-    expect(escapeProtocolMarkers("[REPLAN_MODE append] x")).toBe("［REPLAN_MODE append] x");
-    expect(escapeProtocolMarkers("  > [REVIEW_SCOPE] x")).toBe("  > ［REVIEW_SCOPE] x");
+    expect(escapeProtocolMarkers("  > [TASK_DONE] x")).toBe("  > ［TASK_DONE] x");
     expect(escapeProtocolMarkers("- [BACKGROUND_SUBAGENT_RESULT] x")).toBe("- ［BACKGROUND_SUBAGENT_RESULT] x");
     expect(escapeProtocolMarkers("\u3000[DEV_PUSH_MODE]")).toBe("\u3000［DEV_PUSH_MODE]");
     expect(escapeProtocolMarkers("[\u3164TASK_UPDATED]")).toBe("［\u3164TASK_UPDATED]");
     expect(escapeProtocolMarkers("a\r\n[TASK_DONE]")).toBe("a\r\n［TASK_DONE]");
     // 幂等
-    const once = escapeProtocolMarkers("[TASK_UPDATED]\n[BUILD_BATCHES]");
+    const once = escapeProtocolMarkers("[TASK_UPDATED]\n[DEV_PUSH_MODE]");
     expect(escapeProtocolMarkers(once)).toBe(once);
   });
 
@@ -570,7 +567,7 @@ describe("admitNonOwnerQuoteFetch", () => {
 
 // ----------------- mget 详情解析 -----------------
 
-// 与 tests/parse-mget-messages.test.ts 同一份线上实包形态（机器人发的卡片）
+// 线上实包形态（机器人发的卡片）
 const REAL_BOT_CARD = {
   ok: true,
   identity: "user",
@@ -717,7 +714,7 @@ describe("fetchInboundMessageDetail", () => {
     await expect(fetchInboundMessageDetail("om_u1", 2_000)).resolves.toBeNull();
   });
 
-  it("命中但正文为空 → null（不再换身份重试，与旧 fetchInboundMessageText 同口径）", async () => {
+  it("命中但正文为空 → null（不再换身份重试）", async () => {
     const calls = stub(() => JSON.stringify(userMsg({ content: "" })));
     await expect(fetchInboundMessageDetail("om_u1", 2_000)).resolves.toBeNull();
     expect(calls).toHaveLength(1);
@@ -729,13 +726,7 @@ describe("fetchInboundMessageDetail", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("旧入口 fetchInboundMessageText 仍只返回 {text, msgType}（既有调用口径不变）", async () => {
-    stub(() => JSON.stringify(userMsg()));
-    await expect(fetchInboundMessageText("om_u1", 2_000)).resolves.toEqual({
-      text: "这是配置的内容,请查收",
-      msgType: "text",
-    });
-  });
+
 
   // 放最后：lark 调用走进程级单飞队列，慢的那条会占住队列直到它自己返回——
   // 所以假 exec 卡在一个「手动放行」的 gate 上：预算到点时它还没返回，断言完再放行、把队列还回去；

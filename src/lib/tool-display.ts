@@ -13,7 +13,6 @@
 import { backgroundJobIdsInText } from "@/lib/background-subagents";
 import { LIVE_OUTPUT_MAX_LINES, trimLiveOutput } from "@/lib/live-output-cap";
 import { isMcpToolName } from "@/lib/mcp-tool-name";
-import { isAbsolutePathLike } from "@/lib/path-utils";
 import type { TaskEvent, ToolResultEventMeta } from "@/lib/types";
 import { SCHEDULE_TOOL_NAME, scheduleToolSummary } from "@/lib/schedule";
 import { WAIT_TOOL_NAME, waitToolSummary } from "@/lib/wait-display";
@@ -238,18 +237,6 @@ export const isVerbGroupMember = (name: string): boolean => {
     return true;
   }
   return false;
-};
-
-/** shell / edit / write / delete——破坏性或改盘类（verb-group 排除同源） */
-export const isDestructiveOrShellTool = (name: string): boolean => {
-  const n = name.toLowerCase();
-  return (
-    n === "shell" ||
-    n === "edit" ||
-    n === "write" ||
-    n === "delete" ||
-    n === "delete_file"
-  );
 };
 
 /**
@@ -1675,18 +1662,6 @@ export const toolDetailPathSegment = (
   if (detailLine.startsWith(filePath)) return filePath;
   const clipped = detailLine.replace(/…$/, "");
   return clipped.length > 0 && filePath.startsWith(clipped) ? detailLine : null;
-};
-
-/**
- * 这个路径要不要 baseDir 才拼得出绝对路径（= 相对路径）。
- * 渲染层据此决定「要不要去查 task 的 cwd」——实测 SDK 给的基本都是绝对路径、
- * 绝大多数块直接能拼链接、不该为它们白发一次任务详情请求。
- */
-export const toolPathNeedsBaseDir = (pathLike: string): boolean => {
-  if (!pathLike) return false;
-  // http:// / cursor:// 之类：给什么 baseDir 都跳不了
-  if (/^[a-z]+:\/\//i.test(pathLike)) return false;
-  return !isAbsolutePathLike(pathLike);
 };
 
 /**

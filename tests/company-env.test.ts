@@ -1,5 +1,5 @@
 /**
- * companyEnv：打平 FS_ENV_* + 导入校验 + brief / auth 三模式 / readonly
+ * companyEnv：导入校验 + brief / auth 三模式 / readonly
  * + PG / Nacos / ELK 多实例（含旧单对象格式读时升级）
  */
 import { describe, expect, it } from "vitest";
@@ -8,7 +8,6 @@ import {
   COMPANY_ENV_TEMPLATE,
   buildCompanyEnvBrief,
   cloneCompanyEnv,
-  companyEnvToEnvVars,
   emptyCompanyEnv,
   findCompanyEnvServerIssue,
   findCompanyEnvServerRowIssue,
@@ -16,7 +15,7 @@ import {
   normalizeCompanyEnv,
   parseCompanyEnvImport,
 } from "@/lib/company-env";
-import type { CompanyEnv, CompanyEnvPg } from "@/lib/types";
+import type { CompanyEnvPg } from "@/lib/types";
 
 /** 造一条 PG 实例（只覆盖关心的字段，其余给默认） */
 const pgRow = (over: Partial<CompanyEnvPg> = {}): CompanyEnvPg => ({
@@ -87,170 +86,6 @@ describe("findCompanyEnvServerRowIssue（S13-02：行内提示、不拦保存）
     expect(
       findCompanyEnvServerRowIssue({ host: "h", env: "test", user: "u" }),
     ).toBeNull();
-  });
-});
-
-describe("companyEnvToEnvVars", () => {
-  it("空配置 → 空对象", () => {
-    expect(companyEnvToEnvVars(undefined)).toEqual({});
-    expect(companyEnvToEnvVars(null)).toEqual({});
-    expect(companyEnvToEnvVars(emptyCompanyEnv())).toEqual({});
-  });
-
-  it("未填字段不注入", () => {
-    const env: CompanyEnv = {
-      ...emptyCompanyEnv(),
-      servers: [
-        {
-          env: "test",
-          host: "10.0.0.1",
-          port: 22,
-          user: "",
-          password: "",
-        },
-      ],
-      pg: [pgRow({ host: "", user: "u", password: "p" })],
-    };
-    const vars = companyEnvToEnvVars(env);
-    expect(vars.FS_ENV_TEST_SSH_HOST).toBe("10.0.0.1");
-    expect(vars.FS_ENV_TEST_SSH_PORT).toBe("22");
-    expect(vars.FS_ENV_TEST_SSH_USER).toBeUndefined();
-    expect(vars.FS_ENV_TEST_SSH_PASSWORD).toBeUndefined();
-    expect(vars.FS_ENV_PG_TEST_HOST).toBeUndefined();
-    expect(vars.FS_ENV_PG_TEST_USER).toBe("u");
-    expect(vars.FS_ENV_PG_TEST_PASSWORD).toBe("p");
-    expect(vars.FS_ENV_PG_TEST_READONLY).toBe("1");
-  });
-
-  it("完整配置按约定命名", () => {
-    const vars = companyEnvToEnvVars(COMPANY_ENV_TEMPLATE);
-    expect(vars.FS_ENV_TEST_SSH_HOST).toBe("10.0.1.10");
-    expect(vars.FS_ENV_TEST_SSH_USER).toBe("deploy");
-    expect(vars.FS_ENV_TEST_SSH_PASSWORD).toBe("【填写】");
-    expect(vars.FS_ENV_DEV_SSH_HOST).toBe("10.0.2.10");
-    // PG 两个实例：环境段来自各自的 env
-    expect(vars.FS_ENV_PG_TEST_HOST).toBe("10.0.3.20");
-    expect(vars.FS_ENV_PG_TEST_PORT).toBe("5432");
-    expect(vars.FS_ENV_PG_TEST_READONLY).toBe("1");
-    expect(vars.FS_ENV_PG_PRE_HOST).toBe("10.0.4.20");
-    expect(vars.FS_ENV_XXLJOB_TEST_BASE_URL).toContain("xxljob-test");
-    expect(vars.FS_ENV_XXLJOB_TEST_READONLY).toBe("1");
-    expect(vars.FS_ENV_NACOS_TEST_BASE_URL).toContain("nacos");
-    expect(vars.FS_ENV_NACOS_TEST_NAMESPACES).toBe("test\ndev");
-    expect(vars.FS_ENV_NACOS_TEST_READONLY).toBe("1");
-    expect(vars.FS_ENV_ELK_TEST_BASE_URL).toContain("kibana-test");
-    expect(vars.FS_ENV_SLS_TEST_ENDPOINT).toBe("us-west-1.log.aliyuncs.com");
-    expect(vars.FS_ENV_SLS_TEST_PROJECT).toBe("example-project");
-    expect(vars.FS_ENV_SLS_TEST_ACCESS_KEY_ID).toBe("【填写】");
-    expect(vars.FS_ENV_SLS_TEST_ACCESS_KEY_SECRET).toBe("【填写】");
-    expect(vars.FS_ENV_HTTPAPI_TEST_URL).toBe("https://api-test.example.com");
-    expect(vars.FS_ENV_HTTPAPI_TEST_NOTE).toContain("/auth/login");
-    expect(vars.FS_ENV_HTTPAPI_TEST_2_URL).toBe(
-      "https://openapi-test.example.com",
-    );
-    expect(vars.FS_ENV_HTTPAPI_TEST_BASE_URL).toBeUndefined();
-    expect(vars.FS_ENV_HTTPAPI_TEST_2_BASE_URL).toBeUndefined();
-    expect(vars.FS_ENV_HTTPAPI_TEST_AUTH_TYPE).toBeUndefined();
-    expect(vars.FS_ENV_HTTPAPI_TEST_LOGIN_URL).toBeUndefined();
-    expect(vars.FS_ENV_HTTPAPI_TEST_2_AUTH_TYPE).toBeUndefined();
-  });
-
-  it("同 env 多台服务器加 _2 后缀", () => {
-    const env: CompanyEnv = {
-      ...emptyCompanyEnv(),
-      servers: [
-        {
-          env: "test",
-          host: "1.1.1.1",
-          port: 22,
-          user: "u1",
-          password: "p1",
-        },
-        {
-          env: "test",
-          host: "2.2.2.2",
-          port: 2222,
-          user: "u2",
-          password: "p2",
-        },
-      ],
-    };
-    const vars = companyEnvToEnvVars(env);
-    expect(vars.FS_ENV_TEST_SSH_HOST).toBe("1.1.1.1");
-    expect(vars.FS_ENV_TEST_SSH_2_HOST).toBe("2.2.2.2");
-    expect(vars.FS_ENV_TEST_SSH_2_PORT).toBe("2222");
-  });
-
-  it("同 env 多个 PG / Nacos / ELK 实例加序号后缀，不同 env 各自独立", () => {
-    const env: CompanyEnv = {
-      ...emptyCompanyEnv(),
-      pg: [
-        pgRow({ env: "test", host: "db1" }),
-        pgRow({ env: "test", host: "db2", password: "p2" }),
-        pgRow({ env: "pre", host: "db3" }),
-      ],
-      nacos: [
-        {
-          env: "test",
-          baseUrl: "http://n1",
-          username: "u1",
-          password: "np1",
-          namespaces: ["a"],
-          readonly: true,
-        },
-        {
-          env: "prod",
-          baseUrl: "http://n2",
-          username: "u2",
-          password: "np2",
-          namespaces: [],
-          readonly: false,
-        },
-      ],
-      elk: [
-        {
-          env: "test",
-          baseUrl: "http://e1",
-          username: "eu",
-          password: "ep",
-          dataView: "logs-*",
-        },
-        {
-          env: "test",
-          baseUrl: "http://e2",
-          username: "",
-          password: "",
-          dataView: "",
-        },
-      ],
-    };
-    const vars = companyEnvToEnvVars(env);
-    expect(vars.FS_ENV_PG_TEST_HOST).toBe("db1");
-    expect(vars.FS_ENV_PG_TEST_2_HOST).toBe("db2");
-    expect(vars.FS_ENV_PG_TEST_2_PASSWORD).toBe("p2");
-    // 换了环境段就从 1 重新数、不受 test 的两条影响
-    expect(vars.FS_ENV_PG_PRE_HOST).toBe("db3");
-    expect(vars.FS_ENV_PG_PRE_2_HOST).toBeUndefined();
-
-    expect(vars.FS_ENV_NACOS_TEST_BASE_URL).toBe("http://n1");
-    expect(vars.FS_ENV_NACOS_TEST_NAMESPACES).toBe("a");
-    expect(vars.FS_ENV_NACOS_PROD_BASE_URL).toBe("http://n2");
-    expect(vars.FS_ENV_NACOS_PROD_READONLY).toBe("0");
-
-    expect(vars.FS_ENV_ELK_TEST_BASE_URL).toBe("http://e1");
-    expect(vars.FS_ENV_ELK_TEST_DATA_VIEW).toBe("logs-*");
-    expect(vars.FS_ENV_ELK_TEST_2_BASE_URL).toBe("http://e2");
-  });
-
-  it("env 留空 → 不带环境段（旧单实例升上来的那条回到 FS_ENV_PG_* 老键名）", () => {
-    const env: CompanyEnv = {
-      ...emptyCompanyEnv(),
-      pg: [pgRow({ env: "", host: "legacy-db" }), pgRow({ env: "", host: "x" })],
-    };
-    const vars = companyEnvToEnvVars(env);
-    expect(vars.FS_ENV_PG_HOST).toBe("legacy-db");
-    expect(vars.FS_ENV_PG_2_HOST).toBe("x");
-    expect(vars.FS_ENV_PG_UNKNOWN_HOST).toBeUndefined();
   });
 });
 
@@ -366,7 +201,7 @@ describe("parseCompanyEnvImport / normalizeCompanyEnv", () => {
     expect(n.elk).toEqual([]);
     expect(n.pg[0].readonly).toBe(true);
     expect(n.nacos[0].readonly).toBe(true);
-    // 缺省 env 补空串（env 空 = 不带环境段）
+    // 缺省 env 补空串（接受留空、不丢半填的数据；留空的实例 --env 选不中，见 types.ts CompanyEnvPg）
     expect(n.nacos[0].env).toBe("");
   });
 
@@ -517,15 +352,6 @@ describe("normalizeCompanyEnv 旧单对象格式升级", () => {
 
     // 升级是正常路径、不该报 warning 吓用户
     expect(warnings).toEqual([]);
-  });
-
-  it("升级后的实例标识为空 → 环境变量回到无环境段的老键名", () => {
-    const vars = companyEnvToEnvVars(normalizeCompanyEnv(legacy));
-    expect(vars.FS_ENV_PG_HOST).toBe("10.0.3.20");
-    expect(vars.FS_ENV_PG_PASSWORD).toBe("pg-Secret!@#123");
-    expect(vars.FS_ENV_PG_READONLY).toBe("0");
-    expect(vars.FS_ENV_NACOS_BASE_URL).toBe("http://nacos.example.com:8848");
-    expect(vars.FS_ENV_ELK_DATA_VIEW).toBe("app-logs-*");
   });
 
   it("导入旧格式 JSON 文件也走同一升级", () => {
@@ -919,52 +745,7 @@ describe("buildCompanyEnvBrief", () => {
 });
 
 describe("companyEnv redis / kafka / appProperties", () => {
-  it("导出：Redis / Kafka / 应用配置路径模板按约定命名", () => {
-    const env: CompanyEnv = {
-      ...emptyCompanyEnv(),
-      redis: [
-        {
-          env: "test",
-          host: "10.0.5.10",
-          port: 6379,
-          db: 2,
-          password: "pw",
-          readonly: true,
-        },
-      ],
-      custom: [
-        { name: "日志路径模板", content: "/apps/{project}/logs/console.log*" },
-      ],
-    };
-    const vars = companyEnvToEnvVars(env);
-    expect(vars.FS_ENV_REDIS_TEST_HOST).toBe("10.0.5.10");
-    expect(vars.FS_ENV_REDIS_TEST_PORT).toBe("6379");
-    expect(vars.FS_ENV_REDIS_TEST_DB).toBe("2");
-    expect(vars.FS_ENV_REDIS_TEST_PASSWORD).toBe("pw");
-    expect(vars.FS_ENV_REDIS_TEST_READONLY).toBe("1");
-    // 自定义不进 env 变量（自由格式无规律），只落 json / brief
-    expect(vars.FS_ENV_CUSTOM).toBeUndefined();
-  });
-
-  it("SLS：endpoint / project / AK 打平", () => {
-    const env: CompanyEnv = {
-      ...emptyCompanyEnv(),
-      sls: [
-        {
-          env: "test",
-          endpoint: "us-west-1.log.aliyuncs.com",
-          project: "wk-example",
-          accessKeyId: "akid",
-          accessKeySecret: "aksecret",
-        },
-      ],
-    };
-    const vars = companyEnvToEnvVars(env);
-    expect(vars.FS_ENV_SLS_TEST_ENDPOINT).toBe("us-west-1.log.aliyuncs.com");
-    expect(vars.FS_ENV_SLS_TEST_PROJECT).toBe("wk-example");
-    expect(vars.FS_ENV_SLS_TEST_ACCESS_KEY_ID).toBe("akid");
-    expect(vars.FS_ENV_SLS_TEST_ACCESS_KEY_SECRET).toBe("aksecret");
-    expect(vars.FS_ENV_SLS_TEST_LOGSTORES).toBeUndefined();
+  it("SLS：只有 endpoint + project（没 AK）也算已配置", () => {
     expect(
       isCompanyEnvConfigured({
         ...emptyCompanyEnv(),

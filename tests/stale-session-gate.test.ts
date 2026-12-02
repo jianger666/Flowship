@@ -80,6 +80,8 @@ const RESTRICTED: Array<[string, Record<string, unknown>]> = [
   ["browser_perf", { action: "heap_snapshot" }],
   ["browser_network_rules", { action: "mock" }],
   ["browser_permissions", { action: "grant" }],
+  ["browser_user_activity", {}],
+  ["browser_record", { action: "export_activity" }],
 ];
 
 /** 同权轮本来就放行的、不在闸管辖内的调用 */
@@ -93,6 +95,8 @@ const NOT_RESTRICTED: Array<[string, Record<string, unknown>]> = [
   ["browser_perf", { action: "metrics" }],
   ["browser_network_rules", { action: "block" }],
   ["browser_permissions", { action: "list" }],
+  ["browser_record", { action: "start" }], // 只管开始 / 看状态，不带操作记录
+  ["browser_record", { action: "status" }],
   ["schedule", { action: "list" }],
   ["schedule", { action: "cancel", id: "sch_x" }],
   ["wait", { seconds: 1 }],
@@ -531,7 +535,7 @@ describe("第十九轮评审补的钉子", () => {
     const block = flowship.slice(from, to);
     // 每条规则是 `  [\n    NAME_TOOL_NAME,\n    {`：取键的常量名
     const idents = [...block.matchAll(/^ {2}\[\s*\n {4}([A-Z][A-Z0-9_]*),/gm)].map((m) => m[1]!);
-    expect(idents.length, "键提取不到（清单的书写格式变了？）").toBeGreaterThanOrEqual(11);
+    expect(idents.length, "键提取不到（清单的书写格式变了？）").toBeGreaterThanOrEqual(13);
     // 常量名 → 字符串：在 src/lib 里找 `const NAME = "xxx"`（flowship-tools 本地常量 + owner-note / one-shot-tools / schedule 的导出）
     const libSources = listFiles("src/lib", (rel) => rel.endsWith(".ts") && !rel.endsWith(".d.ts")).map((rel) =>
       stripComments(fs.readFileSync(path.join(ROOT, rel), "utf-8")),

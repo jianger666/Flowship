@@ -685,17 +685,8 @@ describe("契约：面板宿主挂在 EventStream 根上（卡片和条都在它
     expect(code.indexOf("<BackgroundSubagentsBar")).toBeLessThan(close);
   });
 
-  it("抽屉开着时不抢键盘：自动聚焦输入框、Cmd/Ctrl+End 回到最新都让行（焦点 / 按键目标在抽屉里）", () => {
+  it("抽屉开着时不抢键盘：Cmd/Ctrl+End 回到最新让行（按键目标在抽屉里）；自动聚焦输入框让行见 tests/use-conversation-composer.test.ts", () => {
     const src = stripComments(code);
-    // 自动聚焦：在 timer 回调里判焦点（真正 focus 的那一刻），在抽屉里就不抢
-    const focusEffect = sliceFrom(src, "if (isAwaitingUser) {", "}, [isAwaitingUser, inputRef]);");
-    expect(focusEffect).toContain("isInsideSheet(document.activeElement)");
-    expect(focusEffect.indexOf("isInsideSheet(document.activeElement)")).toBeLessThan(
-      focusEffect.indexOf("inputRef.current?.focus()"),
-    );
-    expect(focusEffect.indexOf("setTimeout(")).toBeLessThan(
-      focusEffect.indexOf("isInsideSheet(document.activeElement)"),
-    );
     // Cmd/Ctrl+End：目标在抽屉里就 return、且在 preventDefault 之前（别吞掉抽屉自己的滚动）
     const endHandler = sliceFrom(src, 'if (!isModCombo(e, "End")) return;', "backToBottom();");
     expect(endHandler).toContain("if (isInsideSheet(e.target)) return;");

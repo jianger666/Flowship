@@ -33,6 +33,20 @@ export const shouldClearStreamingOnEvent = (
   ev.kind === "assistant_message" && !isSideRunEvent(ev) && !meta?.replay;
 
 /**
+ * 这条落盘事件到达时，要不要清属主的实时「思考中」：
+ * 任何属主主链的、**刚发生**的落盘事件（thinking 本身 / 紧随的工具 / 正文 / 新一轮的 user_reply）都算——
+ * 这段思考已经有正式内容了。不清的两类：
+ *   - 旁路群答疑 run 的事件（meta.groupRun）：它是另一条 run 的落盘，与属主这段思考无关；
+ *     清了属主的思考行会闪一下（与上面清流式气泡、`planDoneFrame` 对 done 的处理同口径，只认属主）；
+ *   - bootstrap 回放的历史尾部（meta.replay）：每次（重）连接都会重读一遍，当成「这段思考结束了」会把
+ *     同页重连时本地正在长的思考清零；思考是否真的结束，由紧随其后的 thinking_snapshot 统一对齐。
+ */
+export const shouldClearThinkingOnEvent = (
+  ev: TaskEvent,
+  meta?: { replay?: boolean },
+): boolean => !isSideRunEvent(ev) && !meta?.replay;
+
+/**
  * task 页的运行态（D6-02 / R3-05 / 第四轮 Q5-01）：
  *   - `mainRunActive`：只看属主主 run——错误卡「当轮失败」资格 / 状态行 / 状态槽 / 组尾「处理中…」/ 输入条用。
  *   - `isRunning`：**与 `mainRunActive` 同值**，不再并入旁路群答疑 run。

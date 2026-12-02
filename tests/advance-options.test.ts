@@ -22,7 +22,7 @@ vi.mock("@/lib/server/skills-loader", () => ({
   readTeamKnowledgeEnabled,
 }));
 
-const { listAdvanceOptionGroupsForTask } = await import(
+const { listAdvanceOptionGroupsForTask, listVisibleCustomActions } = await import(
   "@/lib/server/advance-options"
 );
 
@@ -185,5 +185,85 @@ describe("listAdvanceOptionGroupsForTask", () => {
     readSettingsFile.mockResolvedValue({ status: "error", reason: "坏了" });
     const groups = await listAdvanceOptionGroupsForTask(formalTask);
     expect(groups[0]!.options.length).toBeGreaterThan(0);
+  });
+});
+
+describe("listVisibleCustomActions（给 AI 看的清单：skill 索引标 action、advance_next 报错附清单）", () => {
+  it("与推进弹窗同一串过滤链：滤旧格式 / 已关闭的自管 skill；团队规范关时再滤 requiresKnowledge 与 knowledge 派生的 team action，shared 保留", async () => {
+    readDisabledSkills.mockResolvedValue(new Set(["weekly-report"]));
+    readTeamKnowledgeEnabled.mockResolvedValue(false);
+    listCustomActions.mockResolvedValue([
+      def({ id: "app:fix", label: "改bug", skill: "fix-bug", origin: "app-skill" }),
+      def({
+        id: "app:weekly-report",
+        label: "周报生成",
+        skill: "weekly-report",
+        origin: "app-skill",
+      }),
+      def({
+        id: "app:needs-kb",
+        label: "依赖规范",
+        skill: "needs-kb",
+        origin: "app-skill",
+        requiresKnowledge: true,
+      }),
+      def({
+        id: "team:kb-derived",
+        label: "规范派生",
+        skill: "kb-derived",
+        origin: "team",
+        teamCategory: "fe",
+      }),
+      def({
+        id: "team:shared-misc",
+        label: "共享杂项",
+        skill: "shared-misc",
+        origin: "team",
+        teamCategory: "shared:fe",
+      }),
+      def({ id: "old-one", label: "旧的", legacyPlaybook: "playbook 正文" }),
+    ]);
+    const ids = (await listVisibleCustomActions()).map((d) => d.id);
+    expect(ids).toEqual(["app:fix", "team:shared-misc"]);
+  });
+
+  it("团队规范总开关开：requiresKnowledge / knowledge 派生的都保留（只滤旧格式与已关闭的）", async () => {
+    listCustomActions.mockResolvedValue([
+      def({
+        id: "app:needs-kb",
+        label: "依赖规范",
+        skill: "needs-kb",
+        origin: "app-skill",
+        requiresKnowledge: true,
+      }),
+      def({
+        id: "team:kb-derived",
+        label: "规范派生",
+        skill: "kb-derived",
+        origin: "team",
+        teamCategory: "fe",
+      }),
+      def({ id: "old-one", label: "旧的", legacyPlaybook: "playbook 正文" }),
+    ]);
+    const ids = (await listVisibleCustomActions()).map((d) => d.id);
+    expect(ids).toEqual(["app:needs-kb", "team:kb-derived"]);
+  });
+
+  it("不吃布局偏好：用户在面板里藏起来的自定义 action 仍在清单里（点名要跑它时 AI 该能推）；面板本身照藏", async () => {
+    readSettingsFile.mockResolvedValue({
+      status: "ok",
+      settings: { actionLayout: { hidden: ["app:fix"] } },
+    });
+    listCustomActions.mockResolvedValue([
+      def({ id: "app:fix", label: "改bug", skill: "fix-bug", origin: "app-skill" }),
+    ]);
+    expect((await listVisibleCustomActions()).map((d) => d.id)).toEqual(["app:fix"]);
+    const groups = await listAdvanceOptionGroupsForTask(formalTask);
+    expect(groups.flatMap((g) => g.options.map((o) => o.key))).not.toContain("app:fix");
+  });
+
+  it("读盘失败照抛（由调用方按场景 fail-open，这里不吞）", async () => {
+    listCustomActions.mockRejectedValue(new Error("disk gone"));
+    await expect(listVisibleCustomActions()).rejects.toThrow("disk gone");
   });
 });

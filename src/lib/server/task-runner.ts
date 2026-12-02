@@ -17,7 +17,7 @@
  *
  * # V0.9.x 拆分（代码健康度重构、纯搬家零逻辑变更）
  *
- * 本文件只留「编排」：advance / restart / ack / finalize / reopen + internalStartAgent。
+ * 本文件只留「编排」：advance / restart / ack / archive / reopen + internalStartAgent。
  * 其余切面拆到同目录四个模块（依赖方向单向、无环）：
  *   - task-stream.ts：流事件协议 + publish/subscribe + 进程全局状态 + writeEventAndPublish
  *   - task-prompts.ts：super-prompt 拼装 + [NEXT_ACTION] directive 构造（纯函数）
@@ -205,25 +205,19 @@ import {
   forkPendingTasks,
   getTaskOpGeneration,
   getResourceJoinTimeoutMs,
-  acquireTerminalCleanup,
   getTerminalCleanupPhase,
   hasResourceJobs,
   hasTerminalCleanup,
   invalidateTerminalCleanupForReopen,
   isTaskOpCurrent,
   isTaskStarting,
-  isTerminalCleanupHandleValid,
-  isWorkspaceQuarantined,
-  markTerminalCleanupExecuting,
   markWorkspaceQuarantined,
   pendingStopRequests,
   publish,
   publishIfCurrent,
   releaseTaskOpIf,
-  releaseTerminalCleanup,
   revokeResourceJobs,
   revokeTaskOps,
-  waitUntilResourceJobsCleared,
   runningChecks,
   runningTasks,
   snapshotTaskOp,
@@ -248,7 +242,7 @@ import {
 } from "./non-owner-turn-guard";
 import { buildScheduleInfoMeta, SCHEDULE_ONE_SHOT_BOUNDARY_LINES } from "@/lib/schedule";
 import { findOwnerNote } from "@/lib/owner-note";
-import { buildMrNoticeEvent, formatFinalizeNotice } from "@/lib/task-event-text";
+import { buildMrNoticeEvent } from "@/lib/task-event-text";
 import { cancelAllSchedulesForTask, restoreArchiveCancelledSchedulesDetailed } from "./schedule-store";
 import {
   collectWorktreeRemoval,
@@ -269,17 +263,16 @@ import { clearCorrelatedEntries } from "./feishu-bridge/group-outbound-registry"
 import { clearGroupQuestionQueue } from "./feishu-bridge/group-shared";
 import { clearTalkQueue } from "./task-talk-queue";
 import {
-  buildBatchDirective,
+  annotateSkillsWithActions,
   buildGitlabAccessDirective,
   buildLarkCliAuthMissingRule,
   buildNextActionDirective,
-  buildPlanReplanDirective,
   buildResumeActionInstruction,
-  buildReviewScopeDirective,
   buildSuperPromptWithBudget,
   buildTaskUpdateHint,
   captureTaskFieldsSnapshot,
   loadActionPrompt,
+  renderCustomActionRosterLine,
 } from "./task-prompts";
 import { resolveUserIdentityForPrompt } from "./meegle-cli";
 import {
@@ -299,8 +292,6 @@ import type {
   CustomActionDef,
   DevPushMode,
   GitBranchInfo,
-  RepoStatus,
-  ReplanMode,
   Task,
 } from "@/lib/types";
 import {
@@ -492,7 +483,6 @@ export const runWithTaskSendSerial = <T>(
 
 // 整轮 run 硬顶 24h（ask-wait 挂着等答案也算在内）。超时未答会 expire 提问。
 const TASK_HARD_TIMEOUT_MS = 24 * 60 * 60 * 1000;
-
 
 /** 对外保持 task-runner 原路径可 import（实现在 ask-supersede.ts） */
 export { supersedePendingAsks };
@@ -1002,12 +992,8 @@ export interface AdvanceTaskInput {
   // V0.6.1 ship action 用：GitLab PAT（来自 settings.gitToken、agent 启动时快照）
   // Host 不由调用方传——一律 resolveEffectiveGitHost(task.repoPaths) 现推
   gitToken?: string;
-  // V0.6.23：build 分批——本次做哪些批次（推进 dialog 勾选、仅 build、空=自由改动不计进度）
-  requestedBatchIds?: string[];
   // V0.x：联调推送方式（仅 dev、推进 dialog 选）——direct 直推 / mr 提 PR
   devPushMode?: DevPushMode;
-  // V0.8.x：plan 重跑时如何合并批次（append=补充需求、rebuild=重建后续）
-  replanMode?: ReplanMode;
   // V0.x A 方案：client 随推进带来的设置页最新分支配置（per-repo、只含设置页找得到 + 非空的仓）。
   //   advanceTask 起 agent 注入前调 refreshRepoBranches 刷新 task 快照——设置页改了、老 task 下次推进就生效。
   //   只覆盖传来的仓、没传的保留原快照（防误清）。不含 feature 分支（git 已建、必须固化）。
@@ -1036,11 +1022,10 @@ export interface AdvanceTaskInput {
   viaAutoChain?: boolean;
 }
 
-
 /**
  * 收尾 task 里所有「卡在非终态」（running / awaiting_ack）的 action（V0.6.12）
  *
- * 全表扫语义**只保留给 stop/DELETE/finalize owner**（finalizeTask、advance
+ * 全表扫语义**只保留给 stop/DELETE/归档 owner**（advance
  * force-new 显式排除后继 actionId）。consumeSessionRun / 启动链收尾不得再调本函数——
  * 前驱 cancelled 时全表扫会把后继 B 刚 append 的 running action 一并 cancelled。
  *
@@ -1283,9 +1268,7 @@ const advanceTaskCore = async (
     model,
     reuseAgent,
     gitToken,
-    requestedBatchIds,
     devPushMode,
-    replanMode,
     repoBaseBranches,
     repoTestBranches,
     repoDevBranches,
@@ -1600,9 +1583,6 @@ const advanceTaskCore = async (
       // 跑在哪家快照：只记确定的（task.provider 为空不记、不猜）；
       // 切家后旧 action 认得出来，resolveSessionModel 自动回退新家默认
       agentProvider: task.provider?.trim() || undefined,
-      // V0.6.23：仅 build 带批次选择（其它 action 不传、appendAction 内部空数组也归 undefined）
-      requestedBatchIds: actionType === "build" ? requestedBatchIds : undefined,
-      replanMode: actionType === "plan" ? replanMode : undefined,
       // V0.x：仅 dev 带推送方式（appendAction 内部也按 type 过滤）
       devPushMode: actionType === "dev" ? devPushMode : undefined,
       // V0.9：仅 custom 带定义 id + label 快照（appendAction 内部也按 type 过滤）
@@ -1682,19 +1662,6 @@ const advanceTaskCore = async (
     await abortIfTaskOpStale(task.id, opGen);
   }
 
-  // V0.6.23：分批指令——plan 拆了批次时注入 NEXT_ACTION（taskAfterAppend 含最新 plan 的 planBatches）
-  // - build：拼「本次做哪批」（含本 build 的 requestedBatchIds）
-  // - review：拼「当前进度 + 增量 / 集成建议」（纯派生、不需选批）
-  const batchDirective =
-    actionType === "build"
-      ? buildBatchDirective(taskAfterAppend, requestedBatchIds)
-      : actionType === "review"
-        ? buildReviewScopeDirective(taskAfterAppend)
-        : undefined;
-  // V0.8.12 A：plan append 硬指令——已分批 task 追加需求时强制出新批次（基于真实批次状态）。
-  // buildPlanReplanDirective 内部自己判 plan + replanMode、非 plan / 无 replanMode 返 undefined
-  const replanDirective = buildPlanReplanDirective(action, taskAfterAppend);
-
   // 4) 决定路由（V0.11：续接 = 对存活会话 agent.send [NEXT_ACTION]、没会话 / force-new = 起新 agent；
   //    V0.11.1：内存会话丢了但有落盘锚点 → sendToTaskSession 内部 Agent.resume 接回）
   const existingSession = agentSessions.get(task.id);
@@ -1729,8 +1696,6 @@ const advanceTaskCore = async (
           attachedFilePaths,
           branchCheckoutHint,
           taskUpdateHint,
-          batchDirective,
-          replanDirective,
           actionPlaybook,
         }),
         nextActionId: action.id,
@@ -1794,8 +1759,6 @@ const advanceTaskCore = async (
     apiKey,
     model,
     gitToken,
-    batchDirective,
-    replanDirective,
     opGen,
     opHandle,
   });
@@ -2041,12 +2004,6 @@ const resumeCurrentActionCore = async (
   }
   const startAction =
     startTask.actions.find((a) => a.id === action.id) ?? patchedAction;
-  const batchDirective =
-    startAction.type === "build"
-      ? buildBatchDirective(startTask, startAction.requestedBatchIds)
-      : startAction.type === "review"
-        ? buildReviewScopeDirective(startTask)
-        : undefined;
 
   // 模型：用户显式选的（forceModel）最优先——V0.13.x 修「换模型说话被锁进只读答疑」：
   // 换模型唤醒 = 用户想换个模型继续干活；没显式选才沿用该 action 当初的 agentModel
@@ -2083,8 +2040,6 @@ const resumeCurrentActionCore = async (
     }
   }
 
-  const replanDirective = buildPlanReplanDirective(startAction, startTask);
-
   await abortIfTaskOpStale(fresh.id, opGen);
   await internalStartAgent({
     task: startTask,
@@ -2101,8 +2056,6 @@ const resumeCurrentActionCore = async (
     apiKey: input.apiKey,
     model,
     gitToken: input.gitToken,
-    batchDirective,
-    replanDirective,
     opGen,
     opHandle,
     ...(input.foreignContentTurn
@@ -2122,40 +2075,12 @@ const resumeCurrentActionCore = async (
 //（AI 自主二分类）；approve 语义由推进时自动认可（advanceTask 开头的隐式 approve）承担。
 
 /**
- * 终态冲突：任务已是 merged / abandoned，又收到「相反」终态的 finalize（R14 Q7a-01）。
- * route 映射 409——是状态冲突、不是请求格式错（与 {@link TaskCleanupInProgressError} 同族）。
- * 同目标的重复 finalize **不算冲突**：重复 finalize 只 join 在飞的 terminal cleanup / 幂等补清理，是设计内的
- *（tests/ownership-r34-cleanup-coord）。
- */
-export class TaskTerminalConflictError extends Error {
-  readonly current: Extract<RepoStatus, "merged" | "abandoned">;
-  readonly requested: Extract<RepoStatus, "merged" | "abandoned">;
-  constructor(
-    current: Extract<RepoStatus, "merged" | "abandoned">,
-    requested: Extract<RepoStatus, "merged" | "abandoned">,
-  ) {
-    super(
-      current === "merged"
-        ? "任务已合入、不能再标记为放弃（要改请先「恢复」任务）"
-        : "任务已放弃、不能再标记为合入（要改请先「恢复」任务）",
-    );
-    this.name = "TaskTerminalConflictError";
-    this.current = current;
-    this.requested = requested;
-  }
-}
-
-/**
- * finalize / archive 共用的「资源收口」（R14 Q7a-03）：先 revoke 资源事务，再 join starting + resourceJobs。
+ * 归档前的「资源收口」（R14 Q7a-03）：先 revoke 资源事务，再 join starting + resourceJobs。
  * resourceJobs 等满仍未归零 → quarantine（fail-closed），不得在旧事务仍可写盘时清 worktree。
  * 超时与 joinResourceJobs / DELETE 共用 getResourceJoinTimeoutMs（单测可缩短）。
- * @param tag 日志前缀（finalizeTask / archiveTask）
  * @returns true = 已 quarantine（调用方不得同步删 worktree）
  */
-const joinTerminalOpResources = async (
-  taskId: string,
-  tag: "finalizeTask" | "archiveTask",
-): Promise<boolean> => {
+const joinTerminalOpResources = async (taskId: string): Promise<boolean> => {
   revokeResourceJobs(taskId);
   const deadline = Date.now() + getResourceJoinTimeoutMs();
   while (
@@ -2167,14 +2092,14 @@ const joinTerminalOpResources = async (
   // starting 单独 warn（非 workspace 路径占用）；resource 超时 → quarantine
   if (isTaskStarting(taskId)) {
     console.warn(
-      `[task-runner] ${tag}: task=${taskId} starting 等待超时、继续终结（resource 另判）`,
+      `[task-runner] archiveTask: task=${taskId} starting 等待超时、继续归档（resource 另判）`,
     );
   }
   if (hasResourceJobs(taskId)) {
     // 已等满仍未归零 → fail-closed 隔离（与 joinResourceJobs 超时同契约）
     markWorkspaceQuarantined(taskId);
     console.error(
-      `[task-runner] ${tag}: task=${taskId} resourceJobs join 超时、已 quarantine；跳过同步清 worktree`,
+      `[task-runner] archiveTask: task=${taskId} resourceJobs join 超时、已 quarantine；跳过同步清 worktree`,
     );
     return true;
   }
@@ -2182,234 +2107,7 @@ const joinTerminalOpResources = async (
 };
 
 /**
- * V0.6 终态：task 合入 / abandon
- *
- * - merged：write [TASK_DONE]、agent 收尾退出、setTaskRepoStatus=merged + runStatus=idle
- * - abandoned：write [TASK_ABANDONED]、agent 立刻退、setTaskRepoStatus=abandoned + runStatus=idle
- *
- * 终态守卫（R14 Q7a-01）：已是 merged / abandoned 再收到「相反」终态 → 抛 {@link TaskTerminalConflictError}，
- * 不翻状态、不重复停预览 / 删 worktree。陈旧标签页点「放弃」、MR 其实早已合入，就是它的典型来源。
- *
- * 2026-11-12：任务页的「已合入 / 放弃」按钮与 POST /api/tasks/[id]/finalize 路由已移除（归档足够用，
- * 且这两个按钮常因 stop / delete / finalize 互斥窗口报「任务正在停止/删除/终结」）——生产代码里已无调用方。
- * 函数本身保留：其终态互斥 / 清理协调（ownership-r2x / r3x 一批矩阵测试）的断言都落在它上面，
- * 历史上标成 merged / abandoned 的老任务也仍靠 {@link reopenTask} 恢复。要彻底删它得连同那批矩阵一起重写，另开一单。
- */
-export const finalizeTask = async (
-  taskId: string,
-  finalStatus: Extract<RepoStatus, "merged" | "abandoned">,
-  reason?: string,
-): Promise<void> => {
-  const task = await getTaskMeta(taskId);
-  if (!task) {
-    throw new Error("task 不存在、无法 finalize");
-  }
-
-  // 占 finalizing lifecycle——期间 isOpOwner 全 false，新 advance 不得合法 claim；
-  // 占不到 = stop/DELETE 在飞，让用户稍后重试。
-  const beganFinalizing = beginChatLifecycle(taskId, "finalizing");
-  if (!beganFinalizing) {
-    throw new Error("任务正在停止/删除/终结、请稍后再试");
-  }
-  try {
-    // R14 Q7a-01 终态守卫：占住 lifecycle 之后、任何副作用之前，用**盘上 fresh** 的 repoStatus 判（不吃入场快照）——
-    // 已合入 / 已放弃再收到相反的终态 = 陈旧标签页误点，翻过去会把「已合入」改成「已放弃」并重复停预览 / 删 worktree。
-    // 只拦「反向」：同目标重复 finalize 仍走完整流程（join 在飞 cleanup / 幂等补清理，ownership-r34 钉着）。
-    const priorStatus = await readTaskRepoStatusFresh(taskId);
-    if (
-      (priorStatus === "merged" || priorStatus === "abandoned") &&
-      priorStatus !== finalStatus
-    ) {
-      throw new TaskTerminalConflictError(priorStatus, finalStatus);
-    }
-    // V12：取消一切在途启动意图（与 stop/DELETE 同协议）
-    revokeTaskOps(taskId);
-    // 终结 = 这个任务不再「活着」：定时一起取消。不取消的话，周期定时会在合入 / 放弃之后继续按周期触发
-    // （每次都落一条「任务已合入」之类的错误事件）。reopen 之后定时也不会回来（和归档同口径）
-    await cancelSchedulesWithNotice(
-      taskId,
-      finalStatus === "merged" ? "任务已合入" : "任务已放弃",
-      "cancelled",
-      (n) => `任务已${finalStatus === "merged" ? "合入" : "放弃"}，${n} 个定时一并取消`,
-    );
-    // V0.11：不再向 agent 发终态信号——finalize 语义就是「关掉这个 task」：
-    // 有活 run 直接 cancel、跨 run 会话一并关掉（cancelTaskRun 内部处理）
-    const hadLive = cancelTaskRun(taskId);
-    // 旁路的受限群答疑不在 runningTasks 里（刻意解耦）——但终结要清 worktree、
-    // 它必须一起叫停，否则会在被删掉的 cwd 里继续跑
-    cancelRestrictedQuestions(taskId);
-    // 群问答排队同清：条目带 boot.apiKey，终态不留（review 六轮-2）
-    clearGroupQuestionQueue(taskId);
-    clearTalkQueue(taskId);
-    clearCorrelatedEntries(taskId);
-    // 同 stopTaskAgent：无活 run 时 cancelTaskRun 会写入 pendingStopRequests，终结后必须清掉
-    pendingStopRequests.delete(taskId);
-    console.log(
-      `[task-runner] finalizeTask: task=${taskId} ${
-        hadLive ? "已停掉运行中的 agent / 会话" : "没有活 agent"
-      }、patch repoStatus=${finalStatus}`,
-    );
-    // 先 revoke，再 join starting + resourceJobs；resourceJobs 超时 → quarantine（fail-closed）。
-    // 与 archive 共用（R14 Q7a-03，见 joinTerminalOpResources）。返回值不用：下面清 worktree 前自己再判 quarantine / hasResourceJobs。
-    await joinTerminalOpResources(taskId, "finalizeTask");
-    // cancel 只是发信号、run 的 finally 可能还在往 worktree 写文件——对齐 DELETE 路由 /
-    // deleteTask 口径、等真停再删、防边写边删撞车。没活 run 时秒过。
-    await waitForTaskToStop(taskId, 8000);
-    // 旁路答疑同理（不在 runningTasks 里、上面那句等不到它）
-    await waitForRestrictedQuestionsToStop(taskId, 8000);
-
-    // V0.x：merged（已合入）时、当前还在等 ack 的 action 标 completed——用户认可了产物才去合 MR、
-    //   不该记成 cancelled（abandoned 维持下面的 cancelled：没认可就放弃）。
-    if (finalStatus === "merged") {
-      const fresh = await getTaskMeta(taskId);
-      const cur = fresh?.actions.find(
-        (a) => a.id === fresh.currentActionId && a.status === "awaiting_ack",
-      );
-      if (cur) {
-        const patched = await patchAction(taskId, cur.id, { status: "completed" });
-        if (patched) publish(taskId, { kind: "task", task: patched });
-      }
-    }
-    // 兜底收尾遗留非终态 action + idle——与 append 共享锁内事务（原无锁扫+裸写可漏）
-    await finalizeStaleAndIdleLocked(taskId, { toStatus: "cancelled" });
-
-    // 业务状态 patch（repoStatus；runStatus 已在上一步置 idle）
-    const patched = await setTaskRepoStatus(taskId, finalStatus);
-    if (patched) publish(taskId, { kind: "task", task: patched });
-
-    // 清 worktree 前先停本任务预览：dev server 还挂着目录就被删 → 进程悬空占端口。
-    // best-effort：失败不挡终结主流程。
-    try {
-      await stopPreviewsForTask(taskId);
-    } catch (err) {
-      console.warn(
-        `[task-runner] finalizeTask: 停预览失败（忽略）task=${taskId}`,
-        err,
-      );
-    }
-
-    // V0.10：终结即清隔离工作区（feature 分支保留在原仓库、随时可 reopen 重建 worktree 续推；
-    // 未提交改动删前自动 commit WIP 快照到任务分支、不销毁未 ship 的 build 产物）。
-    // best-effort：失败只 log、boot 孤儿扫描兜底。
-    // quarantine / 仍有 resourceJobs → 不得同步删；
-    // 挂后台等 jobs 归零后再 remove——持有独立 terminal cleanup reservation，
-    // quarantine 在 cleanup 完成（或 reopen 作废）前不解除；endResourceJob 只通知 waiter。
-    // 同步与 deferred 都走 TerminalCleanupCoordinator——
-    // 重复 finalize 只 join、绝不重写 phase / 再起第二个 remove；reservation 在终态提交后、
-    // remove 前立刻建立（含无 ResourceJob 的同步快速路径）。
-    if (isWorktreeTask(task)) {
-      const deferWorktreeCleanup =
-        isWorkspaceQuarantined(taskId) || hasResourceJobs(taskId);
-      // try-acquire——已有在飞则 join，不拿 handle、不能提前 release
-      const acq = acquireTerminalCleanup(taskId);
-      if (acq.busy) {
-        console.log(
-          `[task-runner] finalizeTask: 已有 terminal cleanup 在飞、join 不重入 remove task=${taskId}`,
-        );
-        await acq.promise;
-      } else if (deferWorktreeCleanup) {
-        const taskSnap = task;
-        const handle = acq.handle;
-        void (async () => {
-          try {
-            await waitUntilResourceJobsCleared(taskId);
-            // 提交删除前验证 handle——reopen 作废 waiting 后让位
-            if (!isTerminalCleanupHandleValid(handle)) {
-              console.log(
-                `[task-runner] finalizeTask: 旧 cleanup 已失效、让位 task=${taskId} token=${handle.token}`,
-              );
-              return;
-            }
-            // 测试挂点：delayed remove 转 executing 前（waiting 阶段 reopen 仍可作废）
-            await failpoint("finalize.beforeDeferredRemove");
-            // 原子 waiting→executing；转失败 = 已被 reopen 作废、让位
-            if (!markTerminalCleanupExecuting(handle)) {
-              console.log(
-                `[task-runner] finalizeTask: 转 executing 失败（已被 reopen 作废）、让位 task=${taskId} token=${handle.token}`,
-              );
-              return;
-            }
-            // executing 期间 reopen 只能 409——remove 内部多 await 全程受 reservation 保护
-            await removeTaskWorktrees(taskSnap).catch((err) => {
-              console.warn(
-                `[task-runner] finalizeTask: 延迟清理 worktree 失败 task=${taskId}`,
-                err,
-              );
-            });
-            try {
-              await stopPreviewsForTask(taskId);
-            } catch {
-              /* best-effort */
-            }
-          } catch (err) {
-            console.error(
-              `[task-runner] finalizeTask: 延迟清 worktree 异常 task=${taskId}`,
-              err,
-            );
-          } finally {
-            // 仅本 handle.token 能 release；不匹配 no-op
-            releaseTerminalCleanup(handle);
-          }
-        })();
-      } else {
-        // 同步 remove 同样进 coordinator（裸 remove × reopen 穿越）
-        const handle = acq.handle;
-        try {
-          if (!markTerminalCleanupExecuting(handle)) {
-            console.log(
-              `[task-runner] finalizeTask: 同步路径转 executing 失败、跳过 remove task=${taskId} token=${handle.token}`,
-            );
-          } else {
-            const removed = await removeTaskWorktrees(task).catch((err) => {
-              console.warn(
-                `[task-runner] finalizeTask: 清理 worktree 失败 task=${taskId}`,
-                err,
-              );
-              return null;
-            });
-            if (
-              removed?.removedAny ||
-              (removed?.snapshotFailedRepos.length ?? 0) > 0
-            ) {
-              // 文案与行为同源（review #2）：快照成功 → 说明落在哪个 ref；快照失败 → 该仓 worktree 已保留、没删
-              const { snapshotNote, failedNote } = removed
-                ? formatWorktreeCleanupNotes(removed, repoTail)
-                : { snapshotNote: "", failedNote: "" };
-              // eslint-disable-next-line no-restricted-syntax -- 豁免：finalize 终态 owner 无条件语义
-              await writeEventAndPublish(taskId, {
-                kind: "info",
-                text: `已清理任务隔离工作区（feature 分支保留在原仓库、恢复任务后下次推进会自动重建${snapshotNote}${failedNote}）`,
-              });
-            }
-            // remove 后再 best-effort 停一次预览——首次 stop 与 remove 之间的窗口里
-            // 用户可能又点了「预览」（route 层已加 lifecycle/终态闸、这里是纵深兜底：
-            // 闸检查过后 lifecycle 才 begin 的极窄交错仍可能漏进一个新 dev server）
-            try {
-              await stopPreviewsForTask(taskId);
-            } catch {
-              /* best-effort */
-            }
-          }
-        } finally {
-          releaseTerminalCleanup(handle);
-        }
-      }
-    }
-
-    // eslint-disable-next-line no-restricted-syntax -- 豁免：finalize 终态 owner 无条件语义
-    await writeEventAndPublish(taskId, {
-      kind: "info",
-      // 不写死分支名（目标分支常是 master / release）、不夹英文（第二轮 review V12-04）
-      text: formatFinalizeNotice(finalStatus, reason),
-      meta: { finalStatus, reason },
-    });
-  } finally {
-    endChatLifecycle(taskId, "finalizing");
-  }
-};
-
-/**
- * 会话归档 / 任务终结：把它名下还活着的定时全部取消，并在事件流里留一句提示。
+ * 会话归档：把它名下还活着的定时全部取消，并在事件流里留一句提示。
  * best-effort——失败只告警、不挡调用方主流程（定时是辅助能力；漏取消的会在投递时被
  * 「已归档 / 已终结」的永久失败判定兜住，见 schedule-service.deliverScheduleFire）。
  */
@@ -2454,24 +2152,9 @@ const releaseSessionCacheForArchive = async (task: Task): Promise<boolean> => {
 };
 
 /**
- * 归档任务并清理隔离工作区（V1.1：归档不再只是藏行）。
+ * 归档 / 取消归档，并回报「服务端实际做了什么」（第三轮 review D2b-06 / D2b-03）：
+ * 归档（task 模式 + 隔离 worktree）：停机 → 取消定时 → 停预览 → WIP 快照后删 worktree（feature 分支保留）→ 落标记；取消归档只翻标记，下次推进自动重建。
  *
- * 语义对齐 finalizeTask 的清理段、但不碰 repoStatus（developing 保持）：
- *   1) 停活 agent/旁路答疑 → 等真停（防边写边删）
- *   2) running action → cancelled（awaiting_ack 保留、恢复后仍可 ack；无 running 时只把 runStatus 顺手回 idle）
- *   3) 停预览 → WIP 快照后删 worktree（feature 分支保留在原仓库）
- *   4) 落 archived 标记 + 清理事件；取消归档不重建、下次推进自动重建。
- *
- * 非 worktree 任务（chat / 未绑仓）直接翻标记、不进清理。
- * best-effort：清理失败只 log + 事件提醒、不挡归档主流程（boot 孤儿扫描兜底）。
- */
-export const archiveTaskWithCleanup = async (
-  taskId: string,
-  archived: boolean,
-): Promise<Task | null> => (await archiveTaskWithReport(taskId, archived))?.task ?? null;
-
-/**
- * {@link archiveTaskWithCleanup} + 「服务端实际做了什么」的回报（第三轮 review D2b-06 / D2b-03）：
  * - `report.worktree`：工作区清理的真实结果（清了 / 快照失败而保留了哪些目录）。此前归档 toast 由客户端按
  *   任务形状预测「已清理隔离工作区」，服务端快照失败时其实保留了目录——文案与行为不同源；
  * - `report.cancelledSchedules` / `restoredSchedules`：归档取消了几条定时、取消归档还原了几条。
@@ -2559,7 +2242,7 @@ export const archiveTaskWithReport = async (
 
 /**
  * 归档的「停机 + 清隔离工作区」段——调用方（archiveTaskWithReport）已占 finalizing lifecycle。
- * 与 finalize 同协议：revoke 在途启动意图 → cancel → join 启动链 / 资源 job（超时 quarantine）→ 等真停 → 收尾 action → 停预览 → 删 worktree。
+ * 协议：revoke 在途启动意图 → cancel → join 启动链 / 资源 job（超时 quarantine）→ 等真停 → 收尾 action → 停预览 → 删 worktree（原先与 finalizeTask 共用，finalizeTask 已随 A2 删除、归档是唯一的终结路径）。
  */
 const archiveWorktreeTaskLocked = async (
   task: Task,
@@ -2580,7 +2263,7 @@ const archiveWorktreeTaskLocked = async (
   revokeTaskOps(taskId);
   // 与 archiveTaskWithReport 同款动态 import（task-fs ↔ task-runner 有循环依赖，见 Q7a-09，本轮不动）
   const { setTaskPinArchive } = await import("./task-fs");
-  // 有活就停：与 finalize 同协议（cancel 只是发信号、下面等真停再删）。
+  // 有活就停：cancel 只是发信号、下面等真停再删（原先与已删的 finalizeTask 同协议）。
   // pendingStopRequests：cancel 在 Agent.create→runningTasks.set 窗口走的是“记标记让启动链自裁”分支——启动链还在飞（isTaskStarting）时
   // 删等于亲手掐信号，迟到的 create 会注册成功又不自裁、然后边写边删，所以那种情况留着（迟到链自裁时自己消费）。
   // 但启动链已退场（常态：下面 join 已等它归零）还留着就是残留：取消归档后第一次答疑 / 问一问会在 consume 起点被当「启动期停止」静默取消
@@ -2593,7 +2276,7 @@ const archiveWorktreeTaskLocked = async (
   clearCorrelatedEntries(taskId);
   // R14 Q7a-03：join 启动链 + 资源 job——kickoffDeferredDepClone 等最长 15 分钟的依赖初始化就在 worktree 里跑，
   // 先 revoke 掉它们的子进程再等退场；等满仍没退 → quarantine，下面不删目录（fail-closed，与 finalize 同契约）。
-  const quarantined = await joinTerminalOpResources(taskId, "archiveTask");
+  const quarantined = await joinTerminalOpResources(taskId);
   markStep("join");
   // 两个 wait 相互独立、失败都吞，并行等（串行最长挂 16s，归档 PATCH 一直悬着体验差）
   await Promise.all([
@@ -2753,10 +2436,6 @@ interface StartAgentInput {
   // V0.6.1 ship action 用：注册 task-scoped action handler 时闭包 PAT
   // Host 在 buildSessionBridges / prompt 注入时按 task.repoPaths 现推
   gitToken?: string;
-  // V0.6.23：build 分批指令（仅 build 有值、拼进首个 NEXT_ACTION）
-  batchDirective?: string;
-  // V0.8.12 A：plan append 硬指令（仅 plan append 有值、透传给 buildSuperPrompt 的首个 NEXT_ACTION）
-  replanDirective?: string;
   /** V1：调用方入场时的 opGen 快照；缺省则在本函数入口取一次 */
   opGen?: number;
   /**
@@ -2776,7 +2455,7 @@ interface StartAgentInput {
 
 // ----------------- V0.11.1：会话桥工厂（handler + notifier、create / resume 共用） -----------------
 //
-// taskActionHandler（submit_mr / set_feishu_testers / set_plan_batches 同步 RPC）+
+// taskActionHandler（submit_mr / set_feishu_testers 同步 RPC）+
 // awaitingNotifier（交卷跑后置 check / ask 弹窗事件 / 切 awaiting）原来是 internalStartAgent
 // 的内联闭包；V0.11.1 抽出来：Agent.resume 恢复会话时也必须重注册这两座桥、否则恢复后的
 // agent 调 submit_mr / submit_work 全部落空。闭包持 gitToken 快照（会话期不可变）；
@@ -3250,49 +2929,6 @@ export const buildSessionBridges = (
       return { ok: true };
     }
 
-    if (taskAction.kind === "set_plan_batches") {
-      // V0.6.23：plan agent 上报拆出的批次 → 落到该 plan action 的 planBatches 字段
-      // build 选批 + 进度推导都读「最新 completed plan 的 planBatches」（见 task-display.computeBatchProgress）
-      // 锁内结构条件 = current + running + type plan；null → 返失败不写成功事件
-      const patched = await patchActionIfOwner(
-        task.id,
-        taskAction.actionId,
-        { planBatches: taskAction.batches },
-        () => callerStillValid() && getChatLifecycle(task.id) === null,
-        {
-          currentActionId: taskAction.actionId,
-          actionStatus: "running",
-          actionType: "plan",
-        },
-      );
-      if (!patched) {
-        return {
-          ok: false,
-          error: callerStillValid()
-            ? "当前 action 状态不允许设置批次（须为 current + running + plan）"
-            : CALLER_MISMATCH_ERROR,
-        };
-      }
-      publish(task.id, { kind: "task", task: patched });
-      const a = patched.actions.find((x) => x.id === taskAction.actionId);
-      const replanMode: ReplanMode | undefined = a?.replanMode;
-      if (a) publish(task.id, { kind: "action", action: a });
-      await writeOwnedEventAndPublish(
-        task.id,
-        callerStillValid,
-        {
-          kind: "info",
-          actionId: taskAction.actionId,
-          text:
-            replanMode === "append"
-              ? `本次新增 ${taskAction.batches.length} 个批次，已并入方案（可在「改代码」里选择）`
-              : `已记录 ${taskAction.batches.length} 个批次（build 可分批推进、其余批次先不动）`,
-          meta: { batchCount: taskAction.batches.length },
-        },
-    );
-      return { ok: true };
-    }
-
     return { ok: false, error: "未知 task action kind" };
   };
 
@@ -3645,8 +3281,6 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
     apiKey,
     model,
     gitToken,
-    batchDirective,
-    replanDirective,
   } = input;
   // V1：调用方传入场快照；没传则入口自取（其它入口路径）
   const opGen = input.opGen ?? getTaskOpGeneration(task.id);
@@ -3794,10 +3428,14 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
         // prompt 素材与 Agent.create 并行（v1.1.x 提速）：skills 读盘、identity 走
         // meegle CLI 都可达秒级——create 冷启动本身要数秒、重叠后首 token 提前。
         // 侧挂 catch 防「create 期间先 reject」的 unhandledRejection 噪音（await 时仍抛）。
-        const skillsPromise = loadSkillsForTask(task.repoPaths ?? []).catch((err) => {
-          console.error("[task-runner] loadSkillsForTask failed", err);
-          return [] as SkillEntry[];
-        });
+        const skillsPromise = loadSkillsForTask(task.repoPaths ?? [])
+          .catch((err) => {
+            console.error("[task-runner] loadSkillsForTask failed", err);
+            return [] as SkillEntry[];
+          })
+          // 给「挂成了推进 action」的 skill 标上 label + custom_action_id（fail-open、同样与 create 并行）：
+          // AI 才知道用户点名的「上线审查」是哪个 action、advance_next 该填什么 id（聊天会话没有 advance_next，不走这里）
+          .then(annotateSkillsWithActions);
         const identityPromise = resolveUserIdentityForPrompt();
         identityPromise.catch(() => {});
 
@@ -4028,15 +3666,13 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
                   [branchCheckoutHint, depPrepareHint]
                     .filter((s): s is string => !!s && s.trim().length > 0)
                     .join("\n\n") || undefined,
-                batchDirective,
-                replanDirective,
               },
               userIdentityLine,
               gitlabAccessSection,
               buildLarkCliAuthMissingRule(),
               companyEnvBriefSection,
               undefined, // budget：用默认
-              // Cursor 后端才带「账号级 User Rules 忽略声明」+「项目规则（必读）」；pi / 自定义后端不带（见 buildSuperPromptWithBudget）
+              // 「账号级 User Rules 忽略声明」只有 Cursor 后端带；「项目规则（必读）」Cursor 全列、pi / 自定义后端只补 resource-loader 够不着的（多仓）——见 buildSuperPromptWithBudget
               isCursorProvider(createdProviderId),
             );
             const superPrompt = superPromptBuilt.prompt;
@@ -4984,14 +4620,14 @@ const MID_RUN_ROTATION_MAX = 3;
 const MID_RUN_ROTATION_MAP_MAX = 500;
 const midRunRotationCounts = new Map<string, number>();
 
-/** 自动压缩续接的接力消息：指向真相源、让新 agent 按需回读（代替 LLM 摘要） */
-const buildMidRunRotationRelayMessage = (task: Task): string =>
+/**
+ * 自动压缩续接的接力消息（代替 LLM 摘要）：作为「唤醒消息」放进 buildResumeActionInstruction——
+ * 事件日志 / artifact 路径由它的步骤 1-3 给（真相源指向新 agent 按需回读），这里不再重复列路径。
+ */
+const buildMidRunRotationRelayMessage = (): string =>
   [
     "（系统：上一轮执行因上下文过长已自动截断续接，这是正常压缩、不是错误，不必向用户说明。）",
-    "接着完成当前 Action、做完照常交卷。别重复已完成的工作、细节按需回读：",
-    `- 任务事件日志（完整历史）：${getEventsLogPath(task.id)}`,
-    `- 已交 artifact 目录（先看已有什么）：${getActionsDir(task.id)}`,
-    `- 工作目录：${getTaskCwd(task)}`,
+    "接着完成当前 Action、做完照常交卷。别重复已完成的工作、细节按上面步骤 1-3 的事件日志 / artifact 回读。",
   ].join("\n");
 
 const consumeSessionRun = async (
@@ -5418,7 +5054,7 @@ const consumeSessionRun = async (
           if (!cancelled && !hardTimedOut) {
             void resumeCurrentActionWithMessage({
               task: freshMeta,
-              userMessage: buildMidRunRotationRelayMessage(freshMeta),
+              userMessage: buildMidRunRotationRelayMessage(),
               apiKey: creds.apiKey,
               fallbackModel: creds.model,
               gitToken: creds.gitToken,
@@ -6876,6 +6512,9 @@ export const startOneShotQuestion = (
           // V0.13.x 放开「只读答疑」（用户拍板「纯答疑限制太死」）——疑问就答、
           // 要改就改，只是不推进任务链（本 agent 没有 action 上下文）。
           const sectionTitle = scheduled ? "# 定时触发的消息" : "# 用户的话";
+          // 当前可推进的自定义 action 清单（每轮现读；空 / 读不出来 = 整行不加，定时轮没挂 advance_next 也不读）：
+          // 点名要跑哪个时 custom_action_id 直接抄括号里的 id，不用再去翻 skills 目录猜
+          const customActionRosterLine = scheduled ? "" : await renderCustomActionRosterLine();
           // 定时版没有「疑问 / 小改动」二分类，并明说这条通道没有 schedule 工具（见该常量注释）
           const boundaryLines: readonly string[] = scheduled
             ? SCHEDULE_ONE_SHOT_BOUNDARY_LINES
@@ -6884,6 +6523,7 @@ export const startOneShotQuestion = (
                 "- 用户要方案 / 要做的是大改动（整段功能 / 跨多文件重构）→ 主导权在你：你判断该正式走一步了，就调 `advance_next` 登记（plan 出方案 / build 实现 / review 复核），本轮说完收尾后系统代用户推进；拿不准、或想先跟用户对齐范围，就在回复里问。用户随时也能自己点「推进」。别在本轮里硬扛大改动",
                 "- `advance_next` 的规矩：你判断用户有这个意思才登记；提测（ship）/ 联调推送（dev）/ 往群里发消息这类对外动作，用户明说才登记，你自己觉得该做就先问；登记 ≠ 现在去做，登记后正常收尾",
                 "- 用户点名要跑某个 action（「上线审查一下」「提测」「复核一下」；自定义 action = skills 目录里带 `.flowship-action.json` 的 skill，json 里的 `label` 就是名字）→ 不在这里替它干活：这条消息本身在让你做就直接 `advance_next` 登记（`instruction` 把链接 / 要求原样带上；自定义的 `custom_action_id` 填 label 或 skill 名即可）。疑问 / 否定 / 顺嘴提到不算点名",
+                ...(customActionRosterLine ? [customActionRosterLine] : []),
                 "- 这个任务当前没有进行中的 action：交卷 / 提问 / 提 MR 这类工具这里没有；需要问用户就直接在回复里问。定时（schedule）、等待（wait）、推进（advance_next）、项目预览（preview，起 dev server 看页面效果；起服务只能走它、别用 shell 自己起）、所有者备注（set_owner_note）可以用",
                 "- 不要提交 commit / 提 MR、处理完自然结束回复",
               ];

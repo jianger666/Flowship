@@ -159,9 +159,6 @@ export const expandGap = (
   return new Map(map).set(key, next);
 };
 
-/** 把整张展开表收回去（「全部折叠」） */
-export const collapseAllGaps = (): ExpansionMap => EMPTY_EXPANSION;
-
 // ======================================================================
 // base（-U3）→ 行 + gap
 // ======================================================================

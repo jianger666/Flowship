@@ -37,7 +37,7 @@ const textOf = (r: FlowshipToolResult): string => r.content.map((c) => (c.type =
 const callsOf = (op: string) => fake!.calls.filter((c) => c.op === op);
 
 beforeEach(() => {
-  __resetBrowserSettingsForTest({ advancedTools: true }); // 高级调试组默认关，这组测试测的是「已打开」的行为
+  __resetBrowserSettingsForTest({ advancedTools: true }); // 显式打开高级调试组（出厂默认也是开；写明是为了这组测试不依赖默认值）
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "info").mockImplementation(() => {});
 });
@@ -52,15 +52,15 @@ const withBrowser = (handlers: Parameters<typeof installFakeBrowser>[0] = {}) =>
 };
 
 describe("browser_network_rules：注册与 schema", () => {
-  it("高级调试组默认不注册；browserAdvancedTools=true 才整组注册，关掉后又不注册", () => {
+  it("高级调试组默认整组注册（2026-11-27 起默认开）；显式 browserAdvancedTools=false 才不注册，再打开又注册", () => {
     withBrowser();
     expect(toolOf("browser_network_rules")).toBeDefined(); // beforeEach 已显式打开
     __resetBrowserSettingsForTest();
-    expect(toolOf("browser_network_rules")).toBeUndefined(); // 缺省 = 关
-    __resetBrowserSettingsForTest({ advancedTools: true });
-    expect(toolOf("browser_network_rules")).toBeDefined();
+    expect(toolOf("browser_network_rules")).toBeDefined(); // 缺省 = 开
     __resetBrowserSettingsForTest({ advancedTools: false });
     expect(toolOf("browser_network_rules")).toBeUndefined();
+    __resetBrowserSettingsForTest({ advancedTools: true });
+    expect(toolOf("browser_network_rules")).toBeDefined();
   });
 
   it("schema：action 枚举齐全且必填；error_reason 枚举与主进程引擎的 FAIL_REASONS 逐项一致；描述写明限制与脱敏", () => {

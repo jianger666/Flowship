@@ -44,7 +44,6 @@ import type { ChatSkillRef } from "@/lib/chat-payload-fingerprint";
 import {
   decodeMessageOpOutcome,
   isMessageOpActivePhase,
-  normalizeWireOutcomeToLedger,
   type ClientLedgerOutcome,
   type MessageOpSnapshotEntry,
 } from "@/lib/message-op-schema";
@@ -239,17 +238,6 @@ export const isItemSettled = (
   itemId: string,
 ): boolean => settled.includes(itemId);
 
-/** 读取终态 outcome */
-export const getOpTerminalOutcome = (
-  outcomes: Record<string, OpTerminalOutcome>,
-  itemId: string,
-): OpTerminalOutcome | undefined => outcomes[itemId];
-
-/** 表驱动归一——只认精确 delivered / failure 枚举；未知 → unknown */
-export const normalizeLedgerOutcome = (
-  raw: string | undefined,
-): OpTerminalOutcome => normalizeWireOutcomeToLedger(raw);
-
 /**
  * 纯格 join：三轴各自单调，交换 / 结合 / 幂等。
  * 不含 transport-ack 清除（见模块顶注释）。
@@ -354,25 +342,6 @@ export const findReusableUncertainOperation = <T extends PendingLocalReplyLike>(
   });
 
 /**
- * 收到落盘 user_reply → 按 meta.queueItemId 清 pending。
- * @deprecated user_reply 非终态，请用 markPendingPersistedByUserReply
- */
-export const removePendingByUserReply = <T extends PendingLocalReplyLike>(
-  prev: T[],
-  ev: { text: string; meta?: Record<string, unknown> | null },
-): T[] => {
-  const qid =
-    typeof ev.meta?.queueItemId === "string" ? ev.meta.queueItemId : null;
-  const idx = qid
-    ? prev.findIndex((p) => p.itemId === qid)
-    : prev.findIndex((p) => p.displayText === ev.text);
-  if (idx < 0) return prev;
-  const next = [...prev];
-  next.splice(idx, 1);
-  return next;
-};
-
-/**
  * user_reply = persistence 提升为 persisted，不写 delivered、不进 settled。
  * 经 join：不降级、不吞 terminalKnowledge / networkUncertain。
  */
@@ -407,18 +376,6 @@ export const markPendingUncertain = <T extends PendingLocalReplyLike>(
     return applyProductJoin(p, { networkUncertain: true });
   });
 
-/**
- * user_reply 对账——标 persisted，不记 settled / delivered。
- */
-export const applyUserReplyTerminal = <T extends PendingLocalReplyLike>(
-  pending: T[],
-  settled: readonly string[],
-  ev: { text: string; meta?: Record<string, unknown> | null },
-): { pending: T[]; settled: string[] } => ({
-  pending: markPendingPersistedByUserReply(pending, ev),
-  settled: [...settled],
-});
-
 /** 收到 queue_failed 控制帧 → 按 itemIds 精确清除对应 pending */
 export const removePendingByQueueFailed = <T extends PendingLocalReplyLike>(
   prev: T[],
@@ -428,18 +385,6 @@ export const removePendingByQueueFailed = <T extends PendingLocalReplyLike>(
   const set = new Set(itemIds);
   return prev.filter((p) => !set.has(p.itemId));
 };
-
-/**
- * queue_failed 终态对账——清 pending + 全量记入 settled。
- */
-export const applyQueueFailedTerminal = <T extends PendingLocalReplyLike>(
-  pending: T[],
-  settled: readonly string[],
-  itemIds: string[],
-): { pending: T[]; settled: string[] } => ({
-  pending: removePendingByQueueFailed(pending, itemIds),
-  settled: rememberSettledItemIds(settled, itemIds),
-});
 
 /**
  * 202 返回后是否允许插入 pending——已 settled 则禁止。
@@ -698,21 +643,6 @@ export const emptyChatOpState = (): ChatOpState => ({
   outcomes: {},
 });
 
-const asOperations = <T extends PendingLocalReplyLike>(
-  pending: T[],
-): ChatOperation[] =>
-  pending.map((p) => {
-    const product = readProduct(p);
-    return {
-      itemId: p.itemId,
-      payloadFingerprint: p.payloadFingerprint ?? "",
-      ...product,
-      displayText: p.displayText,
-      text: p.displayText,
-      id: p.itemId,
-    };
-  });
-
 /**
  * HTTP / SSE / queue 全量提交到同一 reducer。
  * fetch reject 时查终态：仅明确 delivered → clearDraft；其余保留草稿。
@@ -948,16 +878,3 @@ export const reduceChatOperation = (
     }
   }
 };
-
-/**
- * 从旧 pending + settled 拼 ledger（chat-view 迁移期便利）。
- */
-export const ledgerFromParts = <T extends PendingLocalReplyLike>(
-  pending: T[],
-  settled: readonly string[],
-  outcomes: Record<string, OpTerminalOutcome> = {},
-): ChatOpState => ({
-  pending: asOperations(pending),
-  settled: [...settled],
-  outcomes: { ...outcomes },
-});

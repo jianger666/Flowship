@@ -84,10 +84,10 @@ describe("分享入口：日常任务不再被隐藏", () => {
     expect(page).not.toMatch(/canShareToGroup=\{!isLightweightDailyTask/);
   });
 
-  it("事件流 AI 回复的「分享到需求群」：task(log) 形态不再按飞书链接分叉，chat 形态仍按链接（真渲染见 chat-share-regression.test.ts）", () => {
+  it("事件流 AI 回复的「分享到需求群」：按会话形态判（task 恒有需求群入口、chat 仍按飞书链接），不看版式（真渲染见 chat-share-regression.test.ts）", () => {
     const rows = read("src/components/tasks/event-stream/rows.tsx");
-    // 这条动作条 chat 与 task(log) 共用：只对 task(log) 放开，不然每个 chat 的每条 AI 回复都会冒出「分享到需求群」（第 19 轮 M1）
-    expect(rows).toContain('const canShareToGroup = variant === "log" || !isLightweightDailyTask(task);');
+    // 这条动作条 chat 与 task 共用：只对有需求群入口的会话放开，不然每个 chat 的每条 AI 回复都会冒出「分享到需求群」（第 19 轮 M1）
+    expect(rows).toContain("const canShareToGroup = hasRequirementGroupEntry(task);");
     expect(rows).toMatch(/canShareToGroup && \{\s*key: "share",[\s\S]{0,200}label: "分享到需求群"/);
   });
 });

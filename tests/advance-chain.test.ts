@@ -10,16 +10,21 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  ADVANCE_CHAIN_CUSTOM_ID_MISSING_ERROR,
   ADVANCE_CHAIN_INSTRUCTION_MAX,
   ADVANCE_CHAIN_MAX_AUTO_STEPS,
+  ADVANCE_CHAIN_ROSTER_MAX,
   ADVANCE_CHAIN_TTL_MS,
   ADVANCE_CHAIN_WORDS_MAX,
   AUTO_ADVANCE_INSTRUCTION_PREFIX,
   __resetAdvanceChainStateForTest,
+  appendCustomActionRoster,
   buildAutoAdvanceInstruction,
   bumpAutoAdvanceSteps,
   describeAdvanceBasis,
+  describeCustomActionRoster,
   evaluateChainFire,
+  formatCustomActionRosterItems,
   getAutoAdvanceSteps,
   isAutoAdvanceCapReached,
   isUserOwnWordsEvent,
@@ -108,19 +113,6 @@ describe("parseAdvanceNextArgs", () => {
       const r = parseAdvanceNextArgs({ ...baseArgs, action: "dev", dev_push_mode: mode });
       expect(r.ok && r.target.devPushMode).toBe(mode);
     }
-  });
-
-  it("batch_ids 只对 build 生效；空 / 全空白元素被丢掉", () => {
-    const build = parseAdvanceNextArgs({
-      ...baseArgs,
-      action: "build",
-      batch_ids: [" b1 ", "", "  ", "b2"],
-    });
-    expect(build.ok && build.target.batchIds).toEqual(["b1", "b2"]);
-    const empty = parseAdvanceNextArgs({ ...baseArgs, action: "build", batch_ids: ["", " "] });
-    expect(empty.ok && empty.target.batchIds).toBeUndefined();
-    const review = parseAdvanceNextArgs({ ...baseArgs, action: "review", batch_ids: ["b1"] });
-    expect(review.ok && review.target.batchIds).toBeUndefined();
   });
 
   it("非 dev / 非 custom 不带 devPushMode / customActionId，哪怕误传", () => {
@@ -350,5 +342,81 @@ describe("链登记表与自动推进计数", () => {
   it("没计数时清零是空操作（热路径）", () => {
     expect(() => resetAutoAdvanceSteps("never-seen")).not.toThrow();
     expect(getAutoAdvanceSteps("never-seen")).toBe(0);
+  });
+});
+
+describe("自定义 action 清单文案（advance_next 报错 / one-shot 提示词共用）", () => {
+  const roster = [
+    { id: "app:fix-bug", label: "改bug" },
+    { id: "app:release-review", label: "上线审查" },
+  ];
+
+  it("formatCustomActionRosterItems：逐个列「label」(id)，用顿号隔开", () => {
+    expect(formatCustomActionRosterItems(roster)).toBe(
+      "「改bug」(app:fix-bug)、「上线审查」(app:release-review)",
+    );
+  });
+
+  it("formatCustomActionRosterItems：超过上限只列前面的并报总数；刚好等于上限不截断", () => {
+    const many = Array.from({ length: ADVANCE_CHAIN_ROSTER_MAX + 5 }, (_, i) => ({
+      id: `app:s${i}`,
+      label: `动作${i}`,
+    }));
+    const text = formatCustomActionRosterItems(many);
+    expect(text).toContain("「动作0」(app:s0)");
+    expect(text).toContain(`「动作${ADVANCE_CHAIN_ROSTER_MAX - 1}」`);
+    expect(text).not.toContain(`「动作${ADVANCE_CHAIN_ROSTER_MAX}」`);
+    expect(text).toContain(`……等共 ${ADVANCE_CHAIN_ROSTER_MAX + 5} 个`);
+
+    const exact = formatCustomActionRosterItems(many.slice(0, ADVANCE_CHAIN_ROSTER_MAX));
+    expect(exact).not.toContain("等共");
+  });
+
+  it("formatCustomActionRosterItems：label 里的换行被压平（用户起的名字不能撑成多行）", () => {
+    const text = formatCustomActionRosterItems([{ id: "app:x", label: "第一行\n第二行" }]);
+    expect(text).toBe("「第一行 第二行」(app:x)");
+    expect(text).not.toContain("\n");
+  });
+
+  it("非空：列清单 + 「照清单重试一次」+ 对不上再如实告诉用户", () => {
+    const text = describeCustomActionRoster(roster);
+    expect(text).toContain("当前可推进的自定义 action：");
+    expect(text).toContain("「改bug」(app:fix-bug)");
+    expect(text).toContain("重试一次");
+    expect(text).toContain("需要你自己推进下一步");
+  });
+
+  it("非空：只许挑用户点名的那个——清单里没有名字对得上的就不推别的（授权只到用户说的那一步，不能拿名字相近的顶替）", () => {
+    const text = describeCustomActionRoster(roster);
+    expect(text).toContain("只挑用户点名的那个");
+    expect(text).toContain("不要");
+    expect(text).toContain("授权只到用户说的那一步");
+  });
+
+  it("空清单：明说当前没有、让它别再试（再试也是同一个结果）", () => {
+    const text = describeCustomActionRoster([]);
+    expect(text).toContain("当前没有可推进的自定义 action");
+    expect(text).toContain("不用重试");
+    expect(text).not.toContain("重试一次");
+  });
+
+  it("null（清单没读出来）：返回空串——不能把读盘故障说成「当前没有」", () => {
+    expect(describeCustomActionRoster(null)).toBe("");
+  });
+
+  it("appendCustomActionRoster：原话 + 句号 + 清单；清单读不出来时原话一字不变", () => {
+    expect(appendCustomActionRoster("自定义 action 定义不存在：x", roster)).toBe(
+      `自定义 action 定义不存在：x。${describeCustomActionRoster(roster)}`,
+    );
+    expect(appendCustomActionRoster("自定义 action 定义不存在：x", null)).toBe(
+      "自定义 action 定义不存在：x",
+    );
+  });
+
+  it("parseAdvanceNextArgs：custom 漏填 id 的报错 === 导出的常量（handler 靠它精确识别、不靠字符串前缀猜）", () => {
+    for (const custom_action_id of [undefined, "", "   ", 5]) {
+      const r = parseAdvanceNextArgs({ action: "custom", custom_action_id });
+      expect(r).toEqual({ ok: false, error: ADVANCE_CHAIN_CUSTOM_ID_MISSING_ERROR });
+    }
   });
 });

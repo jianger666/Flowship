@@ -506,7 +506,7 @@ describe("notifyShipTestersInGroup", () => {
     expect(shareToGroup).toHaveBeenCalledTimes(1);
   });
 
-  it("发送失败退坑：failed 后可重调，再成功即 sent（超时仍占位）", async () => {
+  it("发送失败退坑：failed 后可重调，再成功即 sent（外层超时之后才抛错的占位语义见 group-tester-notify-issues.test.ts）", async () => {
     const shareToGroup = vi
       .fn()
       .mockRejectedValueOnce(new Error("net down"))

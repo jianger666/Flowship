@@ -15,7 +15,6 @@
 - **6 harness 门槛（门槛 5 已拍板不做、其余 5 个已落地）**：前置准入 / 后置 deterministic check / 默认选中 / anti-patterns prompt / placeholder 动态；**门槛 5（cross-action 一致性自检）2026-11-13 已拍板不做**、见「四、止损」
 - **Shell 命令硬拦截**：beforeShellExecution hook + 黑名单策略引擎（确定性、非 prompt 软约束）
 - **GitLab REST 集成**：多仓 MR + 同分支累计 commit + 冲突门禁 + 飞书 @ 测试人员（A+C 策略）
-- **大需求分批 build** + 自适应 TDD 策略（每批 tdd/after/none、无测试设施自动退化）
 - **Agent 生命周期**：每 action 默认新 agent（context 隔离）+ shell/curl long-poll 保活
 - **配置双向绑定 Cursor**：消费 `~/.cursor` + repo `.cursor` 的 mcp/rules/skills/hooks（fe 只读不写、附录 A）
 - **MCP OAuth**：走 OAuth 的远程 MCP 授权 + 注入
@@ -59,7 +58,7 @@
 
 | 不做的事 | 为什么 |
 |---|---|
-| **test action / 自动跑单测 · e2e**（v0.8.25 已删）| 公司项目普遍无单测 / e2e 基础设施、强行做 ROI 低（补测又被判无意义、TDD 落不了地）。质量验证最终定型 = **review（静态读代码）+ build agent 增量自查（v0.9.13 起系统级 CheckRun 也删、见下条）+ 人工验收兜底**。GStack 式浏览器黑盒 QA（不依赖单测）曾评估、但需接 playwright MCP + 维护成本、**暂不启动**。build 侧自适应 TDD 批次策略是唯一保留的 Superpowers 借鉴点（附录 B） |
+| **test action / 自动跑单测 · e2e**（v0.8.25 已删）| 公司项目普遍无单测 / e2e 基础设施、强行做 ROI 低（补测又被判无意义、TDD 落不了地）。质量验证最终定型 = **review（静态读代码）+ build agent 增量自查（v0.9.13 起系统级 CheckRun 也删、见下条）+ 人工验收兜底**。GStack 式浏览器黑盒 QA（不依赖单测）曾评估、但需接 playwright MCP + 维护成本、**暂不启动**。build 侧自适应 TDD 批次策略曾是唯一保留的 Superpowers 借鉴点（附录 B），2026-11-30 也已删除（大需求分批 build 整体下线） |
 | **系统级跑项目命令的 CheckRun**（V0.6.25 建、v0.9.13 已删）| 全仓 typecheck/lint 问的是「项目绿不绿」、存量项目基线本来就红——agent 只改两文件也永远红、红色失去信息量、ship 每次都要 override。质量校验改由 build agent **增量**自查（改哪查哪）+ review 人审；后置 check 只保「交付诚实性」（artifact / 指纹 / MR 验真）。细节见 HANDOFF「后置 check 的边界」段 |
 | 真·multi-agent 协作（PM/Dev/QA 谈判式、如 BMAD） | Cognition 警告、共识盲点、debug 灾难。注：单 task 多 action 链是合法的、跟这条不冲突 |
 | AI 自审 review bot（纯 LLM 看 LLM 写的代码判对错） | 共识盲点 + 性价比低。**注**：V0.6 review action ≠ 这条——前者拿 git diff × plan artifact × build artifact 做结构化差值、用确定性产物、不是 LLM 判断对错、本质是 harness 增量 |
@@ -113,19 +112,19 @@ ai-flow 不自己维护 MCP / rules / skills、统一消费 Cursor 的全局（`
 
 ### B. 质量保证体系蓝图 · 博采四大库 + 飞书差异化（2026-06-05 调研 · ⚠️ test 方向已止损）
 
-> ✅ **结论已定（2026-07-01）**：本段讨论的 test action（动态运行时验证）**方向已止损**——test action 于 v0.8.25 删除（理由见「四、止损」）。build 侧「自适应 TDD 批次策略」是唯一落地的借鉴点（大需求分批时每批标 `tdd`/`after`/`none`、build agent 按策略用 shell 实跑、无测试设施自动退化）。下面是当时的对标分析、留档。
+> ✅ **结论已定（2026-07-01）**：本段讨论的 test action（动态运行时验证）**方向已止损**——test action 于 v0.8.25 删除（理由见「四、止损」）。build 侧「自适应 TDD 批次策略」曾是唯一落地的借鉴点（大需求分批时每批标 `tdd`/`after`/`none`、build agent 按策略用 shell 实跑、无测试设施自动退化），**2026-11-30 已随「大需求分批 build」整体删除**。下面是当时的对标分析、留档。
 
 对标四大库（详见 `PRODUCT-COMPARISON.md`）：我们「需求层 + 静态代码层」已到位 / 超越（飞书需求 × git diff + fresh peer 两阶段 review + 确定性后置检查）。当时判断唯一空白 = 测试验证（跑起来验证）：
 
 | 来源 | 借鉴点 | 当时设想落点 | 现状 |
 |---|---|---|---|
-| Superpowers | TDD 红绿闭环（改「build 后补测」）| test ① | ✅ 以「build 侧自适应 TDD」落地 |
+| Superpowers | TDD 红绿闭环（改「build 后补测」）| test ① | ~~以「build 侧自适应 TDD」落地~~（2026-11-30 已删） |
 | GStack | 真浏览器 QA（Playwright）+ diff-aware + 失败生成回归 | test ② | ❌ 止损（需 playwright MCP、ROI 低） |
 | Spec Kit | `/analyze` 跨 artifact 一致性 | 门槛 5 | ❌ 2026-11-13 已拍板不做（review 差异段已覆盖，见「四、止损」） |
 | OpenSpec | archive 合并 delta → 注入 AGENTS.md | learn action | ✅ learn 已落地（先问后落） |
 | 我们独有 | 飞书验收用例作 test 基准 | test 护城河 | ❌ 随 test 止损 |
 
-**当时的关键矛盾（已由止损化解）**：Superpowers TDD（跑单测/e2e）跟「公司没单测、强行做没意义」冲突。校准后判断：对无单测基础的项目、① TDD 落不了地、② 浏览器黑盒 QA 需接 MCP + 维护成本。最终整个 test 动态验证方向止损、只保留 build 侧自适应 TDD。
+**当时的关键矛盾（已由止损化解）**：Superpowers TDD（跑单测/e2e）跟「公司没单测、强行做没意义」冲突。校准后判断：对无单测基础的项目、① TDD 落不了地、② 浏览器黑盒 QA 需接 MCP + 维护成本。最终整个 test 动态验证方向止损（原先保留的 build 侧自适应 TDD 也已于 2026-11-30 删除）。
 
 ### C. harness memory 业界调研（2026-05-26 · ✅ learn 已落地）
 

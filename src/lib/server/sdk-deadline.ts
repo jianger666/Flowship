@@ -33,10 +33,6 @@ export class SdkDeadlineError extends Error {
   }
 }
 
-export const isSdkDeadlineError = (err: unknown): err is SdkDeadlineError =>
-  err instanceof SdkDeadlineError ||
-  (err instanceof Error && err.name === "SdkDeadlineError");
-
 /**
  * 迟到结算收尸（单一入口）：duck-type Agent.close / Run.cancel。
  * 超时后原 promise 仍可能成功——无人收则孤儿 agent / 未消费 Run。

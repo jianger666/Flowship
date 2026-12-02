@@ -6,7 +6,7 @@
  * 现成的 `buildActionInstructionHistory` 只接了推进弹窗，输入条没接。
  *
  * `buildTaskInputHistory` = 两个来源按时间合并：新→旧、去空、相邻相同去重；
- * 划除的 action、事件流里被藏起来的 user_reply（群里别人的提问）与既有两个函数同口径。
+ * 事件流里被藏起来的 user_reply（群里别人的提问）与既有两个函数同口径。
  */
 import { describe, expect, it } from "vitest";
 
@@ -81,7 +81,7 @@ describe("buildTaskInputHistory", () => {
     expect(buildTaskInputHistory(events, actions)).toEqual(["继续"]);
   });
 
-  it("划除的 action 不进历史；群里别人的提问（事件流里被藏起来的 user_reply）不进历史", () => {
+  it("群里别人的提问（事件流里被藏起来的 user_reply）不进历史", () => {
     const events = [
       reply("我自己说的", 100),
       reply("[群消息·来自 张三]\n问个事", 200, {
@@ -89,7 +89,7 @@ describe("buildTaskInputHistory", () => {
         restrictedRunTag: "rt1",
       }),
     ];
-    const actions = [action(1, "被划除的指令", 150, { excluded: true }), action(2, "保留的指令", 160)];
+    const actions = [action(2, "保留的指令", 160)];
     expect(buildTaskInputHistory(events, actions)).toEqual(["保留的指令", "我自己说的"]);
   });
 

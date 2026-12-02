@@ -10,7 +10,8 @@
  *   1. 能插话（Cursor 本地 run）：不停止、把这条插进正在跑的这一轮；
  *   2. 不能（自定义 provider 等）：take → 先救出其余排队 → stop → 用该条起新会话 → 其余排队放回队列
  *      （其余排队消息保留，只打断当前回复）。
- *   客户端按 provider 预判走哪条（lib/queue-banner.predictSendNowMode）：会打断时 tooltip 如实说明并先确认。
+ *   客户端按 provider 预判走哪条（lib/queue-banner.sendNowCopyFor，能不能插话看能力登记表 sendNowSteer）：
+ *   会打断时 tooltip 如实说明并先确认。
  *   不再走 promote + stop（stop 会 failQueuedItems 清整队、含刚置顶那条）。
  *
  * 「排队从无到有」由 chat-view 在订阅到的实时 dispatch 里判定、递增 autoOpenTick 通知（R6-01 / N1，见 queue-banner）。
@@ -19,7 +20,7 @@
 import { QueueBanner, type QueueBannerAdapter, type QueueRow } from "@/components/tasks/queue-banner";
 import { resolveTaskProvider } from "@/lib/agent-provider";
 import { getSettings } from "@/lib/local-store";
-import { predictSendNowMode, sendNowCopy } from "@/lib/queue-banner";
+import { sendNowCopyFor } from "@/lib/queue-banner";
 import { prepareRunArgs } from "@/lib/run-args";
 import {
   fetchChatQueue,
@@ -43,10 +44,6 @@ interface Props {
 export const ChatQueueBanner = ({ task, queuedCount, autoOpenTick }: Props) => {
   const taskId = task.id;
 
-  /** 按窗口绑定的 provider 预判「立即发送」会不会打断当前回复（读设置，只在面板打开后 / 点击时调用） */
-  const currentSendNowMode = () =>
-    predictSendNowMode(resolveTaskProvider(task, getSettings()));
-
   const adapter: QueueBannerAdapter = {
     save: async (row, text) => {
       const updated = await updateChatQueueItem(taskId, row.id, text);
@@ -67,7 +64,13 @@ export const ChatQueueBanner = ({ task, queuedCount, autoOpenTick }: Props) => {
         return "sent";
       };
     },
-    sendNowCopy: () => sendNowCopy(currentSendNowMode()),
+    // 按窗口绑定的 provider 预判「立即发送」会不会打断当前回复（读设置，只在面板打开后 / 点击时调用）
+    sendNowCopy: () =>
+      sendNowCopyFor({
+        kind: "chat",
+        provider: resolveTaskProvider(task, getSettings()),
+        runActive: task.runStatus === "running",
+      }),
   };
 
   return (

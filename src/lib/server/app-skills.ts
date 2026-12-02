@@ -375,10 +375,6 @@ export const deleteSkillBySource = async (
   }
 };
 
-/** 删除 app 自管 skill（兼容旧调用方；完整能力见 deleteSkillBySource） */
-export const deleteAppSkill = async (name: string): Promise<string | null> =>
-  deleteSkillBySource(name, "app");
-
 /**
  * 把 `srcDir` 整个拷成 `dest`，已有的 `dest` 在**新版完整拷好之后**才换掉（review D2b-04）。
  *

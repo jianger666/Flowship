@@ -2,8 +2,8 @@
  * 「把一段文字塞进某个任务的输入框」的跨组件桥（模块级、无 React）。
  *
  * 为什么需要：「引用到对话」的发起方在代码改动面板（Sheet）里，而草稿住在
- * chat 的 EventStream / task 的 TaskTalkComposer 内部——互相拿不到对方的 setState。
- * 输入框组件挂载时按 taskId 注册一个接收函数，面板调 insertIntoComposer 投递即可。
+ * ConversationDock（chat / task 共用的输入区）内部——面板拿不到它的 setState。
+ * 输入区挂载时（hooks/use-conversation-composer）按 taskId 注册一个接收函数，面板调 insertIntoComposer 投递即可。
  */
 
 type Handler = (text: string) => void;

@@ -161,7 +161,8 @@ describe("接线契约", () => {
   });
 
   it("播放器不往输入框塞东西（不再有截帧 / 引用到输入框的通道，composer 侧没有残留注册）", () => {
-    expect(readSrc("src/components/tasks/task-talk-composer.tsx")).not.toContain("registerComposerImages");
+    expect(readSrc("src/components/conversation-dock.tsx")).not.toContain("registerComposerImages");
+    expect(readSrc("src/hooks/use-conversation-composer.ts")).not.toContain("registerComposerImages");
     expect(readSrc("src/components/tasks/event-stream.tsx")).not.toContain("registerComposerImages");
     expect(readSrc("src/lib/composer-insert-bridge.ts")).not.toContain("attachImagesToComposer");
     expect(readSrc("src/components/media/media-player-dock.tsx")).not.toMatch(/composer-insert-bridge/);

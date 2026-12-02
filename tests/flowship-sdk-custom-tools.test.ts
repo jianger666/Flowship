@@ -62,6 +62,10 @@ describe("buildSdkCustomTools", () => {
     expect(dup.hint).toContain("什么都没发");
     expect(dup.hint).toContain("按 action 去重");
     expect(dup.hint).toContain("advance_next");
+    // 与工具描述同口径：skipped_duplicate 只说明占位还在——可能已发出，也可能是上次超时没能确认送达
+    expect(dup.hint).toContain("可能已经发出");
+    expect(dup.hint).toContain("没能确认送达");
+    expect(dup.hint).toContain("去群里看一眼");
 
     for (const outcome of ["sent", "failed", "skipped_no_group", "skipped_bot_not_in_group"]) {
       expect(buildNotifyTestersResult(outcome, "act_9")).toEqual({ ok: true, outcome });

@@ -518,10 +518,10 @@ describe("接线源码契约", () => {
     expect(card).not.toContain("aria-live");
   });
 
-  it("rows.tsx 把 chat / log 形态与仓库路径传给错误卡（开新对话要带上当前工作目录）", () => {
+  it("rows.tsx 把会话形态与仓库路径传给错误卡（开新对话要带上当前工作目录）", () => {
     const at = rows.slice(rows.indexOf("<ErrorCard"));
     const block = at.slice(0, at.indexOf("/>"));
-    expect(block).toMatch(/mode=\{variant === "chat" \? "chat" : "task"\}/);
+    expect(block).toMatch(/mode=\{conversationKindOf\(task\)\}/);
     expect(block).toContain("repoPaths={task.repoPaths}");
   });
 

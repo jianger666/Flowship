@@ -88,7 +88,3 @@ export const dispatchEventStreamSearchFocus = (): void => {
   window.dispatchEvent(new CustomEvent(EVENT_STREAM_SEARCH_FOCUS_EVENT));
 };
 
-export const dispatchPaneSearchFocus = (scope: PaneSearchScope): void => {
-  if (scope === "artifact") dispatchArtifactSearchFocus();
-  else dispatchEventStreamSearchFocus();
-};

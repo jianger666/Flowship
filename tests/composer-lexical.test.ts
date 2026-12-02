@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   $createParagraphNode,
   $createTextNode,
@@ -53,12 +53,6 @@ const H = (await import(/* @vite-ignore */ pathToFileURL(historyEntry).href)) as
     delay: number,
   ) => () => void;
 };
-
-// token 节点只用到 ui/skill-token 里的 class 常量；该文件含 JSX、node 测试环境不能直接加载
-vi.mock("@/components/ui/skill-token", () => ({
-  SKILL_TOKEN_CLASS: "skill-token",
-  FILE_TOKEN_CLASS: "file-token",
-}));
 
 const settle = () => new Promise<void>((r) => setTimeout(r, 0));
 

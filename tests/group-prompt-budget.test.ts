@@ -30,7 +30,8 @@
  *                                            排队 / 回复他人消息时只带为真的半句（102B / 241B）
  *   denied                      271     183    去掉一句只对部分工具成立的括号解释
  *   restricted.sessionLine        —     285    旁路提示词一句话（上一轮曾是 915）
- *   _super.md                 38659   38659    持平：无常驻群文案
+ *   _super.md                 38659   17387    压缩（工具手册 / USER_MESSAGE / ask_user 的重复删掉，单一源 = 消息脚注与工具 description）；仍无常驻群文案
+ *                                            （16986 → 17387：审代码 r30 补回的硬约束——advance_next 的 custom / dev 必填参数、登记 ≠ 执行；上限 17500 不变）
  */
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -199,12 +200,12 @@ describe("体量：每个群相关的 AI 可见面都在预算内（超了先删
     });
   }
 
-  it("prompts/_super.md 整体不超过 39000B（现 38659B）：每个任务都付这笔钱，群专属内容不许往里加", () => {
+  it("prompts/_super.md 整体不超过 17500B（现 17387B）：每个任务都付这笔钱，群专属内容不许往里加", () => {
     const sup = readFileSync(path.join(root, "prompts/_super.md"), "utf-8");
     expect(
       bytes(sup),
       "`_super.md` 常驻在每个任务里。要加内容先删等量旧内容；群专属的规矩放「消息自带的尾注」（OWNER_GROUP_NOTE 一类），别放这里。",
-    ).toBeLessThanOrEqual(39000);
+    ).toBeLessThanOrEqual(17500);
   });
 });
 

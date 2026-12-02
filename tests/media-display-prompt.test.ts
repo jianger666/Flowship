@@ -11,7 +11,11 @@
  *      「先给目录、再列一串文件名」的反例必须写清；
  *   3. 接线对：chat 起手 prompt（真调拼装函数）和任务 super prompt（真调 buildSuperPromptWithBudget，含预算字节、极小预算也不被裁）
  *      都带主提示词；skill 在 chat / task 的 skill 索引里可见、随包；群答疑只读 prompt / 其他 prompt 不带，
- *      且全仓只有两个文件引用这个 helper（新增引用方必须有人来改这条测试 = 有人 review）。
+ *      且全仓只有三个文件引用这个 helper（chat-runner / task-prompts / chat-pending；新增引用方必须有人来改这条测试 = 有人 review）。
+ *   4. 每轮路径提醒（2026-11-30：起手规则在长会话里会漂、对已经在跑的会话更是根本没有）：chat 的 composeChatPrompt、
+ *      任务 / one-shot 的 buildAgentMessage（user_message / next_action / user_reply 三种）每轮末尾带同一句；
+ *      回复会原文发到飞书群的不带：群里别人发来的 user_message（标志位）、属主在群里说的话（尾注带群规则，看最终文本，第 35 轮 P2-1）；
+ *      措辞里的每个说法（目录 / 裸文件名点不开、相对路径按任务 cwd 解析）喂真 looksLikePath / resolveLocalFileAbsolute / MarkdownText 钉住。
  *
  * 不在这里验证：模型看到这段后是否真的照写（需要真模型，靠手测）、真实界面点击后开播放器（没有 jsdom / 浏览器）。
  */
@@ -28,6 +32,7 @@ import {
   LocalFilePreviewContext,
   resolveLocalFileAbsolute,
 } from "@/components/ui/local-file-preview-context";
+import { GROUP_REPLY_WHERE, buildOwnerGroupNote } from "@/lib/group-non-owner-prompt";
 import { AUDIO_EXTS, VIDEO_EXTS, detectMediaKind } from "@/lib/media/media-kind";
 import {
   extractMediaRefsFromMarkdown,
@@ -35,12 +40,17 @@ import {
   resolveMediaRef,
 } from "@/lib/media/media-ref";
 import { looksLikePath } from "@/lib/path-utils";
-import { __buildChatInitialPromptForTest } from "@/lib/server/chat-runner";
+import { buildAgentMessage, buildReadonlyUserMessage } from "@/lib/server/chat-pending";
+import { __buildChatInitialPromptForTest, composeChatPrompt } from "@/lib/server/chat-runner";
 import {
   MEDIA_DISPLAY_PROMPT_TITLE,
+  MEDIA_DISPLAY_REMINDER,
   MEDIA_DISPLAY_SKILL_NAME,
   mediaDisplayPromptSection,
+  mediaDisplayReminder,
+  shouldAppendMediaReminder,
 } from "@/lib/server/media-display-prompt";
+import { composeUserTurnText } from "@/lib/server/user-turn";
 import { loadSkills, renderSkillsForPrompt, scanSkillsDir } from "@/lib/server/skills-loader";
 import { buildSuperPromptWithBudget } from "@/lib/server/task-prompts";
 import { getTaskCwd } from "@/lib/server/task-worktrees";
@@ -59,6 +69,20 @@ const render = (md: string, baseDir?: string): string =>
         MediaMessageScope,
         { text: md, baseDir } as never,
         createElement(MarkdownText, { text: md, baseDir }),
+      ),
+    ),
+  );
+
+/** 普通文件链接（LocalFileLink）要读 LocalFilePreviewContext：给一个什么都不做的桩 */
+const renderWithPreview = (md: string, baseDir?: string): string =>
+  renderToStaticMarkup(
+    createElement(
+      LocalFilePreviewContext.Provider,
+      { value: { open: () => {}, ide: "cursor" } },
+      createElement(
+        ImagePreviewProvider,
+        null,
+        createElement(MediaMessageScope, { text: md, baseDir } as never, createElement(MarkdownText, { text: md, baseDir })),
       ),
     ),
   );
@@ -148,20 +172,6 @@ describe("R7-15：绝对路径是唯一可靠的写法（真 looksLikePath + res
     // 且示例确实出现在主提示词的行内代码里（不是测试自己编的）
     for (const p of EXAMPLE_PATHS) expect(inlineCodeTokens(section), p).toContain(p);
   });
-
-  /** 普通文件链接（LocalFileLink）要读 LocalFilePreviewContext：给一个什么都不做的桩 */
-  const renderWithPreview = (md: string, baseDir?: string): string =>
-    renderToStaticMarkup(
-      createElement(
-        LocalFilePreviewContext.Provider,
-        { value: { open: () => {}, ide: "cursor" } },
-        createElement(
-          ImagePreviewProvider,
-          null,
-          createElement(MediaMessageScope, { text: md, baseDir } as never, createElement(MarkdownText, { text: md, baseDir })),
-        ),
-      ),
-    );
 
   it("示例路径真渲染：mp4 是播放入口，jpg 变成可点的文件链接（不是普通 <code>）", () => {
     const mp4 = renderWithPreview("`/Users/xxx/out/final.mp4`", CWD);
@@ -596,8 +606,251 @@ describe("任务 super prompt（真调 buildSuperPromptWithBudget）", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// 每轮路径提醒（2026-11-30）：起手规则只在会话第一条消息里出现一次，长会话里会漂、对已经在跑的会话更是根本没有，
+// 所以每轮消息末尾再带同一句。钉两件事：句子本身（单一来源 / 体量 / 通用 / 说的话对得上真解析器）、接线（出现在哪、不出现在哪）
+// ---------------------------------------------------------------------------
+
+describe("每轮路径提醒（mediaDisplayReminder）", () => {
+  const reminder = mediaDisplayReminder();
+  const tail = `\n\n${reminder}`;
+  const CWD = "/Users/me/task";
+
+  describe("句子本身", () => {
+    it("单一来源：函数返回常量；单行；每轮都要花的字节有上限（≤ 260），也不能被掏空", () => {
+      expect(reminder).toBe(MEDIA_DISPLAY_REMINDER);
+      expect(reminder).not.toContain("\n");
+      const bytes = Buffer.byteLength(reminder, "utf-8");
+      expect(bytes).toBeLessThanOrEqual(260);
+      expect(bytes).toBeGreaterThan(100);
+    });
+
+    it("口径：括号 +「系统提醒，不用回应」（防被当成用户的话去答）；要求完整绝对路径的行内代码；点名几种错写法", () => {
+      expect(reminder.startsWith("（系统提醒，不用回应：")).toBe(true);
+      expect(reminder.endsWith("）")).toBe(true);
+      for (const s of ["完整绝对路径", "行内代码", "目录", "「目录+文件名」", "裸文件名", "相对路径"]) {
+        expect(reminder, s).toContain(s);
+      }
+    });
+
+    it("相对路径说的是「常指错地方」，不是「都点不开」（任务目录内的相对路径能解析，那样说是夸大）", () => {
+      expect(reminder).toContain("相对路径也常指错地方");
+      expect(reminder).not.toContain("都点不开");
+    });
+
+    it("通用表述：不针对场景 / 用词，不带示例（示例只在起手规则里，免得每轮重复、被模型照抄）", () => {
+      expect(reminder).not.toMatch(/听|试听|下载|目录里|成片放哪|给我|封面|截图|音频|视频|图片/);
+      expect(reminder).not.toContain("`");
+      expect(reminder).not.toMatch(/\/Users|https?:|\.mp4|\.jpg/);
+    });
+
+    it("不手抄：prompts/_shared.md / _super.md / skill 里没有这句（纯 md 引不了 helper，抄了必漂移）", () => {
+      for (const rel of ["prompts/_shared.md", "prompts/_super.md", SKILL_REL]) {
+        expect(readSrc(rel), rel).not.toContain("系统提醒，不用回应");
+      }
+    });
+
+    it("说的每件事都对得上真解析器：目录、裸文件名点不开；相对路径只按任务 cwd 解析；完整绝对路径稳", () => {
+      // 目录：以 / 结尾的绝对 / 相对目录都不是入口——looksLikePath 要求最后一段非空且带 `.`
+      // （截图里 AI 列的就是 `发布_上_175/` 这种相对子目录）
+      for (const dir of ["/Users/xxx/marathon/", "发布_上_175/", "out/封面/"]) {
+        expect(looksLikePath(dir), dir).toBe(false);
+        const html = renderWithPreview(`\`${dir}\``, CWD);
+        expect(html, dir).toContain("<code");
+        expect(html, dir).not.toMatch(/<a[ >]|<button/);
+      }
+      // 「目录+文件名」整条回复复现一遍：目录和每个裸文件名都是普通 <code>，一个入口都没有
+      const wrong = "封面在 `/Users/xxx/marathon/发布_上_175/`：`封面_抖音_竖3x4.jpg`、`封面_抖音_横4x3.jpg`";
+      const wrongHtml = renderWithPreview(wrong, CWD);
+      expect(wrongHtml).toContain("<code");
+      expect(wrongHtml).not.toMatch(/<a[ >]|<button/);
+      // 相对路径：没有 baseDir 解析不了；有 baseDir 就拼到任务目录下（文件不在那里就指错地方）——所以措辞是「常指错地方」
+      // （裸文件名 / `~/` 的解析细节见上面 R7-15 describe 的反例 1 ~ 3，这里不重复）
+      const rel = "发布_上_175/封面_抖音_竖3x4.jpg";
+      expect(looksLikePath(rel)).toBe(true);
+      expect(resolveLocalFileAbsolute(rel)).toBeNull();
+      expect(resolveLocalFileAbsolute(rel, CWD)?.absolute).toBe(`${CWD}/${rel}`);
+      // 完整绝对路径：有无 baseDir 都一样，渲染成可点的文件链接（不是普通 <code>）
+      const abs = "/Users/xxx/marathon/发布_上_175/封面_抖音_竖3x4.jpg";
+      expect(looksLikePath(abs)).toBe(true);
+      expect(resolveLocalFileAbsolute(abs)?.absolute).toBe(abs);
+      expect(resolveLocalFileAbsolute(abs, CWD)?.absolute).toBe(abs);
+      const absHtml = renderWithPreview(`\`${abs}\``, CWD);
+      expect(absHtml).not.toContain("<code");
+      expect(absHtml).toMatch(/<a[ >]|<button/);
+    });
+  });
+
+  /**
+   * 属主在需求群里 @ 机器人说话：group-route 经 agentContext 把尾注（buildOwnerGroupNote）交给注入链，
+   * 注入链用 composeUserTurnText 拼成「原文 + 尾注」——这里走同一条拼法，不手写一份「长得像」的文本。
+   * 第 35 轮评审 P2-1：这类消息原来末尾仍带「写完整绝对路径」，而尾注刚说过「别出现产物文件路径」，两句相反、提醒还排在最后。
+   */
+  const ownerGroupTurn = (text: string, note: string = buildOwnerGroupNote()): string =>
+    composeUserTurnText({ skillDirective: "", text, contexts: [note], hasAttachments: false });
+
+  describe("回复会原文发到飞书群的消息不带（shouldAppendMediaReminder）", () => {
+    it("判据：正文里带着群回复规则（GROUP_REPLY_WHERE）就不带；没带的照常带", () => {
+      expect(shouldAppendMediaReminder("把成品发我")).toBe(true);
+      expect(shouldAppendMediaReminder("")).toBe(true);
+      expect(shouldAppendMediaReminder(`看下进度（${GROUP_REPLY_WHERE}）`)).toBe(false);
+    });
+
+    it("属主群消息尾注的三种形态：回群的两种（含空 @ 回复他人时不替它担保身份）不带；占格排队 / 只回 Flowship 的那种带", () => {
+      // 回复会发到群：不带（identity 只管「这是所有者说的」那句，与回复去向无关）
+      expect(shouldAppendMediaReminder(ownerGroupTurn("帮我看下"))).toBe(false);
+      expect(shouldAppendMediaReminder(ownerGroupTurn("帮我看下", buildOwnerGroupNote({ identity: false })))).toBe(false);
+      // 排队 / 推进占格时没有回群登记：这一轮的回复只去 Flowship，尾注里没有群规则 → 路径提醒是有用的
+      const flowshipOnly = buildOwnerGroupNote({ replyToGroup: false });
+      expect(flowshipOnly).not.toContain(GROUP_REPLY_WHERE);
+      expect(shouldAppendMediaReminder(ownerGroupTurn("帮我看下", flowshipOnly))).toBe(true);
+    });
+  });
+
+  describe("接线：chat", () => {
+    it("composeChatPrompt（普通 send 与 steer 共用）：正文 / 附件段之后带一句、只一份", () => {
+      expect(composeChatPrompt("你好")).toBe(`你好${tail}`);
+      const p = composeChatPrompt("看下", ["/tmp/a.png"], ["/tmp/b.txt"]);
+      expect(p.endsWith(tail)).toBe(true);
+      expect(p.indexOf("[ATTACHED_PATHS]")).toBeLessThan(p.indexOf(reminder));
+      expect(p.split(reminder)).toHaveLength(2);
+    });
+
+    it("属主在需求群里说的话：整条消息里没有路径提醒，群尾注（别出现产物路径）才是最后一段；带附件也一样", () => {
+      const text = ownerGroupTurn("帮我看下这张图");
+      const plain = composeChatPrompt(text);
+      expect(plain).toBe(text);
+      expect(plain).not.toContain(reminder);
+      expect(plain.endsWith(buildOwnerGroupNote())).toBe(true);
+      const withFiles = composeChatPrompt(text, ["/tmp/a.png"], ["/tmp/b.txt"]);
+      expect(withFiles).not.toContain(reminder);
+      // 附件段在尾注之后、仍是消息的一部分（只是提醒没了）
+      expect(withFiles).toContain("[ATTACHED_PATHS]");
+      expect(withFiles.indexOf(GROUP_REPLY_WHERE)).toBeLessThan(withFiles.indexOf("[ATTACHED_PATHS]"));
+    });
+
+    it("占格排队 / 只回 Flowship 的群消息（replyToGroup:false 的尾注）仍带：这一轮的回复不发到群里", () => {
+      const text = ownerGroupTurn("帮我看下", buildOwnerGroupNote({ replyToGroup: false }));
+      expect(composeChatPrompt(text).endsWith(`${text}${tail}`)).toBe(true);
+    });
+  });
+
+  describe("接线：任务 / one-shot（buildAgentMessage）", () => {
+    const ack = (actionType: "plan" | "ship") => ({
+      actionId: "act_1",
+      artifactPath: "actions/1-x.md",
+      actionType,
+    });
+
+    it("user_message：普通插话 / 带附件 / 定时触发 / 产出审阅中（含提测）→ 提醒是整条消息的最后一段、只一份", () => {
+      const variants: Record<string, string> = {
+        普通插话: buildAgentMessage({ kind: "user_message", text: "改下标题" }),
+        带附件: buildAgentMessage({
+          kind: "user_message",
+          text: "看下这个",
+          imagePaths: ["/tmp/a.png"],
+          attachmentPaths: ["/tmp/b.txt"],
+        }),
+        定时触发: buildAgentMessage({ kind: "user_message", text: "[SCHEDULE_FIRED id=1]", scheduled: true }),
+        产出审阅中: buildAgentMessage({ kind: "user_message", text: "再改下", ackContext: ack("plan") }),
+        提测审阅中: buildAgentMessage({ kind: "user_message", text: "再改下", ackContext: ack("ship") }),
+      };
+      for (const [name, t] of Object.entries(variants)) {
+        expect(t.endsWith(tail), name).toBe(true);
+        expect(t.split(reminder), name).toHaveLength(2);
+      }
+      const withFiles = variants["带附件"]!;
+      expect(withFiles.indexOf("[ATTACHED_PATHS]")).toBeLessThan(withFiles.indexOf(reminder));
+      // 抬头 + 正文没被挪动
+      expect(variants["普通插话"]!.startsWith("[USER_MESSAGE]\n\n改下标题\n")).toBe(true);
+    });
+
+    it("群里别人（非属主 / 机器人）发来的不带：回复发到群里是纯文本、群成员没有 Flowship 预览", () => {
+      // （受限只答疑那条「约束段必须是整条消息的最后一段」由 group-non-owner-guard.test.ts 钉着）
+      const cases: Record<string, string> = {
+        受限只答疑: buildAgentMessage({
+          kind: "user_message",
+          text: "进度如何",
+          groupNonOwnerGuard: { name: "小王" },
+        }),
+        机器人同权: buildAgentMessage({
+          kind: "user_message",
+          text: "你好",
+          groupBotEtiquette: { name: "某机器人" },
+        }),
+        真人同权: buildAgentMessage({
+          kind: "user_message",
+          text: "帮我看下",
+          groupNonOwnerOpen: { name: "小李" },
+        }),
+      };
+      for (const [name, t] of Object.entries(cases)) expect(t, name).not.toContain(reminder);
+    });
+
+    it("属主在需求群里说的话（尾注经 agentContext 拼进正文）也不带：群尾注说「别出现产物路径」，提醒不能排在它后面说相反的", () => {
+      const withNote = buildAgentMessage({ kind: "user_message", text: ownerGroupTurn("进度如何") });
+      expect(withNote).not.toContain(reminder);
+      expect(withNote).toContain(GROUP_REPLY_WHERE);
+      // 默认脚注仍在、抬头 + 原文没被挪动（只是少了最后那句提醒）
+      expect(withNote.startsWith("[USER_MESSAGE]\n\n进度如何\n\n")).toBe(true);
+      expect(withNote).toContain("这是任务过程中用户的插话");
+      // 带附件、产出审阅中（ackContext）同理：判据只看最终文本，不分这些变体
+      expect(
+        buildAgentMessage({
+          kind: "user_message",
+          text: ownerGroupTurn("看下这个"),
+          attachmentPaths: ["/tmp/b.txt"],
+        }),
+      ).not.toContain(reminder);
+      expect(
+        buildAgentMessage({ kind: "user_message", text: ownerGroupTurn("再改下"), ackContext: ack("plan") }),
+      ).not.toContain(reminder);
+      // 对照：同一条话不是在群里说的（输入条 / 私聊）→ 照常带；占格排队的群消息（只回 Flowship）→ 照常带
+      expect(buildAgentMessage({ kind: "user_message", text: "进度如何" }).endsWith(tail)).toBe(true);
+      expect(
+        buildAgentMessage({
+          kind: "user_message",
+          text: ownerGroupTurn("进度如何", buildOwnerGroupNote({ replyToGroup: false })),
+        }).endsWith(tail),
+      ).toBe(true);
+    });
+
+    it("next_action / user_reply 同样带：推进 action、ask_user 答案这几轮 AI 也会向用户交付文件——最后一段、只一份、信号头仍在开头", () => {
+      const nextBase = {
+        kind: "next_action" as const,
+        nextActionId: "act_2",
+        nextActionType: "build" as const,
+        nextN: 2,
+        nextArtifactPath: "actions/2-build.md",
+      };
+      const variants: Record<string, string> = {
+        推进action: buildAgentMessage({ ...nextBase, text: "按计划做" }),
+        推进action带附件: buildAgentMessage({ ...nextBase, text: "按计划做", attachmentPaths: ["/tmp/b.txt"] }),
+        推进action没有指令文本: buildAgentMessage({ ...nextBase, text: "" }),
+        ask答案: buildAgentMessage({ kind: "user_reply", text: "选 A" }),
+        ask答案带图: buildAgentMessage({ kind: "user_reply", text: "选 A", imagePaths: ["/tmp/a.png"] }),
+      };
+      for (const [name, t] of Object.entries(variants)) {
+        expect(t.endsWith(tail), name).toBe(true);
+        expect(t.split(reminder), name).toHaveLength(2);
+      }
+      expect(variants["推进action"]!.startsWith("[NEXT_ACTION ")).toBe(true);
+      expect(variants["ask答案"]!.startsWith("[USER_REPLY]\n\n选 A\n")).toBe(true);
+      // 附件段在提醒之前
+      const withFiles = variants["推进action带附件"]!;
+      expect(withFiles.indexOf("[ATTACHED_PATHS]")).toBeLessThan(withFiles.indexOf(reminder));
+      const withImage = variants["ask答案带图"]!;
+      expect(withImage.indexOf("[ATTACHED_IMAGES]")).toBeLessThan(withImage.indexOf(reminder));
+    });
+
+    it("只读答疑消息不带（群里受限问答走 buildReadonlyUserMessage，不经 buildAgentMessage）", () => {
+      expect(buildReadonlyUserMessage({ text: "进度如何" })).not.toContain(reminder);
+    });
+  });
+});
+
 describe("不该注入的地方没注入", () => {
-  it("全仓只有 chat-runner 与 task-prompts 引用这个 helper（新增引用方要来改这条测试）", () => {
+  it("全仓只有 chat-runner / task-prompts / chat-pending 引用这个 helper（新增引用方要来改这条测试）", () => {
     const hits: string[] = [];
     const walk = (dir: string) => {
       for (const name of readdirSync(dir)) {
@@ -610,6 +863,7 @@ describe("不该注入的地方没注入", () => {
     };
     walk(path.join(ROOT, "src"));
     expect(hits.sort()).toEqual([
+      "src/lib/server/chat-pending.ts",
       "src/lib/server/chat-runner.ts",
       "src/lib/server/media-display-prompt.ts",
       "src/lib/server/task-prompts.ts",

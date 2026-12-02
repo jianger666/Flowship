@@ -26,7 +26,6 @@ import type {
   ActionType,
   DevPushMode,
   ModelSelection,
-  ReplanMode,
   Task,
   TaskEvent,
 } from "@/lib/types";
@@ -45,12 +44,8 @@ export interface ResumeAdvanceInput {
   reuseAgent: boolean;
   /** 沿用被打断 action 的模型；该 action 记的提供方与当前提供方不一致（切过家）时不传，交给 prepareRunArgs 用当前家默认 */
   model?: ModelSelection;
-  /** 仅 build：原样沿用上次勾选的批次 effectiveId（空 / 无 = 自由改动，不传） */
-  requestedBatchIds?: string[];
   /** 仅 dev：原样沿用（老数据没存则不传，服务端缺省 direct） */
   devPushMode?: DevPushMode;
-  /** 仅 plan：原样沿用 */
-  replanMode?: ReplanMode;
   /** 仅 custom：定义 id（缺失的 custom 不会走到这里，见 findInterruptedAction） */
   customActionId?: string;
 }
@@ -96,7 +91,7 @@ const latestActionOf = (actions: readonly ActionRecord[]): ActionRecord | null =
  *  2. 没归档、不是终态（merged / abandoned）；
  *  3. 没有 action 在跑、任务也不是 running（已有新一轮在跑就不该再起一条）；
  *  4. 没在等提问答案（与顶部「推进」按钮同口径：推进会绕开未答的 ask）；
- *  5. **最近一个** action（n 最大）status=error 且未被划除（更早的失败 action 不给入口，免得回头重跑几天前的指令）；
+ *  5. **最近一个** action（n 最大）status=error（更早的失败 action 不给入口，免得回头重跑几天前的指令）；
  *  6. 事件流里最近一条 action 级 error 是 boot-recovery 标记，且不早于该 action 的 startedAt
  *     （boot-recovery 事件不带 actionId，用时间兜住「标记属于更早的 action」）；
  *  7. 这条 boot-recovery 事件没有标 `actionWasRunning: false`——false = 开机恢复翻 error 时该 action 并没在跑
@@ -111,7 +106,7 @@ export const findInterruptedAction = (task: ResumeTaskView): ActionRecord | null
   if (task.runStatus === "running") return null;
   if (task.actions.some((a) => a.status === "running")) return null;
   const latest = latestActionOf(task.actions);
-  if (!latest || latest.status !== "error" || latest.excluded) return null;
+  if (!latest || latest.status !== "error") return null;
   if (findPendingAskEvent(task.events)) return null;
   const lastError = findLastActionError(task.events);
   if (!lastError || !isBootRecoveryError(lastError) || lastError.ts < latest.startedAt) return null;
@@ -128,7 +123,7 @@ export const findInterruptedAction = (task: ResumeTaskView): ActionRecord | null
  *  - 通用：actionType、userInstruction 原文、reuseAgent=false；
  *  - 模型：沿用 action.agentModel，但 action.agentProvider 与 `provider`（当前 task 提供方）对不上时丢弃——
  *    旧家模型 id 在新家无效（同 task-model.resolveSessionModel 的跨家守卫，复用 actionProviderMatches 单一判定）；
- *  - build：requestedBatchIds（非空才带）；dev：devPushMode；plan：replanMode；custom：customActionId。
+ *  - dev：devPushMode；custom：customActionId。
  */
 export const buildResumeAdvanceInput = (
   action: ActionRecord,
@@ -143,12 +138,7 @@ export const buildResumeAdvanceInput = (
     userInstruction: action.userInstruction,
     reuseAgent: false,
     model,
-    requestedBatchIds:
-      action.type === "build" && action.requestedBatchIds?.length
-        ? [...action.requestedBatchIds]
-        : undefined,
     devPushMode: action.type === "dev" ? action.devPushMode : undefined,
-    replanMode: action.type === "plan" ? action.replanMode : undefined,
     customActionId: action.type === "custom" ? action.customActionId : undefined,
   };
 };

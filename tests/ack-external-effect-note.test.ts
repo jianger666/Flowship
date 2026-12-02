@@ -16,6 +16,7 @@ import {
   buildAgentMessage,
   buildExternalEffectNote,
 } from "../src/lib/server/chat-pending";
+import { mediaDisplayReminder } from "../src/lib/server/media-display-prompt";
 import type { ActionType } from "../src/lib/types";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -66,10 +67,16 @@ describe("提测 / 联调：产出审阅中的消息多一段「重新交卷 ≠
   });
 
   it("补充段紧跟在原脚注后面（另起一行），而不是替换它", () => {
+    // 每轮路径提醒（media-display-prompt）是整条消息的最后一段：先摘掉，再比脚注部分
+    const tail = `\n\n${mediaDisplayReminder()}`;
     const base = acked(undefined);
     const ship = acked("ship");
-    expect(ship.startsWith(base)).toBe(true);
-    expect(ship.slice(base.length)).toBe(`\n${buildExternalEffectNote("ship")}`);
+    expect(base.endsWith(tail)).toBe(true);
+    expect(ship.endsWith(tail)).toBe(true);
+    const baseNote = base.slice(0, -tail.length);
+    const shipNote = ship.slice(0, -tail.length);
+    expect(shipNote.startsWith(baseNote)).toBe(true);
+    expect(shipNote.slice(baseNote.length)).toBe(`\n${buildExternalEffectNote("ship")}`);
   });
 
   it("plan / build / review / 自定义 / 没传类型：脚注与改动前完全一致（没有这段）", () => {
@@ -103,20 +110,17 @@ describe("提测 / 联调：产出审阅中的消息多一段「重新交卷 ≠
 describe("提示词与接线", () => {
   const read = (...p: string[]) => readFileSync(path.join(root, ...p), "utf-8");
 
-  it("_super.md 的〈产出审阅中〉规则里有同样的说明，且仍保留先交卷的原句", () => {
+  // 「重新交卷 ≠ 再对外做一遍」「先交卷后说话」的单一源是上面的消息脚注（随〈产出审阅中〉消息强制带上、离生成点最近），
+  // _super.md 不再抄一份——它只管「点名要跑一个 action」这条通用规则（用户说再提测 / 再联调就是点名，登记新 action、不在当前 action 里替它干活）。
+  it("_super.md：点名要跑 action（含再提测 / 再联调）→ advance_next 登记、不在当前 action 里替它干活；脚注里的对外几步说明不再在 _super.md 抄一份", () => {
     const md = read("prompts", "_super.md");
-    expect(md).toContain("提测 / 联调（ship / dev）的〈产出审阅中〉");
-    expect(md).toContain("不等于再提测一遍");
-    expect(md).toContain("先做该做的（问类查清、改类改完），再调 `submit_work`（同 action_id）重新交卷");
-  });
-
-  it("_super.md：用户说再提测 / 再联调 = 点名要跑 action，登记新 action、不在当前 action 里做对外那几步（不再与点名规则打架）", () => {
-    const md = read("prompts", "_super.md");
-    expect(md).toContain("点名要跑 action");
-    expect(md).toContain("不要在当前 action 里做对外那几步");
-    expect(md).toContain("登记新的提测 / 联调 action");
+    expect(md).toContain("先看是不是「点名要跑一个 action」");
+    expect(md).toContain("也不在当前 action 里替它干活");
+    expect(md).toContain("直接 `advance_next` 登记");
     // 旧口径：「用户明确说了要再提测…才去做对外那几步」会让 AI 在当前 action 里直接做
     expect(md).not.toContain("才去做对外那几步");
+    // 单一源：这段说明只在脚注里
+    expect(md).not.toContain("不等于再提测一遍");
   });
 
   it("_shared.md §5.1：ship 只改本地时写「仅本地改动、未推送」", () => {

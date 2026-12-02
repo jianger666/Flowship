@@ -290,7 +290,6 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
       "ask_user",
       "submit_mr",
       "set_feishu_testers",
-      "set_plan_batches",
       "create_custom_action",
       "notify_group_testers",
     ]) {

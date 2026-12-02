@@ -422,6 +422,15 @@ describe("groupOpenTurnToolDenied：兄弟入口按入参拒（要所有者开�
     ["browser_permissions", { action: "deny", permission: "camera" }, true],
     ["browser_permissions", { action: "reset" }, true],
     ["browser_permissions", { action: "list" }, false],
+    // browser_user_activity：整个工具都拒（所有者的操作记录）；browser_record：停止 / 导出带用户动作时间线、开始 / 状态不带
+    ["browser_user_activity", {}, true],
+    ["browser_user_activity", { limit: 5 }, true],
+    ["browser_record", { action: "stop" }, true],
+    ["browser_record", { action: " EXPORT " }, true],
+    ["browser_record", { action: "export_activity" }, true],
+    ["browser_record", { action: "export_activity", format: "markdown" }, true],
+    ["browser_record", { action: "start" }, false],
+    ["browser_record", { action: "status" }, false],
     // create_custom_action：整个工具都拒（入参怎么写都一样）
     [CUSTOM_ACTION, { label: "x", skill: "y" }, true],
     [CUSTOM_ACTION, {}, true],
@@ -455,7 +464,7 @@ describe("groupOpenTurnToolDenied：兄弟入口按入参拒（要所有者开�
 describe("同权轮：真实的浏览器工具（假 bridge）——名字对账；被拒时一次主进程请求都没发出去", () => {
   let fake: ReturnType<typeof installFakeBrowser> | null = null;
   beforeEach(() => {
-    __resetBrowserSettingsForTest({ advancedTools: true }); // 高级调试组默认关；恒拒表里有 browser_debug / perf / network_rules，对账它们要显式打开
+    __resetBrowserSettingsForTest({ advancedTools: true }); // 高级调试组虽已默认开，这里显式打开是为了不依赖默认值；恒拒表里有 browser_debug / perf / network_rules / record，对账它们要它开着
     fake = installFakeBrowser({ evaluate: () => ({ type: "number", value: 2 }) });
   });
   afterEach(() => {
@@ -502,6 +511,7 @@ describe("同权轮：真实的浏览器工具（假 bridge）——名字对账
       ["browser_perf", ["action", "heap_snapshot"]],
       ["browser_network_rules", ["action", "mock"]],
       ["browser_permissions", ["action", "grant", "deny", "reset"]],
+      ["browser_record", ["action", "stop", "export", "export_activity"]],
     ];
     for (const [name, words] of need) {
       const s = schemaOf(name);
@@ -518,6 +528,9 @@ describe("同权轮：真实的浏览器工具（假 bridge）——名字对账
     ["browser_network_rules", { action: "mock", pattern: "https://example.com/*", status: 200, body: "alert(1)" }],
     ["browser_permissions", { action: "grant", permission: "geolocation" }],
     ["browser_permissions", { action: "reset" }],
+    ["browser_user_activity", {}],
+    ["browser_record", { action: "stop" }],
+    ["browser_record", { action: "export_activity" }],
   ] as const)("同权轮：真实的 %s（%j）被拒，主进程一次请求都没收到", async (name, args) => {
     beginOpen();
     const r = await invokeFlowshipTool(browserTool(name), { ...args }, "tok", { taskId: TASK });
@@ -535,6 +548,8 @@ describe("同权轮：真实的浏览器工具（假 bridge）——名字对账
     ["browser_debug", { action: "list_breakpoints" }],
     ["browser_network_rules", { action: "list" }],
     ["browser_permissions", { action: "list" }],
+    ["browser_record", { action: "start" }],
+    ["browser_record", { action: "status" }],
   ] as const)("同权轮：这些兄弟工具的其余动作照常——真实的 %s（%j）走到了主进程", async (name, args) => {
     beginOpen();
     const r = await invokeFlowshipTool(browserTool(name), { ...args }, "tok", { taskId: TASK });
@@ -574,6 +589,8 @@ describe("拒绝文案：只陈述「这一次调用被拒」，不承诺「绝�
         ["browser_perf", { action: "heap_snapshot" }],
         ["browser_network_rules", { action: "mock" }],
         ["browser_permissions", { action: "grant" }],
+        ["browser_user_activity", {}],
+        ["browser_record", { action: "stop" }],
       ] as const
     ).map(([n, a]): [string, string] => [n, groupOpenTurnToolDenied(n, { ...a }) ?? ""]),
   ];

@@ -35,11 +35,10 @@ describe("isBootInfoText", () => {
     for (const t of BOOT_TEXTS) expect(isBootInfoText(t)).toBe(true);
   });
 
-  it("操作反馈不命中：停止标记 / 批次通知 / 已回复", () => {
+  it("操作反馈不命中：停止标记 / 已回复", () => {
     expect(
       isBootInfoText("用户停止了 出方案 action（agent 已中断、可重新「推进」）"),
     ).toBe(false);
-    expect(isBootInfoText("本次新增 1 个批次，已并入方案")).toBe(false);
     expect(isBootInfoText("已回复")).toBe(false);
     expect(isBootInfoText("已完成，产出已更新，请审阅。")).toBe(false);
   });

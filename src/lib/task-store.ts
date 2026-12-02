@@ -10,7 +10,7 @@
  * - `watchChatStream` → `watchTaskStream`（路由 watch-chat → watch-task）
  * - `appendEvent` 入参 phase → actionId
  * - （2026-11-12 起 `finalizeTask` 客户端函数与对应的 finalize 接口已删：UI 不再有「已合入 / 放弃」入口，终结统一走归档；
- *   服务端 task-runner 里的 `finalizeTask` 函数还留着，但生产代码里已没有调用方、只有测试在用）
+ *   2026-11-30 起服务端 task-runner 里的 `finalizeTask` 也已删）
  */
 
 import type { McpServerConfig, ModelSelection } from "@cursor/sdk";
@@ -499,14 +499,8 @@ export const setTaskPinned = async (
   return data.task;
 };
 
-// 会话管理：归档 / 取消归档（PATCH /api/tasks/[id]）
-export const setTaskArchived = async (
-  id: string,
-  archived: boolean,
-): Promise<Task> => (await setTaskArchivedWithReport(id, archived)).task;
-
 /**
- * 同 {@link setTaskArchived}，另带服务端「实际做了什么」的回报（清理 / 保留了哪些工作区、取消 / 恢复了几条定时）。
+ * 归档 / 恢复任务，并带服务端「实际做了什么」的回报（清理 / 保留了哪些工作区、取消 / 恢复了几条定时）。
  * 归档 / 恢复 toast 只认这份，不再由客户端按任务形状预测（review D2b-06）。
  */
 export const setTaskArchivedWithReport = async (
@@ -1848,7 +1842,7 @@ export interface SubmitTaskQuestionOpts {
  * V0.11.9 任务内「跟 AI 说」：消息送给存活会话（疑问就答 / 要改就改、不新建 action、进度不动）。
  * bootArgs 无脑带上（服务重启 / 空闲回收后靠它 Agent.resume 接回会话）。
  *
- * 跨挂载在飞登记：顶栏 工作台/对话 切换会卸载 <TaskTalkComposer>、但 fetch 在飞，
+ * 跨挂载在飞登记：顶栏 工作台/对话 切换会卸载输入区（ConversationDock）、但 fetch 在飞，
  * 回调闭包留在旧实例里——回来后新实例 submitting=false、草稿还留着原文，看起来像
  * 「被取消了」，再按一次就重复发送。这里登记在飞的 promise：remount 时认领显示
  * submitting；同一 task 已有在飞时直接拒掉新的（防重复发送加重 server 负载）。
@@ -1983,7 +1977,7 @@ export const reopenTask = async (taskId: string): Promise<Task> => {
   return data.task;
 };
 
-// ----------------- V0.6.x 停止 / 划除（软删） -----------------
+// ----------------- V0.6.x 停止 -----------------
 
 /**
  * 「停止」当前正在跑 / 等 ack 的 action
@@ -2011,29 +2005,6 @@ export const skipWait = async (taskId: string): Promise<number> => {
   );
   const data = await handleJson<{ ok: true; woken: number }>(res);
   return data.woken;
-};
-
-/**
- * 「划除 / 恢复」单条 action（软删、可逆）
- * - excluded=true：排出 agent 上下文（renderActionHistorySection 跳过、不进 prompt）
- * - excluded=false：恢复
- * - 进行中的 action 不能直接划除（后端返 409）、需先 stopTask
- */
-export const setActionExcluded = async (
-  taskId: string,
-  actionId: string,
-  excluded: boolean,
-): Promise<Task> => {
-  const res = await fetch(
-    `/api/tasks/${encodeURIComponent(taskId)}/action-exclude`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actionId, excluded }),
-    },
-  );
-  const data = await handleJson<{ ok: true; task: Task }>(res);
-  return data.task;
 };
 
 // ----------------- Context Docs（V0.3、V0.6.0.1 加 images）-----------------

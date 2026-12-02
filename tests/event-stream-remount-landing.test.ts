@@ -9,7 +9,6 @@
  * UI 在 node 环境跑不起来，这里用「**执行源码里的真实片段**」代替手抄一份模型：
  * 从 event-stream.tsx 里把渲染期 latch 和「开闸」effect 的函数体原样截出来、`new Function` 跑，
  * 配真实的跟随控制器——谁改了守卫 / 改了 effect，这里是行为级红，而不只是字符串匹配。
- * （另有源码契约钉住形状：tests/event-stream-scroll-contract / event-stream-flow-b-contract。）
  *
  * 末尾还有「窗口级后台→前台」（Virtuoso 不重挂）的控制器行为：稳定期可能在后台耗尽，落底不能因此丢。
  */

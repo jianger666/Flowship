@@ -2,7 +2,7 @@
  * 「服务端读文件 → 预览正文」端到端（SSR 级）：用真实文件跑 readLocalFileForPreview，把它的真实产出直接喂给 LocalFilePreviewBody。
  *
  * 为什么要有这一层：viewer 的单测用的是手写的假数据，而「假数据的约定」和「服务端真实产出」可能悄悄不一致
- * （例如 pptx 的 index 是 1 起，手写假数据按 0 起写，viewer 就显示成「第 2 页」，单测却全绿）。
+ * （曾经 pptx 的页码 index 是 1 起，手写假数据按 0 起写，viewer 就显示成「第 2 页」，单测却全绿）。
  * 这里只信真实产出。
  *
  * 诚实声明：同 preview-viewers-ssr —— 没有 DOM / 布局，虚拟列表里的行、拖拽缩放、编辑光标都不在这里验证。
@@ -19,7 +19,7 @@ import { LocalFilePreviewBody } from "@/components/ui/local-file-preview-body";
 import { DialogProvider } from "@/hooks/use-dialog";
 import { readLocalFileForPreview } from "@/lib/server/local-file-read";
 
-import { buildPptx, buildZip } from "./helpers/zip-builder";
+import { buildZip } from "./helpers/zip-builder";
 
 let TMP = "";
 beforeAll(async () => {
@@ -54,20 +54,18 @@ const previewHtml = async (
 };
 
 describe("真实文件 → 各 viewer", () => {
-  it("pptx：页码按放映序号（1 起）显示，按 presentation.xml 顺序", async () => {
-    const f = await put("deck.pptx", buildPptx([{ title: "文件1" }, { title: "文件2" }, { title: "文件3" }], [3, 1, 2]));
+  it("pptx：真实文件走字节通道（mediaPath），正文是幻灯片查看器（渲染本身在浏览器里，SSR 只有加载壳）", async () => {
+    const f = await put("deck.pptx", buildZip([{ name: "ppt/presentation.xml", data: "<p:presentation/>", deflate: true }]));
     const html = await previewHtml(f);
-    expect(html).toContain("第 1 / 3 页");
-    // 放映顺序第一页是文件3
-    expect(html).toMatch(/<h2[^>]*>文件3<\/h2>/);
+    expect(html).toContain('aria-label="幻灯片"');
+    expect(html).toContain("加载中");
+    // 不是退回「无法预览」
+    expect(html).not.toContain("无法在此预览此类型文件");
   });
 
-  it("pptx：正文要点、备注、图片数都带出来", async () => {
-    const f = await put("deck2.pptx", buildPptx([{ title: "复盘", body: ["增长 20%"], notes: "先讲结论", pictures: 3 }]));
-    const html = await previewHtml(f);
-    expect(html).toContain("增长 20%");
-    expect(html).toContain("先讲结论");
-    expect(html).toContain("3 个图片 / 图表");
+  it("pptx：不是 zip 容器 → 具体原因，不白屏", async () => {
+    const f = await put("fake.pptx", "not a zip");
+    expect(await previewHtml(f)).toContain("不是有效的 pptx");
   });
 
   it("旧版 .ppt：给具体原因，不白屏", async () => {

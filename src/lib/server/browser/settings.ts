@@ -1,9 +1,10 @@
 /**
  * 内置浏览器的设置读取（server 侧）。
  *
- * 存储沿用现有设置的做法：config.json 顶层两个布尔键（与 `agentShellGitBash` 同款——只认显式 true，
- * 缺省 / 坏值一律 false）。**默认都关**：evaluate 能在页面里跑任意 JS、录输入值会把用户键入内容交给 AI，
- * 都得用户在设置页显式打开。
+ * 存储沿用现有设置的做法：config.json 顶层布尔键。**浏览器开关出厂全开**（2026-11-27 用户拍板：用户还少，能力先全放开）：
+ * 缺省 / 坏值 / 新装都是开，只有显式 false 才关（口径同「收紧」型的本机证书 / 网络正文）；用户在设置页关掉写进盘的 false 照常生效。
+ * evaluate 能在页面里跑任意 JS、录输入值会把用户键入内容交给 AI、读写登录态能看 Cookie 明文，这类风险靠设置页里的开关兜底（随时能关），不再靠默认关。
+ * 电脑操作（desktop.v1）两个开关不在此列，仍是「放开」型：只认显式 true，默认关。
  *
  * 为什么要一份同步缓存：工具注册（`getBrowserTools`）发生在 `buildSdkCustomTools` / pi `buildCustomTools`
  * 这类同步函数里，不能 await 读盘。缓存由三处刷新：bridge 启动 / 握手成功时主动读一次、
@@ -13,7 +14,7 @@
  * 只依赖 settings-fs（轻量，instrumentation 里本来就在动态加载它），不要在这里引会话 / SDK 模块。
  */
 
-import { onSettingsWritten, readSettingsFile } from "../settings-fs";
+import { onSettingsWritten, readSettingsFile, settingsReadReasonKind } from "../settings-fs";
 import type { BrowserConfig } from "./types";
 
 /** config.json 里的键名（FeAiFlowSettings 同名字段） */
@@ -21,9 +22,9 @@ export const BROWSER_EVALUATE_SETTING_KEY = "browserEvaluateEnabled";
 export const BROWSER_RECORD_INPUT_SETTING_KEY = "browserRecordInputValues";
 
 /**
- * 增强包 E2（契约 §15）新增的 6 项：
- *  - 「放开」型（默认关，只认显式 true）：storageAccess（A1）/ pagePermissions（A8）/ advancedTools（高级调试工具组：整组工具说明常驻 prompt 约 6.4k 字符，不用就不挂）
- *  - 「收紧」型（默认开，只认显式 false 才关）：trustLoopbackCerts（A4）/ networkBodyRead（A7）
+ * 增强包 E2（契约 §15）新增的 6 项（2026-11-27 起全部缺省开、只认显式 false 才关）：
+ *  - storageAccess（A1）/ pagePermissions（A8）/ advancedTools（高级调试工具组：整组工具说明常驻 prompt 约 6.4k 字符，开着就每个会话都挂）：此前是「放开」型（默认关）
+ *  - trustLoopbackCerts（A4）/ networkBodyRead（A7）：一直是默认开
  *  - maxTabs（C6）：5–60 的整数，缺省 / 坏值 20
  */
 export const BROWSER_MAX_TABS_DEFAULT = 20;
@@ -31,7 +32,7 @@ export const BROWSER_MAX_TABS_MIN = 5;
 export const BROWSER_MAX_TABS_MAX = 60;
 
 /**
- * 电脑操作（desktop.v1）的两个开关，同样是「放开」型：只认显式 true，缺省 / 坏值 / 读盘失败一律关。
+ * 电脑操作（desktop.v1）的两个开关，仍是「放开」型：只认显式 true，缺省 / 坏值 / 读盘失败一律关（不在「浏览器全开」之列）。
  * 借浏览器这份设置缓存与 config 推送链路，不另起一套（握手重推、设置变化重推都现成）。
  * 键名与渲染端 `FeAiFlowSettings` 同名字段一致（设置页「电脑操作」卡片写它们）。
  */
@@ -54,16 +55,32 @@ export interface BrowserSettings {
 }
 
 export const BROWSER_SETTINGS_DEFAULTS: Readonly<BrowserSettings> = {
+  evaluateEnabled: true,
+  recordInputValues: true,
+  storageAccess: true,
+  pagePermissions: true,
+  trustLoopbackCerts: true,
+  networkBodyRead: true,
+  advancedTools: true,
+  maxTabs: BROWSER_MAX_TABS_DEFAULT,
+  desktopEnabled: false,
+  desktopLockedAccess: false,
+};
+
+/**
+ * 读盘出错、而且本进程还没读成功过时用的保守值：5 个「放开型」开关（页面脚本 / 记录输入 / 登录态 / 页面权限 / 高级调试）按「关」，
+ * 其余仍用出厂默认。为什么：出厂全开之后，「读不到 config.json」不能再悄悄等于「用户没关过」——
+ * 用户可能正是把其中几项关了、文件却暂时读不出来（坏 JSON / 杀软占句柄）；这时按全开就把他关掉的能力放回去了。
+ * 电脑操作两项本来就是 fail-closed（只认显式 true），这里让两类开关在「读盘失败」这条路径上方向一致。
+ * 只有文件确实不存在（`missing`，全新安装）才用出厂全开。
+ */
+export const BROWSER_SETTINGS_FAIL_CLOSED: Readonly<BrowserSettings> = {
+  ...BROWSER_SETTINGS_DEFAULTS,
   evaluateEnabled: false,
   recordInputValues: false,
   storageAccess: false,
   pagePermissions: false,
-  trustLoopbackCerts: true,
-  networkBodyRead: true,
   advancedTools: false,
-  maxTabs: BROWSER_MAX_TABS_DEFAULT,
-  desktopEnabled: false,
-  desktopLockedAccess: false,
 };
 
 export const normalizeBrowserMaxTabs = (v: unknown): number =>
@@ -71,17 +88,17 @@ export const normalizeBrowserMaxTabs = (v: unknown): number =>
     ? v
     : BROWSER_MAX_TABS_DEFAULT;
 
-/** 从一份原始 settings 里抽出浏览器相关项（只认显式 true） */
+/** 从一份原始 settings 里抽出浏览器相关项：浏览器开关缺省开、只认显式 false 才关；电脑操作两项只认显式 true */
 export const parseBrowserSettings = (
   raw: Record<string, unknown> | null | undefined,
 ): BrowserSettings => ({
-  evaluateEnabled: raw?.[BROWSER_EVALUATE_SETTING_KEY] === true,
-  recordInputValues: raw?.[BROWSER_RECORD_INPUT_SETTING_KEY] === true,
-  storageAccess: raw?.browserStorageAccess === true,
-  pagePermissions: raw?.browserPagePermissions === true,
+  evaluateEnabled: raw?.[BROWSER_EVALUATE_SETTING_KEY] !== false,
+  recordInputValues: raw?.[BROWSER_RECORD_INPUT_SETTING_KEY] !== false,
+  storageAccess: raw?.browserStorageAccess !== false,
+  pagePermissions: raw?.browserPagePermissions !== false,
   trustLoopbackCerts: raw?.browserTrustLoopbackCerts !== false,
   networkBodyRead: raw?.browserNetworkBodyRead !== false,
-  advancedTools: raw?.browserAdvancedTools === true,
+  advancedTools: raw?.browserAdvancedTools !== false,
   maxTabs: normalizeBrowserMaxTabs(raw?.browserMaxTabs),
   desktopEnabled: raw?.[DESKTOP_ENABLED_SETTING_KEY] === true,
   desktopLockedAccess: raw?.[DESKTOP_LOCKED_ACCESS_SETTING_KEY] === true,
@@ -93,12 +110,14 @@ const WATCH_KEY = "__flowshipBrowserSettingsWatchV1__";
 interface Holder {
   value: BrowserSettings;
   listeners: Set<(s: BrowserSettings) => void>;
+  /** 是否已经拿到过「确定的」设置（读盘 ok / missing、或写盘后回调）。没拿到过时读盘出错 → 放开型开关按关（见 BROWSER_SETTINGS_FAIL_CLOSED） */
+  loaded: boolean;
 }
 
 const holder = (): Holder => {
   const g = globalThis as unknown as Record<string, Holder | undefined>;
   if (!g[CACHE_KEY]) {
-    g[CACHE_KEY] = { value: { ...BROWSER_SETTINGS_DEFAULTS }, listeners: new Set() };
+    g[CACHE_KEY] = { value: { ...BROWSER_SETTINGS_DEFAULTS }, listeners: new Set(), loaded: false };
   }
   return g[CACHE_KEY]!;
 };
@@ -119,20 +138,40 @@ const apply = (next: BrowserSettings): void => {
   }
 };
 
-/** 同步读缓存（工具注册 / 工具 handler 用）。还没读过盘时是默认值（全关）。 */
+/** 同步读缓存（工具注册 / 工具 handler 用）。还没读过盘时是出厂默认值（浏览器开关全开、电脑操作关）。 */
 export const getBrowserSettingsSync = (): BrowserSettings => ({ ...holder().value });
 
 /**
- * 读盘刷新缓存。读不到（首次启动 / 文件坏）保持**原缓存**不变：
- * 这两项是「放开」型开关，读盘失败时宁可维持上一次已知值（初始为关），也不凭空打开。
+ * 读盘刷新缓存。
+ * - 文件不存在 = 没配过，按出厂默认（全开）；
+ * - 读不到（文件坏 / 读盘出错）：已经读成功过 → 保持**原缓存**不变，不因一次读失败改掉已知值；
+ *   **从没读成功过**（进程刚起、config.json 又恰好读不出来）→ 5 个放开型开关按「关」（BROWSER_SETTINGS_FAIL_CLOSED）并 warn 一行，
+ *   下一次读到（握手重读 / 设置保存）再按设置来——读不到不能等于「没关过」。
  */
 export const refreshBrowserSettings = async (): Promise<BrowserSettings> => {
+  const h = holder();
+  const failClosedIfNeverLoaded = (why: string): void => {
+    if (h.loaded) return;
+    console.warn(
+      `[browser] 设置读不出来（${why}），本进程还没读成功过：页面脚本 / 记录输入 / 登录态 / 页面权限 / 高级调试暂按「关」，读到设置后再按设置来`,
+    );
+    apply({ ...BROWSER_SETTINGS_FAIL_CLOSED });
+  };
   try {
     const result = await readSettingsFile();
-    if (result.status === "ok") apply(parseBrowserSettings(result.settings));
-    else if (result.status === "missing") apply({ ...BROWSER_SETTINGS_DEFAULTS });
+    if (result.status === "ok") {
+      h.loaded = true;
+      apply(parseBrowserSettings(result.settings));
+    } else if (result.status === "missing") {
+      h.loaded = true;
+      apply({ ...BROWSER_SETTINGS_DEFAULTS });
+    } else {
+      // reason 里有 message（带用户目录绝对路径）：只留类别
+      failClosedIfNeverLoaded(settingsReadReasonKind(result.reason));
+    }
   } catch (err) {
     console.warn("[browser] 读取浏览器设置失败：", err instanceof Error ? err.message : err);
+    failClosedIfNeverLoaded("读取异常");
   }
   return getBrowserSettingsSync();
 };
@@ -154,7 +193,11 @@ export const watchBrowserSettings = (): void => {
   const g = globalThis as unknown as Record<string, boolean | undefined>;
   if (g[WATCH_KEY]) return;
   g[WATCH_KEY] = true;
-  onSettingsWritten((settings) => apply(parseBrowserSettings(settings)));
+  onSettingsWritten((settings) => {
+    // 刚落盘的内容就是确定的设置：此后某次读盘失败应当保持它、而不是退回保守值
+    holder().loaded = true;
+    apply(parseBrowserSettings(settings));
+  });
 };
 
 /** 缓存 → 协议里的 config 载荷 */
@@ -175,4 +218,6 @@ export const __resetBrowserSettingsForTest = (value?: Partial<BrowserSettings>):
   const h = holder();
   h.value = { ...BROWSER_SETTINGS_DEFAULTS, ...(value ?? {}) };
   h.listeners.clear();
+  // 传了具体值 = 模拟「已经读到过这份设置」；不传 = 模拟刚启动、还没读过盘（冷启动）
+  h.loaded = value !== undefined;
 };

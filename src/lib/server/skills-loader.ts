@@ -81,6 +81,13 @@ export interface SkillEntry {
    * skill 内相对路径（如 knowledge-base/projects/...、scripts/*.py）以此目录为根解析。
    */
   kbRoot?: string;
+  /**
+   * 该 skill 同时挂成了推进面板里的自定义 action（`.flowship-action.json`）：
+   * `id` 是 `advance_next` 的 `custom_action_id` 规范写法，`label` 是面板上的名字。
+   * 只在「任务会话」渲染 skill 索引前由 {@link attachActionsToSkills} 现挂（聊天没有 advance_next，不挂）；
+   * loader 扫盘出来的条目不带它。
+   */
+  action?: { id: string; label: string };
 }
 
 /** parseSkillFile / scanSkillsDir 可选行为 */
@@ -181,7 +188,6 @@ export const scanSkillsDir = async (
  *   - paths (optional): glob list、限定文件范围
  *
  * 缺失 name / description 视为非法 skill、return null
- * export：importCustomActionBundle 导入前复用同一套校验
  */
 export const parseSkillFile = async (
   absPath: string,
@@ -532,12 +538,55 @@ export const renderAppSkillsDirHint = (): string =>
   `自管 skill 目录（新建 / 修改自管 skill 就写这里，数据目录下的 skills/）：\`${path.join(getAppSkillsDir(), "<skill名>", "SKILL.md")}\`。`;
 
 /**
+ * 有 action 的 skill 在索引里多出来的一行（完整版 / 压缩版共用，口径只有一个源）。
+ * 为什么要标：AI 只知道用户嘴里的「上线审查」，不知道它是推进面板里的一个 action、更不知道 id，
+ * `advance_next` 就不敢调（2026-11 实例：AI 已经读到 `.flowship-action.json`，仍说「没有清单、调了是猜」）。
+ * label 去掉换行：它是用户起的名字，不让它撑成多行、冒充索引里的下一个条目。
+ */
+export const renderSkillActionLine = (action: {
+  id: string;
+  label: string;
+}): string =>
+  `  action: 「${action.label.replace(/\s*\n\s*/g, " ")}」→ custom_action_id=${action.id}`;
+
+/**
+ * 索引里只要有一个 skill 带 action，段首就补这一行说明；一个都没有就整行不出现
+ * （聊天等不挂 action 的路径，索引一字不变）。
+ * 措辞对齐 `_super.md`「点名要跑一个 action」那条：前提是**用户点名**，不是看见 action 行就推进。
+ */
+export const SKILL_ACTION_LEGEND =
+  "带 `action:` 行的 skill 同时挂成了推进面板里的自定义 action：用户点名要跑它时，按 advance_next 的规则登记，`custom_action_id` 直接抄该行的 id。";
+
+/**
+ * 把「推进面板里看得见的自定义 action」挂到同名 skill 上（`def.skill === entry.name`，
+ * 与 `findSkillByName(def.skill)` 同一命名空间）。
+ * 纯函数、不改入参：对不上的条目原样返回同一个对象，对上的返回带 `action` 的新对象。
+ * 同一个 skill 对上多条 action（app 优先去重后理论上不会）：取排在前面的。
+ */
+export const attachActionsToSkills = (
+  skills: readonly SkillEntry[],
+  actions: ReadonlyArray<{ id: string; label: string; skill: string }>,
+): SkillEntry[] => {
+  if (actions.length === 0) return [...skills];
+  const bySkill = new Map<string, { id: string; label: string }>();
+  for (const a of actions) {
+    const name = a.skill.trim();
+    if (name && !bySkill.has(name)) bySkill.set(name, { id: a.id, label: a.label });
+  }
+  return skills.map((s) => {
+    const action = bySkill.get(s.name);
+    return action ? { ...s, action } : s;
+  });
+};
+
+/**
  * 把 skills 渲染成 prompt 末尾的 [AVAILABLE_SKILLS] 段
  *
  * 段首一行「相对路径解析」+ 每个 skill 2~4 行：
  *   - skill_name
  *   - desc: 单行简介
  *   - path: SKILL.md 绝对路径（agent 调 `read` 工具用）
+ *   - action: 挂成了推进 action 的 skill 才有（只在任务会话里挂，见 attachActionsToSkills）
  *   - kbRoot: 知识库根（只有 team knowledge 源有）
  *
  * 段首那行不是废话——skill 自带资源（`templates/` `references/` `scripts/`）在
@@ -556,12 +605,17 @@ export const renderSkillsForPrompt = (skills: SkillEntry[]): string => {
   const lines: string[] = [
     "相对路径解析：SKILL.md 正文里的 `templates/` `references/` `scripts/` 等相对路径都在该 skill `path` 所在目录下、用 `read` 读；`kbRoot` 只用来解析 `knowledge-base/…` 这类库内路径。",
     renderAppSkillsDirHint(),
+    ...(skills.some((s) => s.action) ? [SKILL_ACTION_LEGEND] : []),
     "",
   ];
   for (const s of skills) {
     lines.push(`- **${s.name}**`);
     lines.push(`  desc: ${s.description.replace(/\n/g, " ")}`);
     lines.push(`  path: ${s.absPath}`);
+    // 挂成了推进 action 的 skill：标出 label 与 custom_action_id（说明见段首 SKILL_ACTION_LEGEND）
+    if (s.action) {
+      lines.push(renderSkillActionLine(s.action));
+    }
     // 知识库 skill 的库内根（解析规则见段首、这里不重复）
     if (s.kbRoot) {
       lines.push(`  kbRoot: ${s.kbRoot}`);

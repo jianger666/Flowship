@@ -5,7 +5,7 @@
  *                                                这个地址以前记过 → 200 { entry, created:false }（次数 +1、顶到最前、标题刷新）
  *            访问时间一律用服务端的现在，不接受客户端传
  *   DELETE → ?id=<记录 id>                        删一条 → { ok:true }；id 不存在 → 404
- *          → ?all=1                              清空全部 → { ok:true, removed:<清掉几条> }
+ *          → ?all=1                              清空全部 → { ok:true, removed:<清掉几条记录>, other:<另清掉几样解析不出来的东西：被丢弃的条目 / 损坏文件 / 残留备份>, failed?:<旁边的残留备份没删掉几个；没有失败时不带这个键> }
  *
  * 业务失败走稳定 code：地址不可记录 400 invalid_url（error 是中文）。其余异常只回 `*_failed`、不把内部错误文本透出去。
  */
@@ -52,7 +52,7 @@ export const DELETE = async (req: Request) => {
   const params = new URL(req.url).searchParams;
   if (params.get("all") === "1") {
     try {
-      return NextResponse.json({ ok: true, removed: await clearHistory() });
+      return NextResponse.json({ ok: true, ...(await clearHistory()) });
     } catch (err) {
       console.error("[DELETE /api/browser/history?all=1] failed", err);
       return errorResponse("清除浏览历史失败", 500, { code: "clear_failed" });

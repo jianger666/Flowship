@@ -1,21 +1,9 @@
 /**
- * 任务事件流里两条系统事件的文案 / 形态（纯函数、可单测；task-runner 只负责写）
+ * 任务事件流里 MR 系统事件的文案 / 形态（纯函数、可单测；task-runner 只负责写）
  *
- * 第二轮 review：
- *  - V12-04：标记合入 / 放弃的收尾 info 原先写死 `main`、夹英文 abandon、叫「Task」；
- *  - V12-03：MR「有冲突」是**成功**的事（MR 已建好 / 推上去，只是要人手动解冲突），
- *    却以 kind=error 写入 → 红色错误卡 + 一个会重放旧 user_reply 的「重试」。
+ * MR「有冲突」是**成功**的事（MR 已建好 / 推上去，只是要人手动解冲突），
+ * 却曾以 kind=error 写入 → 红色错误卡 + 一个会重放旧 user_reply 的「重试」（第二轮 review V12-03）。
  */
-
-/** 任务收尾（标记合入 / 放弃）后写进事件流的那句话；不写死分支名 */
-export const formatFinalizeNotice = (
-  finalStatus: "merged" | "abandoned",
-  reason?: string,
-): string => {
-  const head = finalStatus === "merged" ? "任务已标记为已合入" : "任务已放弃";
-  const why = reason?.trim();
-  return why ? `${head}（${why}）` : head;
-};
 
 export interface MrNoticeInput {
   actionId: string;

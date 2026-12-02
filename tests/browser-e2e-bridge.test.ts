@@ -194,7 +194,8 @@ describe.skipIf(!E2E)("内置浏览器 e2e：真实 bridge + tools ↔ 真实 El
       },
       isOpen: () => child.connected,
     };
-    __resetBrowserSettingsForTest({}); // evaluate / recordInputValues 默认都关
+    // 基线按「evaluate / 录输入值先关」写（2026-11-27 起出厂默认是开，这里显式关，a) 的「推送前后对比」和后面「不记输入值」的用例才成立）
+    __resetBrowserSettingsForTest({ evaluateEnabled: false, recordInputValues: false });
     bridge = createBrowserBridge(transport);
     __setBrowserBridgeForTest(bridge);
     bridge.start();
@@ -233,7 +234,7 @@ describe.skipIf(!E2E)("内置浏览器 e2e：真实 bridge + tools ↔ 真实 El
     expect(bridge.isAvailable()).toBe(true);
     expect(ready.fixtureUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
 
-    // 默认：evaluate 总闸关。E2·A7 起 browser_evaluate 常驻注册（没开时由主进程弹审批卡），其它工具都在
+    // 推送前：主进程 config 镜像是保守兜底（evaluate 总闸关；产品出厂默认的「开」要等 server 推 config 才到主进程）。E2·A7 起 browser_evaluate 常驻注册（没开时由主进程弹审批卡），其它工具都在
     let names = getBrowserTools({ taskId: TASK, readOnly: false }).map((t) => t.name);
     expect(names).toContain("browser_navigate");
     expect(names).toContain("browser_snapshot");
@@ -253,7 +254,7 @@ describe.skipIf(!E2E)("内置浏览器 e2e：真实 bridge + tools ↔ 真实 El
     expect((noSession as BrowserBridgeError).code).toBe("NO_SESSION");
 
     // 打开设置并推送 config → 主进程收到、工具表出现 browser_evaluate
-    __resetBrowserSettingsForTest({ evaluateEnabled: true });
+    __resetBrowserSettingsForTest({ evaluateEnabled: true, recordInputValues: false });
     bridge.syncConfig(toBrowserConfig(), true);
     expect(await until(() => peer<{ evaluateEnabled: boolean }>("config"), (c) => c.evaluateEnabled === true, 4000, "主进程收到 config")).toMatchObject({
       evaluateEnabled: true,
@@ -508,8 +509,8 @@ describe.skipIf(!E2E)("内置浏览器 e2e：真实 bridge + tools ↔ 真实 El
     expect(act.text).not.toContain(USER_PASSWORD_2);
     expect(act.text).not.toContain(USER_PASSWORD);
 
-    // 还原默认（后面的用例按「不记输入值」的默认行为写）
-    __resetBrowserSettingsForTest({ evaluateEnabled: true });
+    // 还原基线（后面的用例按「不记输入值」写；出厂默认现在是记，所以这里显式关）
+    __resetBrowserSettingsForTest({ evaluateEnabled: true, recordInputValues: false });
     bridge.syncConfig(toBrowserConfig(), true);
     await until(() => peer<{ recordInputValues: boolean }>("config"), (c) => c.recordInputValues === false, 4000, "主进程收到 recordInputValues=false");
   }, 60_000);

@@ -12,8 +12,7 @@
  * 文案本身逐字钉在 storage-degraded.test.ts，这里的期望值一律取自 describeStorageDegraded，不再重复写一遍字面量。
  *
  * 样式只看「渲染出来的 class」、不读源码：cn() 合并后的结果才是用户拿到的；读源码文本怕换行 / 抽常量。
- * 源码文本层面的扫描（原生 title= / backdrop-blur / animate-ping / 裸调色板）由 ui-convention-scan.test.ts 的 FIXED_FILES 守，
- * 这里补它不覆盖的：整块 opacity、animate-*、十六进制色、内联 style。
+ * 源码文本层面的全局扫描（ui-convention-scan）已于 2026-11-30 删除；这里自己钉：整块 opacity、animate-*、十六进制色、内联 style、裸调色板。
  */
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -30,7 +29,7 @@ const rootClass = (html: string): string => /^<div\b[^>]*\bclass="([^"]*)"/.exec
 /** 去掉标签，只剩用户看得到的文字 */
 const textOf = (html: string): string => html.replace(/<[^>]*>/g, "");
 
-// 与 ui-convention-scan.test.ts / event-stream-v2-contract.test.ts 同款的裸色规则
+// 与 event-stream-v2-contract.test.ts 同款的裸色规则
 // （不能 import 它们：import 一个测试文件会把它的 describe 一并注册进来）
 const RAW_PALETTE =
   /\b(?:bg|text|border(?:-[xytblrse])?|ring|fill|stroke|from|via|to|outline|divide|shadow|decoration|accent|caret)-(?:red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|slate|gray|zinc|neutral|stone)-\d{2,3}\b/;

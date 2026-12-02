@@ -26,6 +26,7 @@ import {
 import { formatDurationCoarse } from "@/lib/duration-display";
 import { ROW_VIEW_FIELD, workGroupViewKey } from "@/lib/row-view-keys";
 import { shouldPinWorkGroupOpen } from "@/lib/scroll-follow";
+import type { StreamLayout } from "@/lib/stream-layout";
 import {
   isToolBlock,
   isToolVerbGroup,
@@ -74,7 +75,7 @@ const WorkGroupMemberImpl = ({
   member,
   taskId,
   task,
-  variant,
+  layout,
   liveOutput,
 }: WorkGroupMemberCmpProps) => {
   if (isToolBlock(member)) {
@@ -92,7 +93,7 @@ const WorkGroupMemberImpl = ({
         ev={member as TaskEvent}
         taskId={taskId}
         task={task}
-        variant={variant}
+        layout={layout}
       />
     </div>
   );
@@ -119,7 +120,7 @@ const WorkGroupRowImpl = ({
   group,
   taskId,
   task,
-  variant = "chat",
+  layout,
   liveToolOutputs,
   isRunningTail,
   showProcessingPlaceholder,
@@ -128,8 +129,8 @@ const WorkGroupRowImpl = ({
   group: WorkGroupItem;
   taskId: string;
   task: Task;
-  /** 宿主形态（成员 EventRow 渲染跟随；组头样式两形态同款） */
-  variant?: "log" | "chat";
+  /** 版式（成员 EventRow 渲染跟随；组头样式各版式同款）。必填：没有「默认长得像谁」 */
+  layout: StreamLayout;
   /** callId → 直播输出（透传给成员 ToolBlockRow） */
   liveToolOutputs?: Record<string, string>;
   /** 本组是全流最后一个组且 agent 正在 running（展开判定用） */
@@ -280,7 +281,7 @@ const WorkGroupRowImpl = ({
               member={m}
               taskId={taskId}
               task={task}
-              variant={variant}
+              layout={layout}
               liveOutput={isToolBlock(m) ? liveToolOutputs?.[m.callId] : undefined}
             />
           ))}

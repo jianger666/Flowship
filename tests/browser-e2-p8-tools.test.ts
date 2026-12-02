@@ -27,7 +27,7 @@ const untrustedBlocks = (text: string): string[] => [...text.matchAll(new RegExp
 const trustedPart = (text: string): string => text.replace(new RegExp(`<${UNTRUSTED_TAG}[^>]*>[\\s\\S]*?</${UNTRUSTED_TAG}>`, "g"), "");
 
 beforeEach(() => {
-  __resetBrowserSettingsForTest({ advancedTools: true }); // 高级调试组默认关，这组测试测的是「已打开」的行为
+  __resetBrowserSettingsForTest({ advancedTools: true }); // 显式打开高级调试组（出厂默认也是开；写明是为了这组测试不依赖默认值）
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "info").mockImplementation(() => {});
 });
@@ -42,16 +42,16 @@ const withBrowser = (handlers: Parameters<typeof installFakeBrowser>[0] = {}) =>
 };
 
 describe("注册与 schema", () => {
-  it("高级调试组默认不注册；打开 browserAdvancedTools 才注册，关掉后又不注册；描述 ≤ 2 句", () => {
+  it("高级调试组默认注册（2026-11-27 起默认开）；显式 advancedTools=false 才不注册，再打开又注册；描述 ≤ 2 句", () => {
     withBrowser();
     expect(tool("browser_debug").description.split("。").filter((s) => s.trim()).length).toBeLessThanOrEqual(2); // beforeEach 已显式打开
     const has = () => getBrowserTools({ taskId: TASK }).some((t) => t.name === "browser_debug");
     __resetBrowserSettingsForTest();
-    expect(has()).toBe(false); // 缺省 = 关
-    __resetBrowserSettingsForTest({ advancedTools: true });
-    expect(has()).toBe(true);
+    expect(has()).toBe(true); // 缺省 = 开
     __resetBrowserSettingsForTest({ advancedTools: false });
     expect(has()).toBe(false);
+    __resetBrowserSettingsForTest({ advancedTools: true });
+    expect(has()).toBe(true);
   });
   it("action 是 10 值枚举且必填；state 是枚举；没有 setSkipAllPauses 之类的参数", () => {
     withBrowser();

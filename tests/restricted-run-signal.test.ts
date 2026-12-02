@@ -135,13 +135,15 @@ describe("接线契约", () => {
     // 现在页面不订阅、不保存旁路状态；SSE 帧与服务端 bootstrap 补帧仍保留（别的消费者可用，见下一条）。
     expect(source).not.toContain("onRestrictedRun");
     expect(source).not.toContain("restrictedRunActive");
-    const tagStart = source.indexOf("<SmoothEventStream");
+    // isRunning / mainRunActive 来自 useConversationLive 的 deriveRunFlags（只看属主主 run；行为见 tests/use-conversation-live.test.ts、
+    // tests/main-run-active.test.ts），随整份 live 交给事件流
+    const tagStart = source.indexOf("<ConversationPane");
     expect(tagStart).toBeGreaterThan(0);
     const tag = source.slice(tagStart, source.indexOf("/>", tagStart));
-    // isRunning / mainRunActive 同来自 deriveRunFlags（只看属主主 run；行为见 tests/main-run-active.test.ts）
-    expect(tag).toContain("isRunning={runFlags.isRunning}");
-    expect(tag).toContain("mainRunActive={runFlags.mainRunActive}");
-    expect(source).toMatch(/deriveRunFlags\(\{ runActive, runStatus: task\.runStatus \}\)/);
+    expect(tag).toContain("live={live}");
+    expect(readSrc("hooks", "use-conversation-live.ts")).toMatch(
+      /deriveRunFlags\(\{ runActive, runStatus \}\)/,
+    );
   });
 
   it("watch-task 路由既转发 restricted_run 帧、也在 bootstrap 无条件补当前值", () => {

@@ -80,7 +80,7 @@ describe("submitTaskQuestion 的 clientItemId 透传", () => {
 });
 
 describe("输入条序列：失败重试复用 id、成功后换新 id", () => {
-  /** 与 TaskTalkComposer.handleSubmit 同序：claim → 发送 →（成功才）settle */
+  /** 与 task 输入区的发送同序（hooks/use-task-channel 的 send）：claim → 发送 →（成功才）settle */
   const sendLikeComposer = async (text: string) => {
     const clientItemId = claimTalkClientItemId(task.id, { text });
     try {

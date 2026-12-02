@@ -415,6 +415,7 @@ export const createBrowserBridge = (
   const syncConfig: BrowserBridge["syncConfig"] = (cfg, force = false) => {
     if (!isAvailable()) return;
     const body = {
+      // 前四项：线上这一层「没传 = 关」（老调用方不会凭空放开能力）；出厂默认（开）由 settings.ts 的 toBrowserConfig 填满后再传进来
       recordInputValues: cfg.recordInputValues === true,
       evaluateEnabled: cfg.evaluateEnabled === true,
       storageAccess: cfg.storageAccess === true,
@@ -636,18 +637,6 @@ export const isDesktopBridgeAvailable = (): boolean => {
   const b = h.override ?? h.bridge ?? (canUseProcessChannel() ? getBrowserBridge() : null);
   if (!b || !b.isAvailable()) return false;
   return b.hasCapability?.(DESKTOP_CAPABILITY) === true;
-};
-
-/** 任务被停止：取消该任务挂起的浏览器等待（没有 bridge 时无操作） */
-export const cancelBrowserTask = (taskId: string): void => {
-  const h = bridgeHolder();
-  const b = h.override ?? h.bridge;
-  if (!b || !taskId) return;
-  try {
-    b.cancel(taskId);
-  } catch (err) {
-    console.warn("[browser-bridge] cancel 出错：", err instanceof Error ? err.message : err);
-  }
 };
 
 /** 任务被删 / 归档：关掉它的浏览器会话（没有 bridge / 不可用时无操作） */

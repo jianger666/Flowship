@@ -2,7 +2,7 @@
  * task 详情页头部「浏览器紧凑态」：
  *  ① 纯逻辑：什么时候紧凑 / 展开态怎么存（脏值、storage 抛错都回到默认「收起」）；
  *  ② 页面接线契约（page.tsx 是 1800 行的客户端页面，没法 SSR 整页，只能守源码文本）：
- *     - 收起 = `hidden`（display:none），**不卸载**——改动面板 / 批次进度的状态与已拉的数据展开后还在；
+ *     - 收起 = `hidden`（display:none），**不卸载**——改动面板的状态与已拉的数据展开后还在；
  *     - 判定吃 `browserPaneOpen`（浏览器真的看得见），不是裸的 `leftTab`——产物栏折叠、事件流占满时头部照常完整；
  *     - 分栏按钮 JSX 只定义一处：左栏在浏览器标签时固定在标题行（与紧凑与否、产物栏是否折叠无关，R15-21），
  *       在产物标签时在 chip 行，任何模式下都有入口还原事件流；
@@ -107,22 +107,22 @@ describe("页面接线契约（task 详情页头部）", () => {
     expect(before).not.toMatch(/headerCompact && "hidden"\)\}> *$/);
   });
 
-  it("辅助入口 chip 行用 hidden 收起、保留 mt-3 / flex-wrap 原样，并且仍是同一行里挂着改动 / 批次 / MCP / 需求群入口", () => {
+  it("辅助入口 chip 行用 hidden 收起、保留 mt-3 / flex-wrap 原样，并且仍是同一行里挂着改动 / MCP / 需求群入口", () => {
     const rowAt = code.indexOf('className={cn("mt-3 flex flex-wrap items-center gap-2", headerCompact && "hidden")}');
     expect(rowAt).toBeGreaterThan(-1);
     const rowEnd = code.indexOf("<MrInboxTaskBanner", rowAt);
     expect(rowEnd).toBeGreaterThan(rowAt);
     const row = code.slice(rowAt, rowEnd);
-    for (const c of ["<ContextDocsPanel", "<TaskMcpPanel", "<BatchProgress", "<TaskChangesPanel", "<BrowserToggleButton", "<TaskUtilityActions"]) {
+    for (const c of ["<ContextDocsPanel", "<TaskMcpPanel", "<TaskChangesPanel", "<BrowserToggleButton", "<TaskUtilityActions"]) {
       expect(row, c).toContain(c);
     }
   });
 
-  it("收起是 hidden 而不是卸载：这些组件都不在 headerCompact 条件渲染里（卸载会丢改动面板 / 批次进度的状态，展开时重新请求）", () => {
+  it("收起是 hidden 而不是卸载：这些组件都不在 headerCompact 条件渲染里（卸载会丢改动面板的状态，展开时重新请求）", () => {
     expect(code).not.toMatch(
-      /headerCompact\s*(?:&&|\?)\s*\(?\s*<(WorkspaceActions|TaskMrLinks|TaskChangesPanel|BatchProgress|ContextDocsPanel|TaskMcpPanel|TaskUtilityActions|BrowserToggleButton)\b/,
+      /headerCompact\s*(?:&&|\?)\s*\(?\s*<(WorkspaceActions|TaskMrLinks|TaskChangesPanel|ContextDocsPanel|TaskMcpPanel|TaskUtilityActions|BrowserToggleButton)\b/,
     );
-    expect(code).not.toMatch(/!headerCompact\s*&&\s*\(?\s*<(WorkspaceActions|TaskMrLinks|TaskChangesPanel|BatchProgress|ContextDocsPanel|TaskMcpPanel|TaskUtilityActions|BrowserToggleButton)\b/);
+    expect(code).not.toMatch(/!headerCompact\s*&&\s*\(?\s*<(WorkspaceActions|TaskMrLinks|TaskChangesPanel|ContextDocsPanel|TaskMcpPanel|TaskUtilityActions|BrowserToggleButton)\b/);
   });
 
   it("分栏按钮：JSX 只定义一处；左栏在浏览器标签时在标题行、在产物标签时在 chip 行——位置只跟 leftTab 走，不跟 headerCompact 走", () => {

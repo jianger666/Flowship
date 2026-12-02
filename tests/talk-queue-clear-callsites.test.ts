@@ -1,15 +1,16 @@
 /**
- * 清队调用点（stop / finalize / archive / DELETE）真实接线测试。
+ * 清队调用点（stop / archive / DELETE）真实接线测试。
  *
  * 文档 docs/feishu-group-collab.md「talk 队列」一节约定：
- *   - finalize / archive / DELETE：整队清（app + 群属主 + 托办回执 + 群问题）——
+ *   - archive / DELETE：整队清（app + 群属主 + 托办回执 + 群问题）——
  *     群问题条目带启动凭据（boot.apiKey），终态后不留内存；
  *   - stop：只清 app 输入条，群来源保留、空闲后照常送达（G5-01：这是文档设计，不是漏洞）。
  *
  * 此前只有 clearTalkQueue / clearGroupQuestionQueue 自身的单测，四个调用点没人守——
  * 谁删掉那一行（或把 stop 的 onlySources 改成整队清）都不会有测试变红。
- * 这里不 mock 队列：向**真实**队列塞满四种来源，跑真实的 stopTaskAgent / finalizeTask /
- * archiveTaskWithCleanup / DELETE 路由，再看队列剩什么。
+ * 这里不 mock 队列：向**真实**队列塞满四种来源，跑真实的 stopTaskAgent /
+ * archiveTaskWithReport / DELETE 路由，再看队列剩什么。
+ * （archive 的用例原本挂在 archiveTaskWithCleanup 上，随函数改名为 archiveTaskWithReport 一度丢了，这里补回。）
  */
 import { mkdtempSync, promises as fs, rmSync } from "node:fs";
 import os from "node:os";
@@ -72,9 +73,7 @@ const { getTask, listTasks } = await import("@/lib/server/task-fs");
 const { clearChatGate } = await import("@/lib/server/chat-gate");
 const taskWorktrees = await import("@/lib/server/task-worktrees");
 const { stopTaskAgent } = await import("@/lib/server/stop-task");
-const { finalizeTask, archiveTaskWithCleanup } = await import(
-  "@/lib/server/task-runner"
-);
+const { archiveTaskWithReport } = await import("@/lib/server/task-runner");
 const { DELETE } = await import("@/app/api/tasks/[id]/route");
 const {
   __resetTaskTalkQueueForTest,
@@ -257,17 +256,6 @@ describe("清队调用点接线", () => {
     expect(evs.some((e) => e.text?.includes("未送达"))).toBe(false);
   });
 
-  it("finalize（abandoned）：整队清——含群问题（带 boot.apiKey）", async () => {
-    const id = alloc();
-    await writeMeta(makeMeta(id));
-    seedAllSources(id);
-
-    await finalizeTask(id, "abandoned");
-
-    expect(sourcesLeft(id)).toEqual([]);
-    expect(groupQuestionQueueLength(id)).toBe(0);
-  });
-
   it("archive（隔离 worktree 任务）：整队清——休眠任务的问题不等它醒", async () => {
     const id = alloc();
     await writeMeta(
@@ -284,7 +272,7 @@ describe("清队调用点接线", () => {
     } as never);
     seedAllSources(id);
 
-    const res = await archiveTaskWithCleanup(id, true);
+    const res = await archiveTaskWithReport(id, true);
 
     expect(res).not.toBeNull();
     expect(sourcesLeft(id)).toEqual([]);

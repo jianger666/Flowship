@@ -8,6 +8,7 @@
  * - ⌘J：与其它 mod 快捷键同口径（isModCombo）。
  *
  * 渲染没有 jsdom：文案的行为部分测纯函数 getModShortcutLabel，组件接线用源码契约。
+ * （输入条的 ⌘J 监听 / 占位文案里的键位：真 hook 行为测试见 tests/use-conversation-composer.test.ts）
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
@@ -82,19 +83,6 @@ describe("⌘J（聚焦输入条）走 isModCombo 的口径", () => {
       expect(isModCombo(key({ key: "j", ctrlKey: true, altKey: true }), "j", platform), platform).toBe(false);
     }
   });
-
-  it("task-talk-composer：⌘J 监听走 isModCombo(e, \"j\")，不再手写 metaKey || ctrlKey", () => {
-    const src = read("src/components/tasks/task-talk-composer.tsx");
-    const start = src.indexOf("const focusInput = rich.focus;");
-    expect(start).toBeGreaterThan(0);
-    const body = src.slice(start, src.indexOf("}, [focusInput]);", start));
-    expect(body).toContain('if (!isModCombo(e, "j")) return;');
-    expect(body).not.toMatch(/metaKey|ctrlKey/);
-    // 仍是「命中就 preventDefault + 聚焦」
-    expect(body).toContain("e.preventDefault();");
-    expect(body).toContain("focusInput();");
-    expect(src).toMatch(/import \{[^}]*\bisModCombo\b[^}]*\} from "@\/lib\/keyboard-shortcuts";/);
-  });
 });
 
 describe("界面文案接线（不再写死 Cmd/Ctrl / ⌘/Ctrl）", () => {
@@ -106,7 +94,7 @@ describe("界面文案接线（不再写死 Cmd/Ctrl / ⌘/Ctrl）", () => {
       ["搜索对话", "K"],
       ["新建对话", "N"],
       ["切换侧栏", "B"],
-      ["聚焦输入框（任务页）", "J"],
+      ["聚焦输入框", "J"],
       ["回到最新（事件流）", "End"],
     ] as const) {
       expect(src, label).toContain(
@@ -127,14 +115,6 @@ describe("界面文案接线（不再写死 Cmd/Ctrl / ⌘/Ctrl）", () => {
     // 平台 state 初值为 ""、只在 effect 里读 window.__shell（SSR 与首次客户端渲染一致）
     expect(src).toContain('const [platform, setPlatform] = useState("");');
     expect(src).toMatch(/useEffect\(\(\) => \{\s*setPlatform\(window\.__shell\?\.platform \?\? ""\);\s*\}, \[\]\);/);
-  });
-
-  it("输入条 placeholder：⌘J / Ctrl+J 按平台显示、平台来自 useShellPlatform", () => {
-    const src = read("src/components/tasks/task-talk-composer.tsx");
-    expect(src).toContain("const shellPlatform = useShellPlatform();");
-    expect(src).toContain('getModShortcutLabel(shellPlatform, "J")');
-    expect(src).not.toContain("⌘/Ctrl+J");
-    expect(src).not.toMatch(/getShellPlatform\(/);
   });
 
   it("全仓 src 不再有 ⌘/Ctrl 字面量，也没有「Cmd/Ctrl+K|N|B|J|End」字符串字面量（注释里的泛称不管）", () => {

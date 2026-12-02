@@ -1,7 +1,7 @@
 /**
  * Chat runner（V0.6.0.1 重新引入、V0.11 改「create + 多轮 send」正常对话流）
  *
- * 跟 task-runner 完全独立：
+ * 跟 task-runner 的运行时各自独立（对话层 UI / 用户消息拼装是共享的，见 docs/conversation-core.md）：
  *   - chat task（task.mode === "chat"）走自己的 prompt（无 _super.md 任务容器协议）
  *   - 自己的 runtime state（runningChats = 会话表）、不跟 task-runner runningTasks 混
  *   - 复用 task-runner 的 publish/subscribe（同一个 SSE 通道、watch-task 路由透明）
@@ -82,7 +82,11 @@ import {
 import { failpoint } from "./failpoints";
 import { interruptWaits } from "./session-wait";
 import { chatTurnProtocolSection } from "./turn-discipline";
-import { mediaDisplayPromptSection } from "./media-display-prompt";
+import {
+  mediaDisplayPromptSection,
+  mediaDisplayReminder,
+  shouldAppendMediaReminder,
+} from "./media-display-prompt";
 import { browserPromptSection } from "./browser/prompt";
 import { desktopPromptSection } from "./desktop/prompt";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
@@ -92,9 +96,7 @@ import {
   formatRepoSectionForPrompt,
   getEffectiveCwd,
 } from "@/lib/path-utils";
-import { existsSync } from "node:fs";
 import os from "node:os";
-import path from "node:path";
 
 import { dataRoot } from "./data-root";
 import { publishBootProgress } from "./boot-progress";
@@ -127,8 +129,11 @@ import {
   CURSOR_ACCOUNT_RULES_NOTE,
   buildGitlabAccessDirective,
   buildLarkCliAuthMissingRule,
+  findProjectRulesFile,
+  formatProjectRulesSection,
   renderReadonlyRepoDirective,
   renderScriptRepoDirective,
+  selectProjectRulesFiles,
 } from "./task-prompts";
 import { resolveEffectiveGitHost } from "./gitlab-host";
 import { syncGitTokenEnvFromSettingsResult } from "./git-token-env";
@@ -1406,7 +1411,10 @@ const buildInitialPrompt = (
   larkCliAuthSection = "",
   /** 公司环境常驻声明（有 servers/PG 时非空） */
   companyEnvBriefSection = "",
-  /** cursor 后端链路：pi 的 resource-loader 会自动注入仓库 AGENTS.md，cursor 不会，需补一条必读指令 */
+  /**
+   * cursor 后端链路：Cursor 不会自动加载任何 AGENTS.md，需补「项目规则（必读）」；pi 的 resource-loader 只会带上 cwd 及其祖先目录里的，
+   * 多仓时各仓根在 cwd（公共父目录）下面、够不着，同样要补（task-prompts 的 selectProjectRulesFiles 按后端 + cwd 选，task / chat 同一套）
+   */
   isCursorBackend = false,
   historyInject: ChatHistoryInject = { turns: [], truncated: false },
 ): string => {
@@ -1478,18 +1486,15 @@ const buildInitialPrompt = (
       "⚠️ 当前未绑定工作目录、cwd 是用户主目录——写文件/执行有副作用的命令前必须先向用户确认。",
       "",
     );
-  } else if (
-    isCursorBackend &&
-    existsSync(path.join(getEffectiveCwd(task.repoPaths), "AGENTS.md"))
-  ) {
-    // pi 链路的 resource-loader 会自动发现并注入仓库 AGENTS.md；cursor 链路实测不会
-    // （双链路审计确认），这里补一条必读指令、避免 cursor 链路全程看不到项目约定
-    lines.push(
-      "## 项目规则（必读）",
-      "",
-      `本任务绑定了工作目录，其中的 \`AGENTS.md\` 是项目级约定、不会自动进入你的上下文。回复涉及该仓库的代码 / 文档前，必须先用 read 工具读一次 \`${path.join(getEffectiveCwd(task.repoPaths), "AGENTS.md")}\` 并遵守其约定。`,
-      "",
+  } else {
+    // 项目规则（必读）：cursor 链路实测不会自动加载 AGENTS.md（双链路审计确认）；pi 的 resource-loader 只带 cwd 及其祖先目录里的。
+    // 以前只查「公共父目录/AGENTS.md」一个文件：单仓恰好等于仓库根所以对，多仓时那个文件几乎不存在，各仓根的约定谁都看不到（审代码 r28 P2-3）。
+    // 现在逐仓看、按后端 + cwd 选（chat 没有 worktree 隔离：工作路径 = repoPaths，cwd = getEffectiveCwd），文案与 task 同一份
+    const found = task.repoPaths.map((repoPath) => findProjectRulesFile(repoPath)).filter((file): file is string => file !== null);
+    const projectRules = formatProjectRulesSection(
+      selectProjectRulesFiles(found, getEffectiveCwd(task.repoPaths), isCursorBackend),
     );
+    if (projectRules) lines.push(projectRules, "");
   }
   // 绑了只读仓：紧挨 cwd 注入只读约定（chat 没有单独「仓库分支配置」段）
   const readonlyDirective = renderReadonlyRepoDirective(task);
@@ -3661,8 +3666,13 @@ export type SendChatMessageResult =
 
 /**
  * 把一条用户消息拼成喂给 agent 的最终文本：正文 + 附件段
- * （图走 read 转 vision、路径自己 read/grep）。
+ * （图走 read 转 vision、路径自己 read/grep）+ 末尾一句每轮路径提醒。
  * 普通 send 与「立即发送」steer 共用——两条路径喂给模型的文本必须一致。
+ *
+ * 路径提醒每轮都带（不看内容、不分场景）：起手规则只在会话第一条消息里出现一次，长会话里会漂，
+ * 而且对已经在跑的会话不生效；这里是每轮现拼的，改完立刻对所有在跑的会话生效（理由与取舍见 media-display-prompt.ts 文件头）。
+ * 只进 `agent.send` 的文本：事件日志 / 界面里的用户消息仍是原文，不带它。
+ * 例外：正文里已带着「回复会原文发到该群、别出现产物路径」的群规则（所有者在需求群里的消息）时不带——见 {@link shouldAppendMediaReminder}。
  */
 export const composeChatPrompt = (
   text: string,
@@ -3684,6 +3694,8 @@ export const composeChatPrompt = (
       ...attachmentPaths.map((p, i) => `  ${i + 1}. ${p}`),
     );
   }
+  // 例外：回复会原文发到飞书群的消息（所有者群消息的尾注已在 text 里）——那句规则要求别出现产物路径，两句相反，不带（见 shouldAppendMediaReminder）
+  if (shouldAppendMediaReminder(text)) lines.push("", mediaDisplayReminder());
   return lines.join("\n");
 };
 

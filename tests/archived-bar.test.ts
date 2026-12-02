@@ -53,7 +53,7 @@ const textOf = (html: string): string => html.replace(/<[^>]*>/g, "");
 const buttonAttrs = (html: string): string =>
   (/<button\b[^>]*>/.exec(html)?.[0] ?? "").replace(/\sclass="[^"]*"/, "");
 
-// 与 ui-convention-scan.test.ts / low-disk-bar.test.ts 同款的裸色规则
+// 与 low-disk-bar.test.ts 同款的裸色规则
 // （不能 import 它们：import 一个测试文件会把它的 describe 一并注册进来）
 const RAW_PALETTE =
   /\b(?:bg|text|border(?:-[xytblrse])?|ring|fill|stroke|from|via|to|outline|divide|shadow|decoration|accent|caret)-(?:red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|slate|gray|zinc|neutral|stone)-\d{2,3}\b/;
@@ -230,10 +230,9 @@ describe("详情页接线契约", () => {
     expect(at).toBeGreaterThan(header);
     expect(body).toBeGreaterThan(at);
 
-    const chatBranch = page.slice(
-      page.indexOf('if (task.mode === "chat") {'),
-      page.indexOf("// 运行态只看属主主 run"),
-    );
+    // chat 分支 = page.tsx 里 `if (task.mode === "chat") { return …; }` 这一个块（到它自己的收尾 `  }`）
+    const chatStart = page.indexOf('if (task.mode === "chat") {');
+    const chatBranch = page.slice(chatStart, page.indexOf("\n  }\n", chatStart));
     expect(chatBranch).toContain("<ChatView");
     expect(chatBranch).not.toContain("ArchivedNotice");
   });

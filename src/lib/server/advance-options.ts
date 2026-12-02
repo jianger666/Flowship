@@ -29,6 +29,7 @@ import {
   ACTION_LABEL,
   isSharedTeamCategory,
   type ActionType,
+  type CustomActionDef,
   type Task,
 } from "@/lib/types";
 
@@ -64,6 +65,33 @@ const toStrArr = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 
 /**
+ * 推进弹窗里「看得见」的自定义 action（与弹窗同一串过滤链）：
+ * 滤旧格式 → 滤已关闭的自管 skill → 团队规范关时滤 requiresKnowledge 与 knowledge 派生的 team action。
+ *
+ * 给 AI 看的清单（skill 索引标 action、`advance_next` 报错附清单）也走它：**清单里列的** = 用户在面板里能选的，
+ * 不会引导它去推一个面板里根本不显示的 action。不含布局偏好（hidden / 排序）与日常任务裁剪——那是展示层的取舍，
+ * 用户点名要跑一个被他自己隐藏的 action，AI 照样应该能推。
+ *
+ * ⚠️ 这是「引导口径」、**不是准入口径**：`advance_next` 的 `custom_action_id` 解析（flowship-tools 的 `resolveCustomActionRef`）
+ * 仍从未过滤的 `getCustomAction` / `listCustomActions` 取，所以用户**点名**一个已被关闭的 skill / 团队规范关时隐藏的 action
+ * （精确 id 或名字），AI 照样推得动。这是老行为（不是回归），用户点名即授权，没有收紧；别在别处假设「AI 推不了面板里看不见的」。
+ * 读盘失败会抛（调用方按需 fail-open）。
+ */
+export const listVisibleCustomActions = async (): Promise<CustomActionDef[]> => {
+  let defs = usableCustomActions(await listCustomActions());
+  defs = filterAdvanceByDisabledAppSkills(defs, await readDisabledSkills());
+  const knowledgeOn = await readTeamKnowledgeEnabled();
+  defs = filterAdvanceByRequiresKnowledge(defs, knowledgeOn);
+  if (!knowledgeOn) {
+    // 团队规范关：knowledge 派生的 team action 一并隐藏（shared: 市场件不受总开关管）
+    defs = defs.filter(
+      (d) => !(d.origin === "team" && !isSharedTeamCategory(d.teamCategory)),
+    );
+  }
+  return defs;
+};
+
+/**
  * 列出某任务当前可推进的 action（分组序 = 推进弹窗同款）。
  * 任一读盘失败按「没配置」兜底（layout 空 / 禁用表空），不抛。
  */
@@ -90,16 +118,7 @@ export const listAdvanceOptionGroupsForTask = async (
   const groupOrder = toStrArr(layoutRaw?.groupOrder);
 
   // 自定义 action：与推进弹窗同一串过滤链
-  let defs = usableCustomActions(await listCustomActions());
-  defs = filterAdvanceByDisabledAppSkills(defs, await readDisabledSkills());
-  const knowledgeOn = await readTeamKnowledgeEnabled();
-  defs = filterAdvanceByRequiresKnowledge(defs, knowledgeOn);
-  if (!knowledgeOn) {
-    // 团队规范关：knowledge 派生的 team action 一并隐藏（shared: 市场件不受总开关管）
-    defs = defs.filter(
-      (d) => !(d.origin === "team" && !isSharedTeamCategory(d.teamCategory)),
-    );
-  }
+  const defs = await listVisibleCustomActions();
 
   const customById = new Map(defs.map((d) => [d.id, d] as const));
   const arranged = arrangeByLayout(

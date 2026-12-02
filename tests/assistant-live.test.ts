@@ -130,18 +130,8 @@ describe("前端接线契约", () => {
   const read = (rel: string): string =>
     readFileSync(path.resolve(import.meta.dirname, "..", rel), "utf-8");
 
-  it("ChatView：接 onAssistantSnapshot；assistant_message 清流要带 !meta?.replay 守卫", () => {
-    const src = read("src/components/tasks/chat-view.tsx");
-    expect(src).toContain("onAssistantSnapshot: applyAssistantSnapshot");
-    expect(src).toMatch(/applySnapshot: applyAssistantSnapshot/);
-    expect(src).toContain('ev.kind === "assistant_message" && !meta?.replay');
-  });
-
-  it("任务页：onEvent 把 meta 交给 shouldClearStreamingOnEvent；接 onAssistantSnapshot", () => {
-    const src = read("src/app/tasks/[id]/page.tsx");
-    expect(src).toContain("shouldClearStreamingOnEvent(ev, meta)");
-    expect(src).toContain("onAssistantSnapshot: applyAssistantSnapshot");
-  });
+  // 容器侧（ChatView / 任务页）的接线已收进 lib/conversation-live：快照转给事件流、assistant_message 带 replay 守卫清流
+  // 的行为由 tests/conversation-live.test.ts 对 chat / task 两种形态同跑，不再靠读两个容器的源码盯
 
   it("useTaskWatch：onAssistantSnapshot 经 callbacksRef 透传（带 cancelled 守卫）", () => {
     const src = read("src/hooks/use-task-watch.ts");

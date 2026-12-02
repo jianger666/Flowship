@@ -159,7 +159,11 @@ export interface BrowserUserActivityResult {
 }
 
 /** server → main 的 config 消息载荷（hello-ack 之后推一次，设置变化再推） */
-/** 增强包 E2 新增字段缺省 = 各自默认值（storageAccess / pagePermissions 关；trustLoopbackCerts / networkBodyRead 开；maxTabs 20） */
+/**
+ * 增强包 E2 新增字段缺省 = 主进程侧的保守默认值（storageAccess / pagePermissions 关；trustLoopbackCerts / networkBodyRead 开；maxTabs 20）：
+ * 只在握手后第一次 config 推送到达前、或老 server 没带这些字段时生效。产品出厂默认（浏览器开关全开）在 server 侧 settings.ts，
+ * 由 toBrowserConfig 填满再推过来——主进程不替 server 放开能力。
+ */
 export interface BrowserConfig {
   recordInputValues: boolean;
   evaluateEnabled: boolean;

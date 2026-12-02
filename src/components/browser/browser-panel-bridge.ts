@@ -35,14 +35,6 @@ export const registerBrowserPanelOpener = (taskId: string, opener: Opener): (() 
  */
 export const getActiveBrowserTaskId = (): string | null => order[order.length - 1] ?? null;
 
-/** 展开面板；返回是否有页面接单（false = 当前没有显示该任务的页面） */
-export const requestOpenBrowserPanel = (taskId: string): boolean => {
-  const opener = openers.get(taskId);
-  if (!opener) return false;
-  opener();
-  return true;
-};
-
 /** 待执行的导航过期时间：面板挂载 / 会话启动可能要几百毫秒，但超过这个就别再执行一个早已无人记得的导航 */
 export const PENDING_NAVIGATION_TTL_MS = 30_000;
 

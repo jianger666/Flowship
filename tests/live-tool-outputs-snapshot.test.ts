@@ -10,9 +10,9 @@
  *   1. replaceLiveToolOutputs（纯函数）：替换而非追加 / 本地多出的 callId 被清 / 与现值相同返回原引用 / 空快照清空 /
  *      入口再封顶 / 脏条目丢弃 / 不改入参；
  *   2. watchTaskStream 解析：合法数组转发、空数组也转发（= 清残留）、条目逐项校验、outputs 不是数组的无效帧丢弃；
- *   3. 接线契约（vitest 是 node 环境、跑不了 UI）：task-store → useTaskWatch（带 cancelled 门）→ ChatView / 任务页（page.tsx）→
- *      useLiveToolOutputs。两个入口都得接：chat 模式走 ChatView 自己的 useTaskWatch、task 模式走 page.tsx 的 useTaskWatch，
- *      漏接任何一个，那个模式下的切走再切回 / 重连就还是空的。
+ *   3. 接线契约（vitest 是 node 环境、跑不了 UI）：task-store → useTaskWatch（带 cancelled 门）→ useLiveToolOutputs。
+ *      容器（ChatView / 任务页）一侧已是共享实时层（lib/conversation-live），chat 与 task 同一套回调、不会一边漏接——
+ *      行为见 tests/conversation-live.test.ts / tests/use-conversation-live.test.ts。
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -234,7 +234,7 @@ describe("SSE tool_output_snapshot → onToolOutputSnapshot", () => {
 
 // ---------------------------------------------------------------- 接线契约
 
-describe("接线契约：task-store → useTaskWatch → ChatView / 任务页 → useLiveToolOutputs", () => {
+describe("接线契约：task-store → useTaskWatch → useLiveToolOutputs / 路由", () => {
   const srcDir = path.resolve(import.meta.dirname, "..", "src");
   const read = (...segments: string[]): string => readFileSync(path.join(srcDir, ...segments), "utf-8");
   const stripComments = (source: string): string =>
@@ -265,41 +265,9 @@ describe("接线契约：task-store → useTaskWatch → ChatView / 任务页 �
     expect(hook).toMatch(/return \{[^}]*applyToolOutputSnapshot[^}]*\}/);
   });
 
-  it("ChatView：从 hook 取 applyToolOutputSnapshot 并接给 useTaskWatch 的 onToolOutputSnapshot", () => {
-    const chatView = stripComments(read("components", "tasks", "chat-view.tsx"));
-    expect(chatView).toMatch(/const \{[^}]*applyToolOutputSnapshot[^}]*\} = useLiveToolOutputs\(\)/);
-    expect(chatView).toContain("onToolOutputSnapshot: applyToolOutputSnapshot");
-    // 挂载 / 切任务时仍清空直播缓冲（上个任务的不能串到新任务）——快照是在它之后、由新连接的 bootstrap 铺上的
-    expect(chatView).toMatch(/clearLiveToolOutputs\(\);\s*setRunActive\(false\)/);
-  });
-
-  it("任务页（page.tsx，task 模式）：从 hook 取 applyToolOutputSnapshot，并接在 useTaskWatch 的回调对象里（与 assistant 快照同一个对象）", () => {
-    const page = stripComments(read("app", "tasks", "[id]", "page.tsx"));
-    // 从 useLiveToolOutputs() 解构出 applyToolOutputSnapshot
-    expect(page).toMatch(/const \{[^}]*applyToolOutputSnapshot[^}]*\} = useLiveToolOutputs\(\)/);
-    // 只有一处 useTaskWatch 调用；onToolOutputSnapshot 在它的回调对象里（紧跟 onAssistantSnapshot）、而不是挂在别处
-    expect(page.match(/\buseTaskWatch\(/g)?.length).toBe(1);
-    const callAt = page.indexOf("useTaskWatch(");
-    expect(callAt).toBeGreaterThan(0);
-    expect(page.slice(callAt)).toMatch(
-      /onAssistantSnapshot: applyAssistantSnapshot,\s*onToolOutputSnapshot: applyToolOutputSnapshot,/,
-    );
-    // 切任务仍清直播缓冲（上个任务的不能串到新任务）；快照由新连接 bootstrap 铺上
-    expect(page).toMatch(/useEffect\(\(\) => \{\s*clearLiveToolOutputs\(\);\s*\}, \[task\?\.id, clearLiveToolOutputs\]\)/);
-    // run 收尾（done 且释放 run latch）清没等到 tool_result 的直播缓冲——服务端 done 时同样丢快照，两边口径一致
-    expect(page).toMatch(/if \(plan\.releaseRunLatch\) \{[^}]*clearLiveToolOutputs\(\);/);
-  });
-
-  it("两个入口接线对称：ChatView 与任务页都从 useLiveToolOutputs 取 applyToolOutputSnapshot 且各接一次（不会一边漏接）", () => {
-    for (const file of [
-      ["components", "tasks", "chat-view.tsx"],
-      ["app", "tasks", "[id]", "page.tsx"],
-    ] as const) {
-      const src = stripComments(read(...file));
-      expect(src.match(/onToolOutputSnapshot: applyToolOutputSnapshot/g)?.length, file.join("/")).toBe(1);
-      expect(src.match(/\bapplyToolOutputSnapshot,/g)?.length ?? 0, file.join("/")).toBeGreaterThanOrEqual(1);
-    }
-  });
+  // 容器侧（ChatView / 任务页）的接线——快照转给事件流的直播缓冲、切任务清缓冲、run 收尾清缓冲——
+  // 已收进 lib/conversation-live + hooks/use-conversation-live，chat / task 同跑一套：
+  // 见 tests/conversation-live.test.ts（帧语义）与 tests/use-conversation-live.test.ts（切任务 / done）。
 
   it("路由：快照紧跟订阅、同步读（在第一个 await 之前）；bootstrap 每一帧走 bootstrapStep 各自 try/catch；快照帧夹在 assistant 与 thinking 之间", () => {
     const route = read("app", "api", "tasks", "[id]", "watch-task", "route.ts");

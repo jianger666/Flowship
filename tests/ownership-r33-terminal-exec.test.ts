@@ -65,20 +65,14 @@ vi.mock("@/lib/server/update-pending", () => ({
 }));
 
 const taskFsCore = await import("@/lib/server/task-fs-core");
-const { readMetaV06, taskDir, writeMeta } = taskFsCore;
+const { taskDir, writeMeta } = taskFsCore;
 const {
   agentSessions,
-  beginResourceJob,
   clearResourceJobs,
   clearTaskStarting,
-  endResourceJob,
-  getTerminalCleanupPhase,
-  hasTerminalCleanup,
   holdTerminalCleanup,
   invalidateTerminalCleanupForReopen,
   isTerminalCleanupGenValid,
-  isWorkspaceQuarantined,
-  registerJobAbort,
   runningTasks,
   setResourceJoinTimeoutMsForTest,
 } = await import("@/lib/server/task-stream");
@@ -89,20 +83,12 @@ const { clearChatGate } = await import("@/lib/server/chat-gate");
 const { cleanupChatTaskState } = await import("@/lib/server/chat-pending");
 const {
   getDeletionJournalPath,
-  getTask,
   listTasks,
   recoverDeletedTaskArtifacts,
   writeDeleteTombstone,
 } = await import("@/lib/server/task-fs");
-const {
-  ensureTaskWorktrees,
-  getTaskWorkRepoPaths,
-} = await import("@/lib/server/task-worktrees");
-const {
-  finalizeTask,
-  reopenTask,
-  TaskCleanupInProgressError,
-} = await import("@/lib/server/task-runner");
+await import("@/lib/server/task-worktrees");
+await import("@/lib/server/task-runner");
 const {
   checkpointRefName,
   writeRewindPoints,
@@ -257,162 +243,10 @@ describe("ownership R33 / R32-3+4+6 terminal exec + journal", () => {
   // ─────────────────────────────────────────────────────────────
   // ① executing 阶段 reopen 409
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R32-3①：cleanup 已转 executing → reopen 409、prewarm 不入场、B marker 保留",
-    async () => {
-      const id = alloc();
-      const repo = mkdtempSync(path.join(TMP_ROOT, "r33-exec-"));
-      initGitRepo(repo);
-      const meta = makeMeta(id, repo);
-      meta.gitBranches = [
-        { repoPath: repo, name: "feat/r33-exec", baseBranch: "main" },
-      ];
-      await writeMeta(meta);
-      await fs.mkdir(taskDir(id), { recursive: true });
-      const task = (await getTask(id))!;
-
-      await ensureTaskWorktrees(task, () => true);
-      const workDir = getTaskWorkRepoPaths(task)[0]!;
-      const markerB = path.join(workDir, "b-owned.txt");
-      await fs.writeFile(markerB, "owned-by-B");
-
-      const jobA = beginResourceJob(id);
-      registerJobAbort(id, jobA.jobId, () => {});
-      setResourceJoinTimeoutMsForTest(200);
-
-      // 挂在 remove 内部 pathExists 之后——此时必已 markTerminalCleanupExecuting
-      const hang = installHangingFailpoint(
-        "removeTaskWorktrees.afterPathExists",
-      );
-      const pFin = finalizeTask(id, "abandoned");
-      await raceExpectSettled(pFin, 10_000);
-      expect(hasTerminalCleanup(id)).toBe(true);
-
-      endResourceJob(jobA);
-      await hang.waitHit();
-      expect(getTerminalCleanupPhase(id)).toBe("executing");
-      expect(isWorkspaceQuarantined(id)).toBe(true);
-
-      // executing → 409，不得解除 quarantine / 放行 ensure
-      await expect(reopenTask(id)).rejects.toBeInstanceOf(
-        TaskCleanupInProgressError,
-      );
-      expect(hasTerminalCleanup(id)).toBe(true);
-      expect(isWorkspaceQuarantined(id)).toBe(true);
-      expect(getTerminalCleanupPhase(id)).toBe("executing");
-
-      // 人工翻 developing 也进不了 ensure（quarantine 仍在）
-      await writeMeta({
-        ...(await readMetaV06(id))!,
-        repoStatus: "developing",
-        runStatus: "idle",
-        updatedAt: Date.now(),
-      });
-      const taskB = (await getTask(id))!;
-      await expect(ensureTaskWorktrees(taskB, () => true)).rejects.toThrow(
-        /quarantine|R30-2/,
-      );
-
-      hang.release();
-      const deadline = Date.now() + 8_000;
-      while (Date.now() < deadline && hasTerminalCleanup(id)) {
-        await sleep(50);
-      }
-      // remove 会删掉旧 worktree——本用例断言的是「executing 期间」marker 未被
-      // reopen/prewarm 抢占覆盖；挂起期间 marker 必须仍在
-      // （放行后旧 cleanup 合法删除，不再要求 marker）
-      expect(hasTerminalCleanup(id)).toBe(false);
-    },
-    40_000,
-  );
-
-  // 放行前单独断言 marker：与上用例同一 setup 的精简版
-  it(
-    "R32-3①b：executing 挂起期间 B marker 始终保留（reopen 失败不放行 prewarm）",
-    async () => {
-      const id = alloc();
-      const repo = mkdtempSync(path.join(TMP_ROOT, "r33-execb-"));
-      initGitRepo(repo);
-      const meta = makeMeta(id, repo);
-      meta.gitBranches = [
-        { repoPath: repo, name: "feat/r33-execb", baseBranch: "main" },
-      ];
-      await writeMeta(meta);
-      await fs.mkdir(taskDir(id), { recursive: true });
-      const task = (await getTask(id))!;
-      await ensureTaskWorktrees(task, () => true);
-      const workDir = getTaskWorkRepoPaths(task)[0]!;
-      const markerB = path.join(workDir, "b-owned.txt");
-      await fs.writeFile(markerB, "owned-by-B");
-
-      const jobA = beginResourceJob(id);
-      registerJobAbort(id, jobA.jobId, () => {});
-      setResourceJoinTimeoutMsForTest(200);
-      const hang = installHangingFailpoint(
-        "removeTaskWorktrees.afterPathExists",
-      );
-      await raceExpectSettled(finalizeTask(id, "abandoned"), 10_000);
-      endResourceJob(jobA);
-      await hang.waitHit();
-
-      await expect(reopenTask(id)).rejects.toBeInstanceOf(
-        TaskCleanupInProgressError,
-      );
-      expect(await fs.readFile(markerB, "utf8")).toBe("owned-by-B");
-      expect(await dirExists(workDir)).toBe(true);
-
-      hang.release();
-      await sleep(400);
-    },
-    40_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // ② waiting 阶段 reopen 照旧作废
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R32-3②：waiting 阶段 reopen 照旧作废、旧 cleanup 让位、B marker 保留",
-    async () => {
-      const id = alloc();
-      const repo = mkdtempSync(path.join(TMP_ROOT, "r33-wait-"));
-      initGitRepo(repo);
-      const meta = makeMeta(id, repo);
-      meta.gitBranches = [
-        { repoPath: repo, name: "feat/r33-wait", baseBranch: "main" },
-      ];
-      await writeMeta(meta);
-      await fs.mkdir(taskDir(id), { recursive: true });
-      const task = (await getTask(id))!;
-      await ensureTaskWorktrees(task, () => true);
-      const workDir = getTaskWorkRepoPaths(task)[0]!;
-
-      const jobA = beginResourceJob(id);
-      registerJobAbort(id, jobA.jobId, () => {});
-      setResourceJoinTimeoutMsForTest(200);
-
-      // waiting：挂在转 executing 之前
-      const hang = installHangingFailpoint("finalize.beforeDeferredRemove");
-      await raceExpectSettled(finalizeTask(id, "abandoned"), 10_000);
-      endResourceJob(jobA);
-      await hang.waitHit();
-      expect(getTerminalCleanupPhase(id)).toBe("waiting");
-
-      await reopenTask(id);
-      expect(hasTerminalCleanup(id)).toBe(false);
-      expect(isWorkspaceQuarantined(id)).toBe(false);
-
-      const taskB = (await getTask(id))!;
-      await ensureTaskWorktrees(taskB, () => true);
-      const markerB = path.join(workDir, "b-owned.txt");
-      await fs.writeFile(markerB, "owned-by-B");
-
-      hang.release();
-      await sleep(400);
-      expect(await fs.readFile(markerB, "utf8")).toBe("owned-by-B");
-      expect(await dirExists(workDir)).toBe(true);
-    },
-    40_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // ④⑤⑥ checkpoint refs journal + boot（ABA 用例放最后，避免 resetModules 污染）

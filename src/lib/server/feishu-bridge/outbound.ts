@@ -340,16 +340,6 @@ const truncateOneLine = (s: string, max = 80): string => {
   return `${one.slice(0, max)}…`;
 };
 
-/** header 耗时：3m20s / 45s（决策 #23） */
-export const formatElapsed = (ms: number): string => {
-  if (!Number.isFinite(ms) || ms < 0) return "0s";
-  const sec = Math.round(ms / 1000);
-  if (sec < 60) return `${sec}s`;
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return s ? `${m}m${s}s` : `${m}m`;
-};
-
 /** Hermes runtime header 上限 */
 const RUNTIME_HEADER_MAX_CHARS = 120;
 

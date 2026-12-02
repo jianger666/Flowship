@@ -225,10 +225,12 @@ export interface CompanyEnvServer {
 
 /**
  * PG / Nacos / ELK 多实例的共同标识字段：自由 `env` 字符串。
- * 环境段 test / pre / prod 都行（不做窄联合），决定
- * `FS_ENV_<子系统>_<环境段>_*` 里的段名；留空 = 不带环境段。
+ * 环境名 test / pre / prod 都行（不做窄联合）。
+ * 留空虽被接受（旧数据 / 半填的表单不丢），但 `pg-exec` / `ssh-exec` 都按 `--env <环境名>` 选实例，
+ * 所以**没有环境名的 PG 实例（以及服务器）选不中、AI 够不到它**——要用就得填。
+ * Nacos / ELK 没有 exec 脚本、brief 里也只列「配了哪几类」，不存在「选不中」：这两类的环境名只是给人 / 给 AI 区分实例用，留空不影响它们出现在 brief 里。
  *
- * env 不要求唯一：同一环境段下第 2 条起自动加 `_2` / `_3` 序号后缀。
+ * env 不要求唯一：同一环境名可以有多条实例（`--env test:2` 选第 2 条）。
  */
 export interface CompanyEnvPg {
   env: string;
@@ -536,27 +538,27 @@ export interface FeAiFlowSettings {
    */
   teamKnowledgeEnabled?: boolean;
   /**
-   * 内置浏览器：允许 AI 在页面里执行 JS（`browser_evaluate`）。**默认关；只认显式 true**。
-   * 关 = 不给 AI 注册 evaluate 工具、主进程也拒（DISABLED）。设置页「内置浏览器」组。
+   * 内置浏览器：允许 AI 在页面里执行 JS（`browser_evaluate`）。**默认开；显式 false 才关**（2026-11-27 起浏览器开关出厂全开）。
+   * 关 = 执行脚本前先弹审批卡（本任务允许 / 永久开启 / 拒绝），主进程判定。设置页「内置浏览器」组。
    */
   browserEvaluateEnabled?: boolean;
   /**
-   * 内置浏览器：用户操作记录里带上输入的**值**（默认只记长度与字段名）。**默认关；只认显式 true**。
+   * 内置浏览器：用户操作记录里带上输入的**值**（关 = 只记长度与字段名）。**默认开；显式 false 才关**。
    * 密码框的值无论开关都不记。
    */
   browserRecordInputValues?: boolean;
   /**
    * 内置浏览器（契约 §15 A1）：允许 AI 读写登录态——cookie / localStorage / sessionStorage 的**明文值**、写入、删除、清空、导入导出。
-   * 关 = 只能看到名字与属性（值只显示「长度 + 前 4 位」）。**默认关；只认显式 true**。
+   * 关 = 只能看到名字与属性（值只显示「长度 + 前 4 位」）。**默认开；显式 false 才关**。
    */
   browserStorageAccess?: boolean;
-  /** 内置浏览器（契约 §15 A8）：允许 AI 授予 / 拒绝页面权限（`browser_permissions grant|deny|reset`）。**默认关；只认显式 true** */
+  /** 内置浏览器（契约 §15 A8）：允许 AI 授予 / 拒绝页面权限（`browser_permissions grant|deny|reset`）。**默认开；显式 false 才关** */
   browserPagePermissions?: boolean;
   /** 内置浏览器（契约 §15 A4）：自动放行真正本机（localhost / *.localhost / 127.0.0.0/8 / ::1；R6-23：不含 *.local，它走询问）的自签名证书错误。**默认开；显式 false 才关** */
   browserTrustLoopbackCerts?: boolean;
   /** 内置浏览器（契约 §15 A7）：允许 AI 读取网络请求 / 响应体（已走脱敏管线）。**默认开；显式 false 才关** */
   browserNetworkBodyRead?: boolean;
-  /** 内置浏览器（契约 §15）：注册「高级调试」工具组（network_rules / perf / sources / debug）。**默认关；只认显式 true**；关闭立即生效（每次调用实时读设置，进行中的会话也立刻拒绝这组工具），开启只对新开始的会话生效（工具表是建会话时一次性建好的） */
+  /** 内置浏览器（契约 §15）：注册「高级调试」工具组（network_rules / perf / sources / debug）。**默认开；显式 false 才关**；关闭立即生效（每次调用实时读设置，进行中的会话也立刻拒绝这组工具），开启只对新开始的会话生效（工具表是建会话时一次性建好的） */
   browserAdvancedTools?: boolean;
   /** 内置浏览器（契约 §15 C6）：单个任务同时打开的标签页上限，5–60，缺省 20 */
   browserMaxTabs?: number;
@@ -850,46 +852,6 @@ export type ActionStatus =
   | "error"
   | "cancelled";
 
-/**
- * V0.6.23：批次测试策略（自适应 TDD、不强制）
- * - tdd：先写测试看失败再实现（逻辑密集批：数据转换 / 工具函数 / 接口逻辑）
- * - after：实现完补测试（一般业务批）
- * - none：免测（纯样式 / 文案 / 配置批）
- * plan 给每批标一个、build 跑该批时按策略走（tdd 批引导「先写测试看红 → 实现到绿」）。
- * why 自适应不强制：我们前端为主、UI/交互很难先写测试、强制 = 为凑测试而写测试（对齐 Spec Kit「TDD 可选」）。
- */
-export type TestStrategy = "tdd" | "after" | "none";
-
-/** 测试策略中文标签（plan artifact / UI 展示共享单一源） */
-export const TEST_STRATEGY_LABEL: Record<TestStrategy, string> = {
-  tdd: "先写测试（TDD）",
-  after: "实现后测试",
-  none: "免测",
-};
-
-/**
- * V0.6.23：plan 产出的「批次」——大需求在 task 拆分之上再加一层「可独立交付的功能块」。
- *
- * 背景：一个大飞书需求 plan + 单次 build 跑完不保险（上下文越长 agent 越容易跑乱、质量滑）。
- * 对齐 Superpowers/GSD「分批 + 每批换新 Agent」思路、但全程留在**一个 task** 里（不拆多任务、用户硬要求）。
- *
- * - id：plan 内唯一（如 "b1" / "b2"）——build 推进时用户勾选 + 进度推导都靠它
- * - title：一句话功能块标题（如「接口层 + 数据转换」）
- * - testStrategy：这批的测试策略（自适应 TDD、见 TestStrategy）
- * - taskRefs：这批包含 plan §5 的哪些 task（如 ["Task 1", "Task 2"]、给人看 + build 定位范围）
- *
- * 存储：plan agent 写完 artifact 调 MCP `set_plan_batches` 上报、落到该 plan ActionRecord.planBatches
- *（跟 submit_mr / set_feishu_testers 同套路、不靠解析 markdown）。
- */
-export interface PlanBatch {
-  id: string;
-  title: string;
-  testStrategy: TestStrategy;
-  taskRefs: string[];
-}
-
-export type ReplanMode = "append" | "rebuild";
-
 // ===========================================
 // token 用量（SDK turn-ended 埋点落盘）
 // ===========================================
@@ -966,15 +928,6 @@ export interface ActionRecord {
   artifactUpdatedAt?: number;
 
   /**
-   * 软删标记（V0.6.x「划除」）——用户主动把这个 action 从 agent 上下文里排除
-   * - 区别于 status=cancelled（中途停了没跑完）：excluded 是「不管跑没跑完、用户判定它冗余/跑歪、别再进上下文」
-   *   （所以是独立 flag、不是 status 的一个值——一个 completed 的 action 也能被 excluded）
-   * - renderActionHistorySection 跳过它（不进 prompt、不引导 read artifact）→ 治本上下文污染
-   * - 数据 / artifact / events 全部物理保留、UI 划线展示、可一键恢复（可逆、比真删安全）
-   */
-  excluded?: boolean;
-
-  /**
    * 副作用记录（对外部世界的影响）
    *
    * V0.6.1：ship 改成多仓数组——同一 ship action 多仓场景产出 N 条 MR、一仓 1 条记录
@@ -993,29 +946,6 @@ export interface ActionRecord {
       hasConflicts?: boolean;
     }>;
   };
-
-  /**
-   * V0.6.23：plan action 产出的批次清单（plan agent 调 set_plan_batches 上报、只 plan action 有）
-   * - build 选批 + 进度推导基于 task-display.deriveEffectiveBatches 派生出的当前有效批次
-   * - 空 / 不存 = 这次 plan 没拆批次（小需求、build 默认全做、退化成老流程）
-   */
-  planBatches?: PlanBatch[];
-
-  /**
-   * V0.8.x：多次 plan 时，本 plan 的批次如何进入当前有效批次集。
-   * - append：只上报新增/补充批次 delta，旧批次继续由旧 plan 派生
-   * - rebuild：重建后续批次，之前仍 pending 的批次派生为 superseded（已 built 历史保留）
-   * - 旧 action 缺省：保持 legacy latest-only 语义，避免历史 task 批次突然被合并
-   */
-  replanMode?: ReplanMode;
-
-  /**
-   * V0.6.23：build action 本次「做哪些批次」——推进 build 时用户在 dialog 勾选、advance 时后端直接存
-   * - 不靠 agent 上报（省一个 MCP 工具）：build agent 从 NEXT_ACTION 指令读做哪批、老实做完
-   * - 新数据存 effectiveId（planActionId:batchId）；旧数据裸 b1/b2 由派生层按 legacy 单 plan 兼容映射
-   * - 空 / 不存 = 无批次的 plan、或自由改动（V0.6.29 批次选填：不勾批 = 修 bug / 跨批散改、不计进度）
-   */
-  requestedBatchIds?: string[];
 
   /**
    * V0.x：联调（dev action）本次推送方式——推进 dialog 选、advance 时后端直接存（仅 dev action 有意义）
@@ -1615,7 +1545,9 @@ export interface ArtifactRevision {
  * - `chat`：自由对话、不走 action 体系、跑独立 chat-runner + chat-reply 通路
  *   UI = ChatView 单栏（事件流 + 输入框）、用户消息立刻显示、会话跨 run 存活（send 续接）
  *
- * 两套通路完全独立、不共享 runner / prompt / API、避免 chat 场景被 V0.6 task 容器协议夹胀。
+ * 两套通路的 runner / prompt / 推进 API 各自独立、避免 chat 场景被 V0.6 task 容器协议夹胀；
+ * 但「对话层」（事件流、输入区、排队 / 立即发送 / 停止、实时态、用户消息文本拼装）是同一套共享代码，
+ * 两边的差异只能在能力登记表（lib/conversation-capabilities）里有理由地登记，见 docs/conversation-core.md。
  */
 export type TaskMode = "task" | "chat";
 

@@ -91,7 +91,7 @@ export const ErrorCard = ({
   runActive,
   eventsTruncated,
   actionTag,
-  mode = "chat",
+  mode,
   repoPaths,
 }: {
   ev: TaskEvent;
@@ -107,10 +107,13 @@ export const ErrorCard = ({
    * 交给 resolveErrorRecovery 降级（task 形态 → 重新推进），否则长 run 崩了重开页面红卡没有出口（D8-02）
    */
   eventsTruncated?: boolean;
-  /** log 形态的 action 归属标（plan / build / …），chat 形态不传 */
+  /** action 归属标（plan / build / …）：事件挂在某个 action 名下才有（chat 没有 action、天然不传） */
   actionTag?: string;
-  /** 事件流形态：chat 才有「开新对话」（task 的上下文超长只建议换模型）；默认 chat */
-  mode?: "chat" | "task";
+  /**
+   * 会话形态：chat 才有「开新对话」（task 的上下文超长只建议换模型）。**必传、没有默认值**——
+   * 以前默认 "chat"，容器漏传就静默按 chat 的行为画卡（task 里冒出「开新对话」）；现在漏传是 tsc 错误
+   */
+  mode: "chat" | "task";
   /** 当前对话绑定的工作目录：「开新对话」带上，别让用户重新选目录 */
   repoPaths?: string[];
 }) => {

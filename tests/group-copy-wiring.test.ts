@@ -96,6 +96,8 @@ describe("设置页文案 ↔ 实现", () => {
     BROWSER_PERF_TOOL_NAME: "堆快照",
     BROWSER_NET_RULES_TOOL_NAME: "可执行的 mock",
     BROWSER_PERMISSIONS_TOOL_NAME: "授予 / 拒绝 / 重置页面权限",
+    BROWSER_USER_ACTIVITY_TOOL_NAME: "你在浏览器里的操作记录",
+    BROWSER_RECORD_TOOL_NAME: "你在浏览器里的操作记录",
   };
   /** 恒拒表里每条规则的第一个元素（工具名常量）：形如 `[\n    OWNER_NOTE_TOOL_NAME,\n    {` */
   const ruleKeys = (tools: string): string[] => {
@@ -113,8 +115,8 @@ describe("设置页文案 ↔ 实现", () => {
 
   it("R20-13 反向把关：恒拒表里的每一条规则都在上面的「规则 → 文案词」对照里（且对照里没有表里不存在的键）；对应的词都在折叠区文案里", () => {
     const keys = ruleKeys(read("src/lib/server/flowship-tools.ts"));
-    // 解析器自身：恒拒表现有 11 条（少了 = 正则失灵，不是真的少了规则）
-    expect(keys.length).toBeGreaterThanOrEqual(11);
+    // 解析器自身：恒拒表现有 13 条（少了 = 正则失灵，不是真的少了规则）
+    expect(keys.length).toBeGreaterThanOrEqual(13);
     expect([...keys].sort()).toEqual(Object.keys(RULE_COPY_WORDS).sort());
     // 折叠区「关」那一段（到「任务会话已休眠」为止）里逐词出现——不是整份源码里随便哪出现
     const offPara = block.slice(block.indexOf("<b>关</b>：群里的"), block.indexOf("任务会话已休眠"));

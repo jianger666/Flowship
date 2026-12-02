@@ -55,7 +55,6 @@ vi.mock("@/lib/server/feishu-bridge/bridge-config", () => {
     isFeishuChatBridgeEnabled: async () => true,
     isFeishuBridgeStreamingEnabled: async () => true,
     isFeishuBridgeKeepAwakeEnabled: async () => true,
-    isBridgeTestInstance: () => true,
     getBridgeDataDir: async () => {
       const { promises: fsp } = await import("node:fs");
       await fsp.mkdir(bridgeDir, { recursive: true });

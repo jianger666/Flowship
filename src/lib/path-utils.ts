@@ -700,8 +700,8 @@ export const formatRepoSectionForPrompt = (
     `**下挂 ${repoPaths.length} 个 git 仓库子目录**：`,
     ...repoPaths.map((p, i) => `  - \`${shortNames[i]}\` → \`${p}\``),
     "",
-    `**路径写法约束（V0.5.9 多仓场景）**：所有 file path 从 cwd 起算、首段是仓子目录名（例 \`${sampleRepo}/path/to/file.vue\`）；不要从仓自身根起算（少了仓名前缀、cursor 链接定位错）。`,
+    `**路径写法约束（多仓）**：所有 file path 从 cwd 起算、首段是仓子目录名（例 \`${sampleRepo}/path/to/file.vue\`）；不要从仓自身根起算（少了仓名前缀、cursor 链接定位错）。`,
     "",
-    `**git 命令必须 cd 到对应仓子目录**：例 \`cd ${sampleRepo} && git diff HEAD\`、不要在 cwd 直接跑（公共父目录不是 git 仓库）。`,
+    `**git 命令必须对准对应仓子目录**：例 \`git -C ${sampleRepo} diff HEAD\`（或先 \`cd ${sampleRepo}\` 再跑）、不要在 cwd 直接跑（公共父目录不是 git 仓库）。`,
   ].join("\n");
 };

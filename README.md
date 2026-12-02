@@ -48,8 +48,8 @@ action 交卷后不做自动校验，也不替你跑项目 typecheck / lint。�
 
 | action | 干什么 |
 |---|---|
-| `plan` | 拉 story + 关联文档、扫仓库、出技术方案、拆工单（大需求可分批） |
-| `build` | 在 worktree 里改代码；有方案按工单 / 批次走 |
+| `plan` | 拉 story + 关联文档、扫仓库、出技术方案、拆工单 |
+| `build` | 在 worktree 里改代码；有方案按工单走 |
 | `review` | 干净视角对照方案与需求复审、结构化报 bug |
 | `ship` | 推改动、提 MR（多仓）到测试分支，并可飞书 @ 测试 |
 | `dev` | 联调：合入 / 直推或提 PR 到开发分支 |
@@ -82,6 +82,8 @@ BUILD_STANDALONE=1 pnpm build
 node scripts/assemble-electron-server.mjs
 pnpm electron:dist:test
 ```
+
+打包必须走 pnpm（npm / yarn 不会应用 pptx 渲染引擎的 `patchedDependencies` 补丁）：`assemble-electron-server.mjs` 的第 0 步（`assembleServerLayout`）会校验补丁真的进了产物，缺补丁就拒绝产出。
 
 发版：打 tag 推到 GitHub，CI 打 win / mac 安装包到 Release。
 

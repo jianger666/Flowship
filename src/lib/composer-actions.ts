@@ -72,7 +72,7 @@ export const deriveComposerActions = (i: ComposerActionsInput): ComposerActions 
 //
 // D7-03 让「提交在途编辑器仍可输入」之后，Enter 键路径的防双发只剩两道：
 //   ① ConversationComposer.handleSubmit 对 submitting 的拦截（canComposerSubmit）；
-//   ② event-stream.submitVia 的同步闩（createSubmitLatch）——`isSubmitting` 是 React state、晚一帧才更新，
+//   ② useConversationComposer.handleSubmit 的同步闩（createSubmitLatch；原先在 event-stream.submitVia，现 chat / task 共用）——`isSubmitting` 是 React state、晚一帧才更新，
 //      同一帧内连按两次 Enter 只有同步闩能拦。
 // 发送键 `disabled` 只防鼠标。以前这两道都埋在组件里、没有任何行为测试（同时拆掉两道 27 个测试文件全绿）。
 
@@ -123,7 +123,7 @@ export const createSubmitLatch = (): SubmitLatch => {
 };
 
 /**
- * 带闩的提交入口（event-stream.submitVia 的骨架）：
+ * 带闩的提交入口（useConversationComposer.handleSubmit 的骨架）：
  * 没发送函数 / 没内容 / 闩被占 → 什么都不做返回 false；否则占闩、同步调 `run`（同帧第二次调用必被闩拦下），
  * `run` 落定（resolve / reject）或同步抛错都释放闩——闩不会因为一次异常而永远卡死、再也发不出消息。
  */

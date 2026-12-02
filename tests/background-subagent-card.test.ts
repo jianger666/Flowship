@@ -399,7 +399,7 @@ describe("契约：事件流接线", () => {
   it("集合从 backgroundSubagents 清单来、按清单引用 memo（chat-view 对清单做了相等判断）", () => {
     expect(eventStream).toContain("backgroundJobIdSet(backgroundSubagents)");
     expect(eventStream).toContain("[backgroundSubagents]");
-    expect(eventStream).toContain("[task.events, isChat, isRunning, backgroundJobIds]");
+    expect(eventStream).toContain("[task.events, isRunning, backgroundJobIds]");
   });
 });
 

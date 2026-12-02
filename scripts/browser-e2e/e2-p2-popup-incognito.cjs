@@ -12,6 +12,8 @@
  * A6：
  *   - tabs new {incognito:true} → 内存 partition、TabInfo.incognito；与持久档案 cookie / localStorage 双向隔离；
  *   - 弹窗继承无痕 partition（读得到无痕 cookie、读不到持久 cookie），先关弹窗不清无痕标签的数据；
+ *   - 来源是无痕标签、在「无手势 window.open 等 150ms」的空窗里被关掉 → 新窗口被丢弃（fail-closed）：没有 tab、没有请求、没落进持久档案，
+ *     活动记录留一条提示；对照组（来源没关）照常开出继承无痕 partition 的 tab（第 38 轮评审 P3-6；150ms 空窗用 setTimeoutFn 钉住，不靠真实时序）；
  *   - browser:clearBrowsingData 只清持久档案；
  *   - 权限 / 下载守卫对无痕 partition 生效（getUserMedia 弹权限提示、无人处理即默认拒绝，脚本下载被拦、手势下载放行）；
  *   - 关标签后 partition 被清空、没有 tab 再引用；复用 partition 的新无痕标签读不到上一个的数据；
@@ -62,6 +64,8 @@ const waitFor = async (fn, ms = 5000, step = 100) => {
 
 let portA = 0;
 let portB = 0;
+/** B 站（授权页）收到的请求路径：第 38 轮评审 P3-6 的「没有任何标签去加载那个地址」要用 */
+const bHits = [];
 
 // 应用页（父页）：按钮点击 → window.open 授权页；另有三个「被禁 URL」按钮与一个下载链接
 const pageA = () => `<!doctype html><html><head><meta charset="utf-8"><title>A-app</title></head><body>
@@ -104,6 +108,7 @@ const main = async () => {
     res.end(pageA());
   });
   const B = await startServer((req, res) => {
+    bHits.push(String(req.url));
     res.setHeader("content-type", "text/html; charset=utf-8");
     res.end(pageB());
   });
@@ -413,6 +418,115 @@ const main = async () => {
     await waitFor(async () => !(await listTabs()).some((t) => t.id === incPop.id));
     await sleep(500); // 给「最后一个引用才清」的异步清空留时间：若引用计数有误，这里会把无痕标签的数据清掉
     check("inc-popup-close-keeps-data", "先关弹窗不清无痕标签的数据（引用计数）", (await ev("document.cookie", incId)).includes("i=incog") && (await ev("localStorage.getItem('ik')", incId)) === "incog");
+  }
+
+  // 第 38 轮评审 P3-6：来源是无痕标签、在「等手势 150ms」的空窗里被关掉 → 新窗口被丢弃（fail-closed），没有 tab、没有请求、没落进持久档案，活动记录留一条提示。
+  // 真 window.open + 真无痕 partition；只把「150ms 空窗」钉住（setTimeoutFn 拦下那一个定时器、手动放行），不靠真实时序，机器再忙也不抖。
+  // 对照组：同样的流程但来源没关 → 新窗口照常开出来并继承无痕 partition（排除「什么都没发生」的空转）。
+  {
+    resetThrottle();
+    const sess = sessionObj();
+    const realSetTimeout = sess.setTimeoutFn;
+    const held = [];
+    sess.setTimeoutFn = (fn, ms, ...rest) => {
+      if (ms === 150 && String(fn).includes("gesture()")) {
+        held.push(fn); // 只拦「等手势」那一个；别的定时器照旧
+        return 0;
+      }
+      return realSetTimeout(fn, ms, ...rest);
+    };
+    // 直接盯 openTab（第 39 轮评审 P3-3）：光看「tab 列表没多」分不出「根本没走到 openTab」与「走到了、被 fail-closed 拒了」——
+    // 记下每次调用的来源 partition 与结局（TAB_NOT_FOUND = 来源已关被丢弃）；用完在 finally 里删掉实例上的这层包装
+    const origOpenTab = sess.openTab;
+    const openCalls = [];
+    sess.openTab = function (...args) {
+      const p = origOpenTab.apply(this, args);
+      const rec = { byPage: !!(args[0] && args[0].byPage), opener: args[0] && args[0].opener, openerPartition: args[0] && args[0].openerPartition, settled: "pending" };
+      openCalls.push(rec);
+      p.then(
+        () => {
+          rec.settled = "ok";
+        },
+        (e) => {
+          rec.settled = (e && e.code) || "error";
+        },
+      );
+      return p;
+    };
+    // `tabs new` 也走 openTab（byPage 为假）；这里只看「页面自己 window.open」引出的那几次
+    const pageOpens = () => openCalls.filter((c) => c.byPage);
+    // 持久 partition 的 tab 集合：与「前面步骤有没有关干净标签」无关，只比较「来源弹窗前后有没有新增」
+    const persistIds = () => sessionObj().tabs.filter((t) => t.partition === tabMod.BROWSER_PARTITION).map((t) => t.id).sort();
+    const newIncId = async () => {
+      const known = new Set((await listTabs()).map((t) => t.id));
+      const res = await call("tabs", { action: "new", incognito: true, url: ORIGIN_A + "/" });
+      const created = res.tabs.find((t) => t.incognito === true && !known.has(t.id));
+      return created && created.id;
+    };
+    try {
+      // ① 来源先关再弹
+      const raceId = await newIncId();
+      const racePartition = tabObj(raceId).partition; // 来源关掉之后就取不到了，先记下
+      const persistBefore = persistIds();
+      const idsWithRace = (await listTabs()).map((t) => t.id).sort();
+      await ev(`setTimeout(function(){ window.open('${ORIGIN_B}/auth?race=1'); }, 10); 1`, raceId);
+      const parked = await waitFor(() => held.length === 1, 5000);
+      check("race-parked", "无痕页无手势 window.open 进了「等手势 150ms」分支（空窗存在，定时器已钉住）", parked === true, held.length);
+      await call("tabs", { action: "close", tabId: raceId }); // 页面在空窗里「把自己关了」
+      for (const fn of held.splice(0)) fn(); // 空窗结束：这时来源已经不在了
+      await sleep(800);
+      const idsAfter = (await listTabs()).map((t) => t.id).sort();
+      check(
+        "race-no-new-tab",
+        "来源已关 → 新窗口被丢弃：tab 列表没有多出任何一个（也没有补开成普通 tab）",
+        JSON.stringify(idsAfter) === JSON.stringify(idsWithRace.filter((x) => x !== raceId)),
+        { idsAfter, idsWithRace },
+      );
+      check("race-no-request", "没有任何标签去加载那个地址（B 站没收到 race=1 的请求）", !bHits.some((u) => u.includes("race=1")), bHits);
+      check(
+        "race-open-attempted-rejected",
+        "确实走到了 openTab、且被 fail-closed 拒了：恰好一次调用，带着无痕来源的 partition，结局 TAB_NOT_FOUND（不是「根本没走到」才没多出 tab）",
+        pageOpens().length === 1 && pageOpens()[0].openerPartition === racePartition && pageOpens()[0].settled === "TAB_NOT_FOUND",
+        pageOpens(),
+      );
+      check(
+        "race-no-persist-tab",
+        "没有落进持久档案：持久 partition 的 tab 集合与来源弹窗之前完全一致（没有新增；不依赖前面步骤关没关干净标签）",
+        JSON.stringify(persistIds()) === JSON.stringify(persistBefore),
+        { before: persistBefore, after: persistIds() },
+      );
+      const note = sess.activityLog.list().find((e) => e.kind === "tab_open" && /来源的无痕标签页已关闭/.test(e.summary || ""));
+      check("race-activity-note", "活动记录里留了一条「来源已关闭、已丢弃」提示（用户 / AI 看得到弹窗去哪了）", !!note, note && note.summary);
+
+      // ② 对照：来源没关 → 新窗口照常开出来、继承无痕 partition
+      const ctlId = await newIncId();
+      await ev(`setTimeout(function(){ window.open('${ORIGIN_B}/auth?race=2'); }, 10); 1`, ctlId);
+      check("race-ctl-parked", "对照：同样进了「等手势 150ms」分支", (await waitFor(() => held.length === 1, 5000)) === true, held.length);
+      for (const fn of held.splice(0)) fn();
+      const child = await waitFor(async () => (await listTabs()).find((t) => t.id !== "t1" && t.id !== incId && t.id !== ctlId), 6000);
+      check("race-ctl-opens", "对照：来源还在 → 新窗口照常开出一个 tab", !!child, child && child.id);
+      check(
+        "race-ctl-open-called",
+        "对照：同一个 openTab 入口被调了第二次、结局 ok（与上面「被拒」走的是同一条路，只差来源在不在）",
+        pageOpens().length === 2 && pageOpens()[1].settled === "ok" && pageOpens()[1].openerPartition === tabObj(ctlId).partition,
+        pageOpens(),
+      );
+      if (child) {
+        check(
+          "race-ctl-partition",
+          "对照：新 tab 继承来源的无痕 partition（不是持久档案）",
+          tabObj(child.id).partition === tabObj(ctlId).partition && tabObj(child.id).incognito === true,
+          { child: tabObj(child.id).partition, opener: tabObj(ctlId).partition },
+        );
+        await waitFor(() => bHits.some((u) => u.includes("race=2")), 5000);
+        check("race-ctl-request", "对照：B 站收到了 race=2 的请求（排除「探针失灵」）", bHits.some((u) => u.includes("race=2")), bHits);
+        await call("tabs", { action: "close", tabId: child.id });
+      }
+      await call("tabs", { action: "close", tabId: ctlId });
+    } finally {
+      sess.setTimeoutFn = realSetTimeout;
+      delete sess.openTab; // 去掉实例上的包装，回到原型上的 openTab
+    }
   }
 
   // clearBrowsingData 只清持久档案

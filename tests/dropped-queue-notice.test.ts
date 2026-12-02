@@ -8,7 +8,8 @@
  * 这里分两层：
  *  - 纯函数（chat-stream-display）：读 meta、拼回填文本、标题 / 草稿前置——真正的判定都在这，可单测；
  *  - 接线源码契约：rows 在 chat / log 分叉前把这类 info 分流到 DroppedQueueCard，
- *    「放回输入框」由 EventStream（握着草稿）经 StreamActions 注入，卡片本身不碰草稿。
+ *    「放回输入框」经 StreamActions 注入（容器级 useReplyActions.restoreToInput → 输入条的 ComposerApi.restore，
+ *    行为见 tests/use-reply-actions.test.ts / tests/composer-api.test.ts），卡片本身不碰草稿。
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -86,8 +87,6 @@ describe("droppedNoticeTitle：卡片标题取服务端文案首行", () => {
 describe("接线源码契约", () => {
   const rows = read("components", "tasks", "event-stream", "rows.tsx");
   const card = read("components", "tasks", "event-stream", "dropped-queue-card.tsx");
-  const actions = read("components", "tasks", "event-stream", "stream-actions.tsx");
-  const eventStream = read("components", "tasks", "event-stream.tsx");
 
   it("rows：info 带 droppedTexts 时在 chat / log 分叉之前分流到 DroppedQueueCard", () => {
     const idx = rows.indexOf("extractDroppedTexts(ev.meta)");
@@ -106,12 +105,5 @@ describe("接线源码契约", () => {
     // 卡片自己不碰草稿 / 输入框
     expect(card).not.toContain("useRichInput");
     expect(card).not.toContain("saveDraft");
-  });
-
-  it("StreamActions 声明 onRestoreDraft；EventStream（握着草稿）仅在有输入岛时注入", () => {
-    expect(actions).toContain("onRestoreDraft?:");
-    expect(eventStream).toContain("onRestoreDraft");
-    expect(eventStream).toContain("prependRestoredToDraft");
-    expect(eventStream).toContain("<StreamActionsProvider");
   });
 });

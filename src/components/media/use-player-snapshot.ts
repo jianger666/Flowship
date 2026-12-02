@@ -12,10 +12,3 @@ export const usePlayingMediaPath = (): string | null =>
     () => null,
   );
 
-/** 当前会话选中的文件路径（暂停也算） */
-export const useCurrentMediaPath = (): string | null =>
-  useSyncExternalStore(
-    subscribePlayer,
-    () => getPlayerSnapshot().currentPath,
-    () => null,
-  );

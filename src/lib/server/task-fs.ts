@@ -33,7 +33,7 @@
  *
  * V0.9.x 拆分（纯搬家零逻辑变更）：
  * - `task-fs-core.ts`：路径 / id / meta schema + 原子读写 / withTaskLock / 事件流 IO / hydrate（本文件与 task-artifacts 共用底座）
- * - `task-artifacts.ts`：上传图片 / artifact 读 / revisions 快照 / 划除挪移
+ * - `task-artifacts.ts`：上传图片 / artifact 读 / revisions 快照
  * - 本文件保留：boot recovery + 公开 CRUD（list / get / create / delete）+ 各类 meta patch API
  */
 
@@ -52,7 +52,6 @@ import type {
   MRRecord,
   NewTaskInput,
   RepoStatus,
-  ReplanMode,
   RunStatus,
   Task,
   TaskContextDoc,
@@ -2372,12 +2371,6 @@ export const setTaskPinned = async (
   pinned: boolean,
 ): Promise<Task | null> => setTaskPinArchive(id, { pinned });
 
-// 会话管理：归档 / 取消归档。薄壳、实现见 setTaskPinArchive。
-export const setTaskArchived = async (
-  id: string,
-  archived: boolean,
-): Promise<Task | null> => setTaskPinArchive(id, { archived });
-
 export const setTaskUiLayout = async (
   id: string,
   uiLayout: { artifactPanelSize?: number } | undefined,
@@ -3044,10 +3037,6 @@ export const appendAction = async (
     agentModel?: ModelSelection;
     /** 跑这个 action 时的提供方（advance 按创建瞬间 task.provider 快照；空=未知、不记） */
     agentProvider?: string;
-    /** V0.6.23：build 分批——本次做哪些批次（推进 dialog 勾选、仅 build 传、空=自由改动不计进度） */
-    requestedBatchIds?: string[];
-    /** V0.8.x：plan 重跑时如何合并批次 */
-    replanMode?: ReplanMode;
     /** V0.x：联调推送方式（仅 dev 传）——direct 直推 / mr 提 PR */
     devPushMode?: DevPushMode;
     /** V0.9：自定义 action 指向的定义 id（仅 type=custom 传） */
@@ -3090,12 +3079,6 @@ export const appendAction = async (
       agentModel: input.agentModel,
       // 跑在哪家：resolveSessionModel 只认同家的 action 模型（切家后旧 id 在新家无效）
       agentProvider: input.agentProvider,
-      // V0.6.23：仅 build 带值（其它 action 为 undefined、JSON.stringify 自动忽略）
-      requestedBatchIds:
-        input.requestedBatchIds && input.requestedBatchIds.length > 0
-          ? input.requestedBatchIds
-          : undefined,
-      replanMode: input.type === "plan" ? input.replanMode : undefined,
       // V0.x：仅 dev action 带推送方式（其它 undefined）
       devPushMode: input.type === "dev" ? input.devPushMode : undefined,
       // V0.9：仅 custom action 带定义 id + 展示名快照（用于运行时读 playbook + 历史展示）
@@ -3134,9 +3117,7 @@ type ActionPatchFields = Partial<
     // 写回 agentModel 必须连戳一起改（task-model.planResumeModel），否则
     // resolveSessionModel 的跨家守卫会把刚写回的新家模型当旧家的跳过
     | "agentProvider"
-    | "excluded"
     | "artifactUpdatedAt"
-    | "planBatches"
   >
 >;
 
@@ -3322,8 +3303,6 @@ export const setTaskRunStatusIfCurrentAction = async (
 export type OpFreshExpected = {
   currentActionId?: string | null;
   actionStatus?: ActionStatus | readonly ActionStatus[];
-  /** 可选 action.type 结构条件（如 set_plan_batches 须 plan） */
-  actionType?: ActionType | readonly ActionType[];
 };
 
 /** 锁内验 expected（读完 meta / 定位 action 后调用） */
@@ -3346,15 +3325,6 @@ const matchesOpFreshExpected = (
         : [expected.actionStatus]
     ) as readonly ActionStatus[];
     if (!allowed.includes(action.status)) return false;
-  }
-  // action.type 结构条件
-  if (expected.actionType !== undefined) {
-    const allowedTypes = (
-      Array.isArray(expected.actionType)
-        ? expected.actionType
-        : [expected.actionType]
-    ) as readonly ActionType[];
-    if (!allowedTypes.includes(action.type)) return false;
   }
   return true;
 };
@@ -3751,131 +3721,8 @@ export const refreshRepoBranches = async (
   });
 
 /**
- * Upsert MR 记录（V0.6.1 ship action 多仓适配）
- *
- * 按 `repoPath` 匹配：
- *   - 已有：version++、更新 url/title/branch/status/lastCommitHash、保留 createdAt（首次创建的）
- *   - 没有：插入新 record、version=1、createdAt=now
- *
- * 注意：本表 `task.mrs[]` 是 task 维度的「当前最新 MR」、跟 `action.sideEffects.mrs[]` 是 action 维度的「本次 ship 产出」不同——
- *   - task.mrs：每仓 1 条、查最新状态用
- *   - action.sideEffects.mrs：每次 ship action 落几条、审计用
- *
- * submit_mr 本地落盘请用 {@link upsertMRWithActionSideEffect}（双投影单事务）；
- * 本函数保留给 mr-inbox 等只改 task.mrs 的路径。
- */
-export const upsertMR = async (
-  taskId: string,
-  repoPath: string,
-  input: {
-    /** V0.x：MR 目标分支（提测=测试分支 / 联调=dev 分支）、去重按 repoPath+targetBranch */
-    targetBranch: string;
-    url: string;
-    title: string;
-    branch: string;
-    status: MRRecord["status"];
-    lastCommitHash?: string;
-    /** V0.6.1.1：本仓 MR 跟 test 是否有冲突（每次 ship push 后 poll GitLab 写） */
-    hasConflicts?: boolean;
-    /** V0.6.1.1：GitLab detailed_merge_status 原值 */
-    mergeStatus?: string;
-  },
-  /**
-   * 可选锁内 owner 闸（submit_mr 传 callerStillValid）——失主拒写、
-   * createMR 已发生后的迟到落盘不再污染新主时间线。
-   */
-  isOwner?: () => boolean,
-  /** 可选锁内结构条件——该 action 必须仍是 currentActionId 且 running（action lease） */
-  expectedActionId?: string,
-): Promise<{ task: Task; mr: MRRecord } | null> =>
-  withTaskLock(taskId, async () => {
-    if (isOwner && !isOwner()) return null;
-    const meta = await readMetaV06(taskId);
-    if (!meta) return null;
-    // action lease 锁内验——action 已切换/结束则拒写（历史 action 迟到 submit_mr）
-    if (expectedActionId !== undefined) {
-      const a = meta.actions.find((x) => x.id === expectedActionId);
-      if (
-        meta.currentActionId !== expectedActionId ||
-        a?.status !== "running"
-      ) {
-        return null;
-      }
-    }
-    const now = Date.now();
-    // 去重键 = repoPath + 目标分支：同仓提测 MR（→test）和联调 MR（→dev）各记各的、各自累计 version。
-    // 老记录缺 targetBranch（历史只有提测）→ mrTargetBranchOf 兜底成该仓测试分支、跟新提测 MR 正确合并、不跟联调 MR 撞。
-    const idx = meta.mrs.findIndex(
-      (m) =>
-        m.repoPath === repoPath &&
-        mrTargetBranchOf(m, meta.repoTestBranches) === input.targetBranch,
-    );
-    let nextMR: MRRecord;
-    if (idx >= 0) {
-      const old = meta.mrs[idx]!;
-      nextMR = {
-        ...old,
-        targetBranch: input.targetBranch,
-        url: input.url,
-        title: input.title,
-        branch: input.branch,
-        status: input.status,
-        lastCommitHash: input.lastCommitHash ?? old.lastCommitHash,
-        // 每次 ship 重新检测冲突、用新值覆盖（解决冲突后再 ship 应翻回无冲突）
-        hasConflicts: input.hasConflicts ?? old.hasConflicts,
-        mergeStatus: input.mergeStatus ?? old.mergeStatus,
-        version: old.version + 1,
-      };
-      meta.mrs = [
-        ...meta.mrs.slice(0, idx),
-        nextMR,
-        ...meta.mrs.slice(idx + 1),
-      ];
-    } else {
-      nextMR = {
-        repoPath,
-        targetBranch: input.targetBranch,
-        url: input.url,
-        title: input.title,
-        branch: input.branch,
-        status: input.status,
-        lastCommitHash: input.lastCommitHash,
-        hasConflicts: input.hasConflicts,
-        mergeStatus: input.mergeStatus,
-        version: 1,
-        createdAt: now,
-      };
-      meta.mrs = [...meta.mrs, nextMR];
-    }
-    meta.updatedAt = now;
-    if (isOwner || expectedActionId !== undefined) {
-      const prepared = await prepareMetaWrite(meta);
-      // finalGuard = caller + action lease 结构条件
-      const structureOk = (): boolean => {
-        if (expectedActionId === undefined) return true;
-        const a = meta.actions.find((x) => x.id === expectedActionId);
-        return (
-          meta.currentActionId === expectedActionId && a?.status === "running"
-        );
-      };
-      const finalGuard = (): boolean =>
-        (!isOwner || isOwner()) && structureOk();
-      if (!finalGuard()) {
-        await prepared.abort();
-        return null;
-      }
-      const committed = await prepared.commit(finalGuard);
-      if (!committed) return null;
-    } else {
-      await writeMeta(meta);
-    }
-    const task = await hydrateTask(meta);
-    return { task, mr: nextMR };
-  });
-
-/**
  * MR 双投影单事务——一把 task lock 内同时更新
- *   `task.mrs[]`（upsertMR 语义、含 mrVersion 推进）与
+ *   `task.mrs[]`（按 repoPath + targetBranch upsert、含 mrVersion 推进）与
  *   `action.sideEffects.mrs[]`（原 appendActionSideEffectMR 语义）。
  *
  * 关闭「两写之间被 post-check/stop/advance 插队 → task.mrs 有、action 审计缺、
@@ -3922,7 +3769,7 @@ export const upsertMRWithActionSideEffect = async (
 
     const now = Date.now();
     const { repoPath } = mr;
-    // ── ① task.mrs upsert（与 upsertMR 同语义）──
+    // ── ① task.mrs upsert（同 repoPath + targetBranch 版本 +1、保留首次 createdAt）──
     const mrIdx = meta.mrs.findIndex(
       (m) =>
         m.repoPath === repoPath &&

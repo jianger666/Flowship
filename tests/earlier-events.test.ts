@@ -69,11 +69,11 @@ const processRun = (steps: number): TaskEvent[] => {
   return out;
 };
 
-/** 与渲染管线同口径的条目数（chat 形态） */
+/** 与渲染管线同口径的条目数 */
 const countItems = (evs: readonly TaskEvent[]): number =>
   groupChatRenderItems(
     mergeToolDisplayEvents(
-      evs.filter((e) => !isHiddenFromEventStream(e, { isChat: true })),
+      evs.filter((e) => !isHiddenFromEventStream(e)),
     ),
   ).length;
 

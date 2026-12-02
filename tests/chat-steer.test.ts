@@ -50,6 +50,7 @@ const {
   sendChatMessage,
   steerChatRun,
 } = await import("@/lib/server/chat-runner");
+const { mediaDisplayReminder } = await import("@/lib/server/media-display-prompt");
 
 if (!taskDir("probe").startsWith(TMP_ROOT)) {
   throw new Error(`chat-steer DATA_DIR 未隔离到 TMP：${taskDir("probe")}`);
@@ -330,17 +331,19 @@ describe("flushChatAssistantBuffer：插话前先落 AI 的半截话", () => {
 });
 
 describe("composeChatPrompt：与普通 send 同口径", () => {
-  it("只有正文 → 原样", () => {
-    expect(composeChatPrompt("你好")).toBe("你好");
+  it("只有正文 → 正文 + 一句每轮路径提醒（别无其他）", () => {
+    expect(composeChatPrompt("你好")).toBe(`你好\n\n${mediaDisplayReminder()}`);
   });
 
-  it("带图片与路径 → 追加两段标记", () => {
+  it("带图片与路径 → 追加两段标记；路径提醒仍是整条的最后一段、只有一句", () => {
     const p = composeChatPrompt("看下", ["/tmp/a.png"], ["/tmp/b.txt"]);
     expect(p.startsWith("看下\n")).toBe(true);
     expect(p).toContain("[ATTACHED_IMAGES]");
     expect(p).toContain("  1. /tmp/a.png");
     expect(p).toContain("[ATTACHED_PATHS]");
     expect(p).toContain("  1. /tmp/b.txt");
+    expect(p.endsWith(`\n\n${mediaDisplayReminder()}`)).toBe(true);
+    expect(p.split(mediaDisplayReminder())).toHaveLength(2);
   });
 
   it("sendChatMessage 用的就是它（不再各自拼一份）", async () => {

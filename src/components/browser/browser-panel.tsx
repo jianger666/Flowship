@@ -115,10 +115,19 @@ import {
   tabTooltipText,
   type StatusBarModel,
 } from "./browser-status";
-import { clearSuccessMessage, runClearBrowsingData } from "./clear-data-flow";
+import { clearResultToast, runClearBrowsingData } from "./clear-data-flow";
 import { pasteImageIntoComposer } from "./composer-image-paste";
 import { canOpenIncognitoTab, runOpenIncognitoTab } from "./incognito-flow";
-import { addressSuggestionsOf, clearHistorySuccessMessage, historyErrorText, runClearHistory } from "./history-flow";
+import {
+  addressSuggestionsOf,
+  canRemoveSuggestion,
+  clearHistoryResultToast,
+  historyErrorText,
+  runClearHistory,
+  addressEdited,
+  shouldRememberSubmit,
+  typedVisitStartOf,
+} from "./history-flow";
 import { composePickedText } from "./pick-compose";
 import { useBookmarkActions } from "./use-bookmark-actions";
 import { useBrowserAvailable, useBrowserSession } from "./use-browser-session";
@@ -539,10 +548,9 @@ const BrowserPanelInner = ({
           return;
         }
         // 只记地址栏里敲的网址：搜索词（kind=search）不记；老壳不回 url / kind → 也不记；
-        // 聊天链接 / 预览入口 / 点收藏项（remember=false）也不记——它们不是「用户敲过的网址」
-        if (remember && res.kind === "url" && typeof res.url === "string") {
-          beginTypedVisit({ url: res.url, tabId: before?.id ?? null, startUrl: before?.url ?? "", startedAt });
-        }
+        // 聊天链接 / 预览入口 / 点收藏项（remember=false）也不记——它们不是「用户敲过的网址」（判定见 history-flow 的 typedVisitStartOf）
+        const start = typedVisitStartOf({ remember, res, before, startedAt });
+        if (start) beginTypedVisit(start);
       } catch (err) {
         toast.error(`打开失败：${err instanceof Error ? err.message : String(err)}`);
       }
@@ -676,7 +684,9 @@ const BrowserPanelInner = ({
   const loading = !!activeTab?.loading;
 
   // 地址联想（地址栏记忆）：只在用户敲了字之后出；聚焦时刻记下「现在」——联想按「多久没去了」排序，渲染里不能调 Date.now()
-  const [typed, setTyped] = useState(false);
+  // 「敲了字」= 草稿与聚焦那一刻的文字不同，不是「收到过输入事件」：输入法组词按 Esc 取消后仍有 input 事件、文字却没变（第 38 轮评审 P3-7，见 addressEdited）
+  const [focusText, setFocusText] = useState("");
+  const typed = addressEdited(draft, focusText);
   const [focusedAt, setFocusedAt] = useState(0);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const suggestions = useMemo(
@@ -693,25 +703,25 @@ const BrowserPanelInner = ({
   );
   const onFocusAddress = (e: FocusEvent<HTMLInputElement>) => {
     setDraft(currentUrl);
-    setTyped(false);
+    setFocusText(currentUrl);
     setFocusedAt(Date.now());
     setEditing(true);
     e.currentTarget.select();
     // 别的窗口 / 别的任务可能改过记忆：每次聚焦拉一次最新的（失败静默，用已有的）
     void history.reload();
   };
-  const submitAddress = (text: string) => {
-    setTyped(false);
-    navigate(text, { remember: true });
+  // remember：这次导航算不算「用户亲自敲 / 选的」（要不要记进地址栏记忆）——聚焦后没改文字就回车（= 刷新当前页）不算，见 shouldRememberSubmit
+  const submitAddress = (text: string, remember: boolean) => {
+    navigate(text, { remember });
     (document.activeElement as HTMLElement | null)?.blur();
   };
   const onSubmitAddress = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    submitAddress(draft);
+    submitAddress(draft, shouldRememberSubmit({ typed, picked: false }));
   };
-  const pickSuggestion = (s: AddressSuggestion) => submitAddress(s.url);
+  const pickSuggestion = (s: AddressSuggestion) => submitAddress(s.url, shouldRememberSubmit({ typed, picked: true }));
   const removeSuggestion = (s: AddressSuggestion) => {
-    if (s.historyId === null) return;
+    if (!canRemoveSuggestion(s) || s.historyId === null) return;
     history.remove(s.historyId).catch((err) => toast.error(`删除失败：${historyErrorText(err)}`));
   };
 
@@ -743,11 +753,15 @@ const BrowserPanelInner = ({
   };
 
   // 清除地址栏记忆（只清联想用的网址记录；收藏夹 / 登录状态不动）：先确认，取消绝不碰数据
+  // 成功提示的文案与级别由 clearHistoryResultToast 定：另清掉的东西如实说，有备份文件没删掉时是警告级（第 39 轮评审 P3-5）
   const clearHistory = async () => {
     await runClearHistory({
       confirm,
       clear: history.clear,
-      onSuccess: (removed) => toast.success(clearHistorySuccessMessage(removed)),
+      onSuccess: (report) => {
+        const { level, message } = clearHistoryResultToast(report);
+        toast[level](message);
+      },
       onError: (msg) => toast.error(`清除失败：${msg}`),
     });
   };
@@ -757,7 +771,10 @@ const BrowserPanelInner = ({
     await runClearBrowsingData({
       confirm,
       clear: () => window.__browser?.clearBrowsingData(),
-      onSuccess: (result) => toast.success(clearSuccessMessage(result)),
+      onSuccess: (result) => {
+        const { level, message } = clearResultToast(result);
+        toast[level](message);
+      },
       onError: (msg) => toast.error(`清除失败：${msg}`),
     });
   };
@@ -828,10 +845,7 @@ const BrowserPanelInner = ({
               {/* 输入框 + 地址联想下拉（见 address-input.tsx）；联想与排序、记忆的来源与存储见 lib/browser-history.ts */}
               <AddressInput
                 value={addressValue}
-                onTextChange={(text) => {
-                  setDraft(text);
-                  setTyped(true);
-                }}
+                onTextChange={setDraft}
                 onFocus={onFocusAddress}
                 onBlur={() => setEditing(false)}
                 onEscape={(input) => {

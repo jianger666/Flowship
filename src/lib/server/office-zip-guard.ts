@@ -1,5 +1,5 @@
 /**
- * docx / xlsx（本质都是 zip）解析前的 zip bomb 防护，分两层：
+ * docx / xlsx / pptx（本质都是 zip）解析前的 zip bomb 防护，分两层：
  *
  * 1) assertSafeOfficeZip（同步、不解压）：只读中央目录（EOCD + central directory 头，纯字节解析），
  *    累加各条目**声明**的解压后大小，条目数 / 单条目 / 总量任一超限就拒绝。
@@ -12,6 +12,8 @@
  *
  * 为什么要自己做：20MB 的压缩包（高压缩比的重复数据）能解压成数 GB，
  * 解析器（mammoth/jszip、xlsx）会把它们整个解到内存，直接拖垮本机 server。
+ * pptx 的解析在浏览器里（slides-viewer 里的 @aiden0z/pptx-renderer，底层同样是 jszip）：守卫在 local-file-bytes
+ * 路由里把关，炸弹到不了渲染进程；口径与 docx 相同（label 不是 "xlsx"，按中央目录那一份判断）。
  *
  * 与两个解析器的行为对齐（读过 xlsx 0.20.3 的 parse_zip / jszip 的 readLocalPart）：
  * - xlsx 对**每个**条目都从本地头算出的数据起点（偏移 + 30 + 本地文件名长 + 本地 extra 长）起 inflate 到
@@ -487,7 +489,7 @@ export const withSoftTimeout = <T>(
     );
   });
 
-// ───────────────────────── 预览用的读取接口（pptx 抽文本 / 压缩包列目录） ─────────────────────────
+// ───────────────────────── 预览用的读取接口（压缩包列目录） ─────────────────────────
 
 /** 压缩包「列目录」的条目数上限：比 Office 文档宽得多（node_modules 打成 zip 动辄几万个），但仍要有个头 */
 export const MAX_ARCHIVE_LIST_ENTRIES = 200_000;
@@ -518,57 +520,3 @@ export const listZipEntries = (
   );
   return out;
 };
-
-const unsupportedMethod = (label: string, method: number): Error =>
-  new Error(`${label} 内含不支持的压缩方式（${method}），无法预览`);
-
-/**
- * 读出 zip 里**一个**条目的内容（调用方应已通过 assertSafeOfficeZipDeep）。
- * 解压带 maxOutputLength 上限：超过 maxBytes 抛 code=ENTRY_TOO_LARGE 的 Error，调用方可据此跳过该条目。
- * 找不到条目返回 null；加密 / 不认识的压缩方式 / 数据损坏抛可读错误。
- */
-export const readZipEntry = async (
-  buf: Buffer,
-  name: string,
-  maxBytes: number,
-  label = "zip",
-): Promise<Buffer | null> => {
-  const hits: CentralEntry[] = [];
-  walkCentralDirectory(buf, label, (e) => {
-    if (hits.length === 0 && e.name === name) hits.push(e);
-  });
-  const entry = hits[0];
-  if (!entry) return null;
-  const { dataStart, localFlags } = locateEntryData(buf, entry, label);
-  if (((entry.flags | localFlags) & FLAG_ENCRYPTED_MASK) !== 0) throw encryptedEntry(label);
-
-  if (entry.method === METHOD_STORED) {
-    const size = entry.compressedSize;
-    if (size < 0 || dataStart + size > buf.length || size !== entry.declaredSize) {
-      throw headerMismatch(label);
-    }
-    if (size > maxBytes) throw tooLargeEntry(label);
-    return Buffer.from(buf.subarray(dataStart, dataStart + size));
-  }
-  if (entry.method === METHOD_DEFLATE) {
-    const end = entry.compressedSize >= 0 ? dataStart + entry.compressedSize : buf.length;
-    if (end > buf.length) throw headerMismatch(label);
-    return new Promise<Buffer>((resolve, reject) => {
-      zlib.inflateRaw(
-        buf.subarray(dataStart, end),
-        { maxOutputLength: Math.max(1, maxBytes) },
-        (err, out) => {
-          if (!err) return resolve(out);
-          if ((err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
-            return reject(tooLargeEntry(label));
-          }
-          reject(corruptedEntry(label));
-        },
-      );
-    });
-  }
-  throw unsupportedMethod(label, entry.method);
-};
-
-const tooLargeEntry = (label: string): Error =>
-  Object.assign(new Error(`${label} 内的某个文件超过读取上限`), { code: "ENTRY_TOO_LARGE" });

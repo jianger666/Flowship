@@ -151,10 +151,6 @@ export const SCHEDULE_SUBKIND = "schedule";
 export const isFinishedStatus = (s: ScheduleStatus): boolean =>
   s === "done" || s === "cancelled" || s === "missed";
 
-/** 「还在算数」的：会触发或正在投递（paused 不算——它不会触发，但仍列在 UI 里可恢复） */
-export const isLiveSchedule = (r: ScheduleRecord): boolean =>
-  r.status === "active" || r.status === "paused";
-
 export type DueClass = "not_due" | "fire" | "missed";
 
 /**

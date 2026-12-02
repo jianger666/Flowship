@@ -39,13 +39,14 @@ describe("入口：只有两处，各管一种模式", () => {
     // 只渲染一次：别处偷偷多挂会出现两个按钮、两套轮询
     expect(src.match(/<TaskChangesPanel\b/g)).toHaveLength(1);
     const panel = src.indexOf("<TaskChangesPanel");
-    // 在标题栏里：标题 <h1> 之后、事件流 <EventStream 之前
+    // 在标题栏里：标题 <h1> 之后、事件流 + 输入区（<ConversationPane）之前
     expect(src.indexOf("<h1")).toBeGreaterThan(-1);
     expect(panel).toBeGreaterThan(src.indexOf("<h1"));
-    expect(panel).toBeLessThan(src.indexOf("<EventStream"));
-    // 输入框上方的工具行（composerTop：目录 / 分支 / MCP，都是「发送前要选的上下文」）里不再有它——
+    expect(src.indexOf("<ConversationPane")).toBeGreaterThan(-1);
+    expect(panel).toBeLessThan(src.indexOf("<ConversationPane"));
+    // 输入框上方的工具行（ConversationPane 转给 ConversationDock 的 topRow：目录 / 分支 / MCP，都是「发送前要选的上下文」）里不再有它——
     // 用户反馈：混在那一串里找不到
-    const topAt = src.indexOf("composerTop={");
+    const topAt = src.indexOf("topRow:");
     expect(topAt).toBeGreaterThan(-1);
     expect(src.slice(topAt)).not.toContain("<TaskChangesPanel");
     // 工具行本身没被误删：分支切换器仍在
@@ -151,24 +152,9 @@ describe("切分支后改动自动跟随", () => {
   });
 });
 
-describe("「引用到对话」：两个输入框各注册、面板侧只认桥", () => {
-  it("chat 输入框（EventStream）：只在能放回草稿时注册（chat 且渲染了输入岛）", () => {
-    const src = code("components/tasks/event-stream.tsx");
-    const at = src.indexOf("registerComposerInsert(task.id");
-    expect(at).toBeGreaterThan(-1);
-    expect(src.slice(Math.max(0, at - 120), at)).toContain("if (!canRestoreDraft) return;");
-    expect(src).toContain("appendToDraft(prev, text)");
-  });
-
-  it("task 输入条（TaskTalkComposer）：按 taskId 注册，接在草稿后面并聚焦", () => {
-    const src = code("components/tasks/task-talk-composer.tsx");
-    const at = src.indexOf("registerComposerInsert(task.id");
-    expect(at).toBeGreaterThan(-1);
-    const block = src.slice(at, at + 220);
-    expect(block).toContain("appendToDraft(cur, text)");
-    expect(block).toContain("focusInput()");
-  });
-
+// 输入条注册引用桥（registerComposerInsert：按 taskId 注册、接在草稿后面并聚焦、卸载解注册）现在只有一份
+// ——ConversationDock 的 useConversationComposer，行为见 tests/use-conversation-composer.test.ts（chat / task 各跑一遍）。
+describe("「引用到对话」：面板侧只认桥", () => {
   it("diff 视图：引用走桥；有人接 / 没人接都给用户反馈", () => {
     const src = read("components/tasks/changes/diff-viewer.tsx");
     expect(src).toContain("insertIntoComposer(taskId, text)");

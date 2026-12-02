@@ -6,7 +6,7 @@
  * 跟正经 task 模式（page.tsx 的 ResizablePanelGroup）的区别：
  *   - 不展示 ActionTimeline / ArtifactPanel / ContextDocs / MCP 面板 / repo / branch / role
  *   - 不展示推进 / 再聊聊 / 终结 / 删除按钮（chat 就是临时聊、删除走首页卡片入口）
- *   - 只有 EventStream + 底部输入框、用户随时发消息
+ *   - 只有 ConversationPane（事件流 + 底部输入区，与 task 页右栏同一个组件）、用户随时发消息
  *
  * 跟 V0.5 ChatView 的区别：
  *   - 字段对齐 V0.6：task.runStatus 取代 task.status、不再依赖 phases
@@ -14,7 +14,7 @@
  *   - 客户端用 sendChatReply、后端 chat-reply 路由
  *
  * 组件高度自治：
- *   - 内部订阅 SSE、内部管 streamingText / isSubmitting
+ *   - 内部订阅 SSE（useConversationLive，与 task 页共用）、内部管 isSubmitting / 排队 ledger
  *   - 父组件只负责 task state 同步（onTaskUpdate / onEventAppend）
  */
 
@@ -35,27 +35,21 @@ import {
 import { ChatMcpPicker } from "@/components/tasks/chat-mcp-picker";
 import { ArchivedNotice } from "@/components/tasks/archived-bar";
 import { ChatQueueBanner } from "@/components/tasks/chat-queue-banner";
-import { useSmoothStreaming } from "./use-smooth-streaming";
-import { useSmoothThinking } from "./use-smooth-thinking";
-import { EventStream } from "@/components/tasks/event-stream";
-import { StreamActionsProvider } from "@/components/tasks/event-stream/stream-actions";
+import type { StreamActionsValue } from "@/components/tasks/event-stream/stream-actions";
 import {
-  buildResendPayload,
-  findLastUserReply,
-} from "@/components/tasks/event-stream/resend-payload";
-import { ComposerSessionProvider } from "@/components/composer-session";
+  buildComposerSessionValue,
+  ComposerSessionProvider,
+} from "@/components/composer-session";
+import { ConversationPane } from "@/components/conversation-pane";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useTaskWatch } from "@/hooks/use-task-watch";
-import {
-  backgroundSubagentJobsEqual,
-  type BackgroundSubagentJobView,
-} from "@/lib/background-subagents";
-import {
-  sameStorageDegraded,
-  type StorageDegradedState,
-} from "@/lib/storage-degraded";
+import { useConversationLive } from "@/hooks/use-conversation-live";
+import { useReplyActions } from "@/hooks/use-reply-actions";
+import { useStopControl } from "@/hooks/use-stop-control";
+import type { ComposerApi } from "@/lib/composer-api";
+import { makeChatSend, type ConversationChannel } from "@/lib/conversation-channel";
+import type { LiveStreamControls } from "@/lib/conversation-live";
 import { useDialog } from "@/hooks/use-dialog";
 import {
   clearChatOpLedger,
@@ -64,20 +58,9 @@ import {
   subscribeChatOp,
 } from "@/lib/chat-op-ledger";
 import { fingerprintFromChatSendArgs } from "@/lib/chat-payload-fingerprint";
-import {
-  decideChatStop,
-  hasPendingBubbleContent,
-  settleStopIntent,
-} from "@/lib/chat-pending-display";
+import { hasPendingBubbleContent } from "@/lib/chat-pending-display";
 import { projectPendingForStream } from "@/lib/stream-pending";
-import {
-  advanceLiveThinking,
-  applyThinkingSnapshot,
-  type LiveThinking,
-  type ThinkingSnapshot,
-} from "@/lib/thinking-live";
-import { buildInputHistory } from "@/lib/composer-history";
-import { editRewindConfirmCopy, planEditRewind } from "@/lib/edit-rewind";
+import { runEditRewind, type EditRewindOutcome } from "@/lib/edit-rewind-flow";
 import {
   REWIND_BUSY_NOTICE,
   rewindFailureToast,
@@ -103,7 +86,6 @@ import { prepareRunArgs } from "@/lib/run-args";
 import { findPendingAskEvent } from "@/lib/ask-pending";
 import { pendingAskIdOf } from "@/lib/ask-reveal";
 import { useRevealOnNewAsk } from "@/hooks/use-reveal-on-new-ask";
-import { effectiveRunActive } from "@/lib/owner-run-signal";
 import { deriveChatHeaderRunBadge } from "@/lib/task-header-status";
 import {
   ApiRequestError,
@@ -116,9 +98,7 @@ import {
   type TaskEventMeta,
 } from "@/lib/task-store";
 import { canCommitTaskSnapshot, commitTaskDeleted } from "@/lib/task-terminal";
-import { reconcileRunActive, watchDormantToastId } from "@/lib/watch-reconnect";
 import { promoteSidebarChat } from "@/lib/view-memory";
-import { useLiveToolOutputs } from "@/hooks/use-live-tool-outputs";
 import type { Task, TaskEvent } from "@/lib/types";
 
 interface Props {
@@ -155,9 +135,6 @@ type PendingLocalReply = ChatOperation & {
   skillRefs?: Array<{ name: string; absPath: string }>;
 };
 
-/** 「没有后台子代理」的稳定空数组：切任务重置时不产生新引用（EventStream 是 memo、新引用 = 白白重渲染） */
-const NO_BACKGROUND_SUBAGENTS: BackgroundSubagentJobView[] = [];
-
 export const ChatView = ({
   task,
   onTaskUpdate,
@@ -173,94 +150,21 @@ export const ChatView = ({
   const browserPane = useChatBrowserPane(task.id, true, { hasPendingAsk: pendingAskId !== null });
   // 浏览器「放大」盖住了对话栏时来了新的待回答提问（答题卡就在被盖住的栏里）→ 自动还原（审核 R8-05 ①）
   useRevealOnNewAsk(pendingAskId, () => browserPane.chatCovered, browserPane.revealChat);
-  // 流式打字态：SDK 推 assistant chunk → 累加到这；收到正式 assistant_message → 清空
-  // 切 task.id 也要清、避免上个任务的 streaming 串到新任务
-  // 流式打字态：SDK 推 assistant chunk → 累加到这；收到正式 assistant_message → 清空
-  // 切 task.id 也要清、避免上个任务的 streaming 串到新任务
-  // （Codex 式平滑追赶 + rAF 合帧逻辑在 use-smooth-streaming.ts，与任务详情页共用）
-  // applyAssistantSnapshot：每次（重）连接 bootstrap 的「进行中正文」快照——切到别的对话再切回（本组件重挂）、
-  // SSE 重连后立刻铺上已生成的全部，再接着拼实时增量，而不是只剩后半截、等整段落盘才看到全文
-  const {
-    streamingText,
-    pushDelta,
-    applySnapshot: applyAssistantSnapshot,
-    clearStreaming,
-  } = useSmoothStreaming();
-  // 思考实时态（thinking_delta 帧）：累积本段思考原文，交给事件流合成一条「进行中的
-  // thinking 事件」放进工作过程流程，由已有的思考行渲染。落盘后那条 thinking 事件与它同 id
-  // （服务端预定），是同一个 React 节点——用户点开着读的内容不会被收起。
-  // 为什么需要：一段思考要攒到结束才落一条 thinking 事件，期间事件流纹丝不动——
-  // 实测一段 65s 的思考（模型第 6s 就开始了）让界面干写了 70s「等待模型响应…」。
-  // null = 没在思考。ref 与 state 同步更新：ref 让 clear 能先判空挡掉（见下）。
-  // 服务端已 250ms 节流，这里不必再合帧——但 250ms 一批直接上屏就是「一顿一顿」，
-  // 所以交给下面的 useSmoothThinking 摊成逐帧匀速吐出（thinkingLive 是「到达了多少」，
-  // smoothThinking 是「显示了多少」；事件流只看后者）。
-  const [thinkingLive, setThinkingLive] = useState<LiveThinking | null>(null);
-  const thinkingRef = useRef<LiveThinking | null>(null);
-  const clearThinkingLive = useCallback(() => {
-    // ref 判空先挡掉：落盘事件 / assistant_delta 每条都会走到这里，绝大多数时候没在思考
-    if (thinkingRef.current === null) return;
-    thinkingRef.current = null;
-    setThinkingLive(null);
-  }, []);
-  const pushThinkingDelta = useCallback((text: string, id: string) => {
-    // 累积规则（同段拼接 / 换段重置 / 累计字数 / 起点时刻）在 advanceLiveThinking，
-    // 这里只管 state 与 ref。起点 = 收到本段首帧的时刻（合成事件的 ts、状态行「思考中 · 12s」的起点）
-    const next = advanceLiveThinking(thinkingRef.current, id, text, Date.now());
-    thinkingRef.current = next;
-    setThinkingLive(next);
-  }, []);
-  // 每次（重）连接 bootstrap 末尾的「进行中思考」快照（2026-10-13）：
-  //   - 对象 = 此刻正在思考、带服务端已发出的文本——切到别的对话再切回（本组件重挂）、
-  //     SSE 断流重连后，据此重建 / 对齐实时态、**接着往下长**，而不是只剩重连后新到的字、从头重新吐；
-  //   - null = 没在思考，清掉本地可能残留的（断线期间这段思考已经结束了）。
-  // 合并规则（同段不回退 / 换段重建 / 已有的字不重演）在 applyThinkingSnapshot；
-  // 没变化就不 setState（同一引用）——重连时快照与本地一致是常态
-  const applySnapshot = useCallback((snap: ThinkingSnapshot | null) => {
-    const next = applyThinkingSnapshot(thinkingRef.current, snap, Date.now());
-    if (next === thinkingRef.current) return;
-    thinkingRef.current = next;
-    setThinkingLive(next);
-  }, []);
-  const smoothThinking = useSmoothThinking(thinkingLive);
+  // 事件流的命令式入口：逐帧变化的实时态（正文流式 / 思考 / shell 直播输出）都住在 SmoothEventStream 里，
+  // **不放在 ChatView 里**——放这儿 AI 每吐一帧整个聊天视图都跟着重渲（V11-07，task 页同理）。
+  // 帧 → 实时态的翻译（含思考实时态、重连快照对齐）在 lib/conversation-live，与 task 页共用；本组件只握这个 ref。
+  const streamControlsRef = useRef<LiveStreamControls | null>(null);
   // 本地「提交中」标记：sendChatReply 飞行期间 disable 输入框、防双击
   // 区别于 task.runStatus="running"（agent 在说话）、这个是请求飞行中、通常 < 1s
   const [isSubmitting, setIsSubmitting] = useState(false);
   // 提交锁绑定 request token——旧 A finally 不得释放 B 的锁
   const submitTokenRef = useRef<string | null>(null);
-  // 「停止」按钮提交锁——中断 running 的 chat agent 期间禁用、防连点
-  const [stopping, setStopping] = useState(false);
-  // 受理前点过停止（提交还在飞、服务端还没接住这条消息）：先登记在这里、提交一落地再兑现。
-  // 直接停会撞热路径「发送前快照」窗口里没占位的竞态——停止后 AI 又被重新拉起来（见 decideChatStop）。
-  const stopAfterSubmitRef = useRef(false);
-  // run 进行中锁：runStatus 交卷后会从 running → awaiting_ack、但 run 还在流式吐消息；
-  // 用 latch 把「输入框 loading」保持到 run 真正结束（done 事件）再放开。
-  // 初值吃 task 当前态：打开 / 切回一个正在运行的会话，首个 commit 就是「在跑」（D9-03）
-  const [runActive, setRunActive] = useState(() => task.runStatus === "running");
-  // shell 流式输出：callId → 尾部窗口文本（ephemeral，不进 task.events）；与 task 页共用同一个 hook
-  // applyToolOutputSnapshot：每次（重）连接 bootstrap 的「进行中 shell 输出」快照——切到别的对话再切回（本组件重挂、
-  // 挂载时直播缓冲被清空）/ SSE 重连后，按**替换**语义整份铺上各在跑 shell 的尾部窗口，工具块实时输出不再是空的、
-  // 也不只剩「切回那一刻起的增量」；之后的实时 delta 排在快照后面追加，不重不漏
-  const {
-    liveToolOutputs,
-    absorbLiveToolOutputEvent,
-    clearLiveToolOutputs,
-    applyToolOutputSnapshot,
-  } = useLiveToolOutputs();
+  // 输入条的命令式入口（引用 / 放回输入框 / 编辑失败放回）：ConversationDock 挂载时填入、事件流行内动作经 useReplyActions 使用
+  const composerApiRef = useRef<ComposerApi | null>(null);
   // P5：排队条（第 N 条）；null = 无排队
   const [queuedCount, setQueuedCount] = useState<number | null>(null);
   // 排队条「自动弹开」信号：订阅到的实时 dispatch 里发现「从无到有」时递增（恢复路径不递增，见 onLedgerLive）
   const [queueAutoOpenTick, setQueueAutoOpenTick] = useState(0);
-  // 此刻还在后台跑的子代理（SSE background_subagents 帧维护整份快照，每次连接 bootstrap 补发当前值）。
-  // 与 runActive 无关：主 AI 说完一轮后 runActive 归零、会话看上去「已结束」，后台子代理却可能还在干活，
-  // 输入框上方的「子代理在后台工作」条靠它画（切任务清空，新任务 bootstrap 会补发）
-  const [backgroundSubagents, setBackgroundSubagents] = useState<
-    BackgroundSubagentJobView[]
-  >(NO_BACKGROUND_SUBAGENTS);
-  // 存储降级（SSE storage_degraded 帧维护；null = 没降级）：事件写盘失败期间事件流顶部常驻红条，
-  // 每次连接 bootstrap 补发当前值；切任务清空
-  const [storageDegraded, setStorageDegraded] =
-    useState<StorageDegradedState | null>(null);
   // Operation ledger（pending + settled + outcomes）——HTTP/SSE 同一 reducer
   const [pendingLocalReplies, setPendingLocalReplies] = useState<
     PendingLocalReply[]
@@ -271,9 +175,6 @@ export const ChatView = ({
   // itemId → 提交那一刻 run 是否已在跑（true = 排队消息）。登记时写、渲染时读；
   // 只有事件处理器写它，写完紧跟的 ledger dispatch 会触发重渲染，读到的一定是新值
   const queuedAtSubmitRef = useRef<Map<string, boolean>>(new Map());
-  // run 进行中 latch 的 ref 镜像（handleUserReply 不把 runActive 放进依赖，免得每次 run 状态变化重建回调）
-  const runActiveRef = useRef(false);
-  runActiveRef.current = runActive;
   // settled / outcomes 用 ref（不触发渲染）；与 pending 组成完整 ledger
   const opSettledRef = useRef<string[]>([]);
   const opOutcomesRef = useRef<ChatOpState["outcomes"]>({});
@@ -297,16 +198,19 @@ export const ChatView = ({
     workdirPickerRef.current?.open();
   }, []);
 
-  // Composer session：@ 引用 / ↑ 历史 / 未绑仓警示（不改 event-stream，靠 Context 注入）
+  // Composer session：@ 引用 / ↑ 历史 / 未绑仓警示（靠 Context 注入；与 task 页同一个生成函数）
   const composerSession = useMemo(
-    () => ({
-      taskId: task.id,
-      repoPaths: task.repoPaths,
-      inputHistory: buildInputHistory(task.events),
-      showUnboundBanner: true,
-      onBindWorkdir,
-    }),
-    [task.id, task.repoPaths, task.events, onBindWorkdir],
+    () =>
+      buildComposerSessionValue(
+        {
+          taskId: task.id,
+          repoPaths: task.repoPaths,
+          events: task.events,
+          actions: task.actions,
+        },
+        { showUnboundBanner: true, onBindWorkdir },
+      ),
+    [task.id, task.repoPaths, task.events, task.actions, onBindWorkdir],
   );
 
   // 把 callback ref 化、避免 SSE effect 因为父组件 re-render 反复重连
@@ -355,42 +259,118 @@ export const ChatView = ({
     [applyLedgerToUi],
   );
 
-  // 切 task：清 streaming 等 UI 态；订阅当前 task ledger
+  // 切 task：作废提交锁 / 排队快照，订阅当前 task ledger。
+  // 实时态（流式 / 思考 / shell 直播）、run latch、后台子代理、存储降级红条的切任务重置在 useConversationLive 里
   useEffect(() => {
-    clearStreaming();
-    // 上个任务的「思考中」不能串到新任务
-    clearThinkingLive();
     // 切走时作废旧提交锁，避免 A finally 误清 B、也避免 UI 锁残留
     submitTokenRef.current = null;
     setIsSubmitting(false);
-    setStopping(false);
-    // 上个任务登记的「提交落地后再停」不能带到新任务（否则新任务的第一条消息一落地就被停掉）
-    stopAfterSubmitRef.current = false;
-    clearLiveToolOutputs();
-    setRunActive(false);
-    // 上个任务的后台子代理不能串到新任务（新任务连上 SSE 后 bootstrap 会补发它自己的）
-    setBackgroundSubagents(NO_BACKGROUND_SUBAGENTS);
-    // 上个任务的存储降级红条同理不能串到新任务
-    setStorageDegraded(null);
     // 排队快照只对「本次挂载内登记的占位」有意义；切走后丢掉，免得越攒越多
     queuedAtSubmitRef.current = new Map();
     // 立即投影当前 ledger，再订阅后续 dispatch
     applyLedgerToUi(getChatOpLedger(task.id));
     return subscribeChatOp(task.id, onLedgerLive);
-  }, [
-    task.id,
-    applyLedgerToUi,
-    onLedgerLive,
-    clearStreaming,
-    clearThinkingLive,
-    clearLiveToolOutputs,
-  ]);
+  }, [task.id, applyLedgerToUi, onLedgerLive]);
 
-  // run 进行中 latch：runStatus 一旦进入 running 就锁上、直到 done 事件才松开——
-  // 交卷后（awaiting_ack）run 还在流式吐消息时、输入框 loading 不会提前关掉。
-  useEffect(() => {
-    if (task.runStatus === "running") setRunActive(true);
-  }, [task.runStatus]);
+  // SSE 订阅 + 实时态（正文流式 / 思考 / shell 直播 / run latch / 重连快照 / 存储降级 / 后台子代理 / toast）：
+  // 帧 → 状态的翻译与 task 页共用同一份（lib/conversation-live），这里只给 sink（落到父级 task state 的出口）
+  // 和「chat 独有的帧」——operation ledger 的三种帧（queue_failed / message_op / queue_state），
+  // 以及 user_reply / done / 任务被删时与 ledger 的联动。
+  const live = useConversationLive({
+    kind: "chat",
+    taskId: task.id,
+    runStatus: task.runStatus,
+    enabled: true,
+    controlsRef: streamControlsRef,
+    sink: {
+      // task 快照提交前验 sticky terminal（卸载后迟到回调也不复活）
+      absorbTask: (t) => {
+        if (!canCommitTaskSnapshot(t.id)) return;
+        onTaskUpdateRef.current(t);
+      },
+      appendEvent: (ev, meta) => onEventAppendRef.current(ev, meta),
+      // 父级会再调 commitTaskDeleted；此处先清本地，父级负责 sticky + 列表
+      // 若父级未挂 onTaskDeleted，本处仍保证 sticky（双保险）
+      deleted: (deletedId) => {
+        if (onTaskDeletedRef.current) {
+          onTaskDeletedRef.current(deletedId);
+        } else {
+          commitTaskDeleted(deletedId);
+        }
+      },
+      currentUpdatedAt: () => latestTaskRef.current.updatedAt,
+    },
+    extra: {
+      // user_reply → 标 persisted（非终态），不写 delivered
+      // SSE 绑当前 watch task.id，显式传入（不靠可变 ref 推断）
+      onEvent: (ev) => {
+        if (ev.kind === "user_reply") {
+          dispatchChatOp(task.id, { type: "user_reply", ev });
+        }
+      },
+      // 整队作废 → reducer 记 failed（清占位，气泡消失）。
+      // 只有磁盘写入失败这种真事故才弹 toast；「气泡消失」本身只说「没了」不说「去哪了」，
+      // 所以 stop / run 出错清掉的排队消息由服务端另落一张「未送达」卡（可复制 / 放回输入框，Q6-02），
+      // 不靠这里弹窗；「立即发送」不清队（其余排队条放回），也不打扰。
+      onQueueFailed: (itemIds, reason) => {
+        dispatchChatOp(task.id, { type: "queue_failed", itemIds });
+        if (
+          itemIds.length > 0 &&
+          (reason === "persist_failed" || reason === "flush_error")
+        ) {
+          toast.error(
+            reason === "persist_failed"
+              ? `${itemIds.length} 条消息因磁盘写入失败未发送`
+              : `${itemIds.length} 条排队消息发送失败、请重新发送`,
+          );
+        }
+      },
+      // message_op 成功/失败终态
+      onMessageOp: ({ itemId, phase, outcome }) => {
+        dispatchChatOp(task.id, {
+          type: "message_op",
+          itemId,
+          phase,
+          outcome,
+        });
+      },
+      // 重连 bootstrap → 含 operationSnapshot，ghost 不写 delivered（静默对齐、不弹）
+      onQueueState: (serverItemIds, recentSettled, operationSnapshot) => {
+        dispatchChatOp(task.id, {
+          type: "queue_state",
+          serverItemIds,
+          recentSettled,
+          operationSnapshot,
+        });
+      },
+      // done 帧：共享层已按 plan 清完流式 / 思考，随后吸收快照并放 run latch；这里只管 ledger——
+      // done_clear 只清已有明确终态的占位，无终态保持 uncertain/persisted（静默、不弹）。
+      // 旁路 run 的 done / 过期快照与本会话的 ledger 无关
+      onDone: (t, _ok, plan) => {
+        if (!plan.clearStreaming || !plan.absorbSnapshot) return;
+        const remaining = pendingLocalRepliesRef.current.length;
+        if (
+          remaining > 0 &&
+          (t.runStatus === "idle" || t.runStatus === "error")
+        ) {
+          dispatchChatOp(task.id, { type: "done_clear" });
+        } else {
+          const active = pendingLocalRepliesRef.current.filter(
+            (p) => !shouldHideLocalPlaceholder(p),
+          ).length;
+          setQueuedCount(active > 0 ? active : null);
+        }
+      },
+      // task_deleted / watch 410：共享层已清完实时态，这里清 ledger（随后走 sink.deleted）
+      onTaskDeleted: (deletedId) => {
+        dispatchChatOp(deletedId, { type: "clear_all" });
+        clearChatOpLedger(deletedId);
+      },
+    },
+  });
+  // run 进行中 latch（见 useConversationLive）。runActiveRef 是它的 ref 镜像：
+  // 稳定回调（提交 / 停止）读它，不必把 runActive 放进依赖、免得每次 run 状态变化重建回调
+  const { runActive, runActiveRef } = live;
 
   // 是否渲染本地占位只看 persistence（与 terminal/network 轴正交）；
   // 展示分类 mode（立即发送 / 排队 / 状态不明）见 lib/chat-pending-display：
@@ -412,155 +392,6 @@ export const ChatView = ({
       }),
     [pendingLocalReplies, runActive],
   );
-
-  useTaskWatch(task.id, {
-    onEvent: (ev, meta) => {
-      // ephemeral shell delta：不进持久 events，按 callId 累积到运行中工具块（与 task 页共用 hook）；
-      // tool_result 到达时 hook 会顺手清掉该 callId 的直播缓冲（最终 output 在 meta），事件本身继续往下走
-      if (absorbLiveToolOutputEvent(ev)) return;
-
-      // 任何落盘事件到达 = 这段思考已经有正式内容（thinking 事件本身 / 紧随的工具 / 正文）
-      // 或新一轮开始（user_reply）——实时「思考中」到此为止。服务端保证实时帧不会晚于
-      // 它之后的落盘事件到达（段结束先丢尾巴再落盘），所以这里清了不会被幽灵帧复活。
-      // 例外：bootstrap 回放的历史事件（meta.replay）不算「刚发生」——每次（重）连接都会把尾部
-      // 历史重新读一遍，若也当作「这段思考结束了」，就会把同页重连时本地正在长的思考清零、
-      // 之后从第一个字重新吐（2026-10-13 用户反馈）。思考是否真的结束了，由紧随其后的
-      // thinking_snapshot 对齐（null = 已结束、清；对象 = 仍在、接着长）
-      if (!meta?.replay) clearThinkingLive();
-
-      // 收到正式 assistant_message 事件：清掉 streaming placeholder、避免「placeholder + 正式卡片」重影。
-      // 同思考：bootstrap 回放的历史尾部（meta.replay）不算「刚定稿」——重连时尾部会重读一遍，
-      // 若也清，同页重连时本地正在长的正文会突然消失；这段到底有没有定稿，由紧随其后的 assistant_snapshot 对齐
-      if (ev.kind === "assistant_message" && !meta?.replay) clearStreaming();
-
-      // user_reply → 标 persisted（非终态），不写 delivered
-      // SSE 绑当前 watch task.id，显式传入（不靠可变 ref 推断）
-      if (ev.kind === "user_reply") {
-        dispatchChatOp(task.id, { type: "user_reply", ev });
-      }
-
-      onEventAppendRef.current(ev, meta);
-    },
-    // 整队作废 → reducer 记 failed（清占位，气泡消失）。
-    // 只有磁盘写入失败这种真事故才弹 toast；「气泡消失」本身只说「没了」不说「去哪了」，
-    // 所以 stop / run 出错清掉的排队消息由服务端另落一张「未送达」卡（可复制 / 放回输入框，Q6-02），
-    // 不靠这里弹窗；「立即发送」不清队（其余排队条放回），也不打扰。
-    onQueueFailed: (itemIds, reason) => {
-      dispatchChatOp(task.id, { type: "queue_failed", itemIds });
-      if (
-        itemIds.length > 0 &&
-        (reason === "persist_failed" || reason === "flush_error")
-      ) {
-        toast.error(
-          reason === "persist_failed"
-            ? `${itemIds.length} 条消息因磁盘写入失败未发送`
-            : `${itemIds.length} 条排队消息发送失败、请重新发送`,
-        );
-      }
-    },
-    // message_op 成功/失败终态
-    onMessageOp: ({ itemId, phase, outcome }) => {
-      dispatchChatOp(task.id, {
-        type: "message_op",
-        itemId,
-        phase,
-        outcome,
-      });
-    },
-    // 重连 bootstrap → 含 operationSnapshot，ghost 不写 delivered（静默对齐、不弹）
-    onQueueState: (serverItemIds, recentSettled, operationSnapshot) => {
-      dispatchChatOp(task.id, {
-        type: "queue_state",
-        serverItemIds,
-        recentSettled,
-        operationSnapshot,
-      });
-    },
-    // task 快照提交前验 sticky terminal（卸载后迟到回调也不复活）
-    onTaskUpdate: (t) => {
-      if (!canCommitTaskSnapshot(t.id)) return;
-      onTaskUpdateRef.current(t);
-    },
-    onDone: (t) => {
-      clearStreaming();
-      clearThinkingLive();
-      clearLiveToolOutputs();
-      setRunActive(false);
-      const remaining = pendingLocalRepliesRef.current.length;
-      // done_clear 只清已有明确终态；无终态保持 uncertain/persisted（静默、不弹）
-      if (
-        remaining > 0 &&
-        (t.runStatus === "idle" || t.runStatus === "error")
-      ) {
-        dispatchChatOp(task.id, { type: "done_clear" });
-      } else {
-        const active = pendingLocalRepliesRef.current.filter(
-          (p) => !shouldHideLocalPlaceholder(p),
-        ).length;
-        setQueuedCount(active > 0 ? active : null);
-      }
-      if (!canCommitTaskSnapshot(t.id)) return;
-      onTaskUpdateRef.current(t);
-    },
-    // 正文开始流 = 思考结束了：先清「思考中」再拼字（ref 判空、几乎零成本）
-    onAssistantDelta: (text) => {
-      clearThinkingLive();
-      pushDelta(text);
-    },
-    onThinkingDelta: pushThinkingDelta,
-    onThinkingSnapshot: applySnapshot,
-    onAssistantSnapshot: applyAssistantSnapshot,
-    // shell 直播输出快照：替换（不是追加）整份直播缓冲；与现值相同就不重渲染（hook 内 reducer 返回原引用）
-    onToolOutputSnapshot: applyToolOutputSnapshot,
-    // 后台子代理在飞清单：整份替换；与现值相同（bootstrap 补发 vs 实时帧常常同一份）就不 setState，
-    // 省一次整个聊天视图的重渲染
-    onBackgroundSubagents: (jobs) =>
-      setBackgroundSubagents((prev) =>
-        backgroundSubagentJobsEqual(prev, jobs) ? prev : jobs,
-      ),
-    // 存储降级（事件写盘失败）：与现值相同（bootstrap 补发 vs 实时帧常常同一份）就不 setState，
-    // 省一次整个聊天视图的重渲染
-    onStorageDegraded: (state) =>
-      setStorageDegraded((prev) =>
-        sameStorageDegraded(prev, state) ? prev : state,
-      ),
-    // msg 已是 runner 拼好的可读文案（「Chat agent 异常：…」），别再套一层
-    // 「watch 出错」——那会误导成 SSE 断了，实际是 agent 挂了
-    onErrorMessage: (msg) => toast.error(msg),
-    // resume 有值 = 重试预算耗尽、已休眠：挂「重连」按钮并常驻，别让用户面对静默停更的页面
-    // 稳定 id：同一任务重复休眠只原位更新、不叠加；连接恢复 / 卸载 / 切任务时由 onWatchDormantEnd 撤掉
-    onWatchException: (err, resume) =>
-      toast.error(
-        `Chat watch 异常：${err.message}`,
-        resume
-          ? {
-              id: watchDormantToastId("chat", task.id),
-              action: { label: "重连", onClick: resume },
-              duration: Infinity,
-            }
-          : undefined,
-      ),
-    onWatchDormantEnd: (taskId) =>
-      toast.dismiss(watchDormantToastId("chat", taskId)),
-    // 重连 / 休眠唤醒后的服务端快照校准 run latch：断线期间漏了 done 也不会一直卡「运行中」
-    onBootstrapSnapshot: (t) =>
-      setRunActive((prev) => reconcileRunActive(prev, t.runStatus)),
-    // task_deleted / watch 410 → 清 pending/streaming + ledger，再走统一 sink
-    onTaskDeleted: (deletedId) => {
-      clearStreaming();
-      clearThinkingLive();
-      clearLiveToolOutputs();
-      dispatchChatOp(deletedId, { type: "clear_all" });
-      clearChatOpLedger(deletedId);
-      // 父级会再调 commitTaskDeleted；此处先清本地，父级负责 sticky + 列表
-      // 若父级未挂 onTaskDeleted，本处仍保证 sticky（双保险）
-      if (onTaskDeletedRef.current) {
-        onTaskDeletedRef.current(deletedId);
-      } else {
-        commitTaskDeleted(deletedId);
-      }
-    },
-  }, true);
 
   // 用户回复：允许 running 时入队（P5）；返回 false = 失败（调用方保留草稿）。
   // 这是「提交」本体；对外的 handleUserReply 在它外面多包了一层「兑现受理前点过的停止」（见 handleStop 附近）
@@ -735,16 +566,16 @@ export const ChatView = ({
         }
       }
     },
-    [task],
+    [task, runActiveRef],
   );
 
-  // 停止当前正在跑的 chat agent
+  // 停止当前正在跑的 chat agent（「停止中」转圈 / 受理前点停止的延迟兑现都在外面的 useStopControl 里）
   const stopAgentCore = useCallback(async (): Promise<boolean> => {
-    setStopping(true);
     try {
       const latest = await stopTask(task.id);
-      clearStreaming();
-      clearThinkingLive();
+      // 流式正文 / 思考到此为止（shell 直播缓冲随随后的 done 帧收尾）
+      streamControlsRef.current?.clearStreaming();
+      streamControlsRef.current?.clearThinking();
       // stop 后只清已有明确终态；其余等 queue_failed / message_op
       const result = dispatchChatOp(task.id, { type: "done_clear" });
       if (canCommitTaskSnapshot(latest.id)) {
@@ -759,56 +590,32 @@ export const ChatView = ({
     } catch (err) {
       toast.error(`停止失败：${(err as Error).message}`);
       return false;
-    } finally {
-      setStopping(false);
     }
-  }, [task.id, clearStreaming, clearThinkingLive]);
+  }, [task.id]);
 
-  // 停止键。提交还在飞、服务端还没受理这条消息时不能直接停（见 decideChatStop）：
-  // 只登记意图并让停止键立刻转圈（「停止中」），等提交落地（下面的 handleUserReply）再兑现。
+  // 停止键（含「受理前点停止」的延迟兑现）：chat / task 同一份，见 hooks/use-stop-control。
   // 读 ref 不读 state：回调保持稳定，且 ref 与提交锁 / run latch 同步更新、不会读到上一帧的值。
-  const handleStop = useCallback(async () => {
-    const mode = decideChatStop({
-      submitting: submitTokenRef.current !== null,
-      runActive: runActiveRef.current,
-    });
-    if (mode === "after_submit") {
-      stopAfterSubmitRef.current = true;
-      setStopping(true);
-      return;
-    }
-    await stopAgentCore();
-  }, [stopAgentCore]);
+  const stopControl = useStopControl({
+    taskId: task.id,
+    stopCore: stopAgentCore,
+    isSubmitting: () => submitTokenRef.current !== null,
+    isRunActive: () => runActiveRef.current,
+    // 任务已删同理（stop 只会 404 弹一条多余的错）
+    isAlive: () => canCommitTaskSnapshot(task.id),
+  });
 
-  // 对外的「发送」：提交本体 + 提交落地后兑现受理前点过的停止。
-  // 没发出去（被拒 / 状态不明）不 stop——没有 run 可停，只收掉停止键的「停止中」，
-  // 草稿由调用方保留、用户可重发；任务已删同理（stop 只会 404 弹一条多余的错）。
-  const handleUserReply = useCallback(
-    async (
-      text: string,
-      images?: ImagePayload[],
-      attachments?: string[],
-      skillRefs?: Array<{ name: string; absPath: string }>,
-    ): Promise<boolean> => {
-      const accepted = await submitUserReply(
-        text,
-        images,
-        attachments,
-        skillRefs,
-      );
-      const settlement = settleStopIntent({
-        pending: stopAfterSubmitRef.current,
-        accepted,
-        alive: canCommitTaskSnapshot(task.id),
-      });
-      if (settlement !== "none") {
-        stopAfterSubmitRef.current = false;
-        if (settlement === "stop") await stopAgentCore();
-        else setStopping(false);
-      }
-      return accepted;
-    },
-    [submitUserReply, stopAgentCore, task.id],
+  // 会话通道：把「怎么把话交给服务端 / 怎么停」交给共享的输入条与行内动作（见 lib/conversation-channel）。
+  // send = 提交本体 + 提交落地后兑现受理前点过的停止（没发出去不 stop——没有 run 可停，草稿由调用方保留）。
+  const settleAfterSend = stopControl.settleAfterSend;
+  const stopNow = stopControl.stopNow;
+  const chatChannel = useMemo<ConversationChannel>(
+    () => ({
+      send: makeChatSend({ submit: submitUserReply, settleAfterSend }),
+      submitting: isSubmitting,
+      stop: stopControl.handleStop,
+      stopping: stopControl.stopping,
+    }),
+    [submitUserReply, settleAfterSend, isSubmitting, stopControl.handleStop, stopControl.stopping],
   );
 
   // 重命名对话
@@ -878,85 +685,29 @@ export const ChatView = ({
     [confirm, task.id],
   );
 
-  // 编辑已发送的消息（Codex / Cursor IDE 式）的「回退」那一半：确认（会丢东西才问）→ 先停当前回复 →
-  // 回退到这条消息之前（有文件检查点连文件一起还原、没有就只回退对话）。回退成功返回 ok，
-  // EventStream 随后把编辑后的内容作为新消息发出——被编辑的消息及之后的对话就这样被替换。
-  // cancelled = 用户在确认框取消；failed = 已弹错误提示。两者都让编辑态保持、什么都没删。
+  // 编辑已发送的消息（Codex / Cursor IDE 式）的「回退」那一半——编排在 lib/edit-rewind-flow（确认 → 停 → 回退(mode:edit，
+  // 409 短重试) → 应用回退标记与新 task，行为有单测），这里只把真实依赖接上。回退成功返回 ok，
+  // useReplyActions.editInPlace 随后把编辑后的内容作为新消息发出——被编辑的消息及之后的对话就这样被替换。
+  // 回调身份稳定：一律读 ref 里的最新值、不把 task 放进依赖
   const handleEditRewind = useCallback(
-    async (ev: TaskEvent): Promise<"ok" | "cancelled" | "failed"> => {
-      // 别的回退还在进行：先别确认、别停当前回复——回退成功后这条消息可能已经不在了（V7-05）
-      if (rewindLockRef.current !== null) {
-        toast.info(REWIND_BUSY_NOTICE);
-        return "failed";
-      }
-      const cur = latestTaskRef.current;
-      const plan = planEditRewind({
-        events: cur.events,
-        eventId: ev.id,
-        runActive: runActiveRef.current || cur.runStatus === "running",
-      });
-      if (!plan) {
-        toast.error("找不到这条消息，无法编辑");
-        return "failed";
-      }
-      if (plan.needsConfirm) {
-        const ok = await confirm({
-          ...editRewindConfirmCopy(plan, {
-            repoBound: cur.repoPaths.length > 0,
-          }),
-          destructive: true,
-        });
-        if (!ok) return "cancelled";
-      }
-      if (plan.needsStop && !(await stopAgentCore())) return "failed";
-      try {
-        // 回退 HTTP（含 409 短重试）整段持单飞锁（V7-05）：期间别行的「回退到这里」被禁用、
-        // 再起的回退直接被拒——编辑那一行自己的反馈是发送钮上的转圈（rows.tsx editSubmitting），这里不再叠 toast
-        const outcome = await runExclusiveRewind(
-          rewindLockRef,
-          ev.id,
-          setRewindingEventId,
-          async () => {
-            // 刚停下的 run 收尾可能还差一拍（服务端回退要求没有 run / 排队 / 启动中）：409 短暂重试
-            let got: Awaited<ReturnType<typeof rewindChatToEvent>> | null = null;
-            for (let attempt = 0; got === null; attempt++) {
-              try {
-                got = await rewindChatToEvent(taskIdRef.current, ev.id, {
-                  mode: "edit",
-                });
-              } catch (err) {
-                const transient =
-                  plan.needsStop &&
-                  err instanceof ApiRequestError &&
-                  err.status === 409;
-                if (!transient || attempt >= 3) throw err;
-                await new Promise((r) => setTimeout(r, 400));
-              }
-            }
-            return got;
-          },
-        );
-        if (!outcome.ran) {
-          // 确认 / 停止期间别处起了回退：编辑态保持、什么都没删
-          toast.info(REWIND_BUSY_NOTICE);
-          return "failed";
-        }
-        const result = outcome.value;
-        // 响应体里的回退标记先于 task 快照应用（同 handleRewind）
-        if (result.rewound) onRewoundRef.current?.(result.rewound);
-        if (!result.task || result.refreshRequired) {
-          toast.success("已回退，请刷新查看最新状态");
-        } else {
-          onTaskUpdateRef.current(result.task);
-        }
-        return "ok";
-      } catch (err) {
-        // 按服务端 409 的稳定 code 选提示（V7-06）；没有 code 的老响应退回原文
-        toast.error(rewindFailureToast(err, "edit"));
-        return "failed";
-      }
-    },
-    [confirm, stopAgentCore],
+    (ev: TaskEvent): Promise<EditRewindOutcome> =>
+      runEditRewind(ev, {
+        getTask: () => latestTaskRef.current,
+        getTaskId: () => taskIdRef.current,
+        isRunActive: () => runActiveRef.current,
+        lockHeld: () => rewindLockRef.current !== null,
+        runExclusive: (eventId, fn) =>
+          runExclusiveRewind(rewindLockRef, eventId, setRewindingEventId, fn),
+        confirm,
+        stopNow,
+        rewind: rewindChatToEvent,
+        isConflict: (err) => err instanceof ApiRequestError && err.status === 409,
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        onRewound: (rewound) => onRewoundRef.current?.(rewound),
+        onTaskUpdate: (next) => onTaskUpdateRef.current(next),
+        notify: toast,
+      }),
+    [confirm, stopNow, runActiveRef],
   );
 
   // C：待发送气泡直改 / 直删（服务端队列 + 本地 ledger 乐观更新）。
@@ -1005,30 +756,29 @@ export const ChatView = ({
     [task.id],
   );
 
-  // P5：running 时仍可排队发送；isSubmitting 期间短暂关掉「行内动作 + 自动聚焦」（重发 / 重新生成 / 原地编辑 / 引用）。
-  // 编辑器本身不锁（EventStream 的 composeEnabled 另算、submitting 不会关掉它，第三轮 review D7-03）：
-  // 防双发靠同步提交闩（event-stream sendingLatch）+ 发送键 disabled，发完能立刻补一句 / 贴图
-  const canReply = !isSubmitting;
+  // 事件流行内回复类动作（重发 / 重新生成 / 错误卡重试 / 引用 / 放回输入框 / 原地编辑）：
+  // 实现在 useReplyActions（chat / task 同一份），发送走本容器的通道、碰输入框走 composerApiRef。
+  // enabled = !isSubmitting：发送飞行期间短暂关掉行内动作（编辑器本身不锁，防双发靠 Dock 的同步提交闩 + 发送键 disabled）。
+  // editRewind 是 chat 独有（服务端 rewind 路由只接 chat）：给了才有「原地编辑」，见 ReplyActions.editInPlace
+  const replyActions = useReplyActions({
+    kind: "chat",
+    taskId: task.id,
+    events: task.events,
+    available: true,
+    channel: chatChannel,
+    apiRef: composerApiRef,
+    editRewind: handleEditRewind,
+  });
 
-  // 事件流行内动作（错误卡「重试」）：能力住在这里（握着 ledger / 提交锁），
-  // 靠 Context 注入给深层的错误卡，避免为一个按钮往 EventStream 加一路 prop
-  const streamActions = useMemo(
+  // 事件流行内动作注入（Context，免得为一个按钮往 EventStream 加一路 prop）
+  const streamActions = useMemo<StreamActionsValue>(
     () => ({
       // source = 错误卡判定出的「触发失败那一轮的用户消息」；没传才退回最后一条（单点判定见 resolveErrorRecovery）
-      onRetryLastMessage: async (source?: TaskEvent) => {
-        const last = source ?? findLastUserReply(task.events);
-        if (!last) return;
-        const payload = await buildResendPayload(task.id, last);
-        if (payload.imagesPartial) toast.warning("部分附图未能重发");
-        await handleUserReply(
-          payload.text,
-          payload.images,
-          payload.attachments,
-          payload.skillRefs,
-        );
-      },
+      onRetryLastMessage: replyActions.retry,
+      onRestoreDraft: replyActions.restoreToInput,
+      reply: replyActions,
     }),
-    [task.events, task.id, handleUserReply],
+    [replyActions],
   );
 
   // 头部运行态徽标：AI 提问等你回答时 runStatus 仍是 running，徽标写「待回答」而不是「运行中」
@@ -1113,49 +863,42 @@ export const ChatView = ({
       <ArchivedNotice task={task} onTaskUpdate={onTaskUpdate} />
 
       <ChatBrowserSplit taskId={task.id} pane={browserPane}>
-        <StreamActionsProvider value={streamActions}>
-        <EventStream
-          key={task.id}
+        {/* 事件流 + 输入区的装配在 ConversationPane（与 task 页右栏同一个组件）：容器只给 chat 独有的那几项——
+            事件流：回退 / 排队气泡的直改直删；输入区：提供方选择器 / 工作目录 / 分支 / MCP / 排队条。
+            live 整体交给 Pane（运行态在 hook 里已并入 task.runStatus：latch 要等 effect 才置位，
+            首个 commit 不能把在跑的工具画成「已中断」，D9-03） */}
+        <ConversationPane
           task={task}
-          variant="chat"
-          streamingText={streamingText}
-          liveToolOutputs={liveToolOutputs}
-          liveThinking={smoothThinking}
-          onUserReply={handleUserReply}
-          canReply={canReply}
-          submitting={isSubmitting}
-          // 渲染期也看 task.runStatus：latch 要等 effect 才置位，首个 commit 不能把在跑的工具画成「已中断」（D9-03）
-          isRunning={effectiveRunActive(runActive, task.runStatus)}
-          onStop={handleStop}
-          stopping={stopping}
-          onPrependEvents={onPrependEvents}
-          onTaskUpdate={onTaskUpdate}
-          onRewind={handleRewind}
-          onEditRewind={handleEditRewind}
-          rewindingEventId={rewindingEventId}
-          pendingLocalReplies={pendingForStream}
-          queueBanner={queueBanner}
-          backgroundSubagents={backgroundSubagents}
-          storageDegraded={storageDegraded}
-          allowQueueWhileRunning
-          onEditPending={handleEditPending}
-          onDeletePending={handleDeletePending}
-          composerLeading={
-            <ChatProviderModelPicker task={task} onTaskUpdate={onTaskUpdate} />
-          }
-          composerTop={
-            <>
-              <ChatWorkdirPicker
-                ref={workdirPickerRef}
-                task={task}
-                onTaskUpdate={onTaskUpdate}
-              />
-              <BranchSwitcher task={task} variant="select" />
-              <ChatMcpPicker task={task} onTaskUpdate={onTaskUpdate} />
-            </>
-          }
+          live={live}
+          controlsRef={streamControlsRef}
+          streamActions={streamActions}
+          channel={chatChannel}
+          apiRef={composerApiRef}
+          stream={{
+            onPrependEvents,
+            onTaskUpdate,
+            onRewind: handleRewind,
+            rewindingEventId,
+            pendingLocalReplies: pendingForStream,
+            onEditPending: handleEditPending,
+            onDeletePending: handleDeletePending,
+          }}
+          dock={{
+            leading: <ChatProviderModelPicker task={task} onTaskUpdate={onTaskUpdate} />,
+            topRow: (
+              <>
+                <ChatWorkdirPicker
+                  ref={workdirPickerRef}
+                  task={task}
+                  onTaskUpdate={onTaskUpdate}
+                />
+                <BranchSwitcher task={task} variant="select" />
+                <ChatMcpPicker task={task} onTaskUpdate={onTaskUpdate} />
+              </>
+            ),
+            queue: queueBanner,
+          }}
         />
-        </StreamActionsProvider>
       </ChatBrowserSplit>
     </div>
     </ComposerSessionProvider>

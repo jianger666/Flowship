@@ -6,7 +6,7 @@
  * 修法 = 让 use-overlay-cover 认得播放器（相交时把浏览器换成截图占位），并在播放器开合 / 挪位 / 改尺寸时主动通知评估
  * （播放器挂在应用根部、位置靠 style，MutationObserver 看不到）。
  *
- * 仓库没有 jsdom：行为面用纯函数 + 假 window 测，接线面用「去注释后的源码契约」钉住（同 browser-r1-renderer）。
+ * 仓库没有 jsdom：行为面用纯函数 + 假 window 测，接线面用「去注释后的源码契约」钉住。
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";

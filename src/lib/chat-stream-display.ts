@@ -86,6 +86,16 @@ export const joinDroppedTexts = (texts: readonly string[]): string =>
 export const prependRestoredToDraft = (prev: string, restored: string): string =>
   prev.trim() ? `${restored}\n\n${prev}` : restored;
 
+/**
+ * 「引用追问」：把选中的 AI 回复片段写成 markdown blockquote 前置进草稿（零服务端改动，
+ * blockquote 语义模型天然理解）。原样保留每一行（含空行），不 trim——引用的是选区原文。
+ */
+export const quoteIntoDraft = (prev: string, quoted: string): string =>
+  `${quoted
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n")}\n\n${prev}`;
+
 /** 「未送达」卡的标题：服务端文案首行（去掉尾部冒号）；摘要列表不重复进标题，完整文本在卡里单独展示 */
 export const droppedNoticeTitle = (text: string): string => {
   const first = (text.split("\n")[0] ?? "").trim().replace(/[：:]$/, "").trim();
@@ -217,7 +227,7 @@ const BOOT_SETTLING_KINDS: ReadonlySet<string> = new Set([
 /**
  * 是否是「用户点了停止」落的那条 info（server stop-task 写入、带 meta.stopped=true）。
  * 它标志着这一轮已经被掐掉：此前的 boot 进度行（ephemeral、不落盘、没人会清）不再有意义。
- * 认 meta 不认文案：chat / action / 划除三种停止文案各不相同。
+ * 认 meta 不认文案：chat / action 两种停止文案各不相同。
  */
 export const isStopMarkerInfo = (
   ev: Pick<TaskEvent, "kind" | "meta">,

@@ -39,9 +39,9 @@ const sideRunEvent = (kind: TaskEvent["kind"]): TaskEvent =>
   ev({ kind, text: "旁路", meta: { groupRun: "rt1" } });
 
 /** event-stream 的状态行输入管线 */
-const statusOf = (events: TaskEvent[], isChat: boolean, awaitingAsk = false) => {
+const statusOf = (events: TaskEvent[], awaitingAsk = false) => {
   const statusEvents = sliceCurrentRunEvents(events).filter(
-    (e) => !isHiddenFromEventStream(e, { isChat }),
+    (e) => !isHiddenFromEventStream(e),
   );
   return deriveActiveStatus(statusEvents, undefined, {
     lastActivityTs: events[events.length - 1]?.ts,
@@ -91,13 +91,13 @@ describe("sliceCurrentRunEvents：隐藏的 user_reply 不是切点", () => {
 describe("R3 probe5：状态行不被群问答带没", () => {
   it("H1 task：长 shell 在跑 + 群里有人提问 → 仍是「正在执行 shell」", () => {
     const events = [ev({ kind: "action_start", text: "开始 build" }), toolCall("c1"), groupQuestion()];
-    const s = statusOf(events, false);
+    const s = statusOf(events);
     expect(s?.label).toBe("正在执行 shell");
   });
 
   it("H1 chat：同上（chat 里原本就有同样的先切后滤）", () => {
     const events = [ev({ kind: "user_reply", text: "跑下 build" }), toolCall("c1"), groupQuestion()];
-    expect(statusOf(events, true)?.label).toBe("正在执行 shell");
+    expect(statusOf(events)?.label).toBe("正在执行 shell");
   });
 
   it("H2：再叠旁路 run 的过程事件（thinking / assistant_message）也一样", () => {
@@ -108,7 +108,7 @@ describe("R3 probe5：状态行不被群问答带没", () => {
       sideRunEvent("thinking"),
       sideRunEvent("assistant_message"),
     ];
-    expect(statusOf(events, false)?.label).toBe("正在执行 shell");
+    expect(statusOf(events)?.label).toBe("正在执行 shell");
   });
 
   it("A2：有未答提问（提问事件在隐藏切点之前）→ 仍是「等你回答」", () => {
@@ -118,11 +118,11 @@ describe("R3 probe5：状态行不被群问答带没", () => {
       meta: { askId: "k1", token: "t", questions: [{ question: "q" }] },
     });
     const events = [ev({ kind: "user_reply", text: "开始" }), ask, groupQuestion()];
-    expect(statusOf(events, true, true)?.label).toBe("等你回答");
+    expect(statusOf(events, true)?.label).toBe("等你回答");
   });
 
   it("没有群问答时的老行为不变：shell 跑完等模型 → 「正在分析 shell 的结果」", () => {
     const events = [ev({ kind: "action_start", text: "开始" }), toolCall("c1"), toolResult("c1")];
-    expect(statusOf(events, false)?.label).toBe("正在分析 shell 的结果");
+    expect(statusOf(events)?.label).toBe("正在分析 shell 的结果");
   });
 });

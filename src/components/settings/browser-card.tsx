@@ -18,7 +18,7 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
-import { clearSuccessMessage, runClearBrowsingData } from "@/components/browser/clear-data-flow";
+import { clearResultToast, runClearBrowsingData } from "@/components/browser/clear-data-flow";
 import { Button } from "@/components/ui/button";
 import { IntInput } from "@/components/ui/int-input";
 import { SettingRow } from "@/components/ui/setting-row";
@@ -37,16 +37,16 @@ const rowCopy = (c: BrowserSettingCopy) => ({
 });
 
 interface BrowserSectionProps {
-  /** 允许 AI 在页面里执行 JS（browser_evaluate）。默认关 */
+  /** 允许 AI 在页面里执行 JS（browser_evaluate）。默认开 */
   evaluateEnabled: boolean;
   onEvaluateEnabledChange: (next: boolean) => void;
-  /** 用户操作记录里带上输入的值（密码框永不记）。默认关 */
+  /** 用户操作记录里带上输入的值（密码框永不记）。默认开 */
   recordInputValues: boolean;
   onRecordInputValuesChange: (next: boolean) => void;
-  /** 增强包 E2（契约 §15）：允许 AI 读写登录态（cookie / storage 明文、写入、导入导出）。默认关 */
+  /** 增强包 E2（契约 §15）：允许 AI 读写登录态（cookie / storage 明文、写入、导入导出）。默认开 */
   storageAccess: boolean;
   onStorageAccessChange: (next: boolean) => void;
-  /** 允许 AI 授予 / 拒绝页面权限（定位 / 通知 / 剪贴板读…）。默认关 */
+  /** 允许 AI 授予 / 拒绝页面权限（定位 / 通知 / 剪贴板读…）。默认开 */
   pagePermissions: boolean;
   onPagePermissionsChange: (next: boolean) => void;
   /** 自动放行真正本机（localhost / *.localhost / 127.0.0.0/8 / ::1；R6-23：不含 *.local）的自签名证书。默认开 */
@@ -105,14 +105,17 @@ export const BrowserSection = ({
           setBusy(false);
         }
       },
-      onSuccess: (result) => toast.success(clearSuccessMessage(result)),
+      onSuccess: (result) => {
+        const { level, message } = clearResultToast(result);
+        toast[level](message);
+      },
       onError: (msg) => toast.error(`清除失败：${msg}`),
     });
   };
 
   return (
     <div className="divide-y divide-border/60">
-      {/* ① AI 能做什么：默认关、风险高的放最上面 */}
+      {/* ① AI 能做什么：风险高的放最上面 */}
       <SettingRow
         {...rowCopy(COPY.evaluate)}
         control={

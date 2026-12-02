@@ -55,6 +55,7 @@ const { readEvents, taskDir, withTaskLock, writeMeta } = await import(
 const {
   cancelChatRun,
   closeChatSessionUnconditional,
+  composeChatPrompt,
   forceClearChatRun,
   hasChatSession,
   isChatRunActive,
@@ -545,7 +546,8 @@ describe("restart / forceClear 重排后在新会话上被送出", () => {
       { timeout: 10_000, interval: 50 },
     );
     expect(next.send).toHaveBeenCalledTimes(2);
-    expect(next.send.mock.calls[1]?.[0]).toBe(STEER_TEXT);
+    // 与普通 send 同口径：正文 + 每轮路径提醒（只一份——被重排的是原文、送出时才拼，不会叠加）
+    expect(next.send.mock.calls[1]?.[0]).toBe(composeChatPrompt(STEER_TEXT));
     expect(getChatQueueCount(TASK_ID)).toBe(0);
     expect(findRecentSettledEntry(TASK_ID, ITEM_ID)?.outcome).toBe("delivered");
     // 气泡只有 steer 路径落的那一条：重排条带 skipPersistEvent、flush 不再落 user_reply

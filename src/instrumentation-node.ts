@@ -86,6 +86,19 @@ export const registerNode = (): void => {
   void import("./lib/server/settings-fs").then((m) => m.hardenConfigFilePerms());
   void import("./lib/server/mcp-oauth").then((m) => m.hardenMcpOAuthPerms());
 
+  // 2026-11-27：内置浏览器的开关出厂改成全开——老用户盘上显式写着 false 的 5 项一次性翻回 true
+  // （标记文件保证只翻一次、之后尊重用户自己关的；见 migrate-browser-defaults.ts）。
+  // 放这里而不是就绪后的预热：要赶在设置页第一次读 config.json 之前落盘，免得界面先显示旧值；
+  // 不重——标记已在时每次启动只多一次 stat + 读一份几十字节的标记（不碰 config.json，除非上次被打断过）。失败只 warn、不阻断启动
+  void import("./lib/server/migrate-browser-defaults")
+    .then((m) => m.migrateBrowserDefaultsOn())
+    .catch((err) => {
+      console.warn(
+        "[instrumentation] 内置浏览器默认值迁移失败（不阻断）:",
+        err instanceof Error ? err.message : err,
+      );
+    });
+
   // GitLab token → process.env.FLOWSHIP_GITLAB_TOKEN（agent shell 继承、不再读 config.json，见 git-token-env.ts）。
   // 放 instrumentation：agent 起前就要就位（重启后恢复的会话 / 飞书触发的会话不一定经设置保存或会话启动路径）。
   // 只读 config.json 的 gitToken 一个字段；读失败（损坏等）不动 env；失败只 warn、不阻断启动。

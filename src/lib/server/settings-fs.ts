@@ -326,6 +326,14 @@ const jsonParseReason = (err: unknown): string => {
   return m ? `json_parse: at position ${m[1]}` : "json_parse";
 };
 
+/**
+ * `readSettingsFile` 的 error.reason 只留「类别」（EACCES / json_parse / settings_json_invalid），丢掉 message 部分：
+ * `${code}: ${message}` 里的 message 会夹带用户目录的绝对路径，进日志 / 提示前先过这一道。
+ * 认不出的形状（只有 message、没有 errno）一律「读取失败」，不把 message 当类别漏出去。
+ */
+export const settingsReadReasonKind = (reason: string): string =>
+  /^(?:[A-Z][A-Z0-9_]{2,}|json_parse|settings_json_invalid)\b/.exec(reason)?.[0] ?? "读取失败";
+
 /** 读整份 config.json：ENOENT → missing；JSON 坏 / 权限等 → error（坏 JSON 会先备份） */
 export const readSettingsFile = async (): Promise<SettingsReadResult> => {
   const filePath = settingsFilePath();
@@ -556,41 +564,11 @@ export const hardenConfigFilePerms = async (): Promise<void> => {
   await cleanupStaleSettingsTmpFiles();
 };
 
-// 秘钥掩码：留前 4 位 + 长度（跟 diagnostics 的脱敏口径一致——够对「配没配 / 是不是那把」、不泄本体）
-const maskSecret = (v: unknown): string => {
-  if (typeof v !== "string" || v.length === 0) return "";
-  return `${v.slice(0, 4)}…（已脱敏、长度 ${v.length}）`;
-};
-
-/**
- * settings 对象脱敏（apiKey / gitToken 掩码、其余原样）。
- * `/api/settings` GET / PUT 响应的默认口径；client 初始化用 `/api/settings/full`。
- */
-export const maskSettingsSecrets = (
-  settings: Record<string, unknown>,
-): Record<string, unknown> => {
-  const out: Record<string, unknown> = {
-    ...settings,
-    apiKey: maskSecret(settings.apiKey),
-    gitToken: maskSecret(settings.gitToken),
-  };
-  // 自定义 provider 的 apiKey 同级别脱敏（baseUrl / format 非敏感、保留原样）
-  const cps = settings.customProviders;
-  if (Array.isArray(cps)) {
-    out.customProviders = cps.map((row) => {
-      if (!row || typeof row !== "object" || Array.isArray(row)) return row;
-      const c = row as Record<string, unknown>;
-      return { ...c, apiKey: maskSecret(c.apiKey) };
-    });
-  }
-  return out;
-};
-
-// 掩码特征（maskSecret 的产物）——PUT 进来带这个 = client 把脱敏展示值当真值回写了
+// 掩码特征（诊断里的脱敏展示串带这个字样）——PUT 进来带这个 = 把脱敏展示值当真值回写了
 const MASK_MARKER = "已脱敏";
 
 /**
- * PUT 掩码兜底：进来的 apiKey / gitToken 带脱敏掩码（maskSecret 产物）→ 保留盘上真值。
+ * PUT 掩码兜底：进来的 apiKey / gitToken 带脱敏掩码（含「已脱敏」字样的展示串）→ 保留盘上真值。
  *
  * 只拦「client 误把脱敏展示值当真值回写」这一种明确坏数据——掩码串写进盘、agent 直接全挂。
  * **空值不拦**（用户拍板「自己清 key 是合法操作」）：清空放行。

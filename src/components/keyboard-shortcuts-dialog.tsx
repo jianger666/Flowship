@@ -39,7 +39,7 @@ export const KeyboardShortcutsDialog = ({ open, onOpenChange }: Props) => {
     { label: "搜索对话", keys: [getModShortcutLabel(platform, "K")] },
     { label: "新建对话", keys: [getModShortcutLabel(platform, "N")] },
     { label: "切换侧栏", keys: [getModShortcutLabel(platform, "B")] },
-    { label: "聚焦输入框（任务页）", keys: [getModShortcutLabel(platform, "J")] },
+    { label: "聚焦输入框", keys: [getModShortcutLabel(platform, "J")] },
     { label: "回到最新（事件流）", keys: [getModShortcutLabel(platform, "End")] },
     { label: "发送消息", keys: [submitKey] },
     { label: "运行中：排队发送", keys: [submitKey] },

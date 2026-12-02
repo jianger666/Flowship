@@ -9,6 +9,20 @@ export const isLightweightDailyTask = (t: {
 }): boolean => !(t.feishuStoryUrl ?? "").trim();
 
 /**
+ * 这个会话有没有「需求群」入口——决定 AI 回复上要不要出「分享到需求群」。
+ *
+ * - task：任务头恒有「需求群」入口（日常任务也能在那里建群），所以恒可分享；
+ * - chat：页面上没有建群入口，只有绑了飞书链接才有群。无链接的日常 chat 不放开——放开就是每条 AI 回复
+ *   都多一个按钮，点一下按对话标题真建出一个看不见也取消不了的飞书群（第 19 轮 M1）。
+ *
+ * 以前这条规则靠事件流行里的 `variant === "log"` 近似（log 版式 ≈ task），换成按会话形态判，版式只管长相。
+ */
+export const hasRequirementGroupEntry = (t: {
+  mode?: string;
+  feishuStoryUrl?: string;
+}): boolean => t.mode !== "chat" || !isLightweightDailyTask(t);
+
+/**
  * 注入任务上下文的完整声明（所有 action 共用一份、勿在 playbook 末尾再叠一句）。
  * 要点：原仓当前分支 / 改文件可直接做 / git 副作用先问用户 / 飞书步骤跳过并写产物。
  */

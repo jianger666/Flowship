@@ -174,9 +174,9 @@ export const buildTaskStateSnapshot = (
       `- 当前阶段：#${current.n} ${actionLabelOf(current)}（${ACTION_STATUS_TEXT[current.status] ?? current.status}${art}）`,
     );
   }
-  // 最近几个阶段（新→旧、排除当前那个与被划除的）
+  // 最近几个阶段（新→旧、排除当前那个）
   const recent = actions
-    .filter((a) => a.id !== current?.id && !a.excluded)
+    .filter((a) => a.id !== current?.id)
     .slice(-RECENT_ACTIONS_MAX)
     .reverse();
   if (recent.length > 0) {

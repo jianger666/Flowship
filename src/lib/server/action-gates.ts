@@ -329,11 +329,10 @@ export const planBranchesForBuild = (
     lines.push("");
   }
 
+  // checkout 失败后「ask_user、不要自己 force / reset」：build playbook 准入段说过，但脚本的 echo 里没有——就近再给一句，
+  // 免得只看这段 hint 的 agent 在工作区脏 / 探不到主分支时自己 force / reset
   lines.push(
-    "checkout 成功后、按下面 build action 标准流程做实施（多仓 task：所有仓都得 checkout 成功才开始改代码）。",
-  );
-  lines.push(
-    "checkout 失败（工作区脏 / 探不到主分支 / 仓不是 git 仓库）→ 调 ask_user 说明问题、问用户怎么处理（**不要**自己 force / reset 操作硬盘）。",
+    "checkout 失败（工作区脏 / 探不到主分支 / 仓不是 git 仓）→ 先 ask_user 报告、不要自己 force / reset；成功后按 build 的执行指令做实施（多仓 task：所有仓都得 checkout 成功才开始改代码）。",
   );
 
   return { infos, promptHint: lines.join("\n") };

@@ -280,7 +280,7 @@ export const PATCH = async (req: Request, { params }: Ctx) => {
           { status: 400 },
         );
       }
-      // 归档走 archiveTaskWithCleanup：task 模式同步停机 + 清 worktree（分支保留、恢复后重建）；
+      // 归档走 archiveTaskWithReport：task 模式同步停机 + 清 worktree（分支保留、恢复后重建）；
       // 纯置顶沿用原子翻标记。archived + pinned 同发时先清后补 pin，非原子：
       // 中间隔一次 SSE/轮询，旧快照可能盖掉 pin，靠前端 markArchiving 窗口兜底（概率小、可接受）。
       if (typeof body.archived === "boolean") {

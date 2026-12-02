@@ -207,16 +207,16 @@ describe("event-stream 接线：loadEarlier 的 until 模式", () => {
 });
 
 describe("event-stream 接线：渲染", () => {
-  it("时间线在事件流里无条件渲染（没有别的页签视图了），带稳定 props；chat 贴内容列、task 贴最左缘", () => {
+  it("时间线在事件流里无条件渲染（没有别的页签视图了），带稳定 props；居中版式贴内容列、panel 版式贴最左缘", () => {
     expect(code).toMatch(
-      /<StreamOutlineRail\s+items=\{railItems\}\s+activeStore=\{outlineActiveStore\}\s+onJump=\{onOutlineJump\}\s+jumpingId=\{jumpingId\}\s+anchor=\{isChat \? "column" : "edge"\}\s*\/>/,
+      /<StreamOutlineRail\s+items=\{railItems\}\s+activeStore=\{outlineActiveStore\}\s+onJump=\{onOutlineJump\}\s+jumpingId=\{jumpingId\}\s+anchor=\{centered \? "column" : "edge"\}\s*\/>/,
     );
     expect(code).not.toContain("showQaPanel");
   });
 
   it("chat 把手的 48rem 与事件流里 chat 内容列的 max-w-3xl 同宽（改一处必须改另一处，否则把手会悬在离正文很远的地方）", () => {
     // 事件流：chat 内容列 = 居中 + max-w-3xl（48rem）+ px-6（正文从列左缘 + 24px 起）
-    expect(code).toContain('isChat && "mx-auto w-full max-w-3xl px-6"');
+    expect(code).toContain('centered && "mx-auto w-full max-w-3xl px-6"');
     const rail = stripComments(read("components", "tasks", "stream-outline-rail.tsx"));
     // 48rem = max-w-3xl；8px = Virtuoso 的 scrollbar-gutter；6px = 往列左缘外挪的量（把手 ≤ 14px 宽 → 离正文还剩 16px）
     expect(rail).toContain('const COLUMN_ANCHOR_LEFT = "max(2px, calc((100% - 8px - 48rem) / 2 - 6px))"');
@@ -448,13 +448,18 @@ describe("不变量：事件窗口被整体替换只发生在回退路径（时�
     );
   });
 
-  it("页面的 resyncEvents 只有回退触发的四个入口（lastRewindNeedsResync / task 模式 SSE 回退标记 / chat 模式 SSE 回退标记 / 合并结果的 resync）", () => {
+  it("页面的 resyncEvents 只有回退触发的三个入口（lastRewindNeedsResync / SSE 回退标记 / 合并结果的 resync）", () => {
     const page = lines(["app", "tasks", "[id]", "page.tsx"]);
     expect(page).toMatch(/lastRewindNeedsResync\(cur, next\)\) \{[\s\S]{0,260}resyncEventsRef\.current\?\.\(\)/);
-    // 同一句出现两处：task 模式 useTaskWatch.onEvent（与 chat 路径同语义）+ chat 模式 onEventAppend
-    expect(page.split("if (cur && rewindNeedsResync(cur, ev)) void resyncEvents();").length - 1).toBe(2);
+    // SSE 回退标记：task / chat 两种模式共用同一个 appendStreamEvent（task 经共享实时层的 sink.appendEvent、
+    // chat 经 ChatView 的 onEventAppend）；它抽成了 hooks/use-stream-event-append，回退对齐这一句只在 hook 里出现一处——
+    // 不会一边有回退对齐、一边没有。页面只负责把 resyncEvents 交给 hook、自己不再判回退标记
+    const appendHook = lines(["hooks", "use-stream-event-append.ts"]);
+    expect(appendHook.split("if (cur && rewindNeedsResync(cur, ev)) void resyncEvents();").length - 1).toBe(1);
+    expect(page).toContain("useStreamEventAppend({ taskRef, setTask, resyncEvents })");
+    expect(page).not.toMatch(/\brewindNeedsResync\(/);
     expect(page).toContain("if (resync) void resyncEvents();");
-    expect((page.match(/void resyncEvents\(\)/g) ?? []).length).toBe(3);
+    expect((page.match(/void resyncEvents\(\)/g) ?? []).length).toBe(1);
     expect((page.match(/resyncEventsRef\.current\?\.\(\)/g) ?? []).length).toBe(1);
   });
 });

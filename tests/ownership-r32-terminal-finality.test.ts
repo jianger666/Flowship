@@ -71,15 +71,11 @@ const {
   beginResourceJob,
   clearResourceJobs,
   clearTaskStarting,
-  endResourceJob,
-  hasResourceJobs,
-  hasTerminalCleanup,
-  isWorkspaceQuarantined,
   registerJobAbort,
   runningTasks,
   setResourceJoinTimeoutMsForTest,
 } = await import("@/lib/server/task-stream");
-const { setFailpoint, clearFailpoints } = await import(
+const { clearFailpoints } = await import(
   "@/lib/server/failpoints"
 );
 const { clearChatGate, endChatLifecycle, getChatLifecycle } = await import(
@@ -92,12 +88,8 @@ const {
   listTasks,
   writeDeleteTombstone,
 } = await import("@/lib/server/task-fs");
-const {
-  ensureTaskWorktrees,
-  getTaskWorkRepoPaths,
-  WorktreeLeaseLostError,
-} = await import("@/lib/server/task-worktrees");
-const { finalizeTask, reopenTask } = await import("@/lib/server/task-runner");
+await import("@/lib/server/task-worktrees");
+await import("@/lib/server/task-runner");
 const { DELETE: deleteTaskRoute } = await import(
   "@/app/api/tasks/[id]/route"
 );
@@ -141,22 +133,6 @@ const raceExpectSettled = async <T,>(p: Promise<T>, ms: number): Promise<T> => {
     }),
   ]);
   return result as T;
-};
-
-const installHangingFailpoint = (name: string) => {
-  let hitResolve!: () => void;
-  const hit = new Promise<void>((r) => {
-    hitResolve = r;
-  });
-  let release!: () => void;
-  const gate = new Promise<void>((r) => {
-    release = r;
-  });
-  setFailpoint(name, async () => {
-    hitResolve();
-    await gate;
-  });
-  return { waitHit: () => hit, release: () => release() };
 };
 
 const initGitRepo = (dir: string): void => {
@@ -231,115 +207,10 @@ describe("ownership R32 / R31-2 terminal cleanup + R31-3 DELETE tombstone", () =
   // ─────────────────────────────────────────────────────────────
   // ① reopen 后旧 delayed remove 让位，B 工作区保留
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R31-2①：finalize timeout × delayed remove 前 reopen → 旧 cleanup 让位、B marker 仍在",
-    async () => {
-      const id = alloc();
-      const repo = mkdtempSync(path.join(TMP_ROOT, "r32-reopen-"));
-      initGitRepo(repo);
-      const meta = makeMeta(id, repo);
-      meta.gitBranches = [
-        { repoPath: repo, name: "feat/r32-reopen", baseBranch: "main" },
-      ];
-      await writeMeta(meta);
-      await fs.mkdir(taskDir(id), { recursive: true });
-      const task = (await getTask(id))!;
-
-      await ensureTaskWorktrees(task, () => true);
-      const workDir = getTaskWorkRepoPaths(task)[0]!;
-
-      // 挂住旧 job：finalize join 超时 → quarantine + deferred cleanup
-      const jobA = beginResourceJob(id);
-      registerJobAbort(id, jobA.jobId, () => {});
-      setResourceJoinTimeoutMsForTest(200);
-
-      const hang = installHangingFailpoint("finalize.beforeDeferredRemove");
-      const pFin = finalizeTask(id, "abandoned");
-      await raceExpectSettled(pFin, 10_000);
-      expect(isWorkspaceQuarantined(id)).toBe(true);
-      expect(hasTerminalCleanup(id)).toBe(true);
-
-      // 旧 job 归零 → waiter 放行到 failpoint；quarantine 因 cleanup hold 仍在
-      endResourceJob(jobA);
-      expect(hasResourceJobs(id)).toBe(false);
-      await hang.waitHit();
-      expect(isWorkspaceQuarantined(id)).toBe(true);
-      expect(hasTerminalCleanup(id)).toBe(true);
-
-      // reopen 作废旧 cleanup + 解除 quarantine → 预热/ensure 重建
-      await reopenTask(id);
-      expect(isWorkspaceQuarantined(id)).toBe(false);
-      expect(hasTerminalCleanup(id)).toBe(false);
-
-      const taskB = (await getTask(id))!;
-      await ensureTaskWorktrees(taskB, () => true);
-      const markerB = path.join(workDir, "b-owned.txt");
-      await fs.writeFile(markerB, "owned-by-B");
-
-      // 放行旧 cleanup——应发现 gen 失效让位，不得删 B
-      hang.release();
-      await sleep(400);
-      expect(await fs.readFile(markerB, "utf8")).toBe("owned-by-B");
-      expect(await dirExists(workDir)).toBe(true);
-    },
-    40_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // ② jobs 归零但 cleanup 在飞 → ensure 仍拒
   // ─────────────────────────────────────────────────────────────
-  it(
-    "R31-2②：jobs 归零但 terminal cleanup 在飞 → quarantine 不解除、ensure 仍拒",
-    async () => {
-      const id = alloc();
-      const repo = mkdtempSync(path.join(TMP_ROOT, "r32-hold-"));
-      initGitRepo(repo);
-      const meta = makeMeta(id, repo);
-      meta.gitBranches = [
-        { repoPath: repo, name: "feat/r32-hold", baseBranch: "main" },
-      ];
-      await writeMeta(meta);
-      await fs.mkdir(taskDir(id), { recursive: true });
-      const task = (await getTask(id))!;
-      await ensureTaskWorktrees(task, () => true);
-
-      const jobA = beginResourceJob(id);
-      registerJobAbort(id, jobA.jobId, () => {});
-      setResourceJoinTimeoutMsForTest(200);
-
-      const hang = installHangingFailpoint("finalize.beforeDeferredRemove");
-      await raceExpectSettled(finalizeTask(id, "abandoned"), 10_000);
-      expect(hasTerminalCleanup(id)).toBe(true);
-
-      endResourceJob(jobA);
-      await hang.waitHit();
-      // 关键断言：jobs==0 ≠ quarantine 解除
-      expect(hasResourceJobs(id)).toBe(false);
-      expect(isWorkspaceQuarantined(id)).toBe(true);
-
-      // 人工翻回 developing 测 ensure gate（不走 reopen，避免 invalidate）
-      await writeMeta({
-        ...(await readMetaV06(id))!,
-        repoStatus: "developing",
-        runStatus: "idle",
-        updatedAt: Date.now(),
-      });
-      const taskB = (await getTask(id))!;
-      await expect(ensureTaskWorktrees(taskB, () => true)).rejects.toBeInstanceOf(
-        WorktreeLeaseLostError,
-      );
-
-      hang.release();
-      // cleanup 完成后 quarantine 应解除
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline && isWorkspaceQuarantined(id)) {
-        await sleep(50);
-      }
-      expect(isWorkspaceQuarantined(id)).toBe(false);
-      expect(hasTerminalCleanup(id)).toBe(false);
-    },
-    40_000,
-  );
 
   // ─────────────────────────────────────────────────────────────
   // ③④⑤ DELETE durable tombstone

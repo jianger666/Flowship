@@ -105,25 +105,22 @@ describe("isHiddenFromEventStream", () => {
     ).toBe(true);
   });
 
-  it("chat 才藏启动噪声和 boot 进度；task 形态仍看得见", () => {
+  it("启动噪声和 boot 进度无条件藏（闸没有形态参数：chat / task 看到同一份可见事件）；重连提示与压缩进度不藏", () => {
     const startup = ev("info", { text: "Chat 任务启动 (model: gpt)" });
     const boot = ev("info", { meta: { bootStage: true } });
     const reconnect = ev("info", {
       text: "Chat 任务启动中",
       meta: { kind: "reconnecting" },
     });
-    expect(isHiddenFromEventStream(startup, { isChat: true })).toBe(true);
-    expect(isHiddenFromEventStream(boot, { isChat: true })).toBe(true);
-    expect(isHiddenFromEventStream(startup)).toBe(false);
-    expect(isHiddenFromEventStream(boot)).toBe(false);
-    expect(isHiddenFromEventStream(reconnect, { isChat: true })).toBe(false);
+    expect(isHiddenFromEventStream(startup)).toBe(true);
+    expect(isHiddenFromEventStream(boot)).toBe(true);
+    expect(isHiddenFromEventStream(reconnect)).toBe(false);
     expect(
       isHiddenFromEventStream(
         ev("info", {
           text: "正在压缩上下文…",
           meta: { kind: "compaction", status: "running" },
         }),
-        { isChat: true },
       ),
     ).toBe(false);
   });
@@ -181,13 +178,6 @@ describe("isHiddenFromEventStream", () => {
         kind,
       ).toBe(true);
     }
-    // chat 形态同样隐藏
-    expect(
-      isHiddenFromEventStream(
-        ev("assistant_message", { meta: { groupRun: "tok1" } }),
-        { isChat: true },
-      ),
-    ).toBe(true);
   });
 
   it("答疑 run 的 error（含无 callId 的整轮崩溃）也隐藏；属主自己的 error 照旧可见", () => {

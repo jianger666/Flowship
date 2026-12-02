@@ -70,7 +70,7 @@ export const storageNeedsAccess = (action: StorageToolAction, reveal: boolean): 
   STORAGE_WRITE_TOOL_ACTIONS.includes(action) || (reveal && STORAGE_REVEAL_TOOL_ACTIONS.includes(action));
 
 export const STORAGE_ACCESS_DISABLED_TEXT =
-  "这项操作需要用户在 设置 → 内置浏览器 里打开「允许 AI 读写登录态」（Cookie / 本地存储里可能有登录凭据，默认关闭）。" +
+  "这项操作需要用户在 设置 → 内置浏览器 里打开「允许 AI 读写登录态」（它现在是关着的；Cookie / 本地存储里可能有登录凭据）。" +
   "没开时只能用 browser_storage 查看名称与属性（值已脱敏、不带 reveal）。请不要重试，也不要绕路读取（比如用 browser_evaluate 读 document.cookie）；" +
   "确有必要请 ask_user 请用户开启，或用 browser_ask_user_to_act 请用户自己登录。";
 
@@ -273,7 +273,7 @@ export const createStorageTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
     label: "浏览器·登录态",
     description:
       "读写登录态：cookie、localStorage / sessionStorage（storage_* 须带 area）、IndexedDB 库名，export_state / import_state 存取登录态文件（file），clear_site 清当前站点；cookie 范围用 url / domain / all，缺省当前站点。" +
-      "默认只返回名称与属性（值脱敏为「长度+前4位」），看明文（reveal=true）与一切写 / 删 / 清 / 导入导出，要用户在设置开启「允许 AI 读写登录态」；能让用户自己登录就别动 cookie。",
+      "默认只返回名称与属性（值脱敏为「长度+前4位」），看明文（reveal=true）与一切写 / 删 / 清 / 导入导出，受设置「允许 AI 读写登录态」控制（关着会被拒）；能让用户自己登录就别动 cookie。",
     // 体量预算（单工具 ≤1100）：参数描述一律省掉，名字自解释；细节（范围、必填项、导出须知）放在结果文案与错误提示里
     parameters: TBObject({
       action: TBEnum([...STORAGE_TOOL_ACTIONS]),

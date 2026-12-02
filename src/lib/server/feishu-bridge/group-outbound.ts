@@ -660,11 +660,9 @@ const atTagsToPlain = (text: string): string =>
     name.trim() ? `@${name.trim()}` : "",
   );
 
-/** 发言前缀：真人提问人固定 @ 他（`atRequester === false` 的旧登记不补）；机器人不补 */
+/** 发言前缀：真人提问人固定 @ 他；机器人不补 */
 const replyPrefix = (entry: PendingGroupReply): string =>
-  entry.requesterIsBot === true ||
-  entry.atRequester === false ||
-  !entry.requesterOpenId
+  entry.requesterIsBot === true || !entry.requesterOpenId
     ? ""
     : `${mentionTag(entry.requesterOpenId, entry.requesterName)} `;
 

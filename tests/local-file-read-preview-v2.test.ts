@@ -20,8 +20,9 @@ import {
   MAX_XLSX_PREVIEW_ROWS,
   readLocalFileForPreview,
 } from "@/lib/server/local-file-read";
+import { listZipEntries } from "@/lib/server/office-zip-guard";
 
-import { buildPptx, buildZip } from "./helpers/zip-builder";
+import { buildZip } from "./helpers/zip-builder";
 
 let TMP = "";
 
@@ -260,6 +261,12 @@ describe("压缩包", () => {
     expect(r).toMatchObject({ entryCount: n, entriesTruncated: true });
   });
 
+  it("listZipEntries 自带条目数上限（超限按疑似恶意压缩包拒绝，不是静默截断）", () => {
+    const zip = buildZip([{ name: "a.txt", data: "x" }, { name: "b.txt", data: "y" }, { name: "c.txt", data: "z" }]);
+    expect(listZipEntries(zip).map((e) => e.name)).toEqual(["a.txt", "b.txt", "c.txt"]);
+    expect(() => listZipEntries(zip, "zip", 2)).toThrow(/内部文件数过多/);
+  });
+
   it("扩展名是 zip 但内容不是 zip：不崩，给原因", async () => {
     const r = await readLocalFileForPreview(await put("fake.zip", "this is plain text"));
     expect(r.previewable).toBe(false);
@@ -274,27 +281,31 @@ describe("压缩包", () => {
 });
 
 describe("pptx", () => {
-  it("抽出文本大纲", async () => {
-    const f = await put("deck.pptx", buildPptx([{ title: "封面", body: ["副标题"] }, { title: "目录", body: [["第一章", 0], ["第一节", 1]], notes: "备注" }]));
+  it("可预览：只回「能预览」+ 字节通道地址，不在 server 解析内容（版式由浏览器里的渲染器负责）", async () => {
+    const f = await put("deck.pptx", buildZip([{ name: "ppt/presentation.xml", data: "<p:presentation/>", deflate: true }]));
     const r = await readLocalFileForPreview(f);
-    expect(r).toMatchObject({ kind: "pptx", previewable: true, slideCount: 2 });
-    expect(r.slides!.map((s) => s.title)).toEqual(["封面", "目录"]);
-    expect(r.slides![1]).toMatchObject({ notes: "备注", paragraphs: [{ text: "第一章", level: 0 }, { text: "第一节", level: 1 }] });
+    expect(r).toMatchObject({
+      kind: "pptx",
+      previewable: true,
+      mediaPath: `/api/system/local-file-bytes?path=${encodeURIComponent(f)}`,
+    });
+    // 以前的文本大纲产物不再有
+    expect(r).not.toHaveProperty("slides");
+    expect(r).not.toHaveProperty("slideCount");
   });
 
   it("旧版 .ppt / 不是 zip 的 .pptx：不可预览，给具体原因", async () => {
     const ppt = await readLocalFileForPreview(await put("old.ppt", Buffer.from([0xd0, 0xcf, 0x11, 0xe0])));
     expect(ppt.previewable).toBe(false);
     expect(ppt.reason).toMatch(/\.ppt/);
+    expect(ppt.mediaPath).toBeUndefined();
     const fake = await readLocalFileForPreview(await put("fake.pptx", "not a zip"));
     expect(fake.previewable).toBe(false);
     expect(fake.reason).toMatch(/pptx/);
+    expect(fake.mediaPath).toBeUndefined();
   });
 
-  it("zip bomb 式的 pptx 在读条目之前被守卫拒绝", async () => {
-    const bomb = buildZip([{ name: "ppt/slides/slide1.xml", data: Buffer.alloc(60 * 1024 * 1024), deflate: true }]);
-    await expect(readLocalFileForPreview(await put("bomb.pptx", bomb))).rejects.toThrow(/炸弹|拒绝|上限/);
-  }, 60_000);
+  // zip bomb 守卫在把字节交给浏览器的那条路由（local-file-bytes）上，见 tests/local-file-bytes-route.test.ts
 });
 
 describe("xlsx：多 sheet 与结构化表格", () => {

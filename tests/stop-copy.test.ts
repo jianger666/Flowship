@@ -5,7 +5,6 @@
  * 现在由 lib/stop-copy 一处出，行为测试钉：
  * - 三处文案都引用同一对继续方式（说话继续本步 / 点「推进」开始下一步；chat 只有「继续发消息」）；
  * - 停止确认框在有排队时点明会被清掉、并只数 app 来源（群来源保留）；
- * - 划除自动收尾不写成「用户停止」；
  * - 服务端真实出口（stop-task 的事件、task-fs 的 boot-recovery）确实走这个模块（接线补充，不替代行为测试）。
  */
 import { readFileSync } from "node:fs";
@@ -24,21 +23,15 @@ import {
 
 describe("stopNoticeText：停止后写进事件流的 info", () => {
   it("task 用户停止：点名「说话继续本步 / 点推进开始下一步」", () => {
-    const t = stopNoticeText({ mode: "task", trigger: "stop", actionLabel: " 出方案 action" });
+    const t = stopNoticeText({ mode: "task", actionLabel: " 出方案 action" });
     expect(t).toBe(`用户停止了 出方案 action（agent 已中断、${TASK_RESUME_HINT}）`);
     expect(t).toContain("说句话继续本步");
     expect(t).toContain("「推进」开始下一步");
   });
 
-  it("缺省 trigger = 用户停止；无当前 action 时没有多余空格", () => {
+  it("无当前 action 时没有多余空格", () => {
     expect(stopNoticeText({ mode: "task" })).toBe(`用户停止了（agent 已中断、${TASK_RESUME_HINT}）`);
     expect(stopNoticeText({ mode: undefined })).toBe(`用户停止了（agent 已中断、${TASK_RESUME_HINT}）`);
-  });
-
-  it("划除触发的自动收尾：写「划除时自动停止」，不能写成用户点了停止", () => {
-    const t = stopNoticeText({ mode: "task", trigger: "exclude", actionLabel: " 写代码 action" });
-    expect(t).toBe(`划除时自动停止了 写代码 action（agent 已中断、${TASK_RESUME_HINT}）`);
-    expect(t).not.toContain("用户停止");
   });
 
   it("chat 没有「推进」：只说继续发消息", () => {

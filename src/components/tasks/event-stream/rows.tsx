@@ -5,7 +5,6 @@
  *
  * 从 event-stream.tsx 抽出（V0.5.11）：
  *   - MarkdownText：assistant_message 用 markdown 渲染
- *   - SkillTokenText：user_reply 纯文本 + 真实 skill `/name` 高亮
  *   - EventRow：单条事件渲染（含图标 / phase 标签 / 时间 / 折叠 / 附图 / 附路径）；
  *     流式中的 AI 回复也由它渲染（`streaming` prop，见 lib/stream-handoff：定稿事件原地接管同一个节点）
  *   - AskUserRequestRow：ask_user 事件历史回放卡（V0.3.2 起交互移到 modal、这里只放历史）
@@ -39,7 +38,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip } from "@/components/ui/tooltip";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  MARKDOWN_LOG_REPLY_TEXT,
+  MARKDOWN_PANEL_REPLY_TEXT,
   MARKDOWN_REPLY_TEXT,
   MarkdownText,
 } from "@/components/markdown-text";
@@ -98,9 +97,11 @@ import {
 import { formatDurationPrecise } from "@/lib/duration-display";
 import { getIdeAnchorProps } from "@/lib/ide-open";
 import { isImeComposing } from "@/lib/ime";
-import { isLightweightDailyTask } from "@/lib/lightweight-task";
+import { conversationKindOf } from "@/lib/conversation-capabilities";
+import { hasRequirementGroupEntry } from "@/lib/lightweight-task";
 import { pathBasename } from "@/lib/path-utils";
 import { useJumpIde } from "@/hooks/use-settings";
+import type { StreamLayout } from "@/lib/stream-layout";
 import { actionTagLabel } from "@/lib/task-display";
 import type { ImagePayload } from "@/lib/task-store";
 import { isInTurnToolErrorEvent } from "@/lib/tool-display";
@@ -131,7 +132,6 @@ import {
   formatTs,
   renderEventIcon,
   summarize,
-  type ToolCallBatchItem,
 } from "./utils";
 
 // Markdown 渲染统一走 @/components/markdown-text（v1.0 迁 Streamdown）——
@@ -147,7 +147,6 @@ interface ProcessEventRowProps {
   bodyText?: string;
   collapsed: boolean;
   summary: string;
-  batch: ToolCallBatchItem[] | null;
   actionTag?: string;
   isToolCall: boolean;
   isThinking: boolean;
@@ -155,15 +154,14 @@ interface ProcessEventRowProps {
 }
 
 /**
- * 过程事件行：thinking / tool_call / 普通 info 等低权重事件统一用 chat 的细行样式。
- * task(log) 会额外传 actionTag 保留归属，chat 不传，避免两种场景丢上下文。
+ * 过程事件行：thinking / tool_call / 普通 info 等低权重事件统一用同一套细行样式（两种会话、两种版式同款）。
+ * 事件挂在某个 action 名下就传 actionTag 保留归属（数据驱动：chat 没有 action、事件不带 actionId → 天然不传）。
  */
 const ProcessEventRow = ({
   ev,
   bodyText,
   collapsed,
   summary,
-  batch,
   actionTag,
   isToolCall,
   isThinking,
@@ -211,22 +209,7 @@ const ProcessEventRow = ({
         进行中的思考是 ~5 行实时窗口、落盘后 body 会换成全文，不冻结的话高度会先暴涨再收） */}
     <Collapse open={!collapsed}>
       <div className={cn("ml-5 mt-1", PROCESS_BODY_RAIL)}>
-        {batch ? (
-          <ul className="space-y-1">
-            {batch.map((item) => (
-              <li
-                key={item.id}
-                className="flex gap-2 break-all font-mono text-[11px] text-muted-foreground"
-              >
-                <span className="shrink-0 tabular-nums">{formatTs(item.ts)}</span>
-                {item.name && (
-                  <span className="shrink-0 text-info">{item.name}</span>
-                )}
-                <span className="min-w-0 flex-1">{item.text}</span>
-              </li>
-            ))}
-          </ul>
-        ) : isLive ? (
+        {isLive ? (
           // 进行中的思考：固定高度、内容贴底滚动的实时文本区（落盘后换回下面的全文）。
           // 不在折叠行里摘一行：那一行每来一个字就整体左滑一格，没法跟读
           <LiveThinkingTail text={ev.text} />
@@ -377,7 +360,7 @@ const USER_REPLY_MD_COLLAPSED =
  *   等待由列表末尾的进度行（准备环境… / 正在恢复对话… / 正在发送…）说明
  * - mode="queued"：上一轮还在跑、这条排在后面 → 虚线空心框 + 时钟 + 「排队中…」
  *   （用「空心 vs 实心」表达还没落定，不再整个气泡压 opacity-70——文字叠 70% 透明会掉到 AA 以下）
- * - mode 缺省：发送状态未知（uncertain）/ task 模式占位 → 旧样式「发送中…」，如实说在等
+ * - mode 缺省：发送状态未知（uncertain）→ 旧样式「发送中…」，如实说在等
  * C：hover 出编辑 / 删除，直达队列操作，不用经过 banner 面板（inflight 不给：它不在队列里） */
 export const PendingLocalReplyRow = memo(
   ({
@@ -525,7 +508,7 @@ const EventRowImpl = ({
   ev,
   taskId,
   task,
-  variant = "log",
+  layout,
   onResend,
   onEditInPlace,
   onRegenerate,
@@ -538,14 +521,19 @@ const EventRowImpl = ({
   ev: TaskEvent;
   taskId: string;
   task: Task;
-  // log：task 模式事件流（卡片 + header + 折叠、信息密度优先）
-  // chat：自由模式对话（V0.7.11、Cursor agent window 风格——AI 平铺 / 用户浅色块 / 过程细行）
-  variant?: "log" | "chat";
-  // v1.0：chat「最后一条用户消息」的重发 / 原地编辑（手动停止 / 断网后想改一下重说）——
+  /**
+   * 版式（以呈现为主：字号档 / 回复元信息头与折叠 / `ask_user_reply` 的画法——**不是纯视觉**，行为面见 docs/conversation-core.md §3「版式也管的几件事」）。
+   * 必填：调用方得说清楚自己要哪种外观，没有「默认长得像谁」。
+   * 功能（能不能分享 / 回退 / 带 action 归属标）一概不看它——那些看 task / 容器传下来的回调，
+   * 以免「chat 版式」「task 版式」在别处被当成会话形态用，又长出一份只有 chat 有的功能。
+   */
+  layout: StreamLayout;
+  // v1.0：「最后一条用户消息」的重发 / 原地编辑（手动停止 / 断网后想改一下重说）——chat / task 同一份动作
+  //（经 hooks/use-reply-actions；容器没给 / 不能发消息时不传）。
   // hover 出两个 icon：↻ 原样重发、✎ 原地编辑后发；都是「发一条新消息到末尾」（架构是
   // 持久会话 append-only、做不了 ChatGPT 那种 fork 截断）；只有最后一条用户消息才传（父组件把关）。
-  // 〔更新〕chat 现在另有 onEditInPlace（下）：编辑任意一条、替换这条及之后的对话；本 prop 只剩「原样重发」
-  // 与没接 onEditInPlace 时的旧编辑语义
+  // 〔更新〕带回退能力的形态（登记表 `rewind`，目前只有 chat）另有 onEditInPlace（下）：
+  // 编辑任意一条、替换这条及之后的对话；本 prop 只剩「原样重发」与没接 onEditInPlace 时的旧编辑语义
   // 第二参 sourceEv：重发时带回原 meta.images / attachments（批 B）
   // 返回 false = 发送失败（编辑态保持）；true / void = 成功可关编辑
   // 第三参 images：只有编辑框发送才传（用户在编辑框里增删后的最终这一组、可为空数组）；
@@ -556,7 +544,8 @@ const EventRowImpl = ({
     images?: ImagePayload[],
   ) => boolean | void | Promise<boolean | void>;
   /**
-   * chat 任意一条用户消息的「原地编辑」（Codex / Cursor IDE 式）：编辑后这条消息及之后的对话被
+   * 任意一条用户消息的「原地编辑」（Codex / Cursor IDE 式；只有带回退能力的形态才有——登记表 `rewind`，目前只有 chat）：
+   * 编辑后这条消息及之后的对话被
    * 替换、从这里重新跑（父组件负责 确认 → 停当前回复 → 回退 → 发送）。
    * 传了它：编辑入口对每条用户消息都出现、编辑态的「发送」走它；没传：退回 onResend 的旧语义
    * （只有最后一条、编辑后作为新消息追加到末尾、原消息保留）。
@@ -568,10 +557,10 @@ const EventRowImpl = ({
     sourceEv?: TaskEvent,
     images?: ImagePayload[],
   ) => boolean | void | Promise<boolean | void>;
-  // chat「最后一条 AI 回复」的重新生成：等价于把最后一条用户消息原样再发一遍
+  // 「最后一条 AI 回复」的重新生成（chat / task 同一份）：等价于把最后一条用户消息原样再发一遍
   // （append-only、历史保留、不做 fork）；父组件只给最后一条 assistant 传、内部复用 handleResend
   onRegenerate?: () => void | Promise<void>;
-  /** chat checkpoint 回退：仅 checkpointed user_reply + 非 running 时传 */
+  /** checkpoint 回退（登记表 `rewind`，目前只有 chat）：仅 checkpointed user_reply + 非 running 时传 */
   onRewind?: (eventId: string) => void;
   /**
    * 正在回退的用户消息 id（回退 / 编辑回退进行中；null / 不传 = 没有回退在飞）。
@@ -580,9 +569,9 @@ const EventRowImpl = ({
    */
   rewindingEventId?: string | null;
   /**
-   * chat「引用追问」：选中 AI 回复一段文字后点浮动「引用」——把选区文本回传给父、
-   * 由 event-stream 前置成 markdown blockquote 写进 draft（零服务端改动）。
-   * 仅 chat + canCompose 时父才传；本组件只在 assistant 分支启用选中检测。
+   * 「引用追问」（chat / task 同一份）：选中 AI 回复一段文字后点浮动「引用」——把选区文本回传给父、
+   * 由输入区前置成 markdown blockquote 写进 draft（零服务端改动）。
+   * 容器能发消息时父才传；本组件只在 assistant 分支启用选中检测。
    */
   onQuote?: (text: string) => void;
   /** agent 正在跑：隐藏回退按钮 */
@@ -596,7 +585,7 @@ const EventRowImpl = ({
    * （不切 static，否则内部整棵 Block 重挂，见 lib/streamdown-options 的 resolveStreamdownMode）。
    * 老做法是流式项用一个独立的占位组件、定稿时整段重挂载，表现就是「吐完字抖一下」。
    * 只在 assistant_message 分支生效；流式期间：不挂 hover 动作条（复制半截没意义）、
-   * 不挂选区引用、log 头不可折叠（强制展开）。
+   * 不挂选区引用、panel 版式的回复头不可折叠（强制展开）。
    */
   streaming?: boolean;
 }) => {
@@ -622,10 +611,10 @@ const EventRowImpl = ({
       summary: askReplyDisplaySummary(ev, questions),
     };
   }, [ev, task.events]);
-  // 过程行 / log 卡片正文：回执用人话层，其余原样 ev.text
+  // 过程行 / panel 版式卡片正文：回执用人话层，其余原样 ev.text
   const bodyText = askReplyView?.text ?? ev.text;
 
-  // 原地编辑态（仅 chat 用户消息 + onResend 存在时有意义）：
+  // 原地编辑态（仅用户消息 + 容器给了 onResend 时有意义；chat / task 同一份）：
   // editing=进入编辑、editDraft=编辑草稿（进入时用原文初始化）。
   // 进 useRowViewState（R4-05）：Virtuoso 的 increaseViewportBy.top = 0，编辑行一滚出上沿就卸载，
   // 原来的 useState 会把用户已敲的字连同编辑态一起丢掉（且无提示）。只有用户消息有编辑入口，
@@ -665,10 +654,11 @@ const EventRowImpl = ({
   // 分享到需求群：飞行中 spinner 防双击
   // guideDialog = bot 不在群时的手动添加引导（平时是 null、只在两个能分享的分支里渲染）
   const { runShare, guideDialog } = useShareToGroup();
-  // 这条动作条 chat 与 task(log) 共用，不能整个放开：chat 对话基本都没有飞书链接、页面上也没有「需求群」入口——
-  // 放开就是每条 AI 回复都多一个按钮、点了按对话标题真建一个看不见也取消不了的飞书群（第 19 轮 M1）。
-  // 所以：task(log) 形态的日常任务（要放开的，它有任务头「需求群」入口）恒可分享；chat 形态保持原样（有飞书链接才有）。
-  const canShareToGroup = variant === "log" || !isLightweightDailyTask(task);
+  // 「分享到需求群」要不要出：看这个会话有没有需求群入口（task 恒有、chat 只有绑了飞书链接才有），
+  // 判定收口在 lib/lightweight-task 的 hasRequirementGroupEntry——不看版式。
+  const canShareToGroup = hasRequirementGroupEntry(task);
+  // action 归属标：只有挂在某个 action 名下的事件才有（chat 没有 action 体系、事件不带 actionId → 天然为空）
+  const actionTag = action ? actionTagLabel(action) : undefined;
   const [sharingMessage, setSharingMessage] = useState(false);
 
   const handleShareAssistant = async () => {
@@ -728,18 +718,17 @@ const EventRowImpl = ({
   // 需要用户看见并照做的系统提示（如 wk 门禁「跳过了、去设置页配文档仓」）：
   // 普通 info 会被压成一行 truncate 灰字、行动指引全被吃掉，这类走默认展开的可见形态
   const isNotice = ev.meta?.notice === true;
-  // checkpointed：可回退到这条用户消息
+  // checkpointed：可回退到这条用户消息（回退能力由容器经 onRewind 提供：没传 = 这种会话没有回退）
   const canRewind =
-    variant === "chat" &&
     isUser &&
     ev.meta?.checkpointed === true &&
     !!onRewind &&
     !runActive;
-  // log 形态降权只看默认折叠规则：过程类降噪，HITL / 失败 / 核心对话保持可见。
+  // panel 版式降权只看默认折叠规则：过程类降噪，HITL / 失败 / 核心对话保持可见。
   const isDefaultVisible =
     DEFAULT_EXPANDED_KINDS.has(ev.kind) || isAwaitingAck || isNotice;
-  // markdown 渲染只给 AI 回复（见上面 isAssistant 分支）：用户消息要高亮 `/skill-name` token、
-  // markdown AST 改太重 → user_reply 走纯文本；thinking / tool_call / info / error 也是纯文本
+  // markdown 渲染只给 AI 回复（见上面 isAssistant 分支）：user_reply 是用户原文、走纯文本
+  // （用户输入里的 `*` / `#` / 反引号不该被渲染掉）；thinking / tool_call / info / error 也是纯文本
   // （结构化输出 / 错误消息，markdown 反而碍事）
 
   const handleCopyAssistant = async () => {
@@ -750,14 +739,6 @@ const EventRowImpl = ({
       toast.error("复制失败");
     }
   };
-
-  // tool_call 合并卡判定（V0.5.13）：mergeAdjacentToolCall 给同 phase + 同 tool name
-  // 连续 ≥2 条合一时塞 meta.batch + meta.count、UI 折叠 / 展开走 batch 分支
-  const batch = useMemo<ToolCallBatchItem[] | null>(
-    () => (Array.isArray(ev.meta?.batch) ? (ev.meta.batch as ToolCallBatchItem[]) : null),
-    [ev.meta],
-  );
-  const batchCount = batch?.length ?? 0;
 
   // user_reply 才解 meta.images / meta.attachments、其他 kind 一律空
   // 避免每行都跑一遍 extract
@@ -823,30 +804,26 @@ const EventRowImpl = ({
     setManualCollapsed((m) => toggleEventCollapsed(m, autoCollapsed));
 
   // 折叠态文本：摘要、不让超长
-  // 展开态：原样 ev.text；batch 模式下展开走 batch 列表
-  // batch 模式 summary 追加「×N」后缀、用户一眼看到「这 N 条都是同种工具调用」
+  // 展开态：原样 ev.text
   // 进行中的思考没有摘要：它默认展开成实时文本区；用户手动收起时，状态行已经在说「思考中 · 12s」，
   // 折叠行里再摘一句就是上下重复（2026-10-12 用户截图），而且那一句每个新字都在变
   const summary = isLiveRow
     ? ""
-    : batch
-      ? `${summarize(ev.text)} ×${batchCount}`
-      : summarize(askReplyView?.summary ?? ev.text);
+    : summarize(askReplyView?.summary ?? ev.text);
   const processRow = (
     <ProcessEventRow
       ev={ev}
       bodyText={bodyText}
       collapsed={collapsed}
       summary={summary}
-      batch={batch}
-      actionTag={variant === "log" && action ? actionTagLabel(action) : undefined}
+      actionTag={actionTag}
       isToolCall={isToolCall}
       isThinking={isThinking}
       onToggle={handleToggle}
     />
   );
 
-  // 错误：chat / log 共用同一张 destructive 卡（原始诊断 meta.detail、复制、当轮重试都在卡里）。
+  // 错误：centered / panel 两种版式共用同一张 destructive 卡（原始诊断 meta.detail、复制、当轮重试都在卡里）。
   // 只给「整轮崩溃」（断网 / key / run 挂死）。回合内工具失败带 meta.callId，不画红卡、不给重试——
   // mergeToolDisplayEvents 已丢掉；这里再挡一层，避免漏网。
   // error 已不进「工作过程」组（见 lib/chat-turns.ts 的 MEMBER_KINDS）——run 一结束整组
@@ -859,22 +836,18 @@ const EventRowImpl = ({
         events={task.events}
         runActive={runActive}
         eventsTruncated={task.eventsTruncated}
-        // 形态 + 工作目录：上下文超长时 chat 给「开新对话」（带上当前目录）、task 只建议换模型
-        mode={variant === "chat" ? "chat" : "task"}
+        // 会话形态 + 工作目录：上下文超长时 chat 给「开新对话」（带上当前目录）、task 只建议换模型
+        mode={conversationKindOf(task)}
         repoPaths={task.repoPaths}
-        // log 形态保留 action 归属标（跟其它 log 行一致、知道是哪个 action 挂的）
-        actionTag={
-          variant === "log" && action
-            ? actionTagLabel(action)
-            : undefined
-        }
+        // action 归属标（跟其它行一致、知道是哪个 action 挂的）
+        actionTag={actionTag}
       />
     );
   }
 
   // 排队消息被丢（run 出错 / 会话关闭清队）：服务端把完整文本放在 meta.droppedTexts（V3-05）。
   // 以前这条 info 只会被压成一行 11px 灰色细线、用户得自己回想发过什么；有文本就画成「未送达」卡
-  //（完整展示 + 复制 + 放回输入框）。在 chat / log 分叉之前分流、两形态共用。
+  //（完整展示 + 复制 + 放回输入框）。在 centered / panel 分叉之前分流、两种版式共用。
   const droppedTexts = ev.kind === "info" ? extractDroppedTexts(ev.meta) : [];
   // 纯图片 / 文件的排队条没有文字、只有附件占位（Q6-04）：同样画卡，别退回一行灰字
   const droppedAttachments = ev.kind === "info" ? extractDroppedAttachments(ev.meta) : [];
@@ -884,17 +857,14 @@ const EventRowImpl = ({
         ev={ev}
         texts={droppedTexts}
         attachments={droppedAttachments}
-        actionTag={
-          variant === "log" && action
-            ? actionTagLabel(action)
-            : undefined
-        }
+        actionTag={actionTag}
       />
     );
   }
 
-  // AI 回复的 hover 动作条：chat / log 两形态共用同一份定义（视觉契约在 MessageActionBar）。
-  // onRegenerate 只有 chat 的最后一条才有、log 形态天然只剩复制 + 分享。
+  // AI 回复的 hover 动作条：centered / panel 两种版式共用同一份定义（视觉契约在 MessageActionBar）。
+  // onRegenerate 只给最后一条 AI 回复（chat / task 同一份，见 event-stream 的 onRegenerate 接线）；
+  // 「分享到需求群」只在有飞书需求群入口时才出（数据驱动，不看版式）。
   const assistantActions: MessageActionInput[] = [
     {
       key: "copy",
@@ -926,28 +896,29 @@ const EventRowImpl = ({
   //   - thinking / tool_call / info：单行细条目（小图标 + 摘要 + 时间）、点击展开、
   //     视觉权重压到最低——过程可查但不抢戏
   //
-  // 事件流 v2：AI 回复 / 用户消息这两种「对话类」事件 chat 与 task(log) 共用下面这一段
-  // （用户拍板「task 和 chat 保持一致」）。log 只在它们上面多一行元信息（action 归属标 + 时间）：
+  // 事件流 v2：AI 回复 / 用户消息这两种「对话类」事件 centered（chat）与 panel（task 右栏）共用下面这一段
+  // （用户拍板「task 和 chat 保持一致」）。panel 只在它们上面多一行元信息（action 归属标 + 时间）：
   // task 事件流是按 action 分段的日志，没有 chat 那种回合分隔胶囊，归属与时间得挂在消息自己身上。
-  // 此前 log 里这两种消息是带边框 / 图标 / chevron 的整张卡，同一条消息在两个面里长得完全两样。
-  // 注意：进到这个块的 log 事件一定是 assistant / user（下面两个分支都 return），
-  // 块尾那些 chat 专属分支（ask 答题缩略图 / info 细线）对 log 不可达，也不能让它可达——
-  // log 的 info / ask_user_reply 仍走 processRow / 下方的回执卡。
-  if (variant === "chat" || isAssistant || isUser) {
-    const isLog = variant === "log";
+  // 此前 task 里这两种消息是带边框 / 图标 / chevron 的整张卡，同一条消息在两个面里长得完全两样。
+  // 注意：进到这个块的 panel 事件一定是 assistant / user（下面两个分支都 return），
+  // 块尾那些 centered 专属分支（ask 答题缩略图 / info 细线）对 panel 不可达，也不能让它可达——
+  // panel 的 info / ask_user_reply 仍走 processRow / 下方的回执卡。
+  if (layout === "centered" || isAssistant || isUser) {
+    // panel 版式：AI 回复上多一行元信息头（action 归属标 + 时间 + 折叠），别的事件走下面的卡片行
+    const isPanel = layout === "panel";
     // AI 回复：平铺 prose、hover 出「复制」；最后一条还可「重新生成」（与复制并排）
     // 字号略大于过程行、长文可读性优先
     if (isAssistant) {
-      // log 的折叠头：task 里 AI 回复可手动收起（默认展开）——长计划 / 长汇报收成一行摘要，
+      // panel 的折叠头：task 里 AI 回复可手动收起（默认展开）——长计划 / 长汇报收成一行摘要，
       // 纵览事件流时不用一路滚过去。chat 没有这个头：对话正文永远展开
       // 流式中强制展开：流式头不可折叠，用户之前手动收起过的同 id 行不会存在（流式项 id 是新的）
-      const showBody = !isLog || !collapsed || streaming;
+      const showBody = !isPanel || !collapsed || streaming;
       // MediaMessageScope：这条回复里的音视频自动成一个对比组，定稿后在正文后挂媒体条（卡片）。
       // 包装层恒存在，流式 → 定稿时 MarkdownText 不会被重挂
       const assistantBody = (
         <MediaMessageScope text={ev.text} baseDir={markdownBaseDir} streaming={streaming}>
           <MarkdownText
-            size={isLog ? "default" : "reply"}
+            size={isPanel ? "default" : "reply"}
             text={ev.text}
             streaming={streaming}
             baseDir={markdownBaseDir}
@@ -959,12 +930,12 @@ const EventRowImpl = ({
           ref={assistantContainerRef}
           className={cn(
             MESSAGE_ACTION_HOST,
-            // chat 宽列 15px / 28px；task(log) 右栏窄 14px / 24px（流式占位同档，收尾不跳）
-            isLog ? MARKDOWN_LOG_REPLY_TEXT : MARKDOWN_REPLY_TEXT,
+            // centered 宽列 15px / 28px；panel 右栏窄 14px / 24px（流式占位同档，收尾不跳）
+            isPanel ? MARKDOWN_PANEL_REPLY_TEXT : MARKDOWN_REPLY_TEXT,
           )}
           onMouseUp={streaming ? undefined : onAssistantMouseUp}
         >
-          {isLog &&
+          {isPanel &&
             (streaming ? (
               // 流式头：跟下面定稿头同一套盒子（h-7 / 圆角 / 内边距 / 下沿距），只是不可点、转圈代替箭头。
               // 两个头高度必须一致——定稿时它们是同一个节点原地切换，高度差 = 吐完字整段往下顶一截
@@ -1012,8 +983,8 @@ const EventRowImpl = ({
           {/* 正文：流式 / 定稿是同一个 MarkdownText 实例、只切 streaming。注意这只保证 MarkdownText 不重挂；
               Streamdown 内部 mode 一换（streaming → static）整棵 Block 照样卸载重挂，所以 MarkdownText 对流式过的
               实例恒用 mode="streaming"、靠 isAnimating / parseIncompleteMarkdown 表达定稿（lib/streamdown-options）。
-              log 形态的手动折叠走高度动画；chat 正文永远展开、不套 Collapse（少两层 DOM） */}
-          {isLog ? (
+              panel 版式的手动折叠走高度动画；centered 正文永远展开、不套 Collapse（少两层 DOM） */}
+          {isPanel ? (
             <Collapse open={showBody}>{assistantBody}</Collapse>
           ) : (
             assistantBody
@@ -1244,8 +1215,8 @@ const EventRowImpl = ({
           )}
         </div>
       );
-      if (!isLog) return bubble;
-      // log：气泡上方多一行元信息（右对齐、跟着气泡走）——action 归属标 + 时间
+      if (!isPanel) return bubble;
+      // panel：气泡上方多一行元信息（右对齐、跟着气泡走）——action 归属标 + 时间
       return (
         <div>
           <div className="mb-1 flex items-center justify-end gap-1.5 text-[11px] text-muted-foreground">
@@ -1259,7 +1230,7 @@ const EventRowImpl = ({
       );
     }
     // ask 答题带图：过程行下挂缩略图（2026-07-20 用户实测：飞书答题贴图 app 里看不见——
-    // chat 形态 ask_user_reply 走过程行、原图渲染只在 log 形态有）
+    // 当时 centered 版式的 ask_user_reply 只走过程行、原图只有 panel 的卡里才渲染，所以这里补缩略图）
     if (ev.kind === "ask_user_reply" && images.length > 0) {
       return (
         <div>
@@ -1307,7 +1278,7 @@ const EventRowImpl = ({
     return processRow;
   }
 
-  // log 里剩下的默认展开事件（action_ack 里程碑 / ask 答题回复 / awaitingAck / notice 指引）
+  // panel 里剩下的默认展开事件（action_ack 里程碑 / ask 答题回复 / awaitingAck / notice 指引）
   // 保留「卡」的形态：它们是系统给你的回执 / 需要你照做的提示，不是对话正文——要的就是醒目的一块。
   // assistant / user 已在上面和 chat 共用同一套外观，不再进这里；
   // thinking / tool_call 的合并批、markdown 渲染等分支也随之只剩 processRow 在用。

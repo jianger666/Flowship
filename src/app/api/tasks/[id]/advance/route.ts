@@ -76,7 +76,6 @@ import {
   ACTION_TYPES,
   type ActionType,
   type DevPushMode,
-  type ReplanMode,
 } from "@/lib/types";
 
 /** 响应里带回的尾部事件条数（与任务页首屏 EVENT_TAIL 同值） */
@@ -149,12 +148,8 @@ interface PostBody {
   gitToken?: string;
   // V0.6.14 ship action 用：合并后是否删源分支（用户在推进 dialog 选、落 task 字段、submit_mr handler 读）
   removeSourceBranch?: boolean;
-  // V0.6.23 build action 用：本次做哪些批次（advance-dialog 勾选、透传给 advanceTask）
-  requestedBatchIds?: string[];
   // V0.x dev action 用：联调推送方式（direct 直推 / mr 提 PR、advance-dialog 选）
   devPushMode?: string;
-  // V0.8.x plan action 用：重跑方案时的批次合并语义
-  replanMode?: string;
   // V0.x A 方案：client 随推进带来的设置页最新分支配置（per-repo）、server 据此刷新 task 分支快照
   repoBaseBranches?: Record<string, string>;
   repoTestBranches?: Record<string, string>;
@@ -172,9 +167,6 @@ const MAX_ATTACHMENTS_PER_REQUEST = 10;
 const isValidActionType = (v: unknown): v is ActionType =>
   typeof v === "string" &&
   ((ACTION_TYPES as readonly string[]).includes(v) || v === "custom");
-
-const parseReplanMode = (v: unknown): ReplanMode | undefined =>
-  v === "append" || v === "rebuild" ? v : undefined;
 
 const parseDevPushMode = (v: unknown): DevPushMode | undefined =>
   v === "direct" || v === "mr" ? v : undefined;
@@ -372,11 +364,6 @@ export const POST = async (req: Request, { params }: Ctx) => {
       model,
       reuseAgent: body.reuseAgent === true,
       gitToken: body.gitToken?.trim() || undefined,
-      // V0.6.23：build 分批选择（仅 build 有意义、advanceTask 内部按 actionType 取用）
-      requestedBatchIds: Array.isArray(body.requestedBatchIds)
-        ? body.requestedBatchIds.filter((x) => typeof x === "string")
-        : undefined,
-      replanMode: actionType === "plan" ? parseReplanMode(body.replanMode) : undefined,
       // V0.x：联调推送方式（仅 dev 有意义、缺省 direct——advanceTask/appendAction 内部也按 type 过滤）
       devPushMode:
         actionType === "dev"

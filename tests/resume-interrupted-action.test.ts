@@ -197,10 +197,6 @@ describe("findInterruptedAction：不该显示", () => {
     expect(findInterruptedAction(task({ repoStatus: "abandoned" }))).toBeNull();
   });
 
-  it("被划除（excluded）的 action → null", () => {
-    expect(findInterruptedAction(task({ actions: [action({ excluded: true })] }))).toBeNull();
-  });
-
   it("还有未答的提问 → null（与顶部「推进」同口径，先答题）", () => {
     const t = task({
       events: [
@@ -267,25 +263,6 @@ describe("buildResumeAdvanceInput：各 actionType 参数还原", () => {
     expect(input.reuseAgent).toBe(false);
   });
 
-  it("plan：带 replanMode，不带别类字段", () => {
-    const input = buildResumeAdvanceInput(
-      action({ type: "plan", replanMode: "rebuild", devPushMode: "mr", requestedBatchIds: ["x"] }),
-    );
-    expect(input.replanMode).toBe("rebuild");
-    expect(input.devPushMode).toBeUndefined();
-    expect(input.requestedBatchIds).toBeUndefined();
-    expect(input.customActionId).toBeUndefined();
-  });
-
-  it("build：带 requestedBatchIds（拷贝、不共享引用）；空数组 / 缺省 → 不带", () => {
-    const src = action({ type: "build", requestedBatchIds: ["p1:b1", "p1:b2"] });
-    const input = buildResumeAdvanceInput(src);
-    expect(input.requestedBatchIds).toEqual(["p1:b1", "p1:b2"]);
-    expect(input.requestedBatchIds).not.toBe(src.requestedBatchIds);
-    expect(buildResumeAdvanceInput(action({ type: "build", requestedBatchIds: [] })).requestedBatchIds).toBeUndefined();
-    expect(buildResumeAdvanceInput(action({ type: "build" })).requestedBatchIds).toBeUndefined();
-  });
-
   it("dev：带 devPushMode（direct / mr 原样）；老数据缺省 → 不带", () => {
     expect(buildResumeAdvanceInput(action({ type: "dev", devPushMode: "mr" })).devPushMode).toBe("mr");
     expect(buildResumeAdvanceInput(action({ type: "dev", devPushMode: "direct" })).devPushMode).toBe("direct");
@@ -297,12 +274,10 @@ describe("buildResumeAdvanceInput：各 actionType 参数还原", () => {
     expect(buildResumeAdvanceInput(action({ type: "ship", customActionId: "ca_9" })).customActionId).toBeUndefined();
   });
 
-  it("ship / review：除通用字段外什么都不带", () => {
-    for (const type of ["ship", "review"] as ActionType[]) {
-      const input = buildResumeAdvanceInput(action({ type, devPushMode: "mr", replanMode: "append" }));
+  it("plan / build / ship / review：除通用字段外什么都不带", () => {
+    for (const type of ["plan", "build", "ship", "review"] as ActionType[]) {
+      const input = buildResumeAdvanceInput(action({ type, devPushMode: "mr", customActionId: "ca_9" }));
       expect(input.devPushMode).toBeUndefined();
-      expect(input.replanMode).toBeUndefined();
-      expect(input.requestedBatchIds).toBeUndefined();
       expect(input.customActionId).toBeUndefined();
     }
   });
@@ -373,14 +348,13 @@ describe("resumeConfirmCopy：对外副作用类才确认，且不做代码不�
 describe("planResumeInterruptedAction", () => {
   it("命中：返回 action + 还原入参 + 确认文案（build 不需确认）", () => {
     const plan = planResumeInterruptedAction(
-      task({ actions: [action({ type: "build", requestedBatchIds: ["p1:b1"] })] }),
+      task({ actions: [action({ type: "build" })] }),
     );
     expect(plan?.action.id).toBe("act_1");
     expect(plan?.input).toMatchObject({
       actionType: "build",
       userInstruction: "按 plan 实现登录页",
       reuseAgent: false,
-      requestedBatchIds: ["p1:b1"],
     });
     expect(plan?.confirm).toBeNull();
   });

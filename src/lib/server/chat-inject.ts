@@ -97,6 +97,10 @@ import {
   SESSION_ROTATION_INFO_TEXT,
 } from "@/lib/server/session-rotate";
 import { buildSkillDirective } from "@/lib/protocol-signals";
+import {
+  attachmentOnlyFallback,
+  composeUserTurnText,
+} from "@/lib/server/user-turn";
 import { announceSessionRebuilt } from "@/lib/server/session-rebuilt-notice";
 import { notePrep } from "./run-prep-notes";
 import { appendTimingLog } from "./timing-log";
@@ -154,8 +158,9 @@ export interface ChatInjectOptions {
   userReplyMetaExtra?: Record<string, unknown>;
   /**
    * 定时任务到点触发（系统发的，不是用户说话）：不认领 askSkip——
-   * 用户还没答的提问不许被一条定时消息「隐式跳过」。其余路径（会话恢复 / 入队 / checkpoint /
-   * user_reply 落盘）与普通消息完全一致。
+   * 用户还没答的提问不许被一条定时消息「隐式跳过」。会话恢复 / checkpoint / user_reply 落盘与普通消息一致；
+   * **入队不一致**：会话忙（在跑 / 队列非空 / 正在启动）时普通消息照常排队，定时触发一律回 409 `task_busy`（不占用户的排队名额，交给调度器按
+   * 「忙 → 下个 tick 重试 + 待投递合并 + 10 分钟窗口」处理，见下面 `scheduledTrigger` 那段）。
    */
   scheduledTrigger?: boolean;
   /**
@@ -491,10 +496,8 @@ const runChatReplyInject = async (
     // 老代码写 attachmentPaths（string[]）导致路径 chips 在事件流一直不显示（v1.1.x Bugbot 揪出）
     userReplyMeta.attachments = attachResult.metas;
   }
-  const fallbackText =
-    text.length === 0 && (imageAbsPaths || attachmentAbsPaths.length > 0)
-      ? "(用户附了图片 / 文件)"
-      : "";
+  const hasAttachments = !!imageAbsPaths || attachmentAbsPaths.length > 0;
+  const fallbackText = attachmentOnlyFallback(text, hasAttachments);
   // agent 提问后用户不答、直接发新消息 = **隐式跳过**那组提问（chat 侧原来一个字都没处理：
   // 答题卡和顶部「AI 在等你回答」悬浮条会一直挂着）。认领同步、赶在下面所有 await 之前——
   // 它是与「答题」互斥的那一步（谁先摘到 pendingAsk 谁说了算，见 ask-skip 文件头）
@@ -506,21 +509,21 @@ const runChatReplyInject = async (
   // （URL 自动抓取投喂做过又撤了——2026-07-21 用户实测收益不大问题多、链接交给 agent 自己解析）
   // agentContext（引用块等）跟在原文后；原文为空（纯附件）时先垫占位，免得 agent 只看到一个孤零零的引用块
   // 内置浏览器·路径 2：用户本人发消息时附上他在浏览器里「AI 还没看到」的操作摘要（只摘要 + 当前页面，不附快照）。
-  // 只给属主本人的消息（输入条 / 飞书私聊）；定时到点 / 群里别人的话 / 浏览器交还本身都不附（见 shouldAttachBrowserNote）。
+  // 只给「用户本人」从输入条 / 飞书私聊发的消息；定时到点 / 来源是 feishu_group 的（一律不附，含属主本人在群里说的话——只看 source、分不出属主与非属主）/
+  // 浏览器交还本身都不附（见 shouldAttachBrowserNote）。
   // 摘要拼进 agentText：入队时存的就是 agentText，所以排队重放不会丢（markSeen 在拉取时已推进）。bridge 不可用 → null，零开销。
   const browserNote =
     !options.scheduledTrigger && shouldAttachBrowserNote(options.userReplyMetaExtra)
       ? await buildBrowserActivityNote(task.id)
       : null;
-  const contextParts = [options.agentContext, browserNote].filter(
-    (p): p is string => typeof p === "string" && p.length > 0,
-  );
-  const agentContextTail =
-    contextParts.length > 0
-      ? `${text.length > 0 ? "\n\n" : fallbackText ? `${fallbackText}\n\n` : ""}${contextParts.join("\n\n")}`
-      : "";
-  const agentText =
-    askSkip.hint + buildSkillDirective(skills) + text + agentContextTail;
+  // 拼法与 task 的注入链共用同一份（lib/server/user-turn）：前缀 + skill 指引 + 原文 + 上下文尾巴
+  const agentText = composeUserTurnText({
+    prefix: askSkip.hint,
+    skillDirective: buildSkillDirective(skills),
+    text,
+    contexts: [options.agentContext, browserNote],
+    hasAttachments,
+  });
 
   // Phase 3：绑定 workdir 的 chat 在 agent 开工前打 git tree 快照（失败不挡发消息）
   const tryCaptureCheckpoint = async (): Promise<CaptureCheckpointResult> => {
@@ -1425,6 +1428,8 @@ const runChatReplyInject = async (
       apiKey: bootArgs.apiKey,
       model: bootArgs.model,
       firstMessage: {
+        // 这里不垫 fallbackText：冷启动首条的 prompt 由 runner 的 buildOpeningStanceSection 拼——
+        // 纯附件时它自带「(空文本、看下方附件)」并列出附件清单，agent 不会收到空消息
         text: agentText,
         imagePaths: imageAbsPaths,
         attachmentPaths:
@@ -1483,6 +1488,7 @@ const runChatReplyInject = async (
     // 新会话已带着这条消息（含跳过上下文）起来了 → 落跳过标记
     await askSkip.commit();
     // 懒重启 / resume 失败降级后的新会话：告诉用户 AI 保留了多少上文（首条消息无历史则不写）
+    // skipUserText 只在没有 skipEventId 时按正文剔除当前这条（用来和事件里的原文比对），不是送给 agent 的文本——所以不垫 fallbackText
     await announceRebuiltIfNeeded({
       skipEventId: replyEvent?.id,
       skipUserText: agentText,

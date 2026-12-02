@@ -8,8 +8,6 @@ import {
   BROWSER_DEFAULT_REQUEST_TIMEOUT_MS,
   BROWSER_HANDSHAKE_TIMEOUT_MS,
   __setBrowserBridgeForTest,
-  cancelBrowserTask,
-  closeBrowserSession,
   createBrowserBridge,
   getBrowserBridge,
   isBrowserBridgeAvailable,
@@ -493,19 +491,4 @@ describe("全局单例与测试注入", () => {
     expect(isBrowserBridgeAvailable()).toBe(false);
   });
 
-  it("__setBrowserBridgeForTest 注入后 isBrowserBridgeAvailable / cancel / close 走注入的实例", () => {
-    const { t, b } = readyBridge();
-    __setBrowserBridgeForTest(b);
-    expect(getBrowserBridge()).toBe(b);
-    expect(isBrowserBridgeAvailable()).toBe(true);
-    cancelBrowserTask("t9");
-    expect(t.sent).toContainEqual({ v: 1, kind: "cancel", taskId: "t9" });
-    closeBrowserSession("t9");
-    expect(reqs(t).some((m) => m.op === "close_session")).toBe(true);
-  });
-
-  it("没有 bridge 时 cancelBrowserTask / closeBrowserSession 是无操作、不抛", () => {
-    expect(() => cancelBrowserTask("t1")).not.toThrow();
-    expect(() => closeBrowserSession("t1")).not.toThrow();
-  });
 });

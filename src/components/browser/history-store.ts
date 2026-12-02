@@ -11,7 +11,7 @@
  *  - remove 遇到 404（别处已经删了）当成功；
  *  - 快照是不可变对象，只在 set 时换新引用（useSyncExternalStore 的要求）。
  */
-import { mergeEntry, parseHistoryList, removeVisit, type HistoryEntry } from "@/lib/browser-history";
+import { mergeEntry, parseHistoryList, removeVisit, reportCountOf, type ClearHistoryReport, type HistoryEntry } from "@/lib/browser-history";
 
 export type HistoryStatus = "idle" | "loading" | "ready" | "error";
 
@@ -36,8 +36,11 @@ export interface HistoryStore {
   record: (input: RecordVisitRequest) => Promise<{ entry: HistoryEntry; created: boolean }>;
   /** 删一条联想。失败抛 Error(中文原因)；服务端说「不存在」当成功 */
   remove: (id: string) => Promise<void>;
-  /** 清空全部。失败抛 Error(中文原因)；返回服务端清掉了几条 */
-  clear: () => Promise<number>;
+  /**
+   * 清空全部。失败抛 Error(中文原因)；返回服务端清掉了几条记录、另清掉了几样解析不出来的东西（回包缺字段 / 不合法按 0）。
+   * 旁边的残留备份有没删掉的：多带 `failed`（个数）；没有失败时不带这个键（老服务端的回包本来就没有）。
+   */
+  clear: () => Promise<ClearHistoryReport>;
 }
 
 export const HISTORY_API = "/api/browser/history";
@@ -147,9 +150,13 @@ export const createHistoryStore = (fetchImpl?: FetchLike): HistoryStore => {
       const res = await doFetch(`${HISTORY_API}?all=1`, { method: "DELETE" });
       const body = await readBody(res);
       if (!res.ok) throw new Error(errorOf(body, res.status));
-      const removed = (body as { removed?: unknown } | null)?.removed;
+      // 计数口径与 history-flow.ts 共用 reportCountOf：只认正整数，缺字段 / 负数 / 小数 / NaN 一律当 0
+      // （此前这里放行任意正数、flow 要求整数，两层不一致；服务端永远回整数，只在回包错乱时才碰得到——第 40 轮评审 P3-11；
+      // 第 41 轮评审 P3-4：两边各写一份改成共用一份）
+      const fields = body as { removed?: unknown; other?: unknown; failed?: unknown } | null;
       applyLocal(() => []);
-      return typeof removed === "number" && Number.isFinite(removed) ? removed : 0;
+      const failed = reportCountOf(fields?.failed);
+      return { removed: reportCountOf(fields?.removed), other: reportCountOf(fields?.other), ...(failed > 0 ? { failed } : {}) };
     },
   };
 };

@@ -66,17 +66,6 @@ export const loadBypassCompanyEnvSection = async (opts?: {
   }
 };
 
-/** 同步版：调用方已持有 CompanyEnv（避免重复读盘） */
-export const companyEnvBriefFromEnv = (
-  env: CompanyEnv | null | undefined,
-): string =>
-  buildCompanyEnvBrief(
-    env ?? null,
-    companyEnvFilePath(),
-    path.join(process.cwd(), "scripts", "ssh-exec.mjs"),
-    path.join(process.cwd(), "scripts", "pg-exec.mjs"),
-  );
-
 /** 把 CompanyEnv 原子写到 company-env.json（0600） */
 export const writeCompanyEnvFile = async (env: CompanyEnv): Promise<void> => {
   const normalized = normalizeCompanyEnv(env);

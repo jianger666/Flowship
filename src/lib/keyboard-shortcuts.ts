@@ -5,9 +5,7 @@
  * 引用这里，单测直接构造最小事件对象。
  */
 
-import { isImeComposing } from "@/lib/ime";
 import { getShellPlatform, isMacPlatform, type ShellPlatform } from "@/lib/platform-shortcuts";
-import type { SubmitShortcut } from "@/lib/types";
 
 /** 判定用的最小键盘事件形状（原生 / React 事件都能喂） */
 export interface KeyComboEvent {
@@ -72,43 +70,6 @@ export const isInsideSheet = (
   const el = target as { closest?: (selector: string) => unknown } | null | undefined;
   if (!el || typeof el.closest !== "function") return false;
   return el.closest(SHEET_CONTENT_SELECTOR) != null;
-};
-
-/** 提交快捷键的对位：enter ↔ mod-enter（运行中「立即发送」用对位键） */
-export const oppositeSubmitShortcut = (s: SubmitShortcut): SubmitShortcut =>
-  s === "enter" ? "mod-enter" : "enter";
-
-/**
- * 某个提交偏好下、这次按键是否算「提交」。
- * 与 lib/submit-shortcut 的 shouldSubmitOnKeyDown 同口径（IME 让行、
- * enter 模式排除所有修饰键、mod-enter 模式要求 meta/ctrl）——
- * 这里收窄到最小事件形状、供运行态双通道判定复用。
- */
-const matchesSubmitCombo = (
-  e: KeyComboEvent,
-  shortcut: SubmitShortcut,
-): boolean => {
-  if (e.key !== "Enter") return false;
-  if (isImeComposing(e)) return false;
-  if (shortcut === "enter") {
-    return !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
-  }
-  return (e.metaKey || e.ctrlKey) && !e.altKey;
-};
-
-/**
- * agent 运行中 composer 提交按键的双通道判定：
- * - 命中当前提交偏好 → "queue"（排队、现行为）
- * - 命中对位组合 → "sendNow"（打断当前回复立即发）
- * - 都不命中 → null（换行等交回编辑器）
- */
-export const resolveRunningSubmitAction = (
-  e: KeyComboEvent,
-  shortcut: SubmitShortcut,
-): "queue" | "sendNow" | null => {
-  if (matchesSubmitCombo(e, shortcut)) return "queue";
-  if (matchesSubmitCombo(e, oppositeSubmitShortcut(shortcut))) return "sendNow";
-  return null;
 };
 
 // ---------- 双击 Esc 清空草稿 ----------

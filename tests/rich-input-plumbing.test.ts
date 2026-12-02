@@ -81,14 +81,6 @@ describe("composer-history：推进指令历史", () => {
       "先出方案",
     ]);
   });
-
-  it("划除（excluded）的 action 不进历史——跟 agent 上下文同口径", () => {
-    const actions = [
-      action(1, "保留的指令"),
-      action(2, "被划除的指令", { excluded: true }),
-    ];
-    expect(buildActionInstructionHistory(actions)).toEqual(["保留的指令"]);
-  });
 });
 
 describe("buildSkillDirective：`/` skill 指引段", () => {

@@ -28,8 +28,6 @@ import {
   ChevronUp,
   FileText,
   Gamepad2,
-  Info,
-  Layers,
   Loader2,
   Share2,
 } from "lucide-react";
@@ -75,7 +73,6 @@ import {
   STREAMDOWN_REHYPE_PLUGINS,
 } from "@/components/markdown-text";
 import { EventStreamSearchBar } from "@/components/tasks/event-stream-search-bar";
-import { BatchPlanTable } from "@/components/tasks/batch-plan-table";
 import { ShareToGroupDialog } from "@/components/tasks/share-to-group-dialog";
 import { Button } from "@/components/ui/button";
 import { ChoiceButton } from "@/components/ui/choice-button";
@@ -130,11 +127,7 @@ import { remarkCodeReference } from "@/lib/remark-code-reference";
 import { remarkKeepTrailingUnderscore } from "@/lib/remark-keep-trailing-underscore";
 import { remarkTrimAutolinkCjk } from "@/lib/remark-trim-autolink-cjk";
 import { remarkUrlCodeLink } from "@/lib/remark-url-code-link";
-import {
-  ACTION_LABEL_EN,
-  ACTION_LABEL_SHORT,
-  type EffectivePlanBatch,
-} from "@/lib/task-display";
+import { ACTION_LABEL_EN, ACTION_LABEL_SHORT } from "@/lib/task-display";
 
 /** toolbar 展示用（与 md-revision.RevisionStats 结构对齐，避免 panel 依赖 md-revision 运行时） */
 type RevisionToolbarStats = {
@@ -311,16 +304,6 @@ interface Props {
   baseDir?: string;
   /** 多仓 task 的仓短名清单（相对 baseDir）、用于路径前缀校验；单仓不传 = 不校验 */
   repoShortNames?: string[];
-  /**
-   * 全量有效批次（plan action 才传、来自 deriveEffectiveBatches）。
-   * 批次表用它而非 action.planBatches——追加补充需求后也能看到完整批次盘子 + 进度。
-   */
-  effectiveBatches?: EffectivePlanBatch[];
-  /**
-   * 前序 plan 列表（仅追加 / 重建 plan 时传）——在 artifact 顶部给「前序方案」跳转入口、
-   * 让用户一键回看主方案、解决追加方案「只见增量、总览难」。
-   */
-  priorPlans?: Array<{ n: number }>;
   onArtifactRefClick?: (ref: ActionArtifactRef) => void;
   /**
    * 是否可「分享到需求群 / 打开需求群」。日常任务（无飞书链接）与需求任务一样可用（群关联只存在任务本地、
@@ -345,8 +328,6 @@ const ArtifactPanelImpl = ({
   taskId,
   baseDir,
   repoShortNames,
-  effectiveBatches,
-  priorPlans,
   onArtifactRefClick,
   canShareToGroup = false,
 }: Props) => {
@@ -1133,50 +1114,6 @@ const ArtifactPanelImpl = ({
         /* content area */
         <div ref={scrollRef} className="flex-1 overflow-y-auto">
           <div className="px-6 py-4">
-            {/* V0.8.x：追加 / 重建 plan——顶部给前序方案跳转入口、解决「只见增量、总览难」 */}
-            {action.type === "plan" &&
-              action.replanMode &&
-              priorPlans &&
-              priorPlans.length > 0 && (
-                <div className="mb-3 rounded-md border bg-muted/20 px-3 py-2 text-xs">
-                  <div className="mb-1.5 flex items-center gap-1.5 text-muted-foreground">
-                    <Layers className="size-3.5 shrink-0" />
-                    <span>
-                      本方案在以下方案基础上
-                      {action.replanMode === "append"
-                        ? "追加补充需求"
-                        : "重建后续"}
-                      、点开可回看完整方案
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {priorPlans.map((p) => (
-                      <button
-                        key={p.n}
-                        type="button"
-                        onClick={() =>
-                          onArtifactRefClick?.({ n: p.n, type: "plan" })
-                        }
-                        className="rounded border bg-background px-2 py-0.5 font-medium text-foreground transition-colors hover:border-primary hover:text-primary"
-                      >
-                        方案 #{p.n}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            {/* V0.6.24 (A')：plan 没拆批次时显式提示——这里用全量有效批次判空（不是单 action
-                delta）、避免「追加 plan 自己没上报批次、但 task 其实有批次」时误显示未分批 */}
-            {action.type === "plan" &&
-              (!effectiveBatches || effectiveBatches.length === 0) && (
-                <div className="mb-3 flex items-center gap-2 rounded-md border border-dashed bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground">
-                  <Info className="size-3.5 shrink-0" />
-                  <span>
-                    本方案未分批（单次 build）· 大需求可「再聊聊」让 AI 拆批次
-                  </span>
-                </div>
-              )}
-
             {revisionOn ? (
               diffLoading ? (
                 <LoadingState variant="block" label="加载修订…" />
@@ -1246,16 +1183,6 @@ const ArtifactPanelImpl = ({
                     </Streamdown>
                   </div>
                 </div>
-                {/* V0.8.x：plan 批次表用全量有效批次（deriveEffectiveBatches）、不是单 action delta——
-                    追加补充需求后也能看到完整批次盘子 b1/b2/b3 + 进度 + 来源 / 本次新增标记 */}
-                {action.type === "plan" &&
-                  effectiveBatches &&
-                  effectiveBatches.length > 0 && (
-                    <BatchPlanTable
-                      batches={effectiveBatches}
-                      currentActionN={action.n}
-                    />
-                  )}
               </>
             )}
           </div>
@@ -1275,6 +1202,6 @@ const ArtifactPanelImpl = ({
   );
 };
 
-// memo：task 页面每帧 / 每条 SSE 事件都会重渲，而产物栏只关心 action / 批次 / 回调这几项。
+// memo：task 页面每帧 / 每条 SSE 事件都会重渲，而产物栏只关心 action / 回调这几项。
 // 浅比较生效的前提是调用方的 props 稳定（见页面里的 useMemo / useCallback 与 task.actions 窄依赖）
 export const ArtifactPanel = memo(ArtifactPanelImpl);

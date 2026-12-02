@@ -1,12 +1,14 @@
 /**
  * task 排队与 chat 对齐（客户端侧）：
- * - 入队不弹成功 toast（排队条自己就是反馈），失败 toast 还在；
+ * - （入队不弹成功 toast、失败 toast 还在：见 tests/use-task-channel.test.ts，用真 hook 测行为）
  * - 两个排队条共用一份面板、文案同源；
  * - 一行能做什么（编辑 / 立即发送）的来源矩阵、task 的立即发送文案、行内编辑保存的校验；
  * - 客户端 store：编辑 / 立即发送 / 取完整正文的请求形状与「已送出」的静默对齐。
  *
  * 组件的 effect / 事件在 node 测试环境跑不起来（无 jsdom），所以：决策抽成纯函数写行为测试，
- * 组件接线只钉「必须长这样」的几处源码（连着行为测试一起看，别单靠源码形状）。
+ * 共用面板（queue-banner.tsx）与 chat 外壳的接线只钉「必须长这样」的几处源码（连着行为测试一起看，别单靠源码形状）。
+ * task 外壳（talk-queue-banner.tsx）的接线已改成行为测试——见 tests/talk-queue-banner-adapter.test.ts
+ * （真渲染外壳、抓它交给面板的 props / adapter 并逐个调用）；这里不再对它读源码。
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -36,57 +38,29 @@ import {
 const source = (rel: string) =>
   readFileSync(path.resolve(import.meta.dirname, "..", rel), "utf-8");
 
-describe("入队不弹成功 toast（与 chat 一致）", () => {
-  const composer = source("src/components/tasks/task-talk-composer.tsx");
-
-  it("composer 里没有「已排队」成功提示，失败 / 落盘告警的 toast 仍在", () => {
-    expect(composer).not.toContain("已排队，当前这轮跑完自动发送");
-    expect(composer).not.toMatch(/toast\.success\(/);
-    // 失败提示不能被顺手删掉（只去掉成功提示）
-    expect(composer).toMatch(/toast\.error\(/);
-    expect(composer).toContain("消息已送达但记录保存失败");
-  });
-
-  it("入队（202）分支仍然在：不弹提示也不当作送达（不 onTaskUpdate）", () => {
-    // 两处（跨挂载认领 / 正常提交）都要在 queued 时提前 return，不能掉进「已送达」分支
-    const hits = composer.match(/if \(result\.queued\)/g) ?? [];
-    expect(hits).toHaveLength(2);
-  });
-});
-
 describe("两个排队条共用一份面板", () => {
   const panel = source("src/components/tasks/queue-banner.tsx");
   const chat = source("src/components/tasks/chat-queue-banner.tsx");
-  const talk = source("src/components/tasks/talk-queue-banner.tsx");
 
-  it("条上文案只在共用面板里写一份；task 旧文案没了", () => {
+  it("条上文案只在共用面板里写一份；chat 外壳不再自带（task 外壳「渲染结果就是共用面板、自己不画东西」见 talk-queue-banner-adapter）", () => {
     expect(panel).toContain("条排队中 · 点击管理");
-    for (const shell of [chat, talk]) {
-      expect(shell).not.toContain("条排队中");
-      expect(shell).not.toContain("当前这轮跑完自动送达");
-      expect(shell).toMatch(/<QueueBanner\b/);
-      // 外壳不再自己造 Popover——面板只有一份
-      expect(shell).not.toContain("<Popover");
-    }
-    expect(talk).not.toContain("条消息排队中");
+    expect(chat).not.toContain("条排队中");
+    expect(chat).not.toContain("当前这轮跑完自动送达");
+    expect(chat).toMatch(/<QueueBanner\b/);
+    // 外壳不再自己造 Popover——面板只有一份
+    expect(chat).not.toContain("<Popover");
   });
 
-  it("chat 外壳拉服务端快照（fetchRows）；task 外壳吃 SSE 实时快照（rows），不另拉", () => {
+  it("chat 外壳拉服务端快照（fetchRows）、不传 rows（task 外壳吃 SSE 快照、不另拉：见 talk-queue-banner-adapter）", () => {
     expect(chat).toMatch(/fetchRows=/);
     expect(chat).not.toMatch(/\brows=/);
-    expect(talk).toMatch(/\brows=\{talkQueue\.map\(rowOf\)\}/);
-    expect(talk).not.toMatch(/fetchRows=/);
   });
 
-  it("task 编辑取完整正文（?full=1），不拿 ≤120 字的预览去编辑", () => {
-    expect(talk).toMatch(/loadEditText: async \(row\) => \(await fetchTalkQueueEditTexts\(taskId\)\)\[row\.id\] \?\? null/);
-    // 面板：有 loadEditText 就用它的结果当草稿，没有才用 row.text
+  it("面板：有 adapter.loadEditText 就用它的结果当草稿（task 取完整正文 ?full=1 的那一半见 talk-queue-banner-adapter）", () => {
     expect(panel).toMatch(/adapter\.loadEditText/);
   });
 
-  it("task 外壳按行的来源给按钮（与服务端同一份判定），而不是写死", () => {
-    expect(talk).toMatch(/canEdit: canEditTalkQueueItem\(it\)/);
-    expect(talk).toMatch(/canSendNow: canSendNowTalkQueueItem\(it\)/);
+  it("面板按行的 canEdit / canSendNow 决定按钮（task 外壳怎么算这两个值见 talk-queue-banner-adapter）", () => {
     expect(panel).toMatch(/row\.canEdit \?/);
     expect(panel).toMatch(/row\.canSendNow \?/);
   });
@@ -112,10 +86,8 @@ describe("一行能做什么：来源矩阵（客户端按钮显隐与服务端�
 
 describe("暂存（held）行：立即发送窗口内照常显示但不可操作（task-talk-queue 评审系列 N1）", () => {
   const panel = source("src/components/tasks/queue-banner.tsx");
-  const talk = source("src/components/tasks/talk-queue-banner.tsx");
 
-  it("task 外壳把快照的 held 带进行；面板对 held 行禁用编辑 / 立即发送 / 删除并给提示", () => {
-    expect(talk).toMatch(/held: it\.held === true/);
+  it("面板对 held 行禁用编辑 / 立即发送 / 删除并给提示（task 外壳把快照的 held 带进行：见 talk-queue-banner-adapter）", () => {
     expect(panel).toMatch(/const locked = row\.held === true/);
     // busy 含 locked——三个按钮都吃 disabled={busy}
     expect(panel).toMatch(/const busy =\s*locked \|\|/);

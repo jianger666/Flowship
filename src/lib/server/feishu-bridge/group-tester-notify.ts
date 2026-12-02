@@ -191,9 +191,72 @@ const claimNotify = (taskId: string, actionId: string): boolean => {
  * 与播报的区别：播报任何失败都退（重播一张产物卡可接受）；提测@成功占位不放
  *（防重复交卷刷出两张@卡），超时占位不放（在途请求可能仍会落卡，放了必双@），
  * 只在发送明确抛错时退——漏@（测试收不到通知）比极小概率双@恶劣得多。
+ *
+ * 已知取舍（r30 P2-5 / r37 披露，**没有**做 sent / unconfirmed 状态）：外层**没超时**时的发送错误一律退坑，其中包含「结果不明」的那类——
+ * lark-cli 子进程超时 / 回执缺 message_id，而飞书其实已经把卡片落了群。这时退坑 = 允许 agent 再调一次 = 可能双 @。
+ * 要彻底堵它得给「结果不明」的错（`maybeDelivered` 为 true）留 unconfirmed 占位（不退坑、也不报 sent）；
+ * 现在只做到：外层**已超时**之后才抛的错按 `maybeDelivered` 判（{@link mayHaveBeenDelivered}：结果不明的不退、确定没发出的退），
+ * 属主那条 info（testerNotifyIssueText 的 send_failed）和 prompts 里的 `failed` 口径都先说「可能已发出，先去群里看」。
+ * shareToRequirementGroup 里卡片发出之后的步骤不会抛（sendShareDoc 吞错、其余是纯拼装），所以「卡片已落群之后才抛错」目前只可能来自 sendCard 本身——
+ * 它按「错误出自哪一步」标 `maybeDelivered`，发卡片之前就失败的（meegle / 读群信息 / 没绑群…）一律标「确定没发出」。
+ * 粒度再细到 sendCard 内部（第 40 轮评审 P3-2）：默认实现是「建卡实体 → 发消息」两步，建卡那一步的失败（lark-cli 超时 / 被拒 / win32 命令行预检 ARGV_TOO_LONG / 缺 card_id）
+ * 也标「确定没发出」（建卡只产出 card_id、不往群里落消息），发消息那一步的失败才算结果不明；飞书对请求体的明确拒收码（230025 消息体超长）同样标 false。
+ * 「bot 没登录」同理要看证据来源（第 41 轮评审 (c)）：错误本身明说认证失败才标 false；发消息那一步超时 / 回执丢了、之后才被 mapExternalError 事后查出本机凭据失效的，
+ * 码虽是 `lark_not_authed`，仍标 `maybeDelivered=true`——否则外层超时之后重调会被放行，在途那条若其实已落群就双 @。
  */
 const releaseNotify = (taskId: string, actionId: string): void => {
   getDedup().claimed.delete(`${taskId}:${actionId}`);
+};
+
+/**
+ * 外层超时的共享状态：`runNotify` 超时后还在后台继续跑（withTimeout 只是不再等它），之后它抛的错不能再当成「调用方正在等的最终结果」去退坑——
+ * 外层 30 秒、lark-cli 单次也 30 秒，外层先到，lark 随后才抛：此时在途请求可能已经落卡，退坑 = 放行 agent 重调 = 双 @
+ * （第 38 轮评审 P3-2：此前这里无条件退，与上面「超时占位不放」自相矛盾，测试也只测了发送失败）。
+ */
+interface NotifyRunState {
+  timedOut: boolean;
+}
+
+/**
+ * 错误**本身的码**就说明卡片没落群（`FeishuGroupError.code` 里除了 `lark_error` 之外的全部）：要么出在发卡片之前（没绑群 / 工作项读不到 / meegle 没装或没登录 /
+ * 群已解散或失效 / 属主不在群 / 入参不合法），要么是飞书对发卡片的明确拒收（机器人不在群 / 权限不足 / 机器人没登录）。
+ * 只有 `lark_error` 可能是「lark-cli 超时 / 回执丢了」这种**结果不明**的错，不在表里；不是 `FeishuGroupError`（普通 Error）的同样按结果不明处理。
+ *
+ * 这张表只是**兜底**：真正的判断看错误自带的 `maybeDelivered`（`shareToRequirementGroup` 按「错误出自哪一步」标的，见 {@link mayHaveBeenDelivered}），
+ * 只有错误没带它（注入了别的 `shareToGroup` / 抛的不是 FeishuGroupError）才退回按码判。
+ * 注意这张表对「建卡阶段失败 / 230025」无能为力——它们映射后都是 `lark_error`，只靠 `maybeDelivered` 判；没带标记的 `lark_error` 仍按结果不明（保守，第 40 轮评审 P3-2）。
+ * 提测路径（`allowCreate:false`、不传 `verifyOwnerMembership`）实际不会抛 `group_unreachable` / `owner_not_in_group`，留着是为了换实现时也安全。
+ *
+ * ⚠️ 表里的 `lark_not_authed` 只是按**码**兜底、不区分证据来源（错误本身明说没登录 / 只是事后查 auth status 查出来的，见 feishu-group 的 `probeOnlyNotAuthedErrors`）：
+ * `shareToRequirementGroup` 抛的错总带 `maybeDelivered`（已按证据来源区分、事后查出来的标 true），不走这张表；只有注入的别的 `shareToGroup` 直接抛没带标记的
+ * `lark_not_authed` 才会落到这一行——第 41 轮评审 (c) 披露的残余口径差，生产路径不受影响，所以没动它。
+ */
+const DEFINITELY_NOT_SENT_CODES: ReadonlySet<string> = new Set([
+  "bot_not_in_group",
+  "lark_permission",
+  "lark_not_authed",
+  "no_group",
+  "no_story",
+  "meegle_not_installed",
+  "meegle_not_authed",
+  "meegle_error",
+  "group_unreachable",
+  "owner_not_in_group",
+  "invalid_input",
+]);
+
+/**
+ * 这个错误之后卡片有没有可能已经落群（外层超时之后才抛的错据此决定能不能退防重占位）。
+ * ① 错误自带 `maybeDelivered`（`shareToRequirementGroup` 按错误出自哪一步标的：发卡片之前 / 默认 sendCard 的建卡那一步 / 被明确拒收（bot 不在群·权限不足·错误本身明说没登录的 bot 未登录·230025 消息体超长）= false，
+ *    发消息那一步之后的其它错 = true；含「只是事后才查出本机凭据失效」的 `lark_not_authed`）→ 直接用，
+ *    这样 `meegle_*`、`lark_permission` 这类「其实一条都没发」的错不会被码表漏掉，`lark_error` 出在发卡片之前（读群信息失败）也不会被一刀切成「结果不明」；
+ * ② 没带 → 退回 {@link DEFINITELY_NOT_SENT_CODES}（不在表里 = 可能已发出，保守：宁可挡住一次重调，也不双 @）。
+ */
+const mayHaveBeenDelivered = (err: unknown): boolean => {
+  const flag = err && typeof err === "object" ? (err as { maybeDelivered?: unknown }).maybeDelivered : undefined;
+  if (typeof flag === "boolean") return flag;
+  const code = groupErrorCode(err);
+  return !(code !== undefined && DEFINITELY_NOT_SENT_CODES.has(code));
 };
 
 export const __resetTesterNotifyDedupForTest = (): void => {
@@ -303,6 +366,7 @@ const clipReason = (raw: string): string => {
  *
  * 每句都是「没发出去 + 为什么 + 现在该手动做什么」：提测通知是 ship 的最后一拍，之后没有人会再提醒测试，
  * 属主得知道要自己去 @。没有「重发」说法——重发只在 ship 进行中由 agent 重调，这里拿不到。
+ * 例外是**结果不明**的两句（send_failed / timeout）：先说「卡片可能其实已经发出」、让属主先去群里看一眼，再说没有就手动 @。
  */
 export const testerNotifyIssueText = (issue: TesterNotifyIssue): string => {
   switch (issue.kind) {
@@ -319,7 +383,8 @@ export const testerNotifyIssueText = (issue: TesterNotifyIssue): string => {
     case "owner_not_in_group":
       return "提测通知没发出去：你已不在需求群里。请先回到群里（或在「需求群」弹窗换绑），并手动 @ 测试人员";
     case "send_failed":
-      return `提测通知发送失败（${clipReason(issue.reason)}）。请手动 @ 测试人员，或稍后重新提测`;
+      // 「抛错」不等于「没发出去」：飞书已经收下、回执在路上丢了 / 超时时，卡片也可能已经落群（见 releaseNotify 的取舍）
+      return `提测通知发送失败（${clipReason(issue.reason)}）。发送超时 / 没收到回执时，卡片可能其实已经发出，请先到需求群看一眼；没有的话请手动 @ 测试人员，或稍后重新提测`;
     case "timeout":
       return "提测通知超时，没能确认是否发出（可能已经发出，请到需求群看一眼）。没有的话请手动 @ 测试人员";
     case "prepare_failed":
@@ -385,14 +450,14 @@ export const notifyShipTestersInGroup = async (
   action: ActionRecord,
   opts: TesterNotifyOpts = {},
 ): Promise<TesterNotifyOutcome> => {
-  let timedOut = false;
+  const run: NotifyRunState = { timedOut: false };
   let outcome: TesterNotifyOutcome;
   try {
     outcome = await withTimeout<TesterNotifyOutcome>(
-      runNotify(task, action, opts),
+      runNotify(task, action, opts, run),
       TESTER_NOTIFY_TIMEOUT_MS,
       () => {
-        timedOut = true;
+        run.timedOut = true;
         deps.warn(
           `超时 task=${task.id} action=${action.id}、放弃（不影响提测完成）`,
         );
@@ -405,7 +470,7 @@ export const notifyShipTestersInGroup = async (
     return "failed";
   }
   // 超时：runNotify 还在后台跑、可能随后真的发出去（那时它自己会再写「已在需求群 @」）——所以这里说「没能确认」而不是「失败」
-  if (timedOut) await emitIssue(opts, { kind: "timeout" });
+  if (run.timedOut) await emitIssue(opts, { kind: "timeout" });
   return outcome;
 };
 
@@ -413,6 +478,7 @@ const runNotify = async (
   task: Task,
   action: ActionRecord,
   opts: TesterNotifyOpts,
+  run: NotifyRunState,
 ): Promise<TesterNotifyOutcome> => {
   if (action.type !== "ship") return "skipped_not_ship";
   if (isLightweightDailyTask(task)) return "skipped_lightweight";
@@ -468,7 +534,7 @@ const runNotify = async (
       searchByKey,
       registry,
     );
-    // 只走卡片：有邮箱才 @（`<at email>` 已证可渲染+推送），没邮箱的进 missed，不走 post。
+    // 只走卡片：有邮箱才 @（`<at email>` 已证可渲染+推送），没邮箱的进 missed、不再有别的降级发法。
     const cardTargets = at.filter((t) => t.email);
     if (cardTargets.length === 0) {
       // 谁没换出来要点名：pickTesterAtTargets 里没邮箱的一律进 missedNames（展示名或 key），`at` 里全是有邮箱的
@@ -493,8 +559,12 @@ const runNotify = async (
       );
     } catch (err) {
       const code = groupErrorCode(err);
-      // 发送明确失败即退坑（见 releaseNotify 注释）；超时不走这里。
-      releaseNotify(task.id, action.id);
+      // 退坑只在「确认没落卡」时（见 releaseNotify 注释）：外层还没超时 = 调用方在等、这就是最终结果；
+      // 外层已超时（run.timedOut）+ 结果不明的错（典型：lark 单次超时比外层晚一拍抛）→ 在途请求可能已落卡，不退坑；
+      // 外层已超时但这个错确定没发出去（出在发卡片之前 / 默认 sendCard 的建卡那一步 / 被明确拒收，见 mayHaveBeenDelivered）→ 照常退坑、允许重调（第 38 / 39 / 40 轮评审 P3-2）。
+      if (!run.timedOut || !mayHaveBeenDelivered(err)) {
+        releaseNotify(task.id, action.id);
+      }
       if (code === "bot_not_in_group") {
         deps.warn(
           `bot 不在群，已给属主留 info task=${task.id} action=${action.id}`,

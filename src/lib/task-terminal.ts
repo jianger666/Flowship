@@ -11,10 +11,7 @@
  * 3) 本 tab DELETE 成功
  */
 
-import {
-  rememberSuccessfulDeletedId,
-  SUCCESSFUL_DELETED_IDS_MAX,
-} from "@/lib/task-list-refresh";
+import { SUCCESSFUL_DELETED_IDS_MAX } from "@/lib/task-list-refresh";
 import { clearTalkOverride } from "@/lib/talk-model-override";
 import {
   clearAttachmentSnapshot,
@@ -338,12 +335,4 @@ export const __resetTaskTerminalForTests = (): void => {
   s.deletedIds.clear();
   s.generationById.clear();
   s.listListeners.clear();
-};
-
-/** 测试 / 列表侧：把 id 记入 successfulDeletedIds 的薄封装（与 refresh 过滤对齐） */
-export const rememberDeletedIdForList = (
-  set: Set<string>,
-  id: string,
-): void => {
-  rememberSuccessfulDeletedId(set, id);
 };

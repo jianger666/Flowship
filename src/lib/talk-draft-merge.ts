@@ -57,7 +57,7 @@ export interface MergedRestoreSinks {
  * 乐观提交失败后的恢复：正文 + 路径 + 图片，一律与「发送期间新敲的内容」合并而不是覆盖
  * （第三轮 review R5-01：chat 输入岛原先整体覆盖，飞行中敲的下一句 / 贴的图 / 拖的文件被快照吞掉）。
  *
- * 与 task 说话条（task-talk-composer.handleSubmit）同一套规则，只是把「读最新值」的接线抽成纯函数，
+ * 与 chat / task 共用的输入区（hooks/use-conversation-composer.handleSubmit）同一套规则，只是把「读最新值」的接线抽成纯函数，
  * 便于在 node 里写行为测试。图片按 base64 内容去重（同一张图重复贴不堆叠）。
  */
 export const restoreDraftMerged = (

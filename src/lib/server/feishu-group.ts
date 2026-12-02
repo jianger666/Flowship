@@ -2,7 +2,7 @@
  * 需求群协作：幂等取/建群 + 发到需求群
  *
  * 「发到这个任务的需求群」只走 {@link shareToRequirementGroup}：卡片分享 / 产物 md /
- * 提测 IM @ 都是它的不同 `format`，不要再平行开一条发送链。群里回话（答疑回执、
+ * 提测 IM @ 都是它的不同 `kind` / 调用入口（没有别的发送格式），不要再平行开一条发送链。群里回话（答疑回执、
  * 路由提示）手里已经有 chatId，仍走 lark-api 原语，不绕需求群解析。
  *
  * 权限边界（已实测、不可事后补救）：
@@ -46,14 +46,13 @@ import {
   getBotAppInfo,
   getBotDisplayName,
   getLarkLocalIdentity,
+  isCardCreateStageError,
   probeLarkAuthStatus,
   probeSelfInChat,
   sendFileMessageToChat,
   sendInteractiveCardToChat,
-  sendMarkdownCardToChat,
 } from "@/lib/server/feishu-bridge/lark-api";
 import { CARD_BASE_CONFIG } from "@/lib/server/feishu-bridge/card-config";
-import { mentionTag } from "@/lib/server/feishu-bridge/group-shared";
 import {
   describeLarkError,
   LarkApiError,
@@ -87,32 +86,9 @@ import {
 /** 分享内容类型（卡片 header 徽标色） */
 export type ShareKind = "artifact" | "message" | "question";
 
-/**
- * 发到需求群的形态：分享卡（可跟 md 文件）或一段「文本卡」（无 header 的单 markdown 卡）。
- *
- * `post` 是历史取值名：早期发的是 IM post，现在群里文字一律发卡片，
- * 它发出去的是 `lark-api.sendMarkdownCardToChat` 的文本卡（取值名不改，免得动 API 契约）。
- * 它已无生产调用者（提测已切卡片 `<at email>`，grep 只剩类型与定义）——
- * 保留仅作降级储备，新需求一律走 `card`，不要再给 `post` 加新调用。
- */
-export type ShareFormat = "card" | "post";
-
 export interface ShareLink {
   label: string;
   url: string;
-}
-
-/** 群 IM @ 用的身份——自建应用的 open_id，或同租户通用的 union_id（union 降级链路）。
- *
- * open_id 是应用维度的：注册表里存的是每个人自己应用下的，只在发送应用能解析时才响；
- * union_id 同租户通用：meegle `user search` 的 out_id（`on_` 开头），不需要对方注册、不要通讯录 scope。
- * user_key / lark_user_id 在这条路上一律不许出现（后者 2026-06-12 起被官方封死 cross tenant）。 */
-export interface ShareMention {
-  /** at user_id 的值 */
-  userId: string;
-  /** 值的种类（拼标签行为不变；日志/排错/测试断言用） */
-  userIdKind: "open_id" | "union_id";
-  name: string;
 }
 
 /** 通用 @ 没 @ 出去的原因：查无此人 / 重名 / 当前卡片形态不支持 @ */
@@ -127,24 +103,14 @@ export interface ShareAtResult {
 }
 
 export interface ShareToGroupInput {
-  /**
-   * 默认 `card`（现有分享 / 播报 / 产物回群）。
-   * `post` = 一段文本卡（markdown），可带 {@link mentions} 做真 @；不跟文件。
-   */
-  format?: ShareFormat;
-  /** `card` 时必填；`post` 忽略。缺省按 `message` 处理。 */
+  /** 缺省按 `message` 处理。 */
   kind?: ShareKind;
   title?: string;
   content: string;
   links?: ShareLink[];
   /**
-   * 只对 `format: "post"` 生效：方法按飞书 `<at user_id>` 拼进正文。
-   * 已废弃（`post` 无生产调用者）：`share_to_group` 工具不暴露它，提测也不再用。
-   */
-  mentions?: ShareMention[];
-  /**
    * 通用 @：名字清单（中文名 / 邮箱都行），卡片正文自动拼 `<at email>` 标签并推送。
-   * 只对 `format: "card"` 的 message / question 生效；artifact 无正文、post 走 mentions，两者传了都进 `unresolved`（reason=unsupported）。
+   * 只对 message / question 生效；artifact 无正文，传了进 `unresolved`（reason=unsupported）。
    * 精确匹配才 @：查无此人 / 重名一律跳过、进回执 `at.unresolved`，不挡发送、不抛。
    */
   at?: string[];
@@ -186,10 +152,10 @@ export interface EnsureGroupResult {
 }
 
 export interface ShareToGroupResult extends EnsureGroupResult {
-  /** 发出去的消息 id（卡片或 post；发不出去就整体失败、这个字段一定有值） */
+  /** 发出去的消息 id（卡片；发不出去就整体失败、这个字段一定有值） */
   messageId: string;
   /**
-   * 整份产物的 md 文件消息 id；只有 `format: "card"` 且 kind=artifact 才发。
+   * 整份产物的 md 文件消息 id；只有 kind=artifact 才发。
    * 缺失 = 没发（非产物卡）或发失败（已降级、卡片仍算发出去了）。
    */
   docMessageId?: string;
@@ -225,6 +191,18 @@ export class FeishuGroupError extends Error {
     /** 还没有需求群、且本次调用不许建（allowCreate: false，自动播报专用） */
     | "no_group"
     | "invalid_input";
+
+  /**
+   * 卡片是否**可能已经落群**——只有 `shareToRequirementGroup` 抛出的错误会带（别处抛的是 `undefined`，调用方自己按保守口径处理）。
+   * 按「错误出自哪一步」标，不按错误码猜：`false` = 确定没发出去（错误出在发卡片之前；或出在默认 sendCard 的「建卡实体」那一步——建卡不往群里落消息；
+   * 或发卡片被 API 明确拒绝：{@link SEND_REFUSED_CODES} / {@link SEND_REJECTED_LARK_CODES}；其中 `lark_not_authed` 要**错误本身**就是认证失败（措辞明说没登录 / 带权限违规字段）才算，
+   * 仅凭错误之后再查 auth status 判出来的「没登录」不算——第 41 轮评审 (c)）；
+   * `true` = 结果不明（发消息那一步开始之后的其它错：lark-cli 超时 / 回执丢了 / 缺 message_id …，飞书那边可能已经把卡落了群；注入的 sendCard 抛的、认不出阶段的错同样按它；
+   * 这类错即使被映射成 `lark_not_authed`——事后查出本机凭据恰好失效——也照样是 `true`）。
+   * 提测 @ 靠它决定「外层超时之后才抛的错」能不能退防重占位（第 39 轮评审 P3-2：按错误码清单判会漏掉 `meegle_*` / `lark_permission` 这类其实没发出的；
+   * 第 40 轮评审 P3-2：粒度再细一层——「建卡」与「发消息」分开，建卡失败不该被一并算成「可能已发出」）。
+   */
+  maybeDelivered?: boolean;
 
   /** bot_not_in_group 时附带本机 bot 展示名 */
   readonly botLabel?: string;
@@ -293,8 +271,6 @@ export interface FeishuGroupDeps {
   sendCard: typeof sendInteractiveCardToChat;
   /** 发 md 文件消息（整份产物的正文载体、卡片之后紧跟一条） */
   sendDoc: typeof sendFileMessageToChat;
-  /** `format: "post"`：一段会渲染的 markdown（提测 @ / 以后短通知），发出去是卡片 */
-  sendPost: typeof sendMarkdownCardToChat;
   resolveSenderName: () => Promise<string>;
   warn: (msg: string) => void;
 }
@@ -328,7 +304,6 @@ const defaultDeps = (): FeishuGroupDeps => ({
   sendCard: (chatId, card) => sendInteractiveCardToChat(chatId, card),
   sendDoc: (chatId, filename, content) =>
     sendFileMessageToChat(chatId, filename, content),
-  sendPost: (chatId, markdown) => sendMarkdownCardToChat(chatId, markdown),
   resolveSenderName: () => resolveLocalSenderName(),
   warn: (msg) => console.warn(`[feishu-group] ${msg}`),
 });
@@ -452,6 +427,25 @@ const isLarkNotAuthedError = async (err: LarkApiError): Promise<boolean> => {
   return NOT_AUTHED_MESSAGE.test(err.message ?? "");
 };
 
+/**
+ * 这个飞书错误**本身**就是「请求被明确拒收」（不用靠事后查任何东西）：lark-cli 的措辞明说没登录，或带权限违规字段（缺 scope / 控制台链接）。
+ * 是 = 请求没被受理、消息不会落群；不是（超时 / 连接被掐 / 回执丢了 / 缺 message_id / 认不出的业务码）= 这个错误本身说明不了发送那一刻发生了什么。
+ */
+const isRefusalByErrorItself = (err: LarkApiError): boolean =>
+  NOT_AUTHED_MESSAGE.test(err.message ?? "") || Boolean(err.permissionViolations || err.consoleUrl);
+
+/**
+ * 「`lark_not_authed` 只是**事后**查 auth status 判出来的」登记簿（第 41 轮评审 (c)）。
+ *
+ * `mapExternalError` 对**任何** `LarkApiError`（不分哪一步、不看错误是什么）都先去查一次本机凭据（{@link isLarkNotAuthedError}），bot 不可用就映射成 `lark_not_authed`——
+ * 判定在**错误已经发生之后**。发消息那一步超时 / 回执丢了（结果不明，消息可能已经落群）、而这时本机凭据恰好失效，也会被映射成它；
+ * 它又在 {@link SEND_REFUSED_CODES}（= 明确拒收、没落群）里，于是 `maybeDelivered=false` → 提测 @ 退防重占位 → agent 重调 → 那条若其实已落群就双 @。
+ *
+ * 所以映射时把「错误本身不是拒收（{@link isRefusalByErrorItself}）、`lark_not_authed` 全靠事后探测」的那一份登记下来，
+ * {@link isSendRefusal} 据此不把它当明确拒收。用 WeakSet 登记、不往错误上挂字段：`FeishuGroupError` 的形状不变，**码也不变**——用户照样看到「飞书机器人未登录，去授权」。
+ */
+const probeOnlyNotAuthedErrors = new WeakSet<object>();
+
 const mapExternalError = async (err: unknown): Promise<FeishuGroupError> => {
   if (err instanceof FeishuGroupError) return err;
   if (err instanceof MeegleError) {
@@ -479,10 +473,13 @@ const mapExternalError = async (err: unknown): Promise<FeishuGroupError> => {
       err.raw ?? "",
     );
     if (await isLarkNotAuthedError(err)) {
-      return new FeishuGroupError(
+      const notAuthed = new FeishuGroupError(
         "lark_not_authed",
         "飞书机器人未登录，请先在设置页完成 lark-cli 授权（bot 身份）",
       );
+      // 错误本身不是拒收、「没登录」全靠事后查出来的：登记下来，shareToRequirementGroup 据此不把它当「明确拒收、没落群」（见 probeOnlyNotAuthedErrors）
+      if (!isRefusalByErrorItself(err)) probeOnlyNotAuthedErrors.add(notAuthed);
+      return notAuthed;
     }
     if (err.permissionViolations || err.consoleUrl) {
       const hint = err.consoleUrl
@@ -1502,31 +1499,6 @@ export const resolveShareAts = async (
 
 // ----------------- 分享闭环 -----------------
 
-/**
- * `format: "post"` 的正文：mentions 换成 `<at user_id>` 标签搁在最前
- *（发送时由 `lark-api.toCardMarkdown` 统一转成卡片的 `<at id>` 写法）。
- * 分享卡（`format: "card"`）不走这条——它的 @ 走 `<at email>`，且分享卡本来就不承担 @ 通知。
- */
-export const composePostShareMarkdown = (
-  content: string,
-  mentions?: ShareMention[],
-): string => {
-  const tags = (mentions ?? [])
-    .map((m) => mentionTag(m.userId, m.name))
-    .join(" ")
-    .trim();
-  const body = content.trim();
-  if (!tags) return body;
-  if (!body) return tags;
-  return `${tags}\n${body}`;
-};
-
-const parseShareFormat = (raw: ShareToGroupInput["format"]): ShareFormat => {
-  if (raw == null || raw === "card") return "card";
-  if (raw === "post") return "post";
-  throw new FeishuGroupError("invalid_input", "format 必须是 card 或 post");
-};
-
 const parseShareKind = (raw: ShareToGroupInput["kind"]): ShareKind => {
   const kind = raw ?? "message";
   if (kind === "artifact" || kind === "message" || kind === "question") {
@@ -1538,7 +1510,7 @@ const parseShareKind = (raw: ShareToGroupInput["kind"]): ShareKind => {
   );
 };
 
-/** 发送失败按错误码事后判定「bot 不在群」——卡片和 post 共用 */
+/** 发送失败按错误码事后判定「bot 不在群」（发卡片失败时调用） */
 const rethrowIfBotNotInGroup = async (
   sendErr: unknown,
   chatId: string,
@@ -1555,14 +1527,49 @@ const rethrowIfBotNotInGroup = async (
 };
 
 /**
- * ensure → 按 format 发到需求群；发送失败按错误码事后判定「bot 不在群」。
+ * 发卡片那一步的错误里，本身就说明「飞书明确拒收、没落群」的错误码：bot 不在群（230002）、权限不足（API 返回了权限违规 / 控制台链接）、
+ * bot 没登录。其余的发送期错误（lark-cli 超时、回执丢了、`lark_error`）结果不明，见 {@link FeishuGroupError.maybeDelivered}。
+ * 这张表按**映射之后**的错误码判；按**原始错误**能证明没落群的另见 {@link provesNotDelivered}。
+ *
+ * ⚠️ `lark_not_authed` 在这里是**有条件**的（第 41 轮评审 (c)）：只有错误本身就是拒收（措辞明说没登录 / 带权限违规字段）才算；
+ * 仅凭**事后**查 auth status 判出来的（{@link probeOnlyNotAuthedErrors}）证明不了发送那一刻的事，经 {@link isSendRefusal} 剔除、按结果不明。
+ */
+const SEND_REFUSED_CODES: ReadonlySet<FeishuGroupError["code"]> = new Set(["bot_not_in_group", "lark_permission", "lark_not_authed"]);
+
+/** 映射之后的错误是不是「飞书明确拒收、没落群」：码在 {@link SEND_REFUSED_CODES} 里，且不是「`lark_not_authed` 全靠事后探测」的那一种 */
+const isSendRefusal = (mapped: FeishuGroupError): boolean =>
+  SEND_REFUSED_CODES.has(mapped.code) && !probeOnlyNotAuthedErrors.has(mapped);
+
+/**
+ * 飞书「发送消息」接口对请求体本身的明确拒收码：HTTP 400 的请求校验失败，消息一条都没创建
+ *（官方错误码表 https://open.feishu.cn/document/server-docs/im-v1/message/create ，响应体 `code` 非 0 = 失败）。
+ * - `230025`：消息体长度超出限制（文本 150 KB / 卡片·富文本 30 KB）。
+ *
+ * 刻意只收这一个（第 40 轮评审 P3-2 点名的）：同一张表里同样是拒收的码（230001 参数错 / 230020 限流 / 230022 敏感内容 / 230099 卡片内容创建失败…）
+ * 这次没被点名、也没有真机样例，先不收——宁可挡住一次重调，也不双 @；要收时在这里加一行并补用例。
+ * **不能**一刀切成「带业务码的错 = 拒收」：同一张表里的 230049「消息正在发送中」是同 uuid 的请求撞上了在途那条，消息很可能马上就落群。
+ * 默认路径下发消息一步只带 card_id（几十字节），正常不会触发 230025；它更可能出现在别的 sendCard 实现里，或将来改成直接带整卡 JSON 发送之后。
+ * 这里不把话说满：飞书服务端会不会按「card_id 展开后的卡片」去校验体积，仓库里没有真机样例——收着它是兜底，不是断言默认实现今天遇不到。
+ */
+const SEND_REJECTED_LARK_CODES: ReadonlySet<string> = new Set(["230025"]);
+
+/**
+ * 发卡片那一步（`sendCard`）抛的错，能不能**证明**消息没落群（第 40 轮评审 P3-2）：
+ * ① 出在默认 sendCard 的「建卡实体」阶段（{@link isCardCreateStageError}）：建卡只产出 card_id、不往群里落消息——lark-cli 超时 / 飞书拒收 /
+ *    win32 命令行预检（`ARGV_TOO_LONG`）/ 回包缺 card_id …都算；
+ * ② 飞书发消息接口的明确拒收码（{@link SEND_REJECTED_LARK_CODES}）。
+ * 证明不了的（发消息那一步的 lark-cli 超时 / 回包丢了 / 缺 message_id / 认不出的业务码 / 别的 sendCard 实现抛的、没带阶段记号的错）一律保守按结果不明。
+ */
+const provesNotDelivered = (sendErr: unknown): boolean =>
+  isCardCreateStageError(sendErr) ||
+  (sendErr instanceof LarkApiError && SEND_REJECTED_LARK_CODES.has(String(sendErr.code)));
+
+/**
+ * ensure → 发卡片到需求群（`kind=artifact` 再紧跟一条 md 文件装全文）；发送失败按错误码事后判定「bot 不在群」。
  *
  * `opts.allowCreate: false` = 只往已有的群发、没群直接抛 `no_group`（播报 / 提测 @）。
  * `opts.verifyOwnerMembership: true` = 显式分享专用，复用已绑定群前先确认
  * 「本人还在这个群里」，死绑定直接抛 `owner_not_in_group` / `group_unreachable`。
- *
- * `format: "card"`（默认）：互动卡；kind=artifact 再紧跟一条 md 文件装全文。
- * `format: "post"`：一段文本卡，`mentions` 由本函数拼 `<at>`；不跟文件。
  *
  * 返回 { chatId, messageId, created, docMessageId? }。
  */
@@ -1571,43 +1578,17 @@ export const shareToRequirementGroup = async (
   input: ShareToGroupInput,
   opts: EnsureGroupOptions = {},
 ): Promise<ShareToGroupResult> => {
-  const format = parseShareFormat(input.format);
   const content = (input.content ?? "").trim();
-  if (!content && !(format === "post" && (input.mentions?.length ?? 0) > 0)) {
+  if (!content) {
     throw new FeishuGroupError("invalid_input", "分享内容不能为空");
   }
 
+  // 发消息那一步是否可能已经开始：之后的错误结果不明（卡片可能已落群），之前的一定没发出去——抛出的错误按它标 `maybeDelivered`。
+  // 一进 sendCard 就先按「可能已开始」记（注入的 sendCard 是黑盒，认不出内部走到哪一步）；它抛的错若能证明没落群（见 provesNotDelivered）再改回 false。
+  let sendStarted = false;
   try {
     // allowCreate 原样透传——自动播报 / 提测 @ 靠它拿到「贴着 createChat 的那道闸」
     const ensured = await ensureRequirementGroup(task, opts);
-
-    if (format === "post") {
-      const markdown = composePostShareMarkdown(content, input.mentions);
-      let sent;
-      try {
-        sent = await getDeps().sendPost(ensured.chatId, markdown);
-      } catch (sendErr) {
-        return await rethrowIfBotNotInGroup(sendErr, ensured.chatId);
-      }
-      // post 走 mentions 做 @，通用 `at`（名字）在这里不支持——如实报 unsupported，不静默吞
-      const atNames = [...new Set((input.at ?? []).map((n) => n?.trim()).filter(Boolean))];
-      return {
-        chatId: ensured.chatId,
-        messageId: sent.message_id,
-        created: ensured.created,
-        source: ensured.source,
-        ...(ensured.chatName ? { chatName: ensured.chatName } : {}),
-        ...(ensured.membershipUnknown ? { membershipUnknown: true } : {}),
-        ...(atNames.length > 0
-          ? {
-              at: {
-                notified: [],
-                unresolved: atNames.map((name) => ({ name, reason: "unsupported" as const })),
-              },
-            }
-          : {}),
-      };
-    }
 
     const cardKind = parseShareKind(input.kind);
     const story = await resolveOptionalTaskStory(task);
@@ -1659,8 +1640,11 @@ export const shareToRequirementGroup = async (
     // 前端按 code=bot_not_in_group 弹引导弹窗（名称一键复制 + 加完重试发送）。
     let sent;
     try {
+      sendStarted = true;
       sent = await getDeps().sendCard(ensured.chatId, card);
     } catch (sendErr) {
+      // 建卡那一步就失败 / 飞书对请求体的明确拒收：能证明没落群，不算「发消息已经开始」（第 40 轮评审 P3-2；此前一进 sendCard 就一律算）
+      if (provesNotDelivered(sendErr)) sendStarted = false;
       return await rethrowIfBotNotInGroup(sendErr, ensured.chatId);
     }
 
@@ -1682,7 +1666,9 @@ export const shareToRequirementGroup = async (
       ...(atResult ? { at: atResult } : {}),
     };
   } catch (err) {
-    throw await mapExternalError(err);
+    const mapped = await mapExternalError(err);
+    mapped.maybeDelivered = sendStarted && !isSendRefusal(mapped);
+    throw mapped;
   }
 };
 

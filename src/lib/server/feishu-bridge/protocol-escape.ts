@@ -13,7 +13,7 @@
  *   伪造一个就能让 agent 去读任意本地路径（第三轮评审）；
  * - `[NEXT_ACTION …]` / `[RESUME_ACTION]`（「去做下一步」的指令）、`[USER_MESSAGE]`（任务会话里「用户说」的抬头）：task-runner 往会话里写的
  *   系统头，伪造它们等于冒充系统 / 所有者下指令；
- * - **兜底**：行首的 `[大写_下划线…`（`[TASK_UPDATED]` / `[BUILD_BATCHES]` / `[REVIEW_SCOPE]` / `[REPLAN_MODE` / `[BACKGROUND_SUBAGENT_RESULT]` ……）——
+ * - **兜底**：行首的 `[大写_下划线…`（`[TASK_UPDATED]` / `[DEV_PUSH_MODE]` / `[BACKGROUND_SUBAGENT_RESULT]` ……）——
  *   服务端往用户轮里写的系统抬头都是这个形状，挨个登记总会漏一个。只认行首：正文中间的 `arr[MAX_SIZE]` 之类代码不动。
  *
  * 做法：只把开头的半角 `[` 换成全角 `［`，其余原样——肉眼等价、模型看到的边界不再被冒充；幂等（已经是全角的不再匹配）。

@@ -6,7 +6,7 @@
  *      ——页面侧必须写一份阈值（Next 构建 import 不了 electron-app/*.mjs），所以靠这里把两边钉死：任何一边单改都会红
  *   C. 读数形状与合并（前端不信任响应体；unknown 不覆盖上一次的结论）
  *   D. 红条文案（只有「严重」有、带剩余空间、不是降级红条的事实口吻、不含 errno、分钟数与轮询常量同步）
- * 红条组件的渲染在 low-disk-bar.test.ts，调度在 low-disk-poller.test.ts，路由在 system-disk-route.test.ts，接线在 low-disk-wiring.test.ts。
+ * 红条组件的渲染在 low-disk-bar.test.ts，调度在 low-disk-poller.test.ts，路由在 system-disk-route.test.ts。
  * ⚠ 纯函数 + 假数据：没有在真实 Electron / 浏览器里把盘写满、没有看过红条。
  */
 import { describe, expect, it } from "vitest";

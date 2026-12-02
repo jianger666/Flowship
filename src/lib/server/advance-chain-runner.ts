@@ -186,7 +186,6 @@ export const fireAdvanceChain = async (taskId: string, chain: AdvanceChain): Pro
         actionType: chain.actionType,
         ...(chain.customActionId ? { customActionId: chain.customActionId } : {}),
         ...(chain.devPushMode ? { devPushMode: chain.devPushMode } : {}),
-        ...(chain.batchIds ? { requestedBatchIds: chain.batchIds } : {}),
         userInstruction: buildAutoAdvanceInstruction(chain),
         apiKey: boot.apiKey,
         model: boot.model,

@@ -21,7 +21,7 @@
  *   callerToken + 任务元数据，和 action 无关；所有者在聊天里说「别人 @ 你造数不用问我」时，这个 AI 得能当场记下来。
  *   **定时到点那一轮不挂它**（{@link ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES}）：那是 AI 自己留的备忘、不是所有者在场说话，
  *   「授权」没有来源，不能让 AI 靠备忘给自己（或别人）写授权。
- * 交卷 / 提问 / 提 MR / 设批次 / 自定义 action 这类要靠 action 与 notifier 的**不挂**（挂了也只会回「没有 notifier」，
+ * 交卷 / 提问 / 提 MR / 自定义 action 这类要靠 action 与 notifier 的**不挂**（挂了也只会回「没有 notifier」，
  * 还让模型以为自己在 action 里）；浏览器工具与子代理随 callerToken 一起挂（见 flowship-tools 的 `buildSdkCustomTools` /
  * pi 的 `buildCustomTools`）——**有意保留**（用户 2026-11-11 决定：与正式会话一致、之后要它登录之类也用得上；
  * R10-02），不受这份清单收窄；由 tests/one-shot-system-tools.test.ts「能力面」一节钉住，改门控条件会红。

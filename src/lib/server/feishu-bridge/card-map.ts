@@ -119,13 +119,6 @@ export const readCardMapStore = async (): Promise<CardMapStore> => {
   }
 };
 
-/** 原子写整份 store（经写队列，与 RMW 互斥） */
-export const writeCardMapStore = async (store: CardMapStore): Promise<void> =>
-  enqueueCardMapWrite(async () => {
-    const file = await mapFilePath();
-    await writePrivateFileAtomic(file, JSON.stringify(store, null, 2));
-  });
-
 /**
  * 记录发出的卡片消息。同 messageId 覆盖；超出 CARD_MAP_MAX 从头部淘汰。
  */

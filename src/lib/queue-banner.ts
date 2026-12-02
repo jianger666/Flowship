@@ -5,6 +5,7 @@
  * 组件只负责接线（tests/queue-banner.test.ts）。
  */
 import { shouldHideLocalPlaceholder } from "./chat-pending-reconcile";
+import { capabilitiesOf, type ConversationKind } from "./conversation-capabilities";
 import { isImeComposing, type ImeEventLike } from "./ime";
 import { isCursorProvider } from "./types";
 
@@ -144,6 +145,24 @@ export const taskSendNowCopy = (runActive: boolean): SendNowCopy =>
         },
       }
     : { tooltip: "立即发送", confirm: null };
+
+/**
+ * 某种会话形态下「立即发送」的文案——排队条两个适配器（chat / task）的统一入口。
+ * 能不能走「插话」由能力登记表 `sendNowSteer` 决定：
+ * - 能（chat）：按窗口绑定的 provider 预判插话还是打断（不支持插话的 provider 退回「打断重发」）；
+ * - 不能（task）：只有「打断重发」，文案还要如实说明 action 容器的后果（见 {@link taskSendNowCopy}）。
+ * 以后 task 补上插话：把登记表改成 { both: true } 即可，适配器不用动。
+ */
+export const sendNowCopyFor = (p: {
+  kind: ConversationKind;
+  /** 会话绑定的 provider（能插话的形态用它预判；其余形态不看） */
+  provider?: string;
+  /** agent 当前是不是正在跑（只有「不能插话」的形态看：没在跑就不用确认） */
+  runActive: boolean;
+}): SendNowCopy =>
+  capabilitiesOf(p.kind).sendNowSteer
+    ? sendNowCopy(predictSendNowMode(p.provider))
+    : taskSendNowCopy(p.runActive);
 
 // ───────────── 行内编辑的快捷键 ─────────────
 

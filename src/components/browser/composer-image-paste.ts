@@ -5,7 +5,7 @@
  * 外部拿不到 addFiles；而编辑器已经有现成的「粘贴图片」入口（composer-editor 的 PasteImagePlugin：
  * PASTE_COMMAND 里见到 image/* 文件就走 attach.onPaste）。往编辑器派发一个带图片的 paste 事件，
  * 走的就是用户亲手粘贴截图的同一条路径——mime 白名单 / 大小 / 张数上限 / 去重 / 切页快照一个不少，
- * 也不用去改 event-stream / task-talk-composer 这两个大文件。
+ * 也不用去改 event-stream / conversation-dock 这几个大文件。
  */
 
 import { parseImageDataUrl } from "./pick-compose";

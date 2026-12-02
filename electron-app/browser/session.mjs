@@ -37,8 +37,6 @@ export const PAGE_TAB_GESTURE_GRACE_MS = 150;
  */
 export const POPUP_TICKET_TTL_MS = 5000;
 
-const tabSeqOf = (id) => Number(String(id).slice(1)) || 0;
-
 const hostLabel = (url) => {
   try {
     const u = new URL(url);
@@ -268,7 +266,12 @@ export class BrowserSession {
     }
   }
 
-  #tabHooks(tabId) {
+  /**
+   * @param {string} tabId
+   * @param {string} [partition] 这个 tab 自己的 partition（建 tab 时就定了、终身不变）。onNewTab 要在「事件发生的这一刻」同步知道来源是不是无痕：
+   *   页面能在手势等待窗口里 window.close() 掉自己，事后再去 this.tabs 里查就查不到了（审代码 r28 P2-7）
+   */
+  #tabHooks(tabId, partition) {
     return {
       onChange: () => this.#changed(),
       onLoaded: ({ url, title }) => {
@@ -284,11 +287,29 @@ export class BrowserSession {
         // 页面自己开的窗口：开成同会话新 tab（对标浏览器 target=_blank 的新标签）。
         // byUser：用户在右键菜单里点的「在新标签页打开」，同样走这里，但日志不能写成「页面打开了」
         const byPage = byUser !== true;
+        // 来源 tab 的 partition 在这里（事件发生的这一刻）同步取下，不留到真正开 tab 时才查：下面等手势有 150ms 的空窗，
+        // 无痕页面在这段时间里 window.close() 掉自己，事后 this.tabs 里就找不到它——新标签会静默落进持久档案（r28 P2-7）。
+        // openerTabId 恒为本 tab 自己（tab.mjs 的三处调用 + 右键菜单都传 tab.id），所以直接用 hooks 闭包里的 partition，
+        // tab 已被摘出 this.tabs（弹窗收养失败时 opener 恰好刚关）也取得到
+        const openerPartition = openerTabId === tabId ? partition : this.tabs.find((t) => t.id === openerTabId)?.partition;
         // viaGesture：这个新窗口是不是由 opener 里的真实手势带来的。没有手势的（脚本自己 window.open）也会开成后台 tab，
         // 但它引出的下载不能算「我们发起的」（R1-10：否则页面能靠 window.open(下载URL) 绕过下载手势闸）
         const open = (activate, viaGesture = true) => {
-          void this.openTab({ url, activate, opener: openerTabId, byPage, viaGesture }).catch((err) => {
+          void this.openTab({ url, activate, opener: openerTabId, openerPartition, byPage, viaGesture }).catch((err) => {
             this.log(`[browser] 页面新窗口打开失败：${err?.message || err}`);
+            // 来源是无痕标签、已经关了 → fail-closed 丢弃（r28 P2-7，抛的是 TAB_NOT_FOUND）。只记主进程日志的话，用户和 AI 都不知道页面想开过窗口、
+            // 弹窗去哪了——补一条系统活动（force：这不是 AI 自己造成的，别被 AI 驱动期的静默规则吞掉；第 38 轮评审 P3-6）
+            if (err?.code === "TAB_NOT_FOUND") {
+              this.#logSystem(
+                {
+                  kind: "tab_open",
+                  tabId: String(openerTabId ?? ""),
+                  url: "",
+                  summary: `页面想开新窗口，但来源的无痕标签页已关闭，已丢弃（不会落进普通档案${url ? `；如 ${hostLabel(url)}` : ""}）`,
+                },
+                { force: true },
+              );
+            }
           });
         };
         if (!byPage) {
@@ -399,9 +420,12 @@ export class BrowserSession {
    * 新标签沿用 opener 的 partition——同一个无痕环境共用登录态、一起引用计数、最后一个关掉才清空。
    * 不继承的话它会静默落进持久档案：用户在「无痕」里点个链接，新标签却带着持久登录态，还会把新写的 cookie 留在磁盘上。
    * 显式 `incognito:true` 优先（拿全新的 partition）；opener 是普通标签 / 找不到 / 没给，行为不变。
-   * @param {{ url?: string, activate?: boolean, opener?: string, byPage?: boolean, viaGesture?: boolean, incognito?: boolean }} opts
+   * **来源是无痕、但已经没有任何存活的 tab 还拿着那个 partition**（页面在等手势的窗口里把自己关了）：丢弃这次新窗口（抛 TAB_NOT_FOUND，调用方只记日志）——
+   * 落到持久档案会带着持久登录态去加载页面自己选的地址（可与无痕身份做时间关联）；继承则是拿一个已进入清空 / 复用池的名字。两头都不行，fail-closed（r28 P2-7）。
+   * @param {{ url?: string, activate?: boolean, opener?: string, openerPartition?: string, byPage?: boolean, viaGesture?: boolean, incognito?: boolean }} opts
+   *   openerPartition：调用方在事件发生那一刻同步取到的 opener partition（优先于事后查 this.tabs；见 onNewTab）
    */
-  async openTab({ url, activate = true, opener, byPage = false, viaGesture = true, incognito = false } = {}) {
+  async openTab({ url, activate = true, opener, openerPartition: knownOpenerPartition, byPage = false, viaGesture = true, incognito = false } = {}) {
     if (this.destroyed) throw new BrowserError("NO_SESSION", "浏览器会话已关闭");
     const maxTabs = this.maxTabs();
     // 已放行但还没收养的弹窗（popupTickets）也占名额：否则「刚放行一个弹窗、紧接着 AI 开新标签」能把总数顶过上限
@@ -410,10 +434,17 @@ export class BrowserSession {
     }
     const id = `t${++this.tabSeq}`;
     // opener 还在 tabs 里就还持有它那份引用计数（摘除先于 / 同步于释放，见 index.mjs 的 destroyHook），所以继承同名 partition 不会碰上正在清空的名字
-    const openerPartition = opener ? this.tabs.find((t) => t.id === opener)?.partition : undefined;
-    const inherited = incognito !== true && isIncognitoPartition(openerPartition) ? openerPartition : undefined;
+    const openerPartition = knownOpenerPartition ?? (opener ? this.tabs.find((t) => t.id === opener)?.partition : undefined);
+    let inherited;
+    if (incognito !== true && isIncognitoPartition(openerPartition)) {
+      // 还有活的 tab 拿着这个名字 = 它的引用计数还在，继承安全；一个都没有 = 名字可能已在清空 / 复用池里，丢弃（r28 P2-7）
+      if (!this.tabs.some((t) => t.partition === openerPartition)) {
+        throw new BrowserError("TAB_NOT_FOUND", "来源的无痕标签页已关闭，页面新窗口已丢弃（不会落进普通档案）");
+      }
+      inherited = openerPartition;
+    }
     const partition = incognito === true ? this.#allocateIncognito(id) : inherited;
-    const tab = this.host.createTab({ id, hooks: this.#tabHooks(id), ...(partition ? { partition } : {}) });
+    const tab = this.host.createTab({ id, hooks: this.#tabHooks(id, partition), ...(partition ? { partition } : {}) });
     tab.opener = opener ?? null;
     this.tabs.push(tab);
     if (activate || !this.activeTabId) this.#activate(tab);
@@ -514,7 +545,7 @@ export class BrowserSession {
       throw new BrowserError("BAD_ARGS", `标签页已达上限（${maxTabs} 个）`);
     }
     const id = `t${++this.tabSeq}`;
-    const tab = this.host.createTab({ id, hooks: this.#tabHooks(id), partition: opener.partition, adopt: { webContents } });
+    const tab = this.host.createTab({ id, hooks: this.#tabHooks(id, opener.partition), partition: opener.partition, adopt: { webContents } });
     tab.opener = openerTabId;
     tab.popup = true;
     this.tabs.push(tab);
@@ -994,8 +1025,11 @@ export class BrowserSession {
   /**
    * ask_user_to_act：挂起直到用户答复 / 超时 / 被 cancel。
    * 同一会话只保留一个挂起的 ask：新来的顶替旧的，旧的以 outcome:"cancelled" 返回（让上一个等待者不会永远悬着）。
+   *
+   * withActivity:false = 群里非属主触发的一轮（server 在请求里明说）：这一轮的回复会发到群里，所有者在浏览器里做过什么
+   * （含「记录输入」记下的字段内容）不能随这次返回送进去——见 #finishAsk。缺省 true（属主轮，行为不变）。
    */
-  askUserToAct({ message, timeoutMs, signal }) {
+  askUserToAct({ message, timeoutMs, signal, withActivity = true }) {
     if (this.destroyed) return Promise.reject(new BrowserError("NO_SESSION", "浏览器会话已关闭"));
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.ask) this.#finishAsk("cancelled");
@@ -1014,6 +1048,7 @@ export class BrowserSession {
         timer: null,
         onAbort: null,
         signal,
+        withActivity: withActivity !== false,
       };
       entry.timer = this.setTimeoutFn(() => {
         if (this.ask === entry) this.#finishAsk("timeout");
@@ -1046,8 +1081,14 @@ export class BrowserSession {
     this.#clearAsk(entry);
     this.controller = "idle";
     const cleanNote = typeof note === "string" && note.trim() ? note.trim().slice(0, 2000) : undefined;
-    const entries = outcome === "cancelled" ? [] : this.activityLog.unseenUserEntries().map((e) => ({ ...e }));
-    if (outcome !== "cancelled") this.activityLog.markSeen();
+    // 这里是「用户的操作记录」真正送达的地方（返回 entries 的同时标已读），server 那头的渲染拦不住：
+    // 群里非属主触发的一轮（entry.withActivity === false）既不返回、也不标已读——摘要原样留给所有者自己的下一轮，
+    // 与 server run() 里自动附带那条通路同一条判据（属主本人的群消息算属主轮，口径见 server tools.ts 的 run() 注释）。
+    // done / skipped / timeout 三种结局都返回并标已读（cancelled 不返回、不标）；server 的 render 也对这三种都渲染（第 38 轮评审 P3-3）。
+    // note 是所有者在界面里点「完成 / 放弃」时亲手填的话，是对这次请求的主动回应，照常给。
+    const deliver = outcome !== "cancelled" && entry.withActivity !== false;
+    const entries = deliver ? this.activityLog.unseenUserEntries().map((e) => ({ ...e })) : [];
+    if (deliver) this.activityLog.markSeen();
     entry.resolve({ outcome, ...(cleanNote ? { note: cleanNote } : {}), entries });
     this.#changed();
   }
@@ -1194,5 +1235,3 @@ export class BrowserSession {
     this.attached = false;
   }
 }
-
-export { tabSeqOf };

@@ -1,7 +1,7 @@
 /**
  * 文件预览的数据形状（server 读文件 / API 响应 / 前端各 viewer 共用的纯类型）
  *
- * 放在 lib/preview 而不是组件目录：server 侧（local-file-read / pptx-extract）要产出这些结构，
+ * 放在 lib/preview 而不是组件目录：server 侧（local-file-read）要产出这些结构，
  * 前端 viewer 要消费它们，两边不该互相 import 对方的实现文件。
  */
 
@@ -20,18 +20,6 @@ export interface PreviewTable {
   truncatedCols: boolean;
   /** csv 识别出的分隔符（xlsx 没有） */
   delimiter?: string;
-}
-
-/** pptx 一页的文本大纲（不渲染版式：标题 / 正文要点 / 备注 / 图片数） */
-export interface PreviewSlide {
-  /** 放映序号（1 起；按 presentation.xml 里的顺序，不是文件名顺序） */
-  index: number;
-  title: string;
-  /** 正文段落；level 是项目符号缩进层级（0 起） */
-  paragraphs: { text: string; level: number }[];
-  notes: string;
-  /** 页面里的图片 / 图表 / 媒体数（只数，不展示） */
-  pictureCount: number;
 }
 
 /** 压缩包里的一个条目（只列目录，不解压） */
@@ -64,14 +52,12 @@ export interface LocalFilePreviewPayload {
   editBlockedReason?: string;
   /** docx 转 HTML（xlsx 的 html 只在 server 内部使用，API 响应不再带） */
   html?: string;
-  /** image / pdf 走独立 GET */
+  /** image / pdf / pptx 走独立 GET（pptx 由浏览器里的渲染器自己解 zip，见 slides-viewer） */
   mediaPath?: string;
   table?: PreviewTable;
   /** xlsx：全部 sheet 名（只解析当前选中的那一张） + 当前序号 */
   sheetNames?: string[];
   sheetIndex?: number;
-  slides?: PreviewSlide[];
-  slideCount?: number;
   entries?: ArchiveEntryInfo[];
   entryCount?: number;
   entriesTruncated?: boolean;

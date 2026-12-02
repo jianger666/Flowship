@@ -4,16 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import {
-  accumulateTokenUsage,
-  addTurnUsage,
-  cacheHitRatio,
-  EMPTY_TURN_USAGE,
-  formatTokens,
-  normalizeTurnUsage,
-  shouldAttributeTurnToAction,
-  turnTotalTokens,
-} from "@/lib/token-usage";
+import { accumulateTokenUsage, addTurnUsage, EMPTY_TURN_USAGE, normalizeTurnUsage, shouldAttributeTurnToAction } from "@/lib/token-usage";
 import type { TurnTokenUsage } from "@/lib/types";
 
 const turn = (over: Partial<TurnTokenUsage> = {}): TurnTokenUsage => ({
@@ -134,45 +125,6 @@ describe("accumulateTokenUsage", () => {
     );
     expect(got.total).toEqual(turn());
     expect(got.turns).toBe(1);
-  });
-});
-
-describe("formatTokens", () => {
-  it.each([
-    [0, "0"],
-    [842, "842"],
-    [999, "999"],
-    [1000, "1k"],
-    [1234, "1.2k"],
-    [12_345, "12k"],
-    [597_928, "598k"],
-    [1_000_000, "1M"],
-    [5_426_732, "5.4M"],
-    [12_400_000, "12M"],
-    // 进位：四舍五入后 >= 1000k 要写成 M，不能是「1000k」
-    [999_499, "999k"],
-    [999_500, "1M"],
-    [999_999, "1M"],
-  ])("%i → %s", (input, expected) => {
-    expect(formatTokens(input)).toBe(expected);
-  });
-
-  it("脏值不炸、归 0", () => {
-    expect(formatTokens(Number.NaN)).toBe("0");
-    expect(formatTokens(-5)).toBe("0");
-  });
-});
-
-describe("turnTotalTokens / cacheHitRatio", () => {
-  it("总量 = 输入 + 输出", () => {
-    expect(turnTotalTokens(turn())).toBe(1100);
-  });
-
-  it("命中率 = cacheRead / input，input=0 时返 null", () => {
-    expect(cacheHitRatio(turn())).toBeCloseTo(0.8);
-    expect(cacheHitRatio(turn({ inputTokens: 0 }))).toBeNull();
-    // cacheRead 是 input 的子集、脏数据超出时夹到 1
-    expect(cacheHitRatio(turn({ cacheReadTokens: 99_999 }))).toBe(1);
   });
 });
 

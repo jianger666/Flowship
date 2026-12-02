@@ -22,7 +22,7 @@
  *     用户基本是「弹窗 → 点推进」，这些项每次摆出来是噪音。折叠头显示当前取值摘要（偏离默认 / 开了删分支
  *     用 warning 徽标标出，纯函数见 lib/advance-advanced-summary）。默认值与提交 payload 一字未改，折叠只是呈现。
  *     **留主区不许藏**：action 选择、指令输入、dev 推送方式（直推 / 提 PR 对外副作用完全不同）、
- *     批次选择 / 自由改动、plan 追加提示，以及所有阻断 / 警示（准入灰卡、缺 token / host、只读仓、推进失败原因）。
+ *     以及所有阻断 / 警示（准入灰卡、缺 token / host、只读仓、推进失败原因）。
  *     模型没选又不续用时（提交会被拦）高级区临时强制展开，保证选择器看得见。
  *
  * 行为：
@@ -71,7 +71,6 @@ import {
 import { RichInput } from "@/components/rich-input";
 import { ComposerSessionProvider } from "@/components/composer-session";
 import { AdvanceAdvancedSection } from "@/components/tasks/advance-advanced-section";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ChoiceButton } from "@/components/ui/choice-button";
 import {
@@ -106,12 +105,7 @@ import {
   providerDisplayName,
   resolveTaskProviderForPicker,
 } from "@/lib/agent-provider";
-import {
-  ACTION_LABEL,
-  computeBatchProgress,
-  mrKindOf,
-  type EffectivePlanBatch,
-} from "@/lib/task-display";
+import { ACTION_LABEL, mrKindOf } from "@/lib/task-display";
 import type { ImagePayload } from "@/lib/task-store";
 import { fetchCustomActions } from "@/lib/custom-action-client";
 import {
@@ -148,7 +142,6 @@ import {
   defaultModelForProvider,
   isCursorProvider,
   isSharedTeamCategory,
-  TEST_STRATEGY_LABEL,
 } from "@/lib/types";
 import type {
   ActionLayoutPref,
@@ -419,12 +412,8 @@ interface Props {
     attachments?: string[];
     // V0.6.14：合并后是否删源分支（仅 actionType==="ship" 时传、其它为 undefined）
     removeSourceBranch?: boolean;
-    // V0.6.23：build 分批——本次做哪些批次（仅 build 且 plan 拆批时传、其它 undefined=全做）
-    requestedBatchIds?: string[];
     // V0.x：联调推送方式（仅 dev action 传、direct 直推 / mr 提 PR）
     devPushMode?: DevPushMode;
-    // V0.8.x：重跑 plan 时如何处理历史批次；仅 plan action 有意义
-    replanMode?: "append";
     // V0.9：自定义 action 指向的定义 id（仅 actionType==="custom" 时传）
     customActionId?: string;
   }) => Promise<void>;
@@ -453,9 +442,6 @@ export const AdvanceDialog = ({
     () => task.removeSourceBranchOnMerge ?? false,
     [task.removeSourceBranchOnMerge],
   );
-  // V0.6.23：批次进度（最新 plan 拆的批次 + 已 build 哪些）——build 选批 UI 基于它
-  const batchProgress = useMemo(() => computeBatchProgress(task), [task]);
-  const hasBatches = batchProgress.total > 0;
 
   // dialog 打开时模型默认值的「task 派生部分」：跟 resolveSessionModel / runner resume 同口径
   //（最近 action.agentModel → task.model）；都没有返 undefined，由 open-effect 读 settings.defaultModel。
@@ -518,11 +504,6 @@ export const AdvanceDialog = ({
   const [removeSourceBranch, setRemoveSourceBranch] = useState(false);
   // V0.x：联调（dev action）推送方式——direct 直推 / mr 提 PR、默认直推（最快触发流水线）
   const [devPushMode, setDevPushMode] = useState<DevPushMode>("direct");
-  // V0.6.23：build 分批——本次勾选的批次 id（仅 build 且 plan 拆了批次时用、空=未拆/全做）
-  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
-  // V0.6.29：「自由改动（不绑定批次）」显式选项卡——修 bug / 跨批次散改、跟批次勾选互斥
-  // 三态全显式：选批（按批做）/ 自由改动（指令为准、不计进度）/ 都没选（拦提交、语义不明）
-  const [freeFormBuild, setFreeFormBuild] = useState(false);
   // 起新 agent 时用的模型 selection、默认从 settings.defaultModel 拷一份
   // 仅起新 agent（默认）时透传给父组件、勾续用时 ignore（续接 Run 不能换模型）
   const [pickedModel, setPickedModel] = useState<ModelSelection>({ id: "" });
@@ -569,19 +550,8 @@ export const AdvanceDialog = ({
   );
   // 可选模型列表、用 settings.apiKey 按需拉一次、跟 settings page / new-task-dialog 同一套
   const { models: availableModels, fetchModels } = useModels();
-  // 是否已有「有效方案历史」——决定本次 plan 是不是 append（追加补充）。
-  // 实时值：排除 excluded（划除的 action 不进 prompt 上下文、append 判定也不该算它）。
-  const hasPlanHistoryNow = task.actions.some(
-    (a) =>
-      !a.excluded &&
-      (a.type === "plan" ||
-        (a.type === "build" && (a.requestedBatchIds?.length ?? 0) > 0)),
-  );
-  // ref 持实时值——open effect 只在「打开瞬间」读它快照、不进 effect 依赖
-  //（task.actions 进依赖会让 SSE 推 task 时重跑 open effect、把用户已改的表单打回默认）
-  const hasPlanHistoryRef = useRef(hasPlanHistoryNow);
-  hasPlanHistoryRef.current = hasPlanHistoryNow;
-  // ref 持本 task 各仓路径——open effect 读设置页 dev 分支时用、不进 effect 依赖（同 hasPlanHistoryRef 套路）
+  // ref 持本 task 各仓路径——open effect 读设置页 dev 分支时用、不进 effect 依赖
+  //（task.actions 之类进依赖会让 SSE 推 task 时重跑 open effect、把用户已改的表单打回默认）
   const repoPathsRef = useRef(task.repoPaths);
   repoPathsRef.current = task.repoPaths;
   // ref 持脚本仓快照——open effect 请求 host 推导时排除、不进 deps（同 repoPathsRef 套路）
@@ -596,9 +566,6 @@ export const AdvanceDialog = ({
   // 打开瞬间读 task.provider、不把整个 task 塞进 open effect（SSE 刷新会把表单打回默认）
   const taskRef = useRef(task);
   taskRef.current = task;
-  // 打开瞬间快照：本次正在创建的 plan 提交后会进 task.actions、但快照不变——
-  // 首次 plan 提交时（dialog 还 loading）不会误闪「会追加到现有方案」文案
-  const [hasPlanHistory, setHasPlanHistory] = useState(false);
 
   // slash / `@` 菜单是否开着——Dialog 据此拦 Esc（菜单开着时 Esc 只关菜单、别把草稿连窗一起关没）
   const menuOpenRef = useRef(false);
@@ -640,10 +607,6 @@ export const AdvanceDialog = ({
     setRemoveSourceBranch(defaultRemoveSourceBranch);
     // V0.x：联调推送方式每次打开回到默认「直推」
     setDevPushMode("direct");
-    // V0.6.23：build 批次默认不勾选，避免用户回头修 bug 时误提交到下一个未完成批次。
-    // V0.6.29：批次 / 自由改动二选一、都不选拦提交（语义不明）——每次打开都回到「未表态」。
-    setSelectedBatchIds([]);
-    setFreeFormBuild(false);
     // 默认模型 = 本 task 最近 action 用的 → task.model（ref.current、打开瞬间最新、不进 deps 防 SSE 重置）
     // → 当次 getSettings().defaultModel 兜底（含 params）。settings 在这里读、保证拿到最新设置页默认模型。
     const s = getSettings();
@@ -703,8 +666,6 @@ export const AdvanceDialog = ({
       if (db) devMap[p] = db;
     }
     setLiveDevBranches(devMap);
-    // 快照「打开瞬间是否已有方案」——提交后 task.actions 变、快照不变、不误闪 append 文案
-    setHasPlanHistory(hasPlanHistoryRef.current);
     // V0.9：读最新布局偏好（顺序 + 显隐 + 分组）；隐藏项直接不渲染
     const layout = s.actionLayout ?? emptyActionLayout();
     setActionLayout(layout);
@@ -1213,15 +1174,6 @@ export const AdvanceDialog = ({
     if (disabledReason) return false;
     // V0.9：自定义 action 必须选中一个具体定义
     if (actionType === "custom" && !selectedCustomActionId) return false;
-    // V0.6.29：分批 build 必须显式表态——选批 or「自由改动」选项卡、都没选语义不明拦提交
-    if (
-      actionType === "build" &&
-      hasBatches &&
-      selectedBatchIds.length === 0 &&
-      !freeFormBuild
-    ) {
-      return false;
-    }
     return true;
   }, [
     submitting,
@@ -1229,93 +1181,7 @@ export const AdvanceDialog = ({
     disabledReason,
     actionType,
     selectedCustomActionId,
-    hasBatches,
-    selectedBatchIds.length,
-    freeFormBuild,
   ]);
-
-  // V0.6.23：批次卡片点选 toggle（含已做批次、允许返工重选）
-  // V0.6.29：选批跟「自由改动」互斥、点批次自动退出自由改动
-  const toggleBatch = (id: string) => {
-    setFreeFormBuild(false);
-    setSelectedBatchIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
-  };
-
-  // V0.6.29：「自由改动」选项卡 toggle——选中清空批次勾选（互斥）
-  const toggleFreeForm = () => {
-    setFreeFormBuild((prev) => {
-      if (!prev) setSelectedBatchIds([]);
-      return !prev;
-    });
-  };
-
-  const normalBatches = batchProgress.batches.filter(
-    (b) => !b.duplicateOfEffectiveId,
-  );
-  const duplicateBatches = batchProgress.batches.filter(
-    (b) => !!b.duplicateOfEffectiveId,
-  );
-  const normalBatchIds = normalBatches.map((b) => b.effectiveId);
-  const normalBatchIdSet = new Set(normalBatchIds);
-
-  // V0.6.24：全选 / 取消全选切换；疑似重复批次需要用户单独核对，不跟随全选。
-  const allBatchesSelected =
-    normalBatchIds.length > 0 &&
-    normalBatchIds.every((id) => selectedBatchIds.includes(id));
-  const toggleAllBatches = () => {
-    setFreeFormBuild(false);
-    setSelectedBatchIds((prev) => {
-      if (allBatchesSelected) {
-        return prev.filter((id) => !normalBatchIdSet.has(id));
-      }
-
-      return Array.from(new Set([...prev, ...normalBatchIds]));
-    });
-  };
-  const renderBatchChoice = (b: EffectivePlanBatch) => {
-    const done = batchProgress.doneIds.has(b.effectiveId);
-    return (
-      <ChoiceButton
-        key={b.effectiveId}
-        shape="card"
-        selected={selectedBatchIds.includes(b.effectiveId)}
-        onClick={() => toggleBatch(b.effectiveId)}
-        disabled={submitting}
-        className="flex min-w-0 flex-col items-start gap-0.5"
-      >
-        <div className="flex w-full items-center gap-1.5">
-          {/* 标题单行省略；被截断时悬停看全文（批次标题是用户挑批次的主要依据）。
-              走 Tooltip、不用原生 title（规范「Hover 提示」） */}
-          <Tooltip content={b.title}>
-            <span className="min-w-0 truncate text-xs font-medium">
-              {b.title}
-            </span>
-          </Tooltip>
-          <Badge variant="outline" size="xs">
-            #{b.sourceActionN}
-          </Badge>
-          {b.duplicateOfEffectiveId && (
-            <Badge variant="secondary" size="xs">
-              疑似重复
-            </Badge>
-          )}
-          {done && (
-            <Badge variant="secondary" size="xs" className="ml-auto">
-              已做
-            </Badge>
-          )}
-        </div>
-        {/* max-w-full：父级 items-start 下，列方向 flex 的子项宽度 = fit-content（nowrap 文本的整句宽），
-            min-w-0 管不到横向，必须再封顶到父宽，truncate 才截得到 */}
-        <span className="max-w-full min-w-0 truncate text-[11px] text-muted-foreground">
-          {b.rawId} · {TEST_STRATEGY_LABEL[b.testStrategy]}
-          {b.taskRefs.length > 0 ? ` · ${b.taskRefs.join(" / ")}` : ""}
-        </span>
-      </ChoiceButton>
-    );
-  };
 
   const handleSubmit = async () => {
     // actionType 判空给 TS narrow 用（canSubmit 已含该拦截）
@@ -1374,15 +1240,8 @@ export const AdvanceDialog = ({
       attachments,
       // 仅 ship 时传「合并后删源分支」、其它 action 无意义（advance route 据此决定是否落字段）
       removeSourceBranch: actionType === "ship" ? removeSourceBranch : undefined,
-      // 仅 build 且 plan 拆批且选了批次时传；空选不传（V0.6.29 = 自由改动、server 注入「不绑定批次」指令）
-      requestedBatchIds:
-        actionType === "build" && hasBatches && selectedBatchIds.length > 0
-          ? selectedBatchIds
-          : undefined,
       // 仅 dev 传推送方式（direct / mr）
       devPushMode: actionType === "dev" ? devPushMode : undefined,
-      replanMode:
-        actionType === "plan" && hasPlanHistory ? "append" : undefined,
       // V0.9：自定义 action 指向的定义 id（仅 custom）
       customActionId:
         actionType === "custom"
@@ -1499,16 +1358,8 @@ export const AdvanceDialog = ({
                 开启或新建。
               </EmptyHint>
             )}
-            {/* plan 追加提示 / 环境配置缺省提示：有内容才渲染 */}
+            {/* 环境配置缺省提示：有内容才渲染 */}
             <div className="flex flex-col gap-1.5 text-xs text-muted-foreground empty:hidden">
-              {actionType === "plan" && hasPlanHistory ? (
-                <div className="flex items-center gap-1.5">
-                  <Info className="size-3.5 shrink-0 text-muted-foreground/70" />
-                  <span>
-                    本次会追加到现有方案，新增批次会进入「改代码」选择。
-                  </span>
-                </div>
-              ) : null}
               {actionType === "custom" &&
               selectedCustomActionId &&
               customById.get(selectedCustomActionId)?.requiresCompanyEnv ===
@@ -1524,69 +1375,6 @@ export const AdvanceDialog = ({
               ) : null}
             </div>
           </div>
-
-          {/* V0.6.23：build 分批——plan 拆了批次时让用户挑本次做哪几批（默认勾未完成的、不勾的不动）
-              有批次时高度会明显高于六个无附加内置 action；不硬兜底（批次数量不定），接受增高。
-              三层 grid（区块 / 批次列表 / 疑似重复框）都必须写 grid-cols-1：只写 `grid` 时隐式列是 auto，
-              列宽会被 nowrap 的长标题撑到比弹窗内容区还宽，truncate 永远截不到、「全选」和 #N 徽标也被挤出弹窗；
-              grid-cols-1 = minmax(0,1fr)，列宽最小为 0。DialogContent 的 *:min-w-0 只管直接子元素、管不到这几层 */}
-          {actionType === "build" && hasBatches && (
-            <div className="grid grid-cols-1 gap-1.5">
-              {batchProgress.latestPlanMissingBatches && (
-                <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/5 px-3 py-2 text-xs text-warning">
-                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                  <span>
-                    #{batchProgress.latestPlanMissingBatches.n} 方案没有结构化批次，未纳入本次选择。
-                  </span>
-                </div>
-              )}
-              <div className="flex items-center justify-between gap-2">
-                <Label>
-                  本次做哪些批次{" "}
-                  <span className="text-xs font-normal text-muted-foreground">
-                    （共 {batchProgress.total} 批 · 已完成 {batchProgress.done}{" "}
-                    批）
-                  </span>
-                </Label>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={toggleAllBatches}
-                  disabled={submitting}
-                  className="h-6 shrink-0 px-2 text-xs text-muted-foreground"
-                >
-                  {allBatchesSelected ? "取消全选" : "全选"}
-                </Button>
-              </div>
-              <div className="grid grid-cols-1 gap-2">
-                {normalBatches.map(renderBatchChoice)}
-                {duplicateBatches.length > 0 && (
-                  <div className="grid grid-cols-1 gap-1.5 rounded-md border border-dashed bg-muted/20 p-2">
-                    <div className="text-[11px] text-muted-foreground">
-                      疑似重复批次（请核对后再选）
-                    </div>
-                    {duplicateBatches.map(renderBatchChoice)}
-                  </div>
-                )}
-                {/* V0.6.29：自由改动选项卡——多轮后回头修 bug 时忘了哪批 / 跨批次、不绑定批次 */}
-                <ChoiceButton
-                  shape="card"
-                  selected={freeFormBuild}
-                  onClick={toggleFreeForm}
-                  disabled={submitting}
-                  className="flex flex-col items-start gap-0.5"
-                >
-                  <span className="text-xs font-medium">
-                    自由改动（不绑定批次）
-                  </span>
-                  <span className="text-[11px] text-muted-foreground">
-                    改bug / 跨批次散改、范围以指令为准、不计批次进度
-                  </span>
-                </ChoiceButton>
-              </div>
-            </div>
-          )}
 
           {/* 用户指令、选填——飞书/上下文 doc 已经在 super-prompt 里带上、空提交也能跑。
               v1.1.x：换成跟事件流输入条同一个 RichInput（`/` 唤起 skill、`@` 引仓库文件、

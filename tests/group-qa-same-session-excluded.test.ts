@@ -33,8 +33,8 @@ describe("同会话非属主一轮不算旁路问答轮", () => {
   it("问题事件不是旁路问题、也不被事件流隐藏：问与答都以普通消息留在事件流里", () => {
     const [question, answer] = sameSession();
     expect(isGroupQaQuestionEvent(question!)).toBe(false);
-    expect(isHiddenFromEventStream(question!, { isChat: false })).toBe(false);
-    expect(isHiddenFromEventStream(answer!, { isChat: false })).toBe(false);
+    expect(isHiddenFromEventStream(question!)).toBe(false);
+    expect(isHiddenFromEventStream(answer!)).toBe(false);
   });
 
   it("对照：同样形状但没有 groupNonOwnerTurn 标记 → 仍是历史轮（老数据口径不变）", () => {

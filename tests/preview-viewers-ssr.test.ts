@@ -200,26 +200,13 @@ describe("ImageViewer", () => {
 });
 
 describe("SlidesViewer / ArchiveViewer", () => {
-  const slides = [
-    { index: 1, title: "开场", paragraphs: [{ text: "要点一", level: 0 }, { text: "子要点", level: 1 }], notes: "先讲背景", pictureCount: 2 },
-    { index: 2, title: "", paragraphs: [{ text: "只有正文", level: 0 }], notes: "", pictureCount: 0 },
-  ];
-
-  it("幻灯片：当前页标题 / 要点 / 备注 / 图片数，页列表里没标题的页用首段文字", () => {
-    const html = render(createElement(SlidesViewer, { slides, slideCount: 2 }));
-    expect(html).toContain("第 1 / 2 页");
-    expect(html).toContain("开场");
-    expect(html).toContain("要点一");
-    expect(html).toContain("子要点");
-    expect(html).toContain("先讲背景");
-    expect(html).toContain("2 个图片 / 图表");
-    expect(html).toContain("只有正文"); // 第二页在左侧列表里的标签
-    expect(html).toContain("文字大纲（不含版式）");
-  });
-
-  it("幻灯片：被截断时提示总页数；一页都没有也能渲染", () => {
-    expect(render(createElement(SlidesViewer, { slides, slideCount: 500 }))).toContain("共 500 页");
-    expect(render(createElement(SlidesViewer, { slides: [], slideCount: 0 }))).toContain("没有可显示的幻灯片");
+  it("幻灯片：首帧是加载壳（渲染引擎异步加载 + 浏览器里渲染）：有读屏名字、可聚焦，没有翻页工具栏、不是错误态", () => {
+    const html = render(createElement(SlidesViewer, { src: "/api/system/local-file-bytes?path=%2Ftmp%2Fa.pptx&v=1" }));
+    expect(html).toContain("加载中…");
+    expect(html).toContain('aria-label="幻灯片"');
+    expect(html).toContain('tabindex="0"');
+    expect(html).not.toContain("上一页");
+    expect(html).not.toContain("用系统应用打开");
   });
 
   it("压缩包：汇总行 + 过滤框；条目被截断时提示", () => {
@@ -275,7 +262,7 @@ describe("LocalFilePreviewBody 按类型分发", () => {
     expect(body(base({ kind: "markdown", ext: "md", text: "# hi" }))).toMatch(/aria-selected="true"[^>]*>预览</);
     expect(body(base({ kind: "csv", ext: "csv", text: "a,b", table: table() }))).toMatch(/aria-selected="true"[^>]*>表格</);
     expect(body(base({ kind: "xlsx", ext: "xlsx", table: table(), sheetNames: ["A", "B"], sheetIndex: 0 }))).toContain('aria-label="工作表"');
-    expect(body(base({ kind: "pptx", ext: "pptx", slides: [{ index: 1, title: "T", paragraphs: [], notes: "", pictureCount: 0 }], slideCount: 1 }))).toContain("第 1 / 1 页");
+    expect(body(base({ kind: "pptx", ext: "pptx", mediaPath: "/api/system/local-file-bytes?path=%2Fa.pptx" }))).toContain('aria-label="幻灯片"');
     expect(body(base({ kind: "archive", ext: "zip", entries: [{ name: "a.txt", size: 1, compressedSize: 1, isDir: false }], entryCount: 1 }))).toContain("1 个文件");
     expect(body(base({ kind: "image", ext: "png", mediaPath: "/api/local-image?path=%2Fa.png" }))).toContain("/api/local-image?path=%2Fa.png&amp;v=1");
   });
@@ -287,8 +274,9 @@ describe("LocalFilePreviewBody 按类型分发", () => {
     expect(html).not.toContain("<script");
   });
 
-  it("缺必要字段（例如 xlsx 没有 table）→ 退回通用不可预览提示，不白屏", () => {
+  it("缺必要字段（例如 xlsx 没有 table、pptx 没有 mediaPath）→ 退回通用不可预览提示，不白屏", () => {
     expect(body(base({ kind: "xlsx", ext: "xlsx" }))).toContain("无法在此预览此类型文件");
+    expect(body(base({ kind: "pptx", ext: "pptx" }))).toContain("无法在此预览此类型文件");
   });
 
   it("html 不在预览窗里渲染（交给系统浏览器）：真走到预览窗时只当源码看，不出现 iframe / 渲染后的标题", () => {

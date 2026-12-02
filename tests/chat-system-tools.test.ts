@@ -38,12 +38,11 @@ describe("清单对账", () => {
     for (const n of CHAT_OMITTED_SYSTEM_TOOL_NAMES) expect(CHAT_SYSTEM_TOOL_NAMES, n).not.toContain(n);
   });
 
-  it("不挂的就是 task / action 容器专用的 5 个", () => {
+  it("不挂的就是 task / action 容器专用的 4 个", () => {
     expect(sorted(CHAT_OMITTED_SYSTEM_TOOL_NAMES)).toEqual([
       "advance_next",
       "notify_group_testers",
       "set_feishu_testers",
-      "set_plan_batches",
       "submit_work",
     ]);
   });

@@ -11,7 +11,6 @@ import {
   isViewedStale,
   loadViewed,
   markViewed,
-  pruneViewed,
   saveViewed,
   unmarkViewed,
   viewedNamespace,
@@ -288,7 +287,7 @@ describe("isViewed / isViewedStale：签名失效", () => {
   });
 });
 
-describe("markViewed / unmarkViewed / pruneViewed", () => {
+describe("markViewed / unmarkViewed", () => {
   it("markViewed 返回新对象、不改入参", () => {
     const base: ViewedMap = Object.freeze({ a: "1" });
     const next = markViewed(base, "b", "2");
@@ -332,17 +331,6 @@ describe("markViewed / unmarkViewed / pruneViewed", () => {
     expect(unmarkViewed(base, "zzz")).toEqual({ a: "1" });
   });
 
-  it("pruneViewed 只保留 liveKeys 里的条目（保序），不改入参", () => {
-    const base: ViewedMap = Object.freeze({ a: "1", b: "2", c: "3" });
-    const next = pruneViewed(base, new Set(["c", "a", "not-in-map"]));
-    expect(next).toEqual({ a: "1", c: "3" });
-    expect(Object.keys(next)).toEqual(["a", "c"]);
-    expect(base).toEqual({ a: "1", b: "2", c: "3" });
-  });
-
-  it("pruneViewed：liveKeys 为空 → 全清", () => {
-    expect(pruneViewed({ a: "1" }, new Set())).toEqual({});
-  });
 });
 
 describe("原型安全：__proto__ key", () => {

@@ -3,14 +3,14 @@
  *
  * 职责（全部是纯函数 / 只读文件、不碰运行时状态）：
  *   - prompt 模板渲染（fillTemplate / renderSuperPromptTemplate / loadActionPrompt）
- *   - super-prompt 拼装（buildSuperPrompt + 各 render 段）
- *   - [NEXT_ACTION] directive 构造（buildNextActionDirective + 批次 / replan / dev 指令段）
+ *   - super-prompt 拼装（buildSuperPromptWithBudget + 各 render 段）
+ *   - [NEXT_ACTION] directive 构造（buildNextActionDirective + dev 指令段）
  *   - task 字段热更快照 / diff（captureTaskFieldsSnapshot / buildTaskUpdateHint）
  *
  * 依赖方向（保证无环）：只依赖 task-fs / 各 prompt 片段模块 / types、不 import task-runner / task-stream。
  */
 
-import { promises as fs } from "node:fs";
+import { promises as fs, statSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -18,6 +18,7 @@ import {
   getActionsDir,
   getEventsLogPath,
   getTaskWorkspaceDir,
+  taskDir,
 } from "./task-fs-core";
 import { renderContextDocsSection } from "./context-docs-prompt";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
@@ -27,6 +28,7 @@ import { desktopPromptSection } from "./desktop/prompt";
 import { detectAgentShellKind, type AgentShellKind } from "./agent-shell";
 import { GITLAB_TOKEN_ENV_NAME } from "./git-token-env";
 import { formatRepoSectionForPrompt, repoTail } from "@/lib/path-utils";
+import { resolveFlowLock } from "@/lib/flow-mutex";
 import { resolveReqId } from "@/lib/req-id";
 import {
   getTaskCwd,
@@ -39,11 +41,15 @@ import {
 } from "./task-worktrees";
 import { renderLightweightDailySection } from "@/lib/lightweight-task";
 import {
+  attachActionsToSkills,
   readSkillBodyByName,
   renderAppSkillsDirHint,
+  renderSkillActionLine,
   renderSkillsForPrompt,
+  SKILL_ACTION_LEGEND,
   type SkillEntry,
 } from "./skills-loader";
+import { formatCustomActionRosterItems } from "./advance-chain";
 import { readAppRulesForPrompt } from "./cursor-config";
 import { listAppRules } from "./app-rules";
 import {
@@ -59,12 +65,7 @@ import type {
   ActionType,
   Task,
 } from "@/lib/types";
-import { TEST_STRATEGY_LABEL } from "@/lib/types";
-import {
-  computeBatchProgress,
-  mrKindOf,
-  mrTargetBranchOf,
-} from "@/lib/task-display";
+import { mrKindOf, mrTargetBranchOf } from "@/lib/task-display";
 import { buildNextActionHead } from "@/lib/protocol-signals";
 import {
   isTestingRequirementTask,
@@ -154,7 +155,7 @@ export const buildGitlabAccessDirective = (
 export const buildLarkCliAuthMissingRule = (): string =>
   [
     "## 飞书 CLI（lark-cli）登录兜底",
-    `- **身份缺失**（auth status / 业务命令报 identity missing / 未登录）：主动告知用户，并询问是否代为执行登录；用户同意后再走 split-flow（\`auth login --no-wait --json\` → 把 verification_url + 二维码图贴进回复 → 等用户说完成后再 \`--device-code\` 收尾）。`,
+    `- **身份缺失**（auth status / 业务命令报 identity missing / token_missing / 未登录）：主动告知用户，并询问是否代为执行登录；用户同意后再走 split-flow（\`auth login --no-wait --json\` → 把 verification_url + 二维码图贴进回复 → 等用户说完成后再 \`--device-code\` 收尾）。`,
   ].join("\n");
 
 // ----------------- prompt 预算裁剪（B2 分级版） -----------------
@@ -171,12 +172,16 @@ export type SuperPromptBudgetInfo = {
   budget: number;
 };
 
-/** skills 压缩版：结构不变、desc 截 100 字（首版不做按 action 过滤） */
-const renderSkillsCompressed = (skills: SkillEntry[]): string => {
+/**
+ * skills 压缩版：结构不变、desc 截 100 字（首版不做按 action 过滤）。
+ * action 行与段首说明**不压缩**：它是 AI 能不能推进自定义 action 的唯一线索，只占一行。
+ */
+export const renderSkillsCompressed = (skills: SkillEntry[]): string => {
   if (skills.length === 0) return renderSkillsForPrompt(skills);
   const lines: string[] = [
     "相对路径解析：SKILL.md 正文里的 `templates/` `references/` `scripts/` 等相对路径都在该 skill `path` 所在目录下、用 `read` 读；`kbRoot` 只用来解析 `knowledge-base/…` 这类库内路径。",
     renderAppSkillsDirHint(),
+    ...(skills.some((s) => s.action) ? [SKILL_ACTION_LEGEND] : []),
     "（以下 desc 已因 prompt 预算压缩为 100 字，需要完整版用 read 读对应 SKILL.md）",
     "",
   ];
@@ -186,9 +191,49 @@ const renderSkillsCompressed = (skills: SkillEntry[]): string => {
     lines.push(`- **${s.name}**`);
     lines.push(`  desc: ${short}`);
     lines.push(`  path: ${s.absPath}`);
+    if (s.action) lines.push(renderSkillActionLine(s.action));
     if (s.kbRoot) lines.push(`  kbRoot: ${s.kbRoot}`);
   }
   return lines.join("\n");
+};
+
+/**
+ * 任务会话的 skill 索引：给「挂成了推进 action」的 skill 标上 action（label + custom_action_id）。
+ *
+ * 为什么：AI 只知道用户嘴里的「上线审查」，不知道它是推进面板里的一个 action、更不知道 id，`advance_next` 就不敢调
+ * （2026-11-23 实例：AI 已读到 `.flowship-action.json`，仍说「没有清单、调了是猜」）。
+ * 清单与推进面板同源（listVisibleCustomActions）：被关闭的 skill / 旧格式 / 团队规范关时的 knowledge action 不会出现。
+ *
+ * 只在**任务会话**用（聊天没有 advance_next，调用方不要给 chat-runner 套这个）。
+ * fail-open：读不到清单就原样返回，标注失败不能拖垮会话启动。空索引直接返回，不去读盘。
+ */
+export const annotateSkillsWithActions = async (
+  skills: SkillEntry[],
+): Promise<SkillEntry[]> => {
+  if (skills.length === 0) return skills;
+  try {
+    const { listVisibleCustomActions } = await import("./advance-options");
+    return attachActionsToSkills(skills, await listVisibleCustomActions());
+  } catch (err) {
+    console.warn("[task-prompts] skill 索引标注 action 失败（按未标注处理）：", err);
+    return skills;
+  }
+};
+
+/**
+ * one-shot（飞书私聊）提示词里「当前可推进的自定义 action」一行；空清单 / 读不出来 → 空串（调用方整行不加）。
+ * one-shot 每轮重建提示词，这里是当轮现读的，不会过期；任务会话的索引在会话创建时固化，走 {@link annotateSkillsWithActions}。
+ */
+export const renderCustomActionRosterLine = async (): Promise<string> => {
+  try {
+    const { listVisibleCustomActions } = await import("./advance-options");
+    const defs = await listVisibleCustomActions();
+    if (defs.length === 0) return "";
+    return `- 当前可推进的自定义 action（用户点名要跑哪个，\`custom_action_id\` 直接填括号里的 id）：${formatCustomActionRosterItems(defs)}`;
+  } catch (err) {
+    console.warn("[task-prompts] 读自定义 action 清单失败（提示词里不列）：", err);
+    return "";
+  }
 };
 
 /** rules 压缩版：全文→标题列表+按需读路径（拿不到列表就退回截断） */
@@ -234,25 +279,25 @@ const renderContextDocsCompact = (task: Task): string => {
 
 /** actionHistory 压缩版：只留 id/type/status/artifact 索引、用户指令略去 */
 const renderActionHistoryCompact = (task: Task): string => {
-  const visible = task.actions.filter((a) => !a.excluded);
-  if (visible.length <= 1) return "（这是 task 的第一个 action、无历史）";
+  if (task.actions.length <= 1) return "（这是 task 的第一个 action、无历史）";
   const lines: string[] = [
     "以下是已完成 / 进行中的历史 action（已因预算压缩、只留索引，用户指令已略去）：",
   ];
-  for (const a of visible) {
+  for (const a of task.actions) {
     const artifactBit = a.artifactPath ? ` artifact=\`${a.artifactPath}\`` : "";
     lines.push(`  - \`${a.id}\` n=${a.n} type=${a.type} status=${a.status}${artifactBit}`);
   }
-  lines.push(
-    "",
-    "需要参考时用 SDK 内置 `read` 工具读 artifactPath（路径相对 task 根、agent cwd 是仓库、用绝对路径如下表）：",
-  );
-  for (const a of visible) {
-    if (!a.artifactPath) continue;
-    lines.push(`  - \`${getActionArtifactPath(task.id, a.n, a.type)}\``);
-  }
+  lines.push("", artifactReadHint(task));
   return lines.join("\n");
 };
+
+/**
+ * 历史 action 段的「怎么读 artifact」说明（完整版 / 压缩版共用）。
+ * 只写一次 task 根的绝对路径：行内 `artifact=` 已是相对 task 根的路径，agent 自己拼即可——
+ * 不再逐条列绝对路径表（那张表随 action 数线性增长、且与 artifact= 同义）。
+ */
+const artifactReadHint = (task: Task): string =>
+  `需要参考时用 SDK 内置 \`read\` 工具读 artifact：绝对路径 = \`${taskDir(task.id)}\` + 上面 \`artifact=\` 的相对路径（agent cwd 是仓库、不能直接 cd 到 task 根、别用相对路径）。`;
 
 /** 通用 2 行压缩（gitlab/lark/companyEnv）：空段/超短段返回 undefined 表示不压缩 */
 const compressToTwoLines = (
@@ -264,7 +309,6 @@ const compressToTwoLines = (
   if (lines.length <= 3) return undefined;
   return [...lines.slice(0, 2), `（…已因 prompt 预算压缩为2行，${hint}）`].join("\n");
 };
-
 
 // ----------------- prompt 模板渲染 -----------------
 
@@ -376,6 +420,57 @@ export const shouldUseShipUpdatePlaybook = (
   return (task.mrs ?? []).some((mr) => isReusableShipMr(task, action, mr));
 };
 
+// ----------------- playbook 条件块 -----------------
+
+/**
+ * playbook 里的条件块：`<!--@name-->` … `<!--@/name-->`（开 / 闭标记各占一行、放在代码围栏外、块之间不嵌套）。
+ * name 在 active 里 → 只去掉两行标记、内容原样保留；不在 → 整块（含标记行）删掉。
+ *
+ * 用途：同一份 playbook 里「本次任务只会用到其中一部分」的块——dev 的「直推 / 提 PR」两套流程
+ * （本次走哪套由 action.devPushMode 钉死）、ship / dev 的「WK 源分支」段（只对走 wk 主流程的 task 有意义）。
+ * 没被选中的块不进 agent 上下文、省 token；原文件里这些标记只是 HTML 注释，
+ * 所以直接读原文件的测试、以及 ship-update 读全量 ship 原文都不受影响。
+ */
+export const applyPlaybookConditionals = (
+  tpl: string,
+  active: ReadonlySet<string>,
+): string =>
+  tpl.replace(
+    // \r?\n：Windows 检出（autocrlf）的 CRLF 文件也要认得出标记行
+    /^<!--@(\w+)-->\r?\n([\s\S]*?)^<!--@\/\1-->(?:\r?\n)?/gm,
+    (_m, name: string, body: string) => (active.has(name) ? body : ""),
+  );
+
+/**
+ * dev action 这次走哪种推送方式：只有明确是 `"mr"` 才算提 PR，其它（缺省 / 老数据里的脏值）一律直推。
+ * playbook 条件块（playbookConditionFlags）与 `[DEV_PUSH_MODE]` 指令（buildDevDirective）都从这一处取，
+ * 两边各判各的会在脏值上悄悄分叉（playbook 带直推流程、指令却说提 PR）。
+ */
+export const resolveDevPushMode = (
+  action: Pick<ActionRecord, "devPushMode">,
+): "direct" | "mr" => (action.devPushMode === "mr" ? "mr" : "direct");
+
+/**
+ * 本次 action 的 playbook 条件块开关（纯函数、可单测）。
+ *
+ * - `direct` / `mr`：仅 dev action，取自 resolveDevPushMode（与 buildDevDirective 同一处、缺省直推）；
+ * - `wk`：task 填了 REQ-ID，或主流程已锁定到 wk（resolveFlowLock、与 submit_mr 的 WK 源分支校验同一判定）。
+ *   取 OR 是保守口径：宁可多带这一段、也不让走 WK 的任务读不到源分支规则。
+ */
+export const playbookConditionFlags = (
+  task: Pick<Task, "actions" | "reqId">,
+  action: Pick<ActionRecord, "type" | "devPushMode">,
+): Set<string> => {
+  const flags = new Set<string>();
+  if (action.type === "dev") {
+    flags.add(resolveDevPushMode(action));
+  }
+  if (resolveReqId(task) || resolveFlowLock(task.actions ?? []) === "wk") {
+    flags.add("wk");
+  }
+  return flags;
+};
+
 // 加载某个 action 的 prompt、填模板变量
 // V0.6 模板可用占位符：
 //   {{taskId}} / {{taskTitle}} / {{repoPath}}（effective cwd）
@@ -402,7 +497,10 @@ export const loadActionPrompt = async (
   const file = shouldUseShipUpdatePlaybook(task, action)
     ? SHIP_UPDATE_PROMPT_FILE
     : ACTION_PROMPT_FILE[action.type];
-  const tpl = await loadFileSafe(file);
+  const tpl = applyPlaybookConditionals(
+    await loadFileSafe(file),
+    playbookConditionFlags(task, action),
+  );
   return fillTemplate(tpl, vars);
 };
 
@@ -496,9 +594,6 @@ export type BuildSuperPromptInput = {
   attachedImagePaths?: string[];
   attachedFilePaths?: string[];
   branchCheckoutHint?: string;
-  batchDirective?: string;
-  // V0.8.12 A：plan append 硬指令（已分批 task 追加需求时拼进首个 NEXT_ACTION）
-  replanDirective?: string;
 };
 
 /** B2：带预算裁剪的组装（L0/L1 永不整段删、L3→L2 顺序裁、超了 fail-open） */
@@ -529,8 +624,9 @@ export const buildSuperPromptWithBudget = async (
   budget: number = PROMPT_BUDGET_BYTES,
   /**
    * 是否 Cursor 后端（调用方用 isCursorProvider(providerId)）。默认 true = 保持旧行为。
-   * Cursor：带「Cursor 账号级 User Rules 忽略声明」+ 补「项目规则（必读）」（Cursor 链路不会自动加载 AGENTS.md）；
-   * pi / 自定义后端：两段都不注入（它们既没有账号级规则注入，resource-loader 又会自动带 AGENTS.md）。
+   * Cursor：带「Cursor 账号级 User Rules 忽略声明」+ 补「项目规则（必读）」（Cursor 链路不会自动加载任何 AGENTS.md，有几个列几个）；
+   * pi / 自定义后端：不带账号级声明（它们没有账号级规则注入）；「项目规则」只补 resource-loader 够不着的——
+   * 它只从 cwd 往上找，所以单仓（cwd = 仓库根）不补，多仓（各仓根都在公共父目录下面）照样要列（审代码 r28 P2-3）。
    */
   isCursorBackend = true,
 ): Promise<SuperPromptBudgetInfo> => {
@@ -558,9 +654,8 @@ export const buildSuperPromptWithBudget = async (
   const repoSection = renderRepoSection(task);
   const repoBranchSection = renderRepoBranchSection(task);
   const cursorAccountRulesNote = isCursorBackend ? CURSOR_ACCOUNT_RULES_NOTE : "";
-  const projectRulesSection = isCursorBackend ? await renderProjectRulesSection(task) : "";
+  const projectRulesSection = await renderProjectRulesSection(task, isCursorBackend);
   const docCount = task.contextDocs?.length ?? 0;
-  const visibleActions = task.actions.filter((a) => !a.excluded);
   const skillNames = skills.map((s) => s.name);
 
   const tinyFixed = [
@@ -644,7 +739,7 @@ export const buildSuperPromptWithBudget = async (
     {
       name: "actionHistorySection", tier: 3, content: actionHistorySection, bytes: promptBytesOf(actionHistorySection),
       compressedContent: renderActionHistoryCompact(task), compressedBytes: promptBytesOf(renderActionHistoryCompact(task)),
-      droppedPlaceholder: `（历史 action 共 ${visibleActions.length} 个，已因 prompt 预算整段裁剪；需要时用 read 读 ${getActionsDir(task.id)} 下的 <n>-<type>.md）`,
+      droppedPlaceholder: `（历史 action 共 ${task.actions.length} 个，已因 prompt 预算整段裁剪；需要时用 read 读 ${getActionsDir(task.id)} 下的 <n>-<type>.md）`,
     },
   ];
 
@@ -697,69 +792,21 @@ export const buildSuperPromptWithBudget = async (
   };
 };
 
-/** 兼容入口：行为与原来一致（默认预算下组装，超了按分级裁） */
-export const buildSuperPrompt = async (
-  task: Task,
-  skills: SkillEntry[],
-  firstNextAction: BuildSuperPromptInput,
-  /**
-   * 飞书 / 设置推导的「用户身份」行（调用方 await resolveUserIdentityForPrompt 后传入）。
-   * 有则插入「任务基本信息」；空串整行不注入。
-   * 已含 `- 发起人：…` 前缀；空串 = 未登录 / 查不到、整行不注入（不塞「（未提供）」）。
-   * 故意不在本函数里打 meegle——保持纯拼装、网络失败不堵模板渲染。
-   */
-  userIdentityLine = "",
-  /**
-   * GitLab 访问段（调用方：settings 有 gitToken 时用 buildGitlabAccessDirective 产出；否则空串）。
-   * 空串 = 整段不注入（renderSuperPromptTemplate 保留字面空）。
-   */
-  gitlabAccessSection = "",
-  /**
-   * lark-cli 身份缺失登录兜底（常驻；调用方用 buildLarkCliAuthMissingRule）。
-   */
-  larkCliAuthSection = "",
-  /**
-   * 公司环境常驻声明（有 servers/PG 实质配置时非空；调用方用 loadCompanyEnvBriefSection）。
-   */
-  companyEnvBriefSection = "",
-): Promise<string> => {
-  const r = await buildSuperPromptWithBudget(
-    task,
-    skills,
-    firstNextAction,
-    userIdentityLine,
-    gitlabAccessSection,
-    larkCliAuthSection,
-    companyEnvBriefSection,
-  );
-  return r.prompt;
-};
-
 // 起 Run 时把已有 action history 一并 inject、agent 知道之前做过啥
 // 首次启动 task（actions 只有刚 append 的那一条）时返回「无历史」段
 const renderActionHistorySection = (task: Task): string => {
-  // 软删核心：excluded（用户划除）的 action 不进 agent 上下文——不列摘要、不引导 read artifact。
-  // 这个函数是 agent 上下文的主来源、过滤掉就治本了「冗余/跑歪 action 污染后续推进」。
-  const visible = task.actions.filter((a) => !a.excluded);
-  if (visible.length <= 1) {
+  if (task.actions.length <= 1) {
     return "（这是 task 的第一个 action、无历史）";
   }
   const lines: string[] = ["以下是已完成 / 进行中的历史 action（按时间正序）："];
-  for (const a of visible) {
+  for (const a of task.actions) {
     const artifactBit = a.artifactPath ? ` artifact=\`${a.artifactPath}\`` : "";
     lines.push(`  - \`${a.id}\` n=${a.n} type=${a.type} status=${a.status}${artifactBit}`);
     if (a.userInstruction && a.userInstruction.trim().length > 0) {
       lines.push(`    用户指令：${a.userInstruction.slice(0, 200)}`);
     }
   }
-  lines.push(
-    "",
-    "需要参考时用 SDK 内置 `read` 工具读 artifactPath（路径相对 task 根、agent cwd 是仓库、不能直接 cd 到 task 根、用绝对路径如下表）：",
-  );
-  for (const a of visible) {
-    if (!a.artifactPath) continue;
-    lines.push(`  - \`${getActionArtifactPath(task.id, a.n, a.type)}\``);
-  }
+  lines.push("", artifactReadHint(task));
   return lines.join("\n");
 };
 
@@ -807,7 +854,7 @@ export const renderRepoSection = (task: Task): string => {
     ...branchLines,
     "  - 任务分支已由系统检出好——**禁止自己 checkout / 切换分支**、也不要 cd 到原仓库目录去改代码",
     "  - git 命令（diff / add / commit / push / fetch）在 worktree 里照常用、跟原仓库共享同一 git 数据库",
-    "  - 依赖：系统后台克隆原仓库的依赖目录；克隆期间 `node_modules` 不存在属正常、别抢着 install；克隆失败 / 其它生态（如 Python venv）才自行装；有末尾「依赖准备状态」提示则以它为准",
+    "  - 依赖：系统后台克隆原仓库的依赖目录；克隆失败 / 其它生态（如 Python venv）才自行装；有末尾「依赖准备状态」提示则以它为准",
   ].join("\n");
 };
 
@@ -818,34 +865,86 @@ export const renderRepoSection = (task: Task): string => {
  * 只有 Cursor 后端才有这个注入；pi / 自定义后端不走 Cursor 账号，这句对它们是纯噪音，调用方按 isCursorBackend 决定注不注入。
  */
 export const CURSOR_ACCOUNT_RULES_NOTE =
-  "> ⚠️ 如果上下文里还出现了**Cursor 账号级 User Rules**（典型如「必须调用 cursor-feedback」「多调度 subagents」）——那是宿主 Cursor 账号的 IDE 配置、随 API key 被平台注入、**不适用于 Flowship**、一律忽略（这里没有 cursor-feedback 这类工具）。本产品你要遵守的用户规则**只有上面这一节**。";
+  "> ⚠️ 如果上下文里还出现了**Cursor 账号级 User Rules**（典型如「必须调用 cursor-feedback」「多调度 subagents」）——那是宿主 Cursor 账号的 IDE 配置、随 API key 被平台注入、**不适用于 Flowship**、一律忽略（这里没有 cursor-feedback 这类工具）。本产品你要遵守的用户规则**只有「用户规则（必遵守）」那一节**。";
 
 /**
- * task 的「项目规则（必读）」段（仅 Cursor 后端用）。
- * Cursor 链路 `settingSources: []`（不加载 .cursor/ 与项目配置），仓库根的 AGENTS.md 不会自动进入上下文；
- * pi 链路的 resource-loader 会自动发现并注入，所以非 Cursor 后端不补。chat 侧有同样的补丁（chat-runner 的「项目规则（必读）」）。
- * 只列实际存在 AGENTS.md 的工作路径（getTaskWorkRepoPaths：隔离任务是 worktree 路径 = agent 实际干活的目录）；
- * 一个都没有 = 空串、整段不注入（同 gitlabAccessSection 的约定）。
+ * 一个仓库里「项目规则文件」的候选名，顺序与 pi `loadContextFileFromDir` 里的 AGENTS 家族一致
+ * （pi 每个目录只取第一个存在的：AGENTS.override.md → AGENTS.md → AGENTS.MD → CLAUDE.md → CLAUDE.MD）。
+ * 口径对齐的原因：同一目录里有 override 时 pi 加载的是它、不是 AGENTS.md——只认 AGENTS.md 的话，会「自以为 pi 已经带了 AGENTS.md」（单仓）
+ * 或「列了被 override 顶掉的 AGENTS.md、漏了真正生效的那份」（多仓 / Cursor）（第 38 轮评审 P3-8）。
+ * **只取 AGENTS 家族、不含 CLAUDE.md / CLAUDE.MD**：它们不在 Flowship 的「项目规则」机制里——单仓 + pi 时 pi 会自己带上（cwd 就是仓库根），
+ * 其余情况（Cursor、多仓）没人补。这是有意不扩的范围（要不要认 CLAUDE.md 是产品决定：会让一批只有 CLAUDE.md 的仓库突然多一段「必读」）。
  */
-export const renderProjectRulesSection = async (task: Task): Promise<string> => {
-  const found: string[] = [];
-  for (const repoPath of getTaskWorkRepoPaths(task)) {
-    const file = path.join(repoPath, "AGENTS.md");
+export const PROJECT_RULES_FILE_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD"] as const;
+
+/** 仓库目录里生效的项目规则文件（绝对路径）；一个都没有 / 读不到 = null（fail-open，不为此挡住起 Run）。与 pi 一样跳过「名字对但不是文件」的候选 */
+export const findProjectRulesFile = (dir: string): string | null => {
+  for (const name of PROJECT_RULES_FILE_CANDIDATES) {
+    const file = path.join(dir, name);
     try {
-      await fs.access(file);
-      found.push(file);
+      if (statSync(file).isFile()) return file;
     } catch {
-      // 没有 / 读不到：不列（fail-open，不为此挡住起 Run）
+      // 没有 / 读不到：试下一个
     }
   }
-  if (found.length === 0) return "";
+  return null;
+};
+
+/**
+ * 这个项目规则文件（`findProjectRulesFile` 挑出来的那份）会不会被 pi 的 resource-loader 自动带进上下文。
+ * pi 的 `loadProjectContextFiles` 只从 **cwd 本身一路往上**找（node_modules/@earendil-works/pi-coding-agent/dist/core/resource-loader.js），
+ * cwd 的**子目录**里的不会找：单仓 = cwd 就是仓库根 → 会带上；多仓 = cwd 是各仓的公共父目录（隔离任务是 worktrees/<taskId> 容器），
+ * 各仓根的项目规则文件都在它下面 → 一个都带不上。此前整个「项目规则」按后端一刀切（pi 一律不补），多仓 pi 任务就全程看不到各仓约定（审代码 r28 P2-3）。
+ * 只按目录关系判：挑文件的候选顺序与 pi 一致（见 PROJECT_RULES_FILE_CANDIDATES），所以「目录在 cwd 及其祖先」⇔「pi 带的就是我们挑的这份」。
+ */
+export const isAutoLoadedByPi = (agentsFile: string, cwd: string): boolean => {
+  // 文件所在目录 = cwd 或 cwd 的祖先 ⇔ 从该目录走到 cwd 的相对路径不往上跳
+  const rel = path.relative(path.dirname(agentsFile), cwd);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+/**
+ * 哪些（已确认存在的）AGENTS.md 要在 prompt 里补「必读」（task / chat 共用）：
+ * - Cursor：`settingSources: []`（不加载 .cursor/ 与项目配置），一个都不会自动进上下文 → 全补；
+ * - pi / 自定义后端：只补它的 resource-loader 够不着的（见 isAutoLoadedByPi），够得着的再补就重复了。
+ */
+export const selectProjectRulesFiles = (
+  existingAgentsFiles: string[],
+  cwd: string,
+  isCursorBackend: boolean,
+): string[] =>
+  isCursorBackend ? existingAgentsFiles : existingAgentsFiles.filter((f) => !isAutoLoadedByPi(f, cwd));
+
+/**
+ * 「项目规则（必读）」段的文案（task / chat 同一份；一个文件都没有 = 空串、整段不注入，同 gitlabAccessSection 的约定）。
+ * 触发时机两头都写：chat 常常只是答疑、不改代码，只写「动手改前」会让它回答仓库问题时跳过约定（此前 chat 自己的文案是「回复涉及该仓库前必读」，
+ * r28 并成单一源时被改成了「动手改前」，第 38 轮评审 P3-8）；task 里同样会被问到仓库相关的问题。
+ */
+export const formatProjectRulesSection = (files: string[]): string => {
+  if (files.length === 0) return "";
   return [
     "## 项目规则（必读）",
     "",
-    "仓库里的 `AGENTS.md` 是项目级约定、不会自动进入你的上下文。动手改某个仓库的代码 / 文档前，必须先用 read 工具读一次它并遵守其约定：",
+    "仓库里的 `AGENTS.md`（或同目录的 `AGENTS.override.md`）是项目级约定、不会自动进入你的上下文。回答涉及某个仓库的问题、或动手改它的代码 / 文档前，必须先用 read 工具读一次它并遵守其约定：",
     "",
-    ...found.map((f) => `- \`${f}\``),
+    ...files.map((f) => `- \`${f}\``),
   ].join("\n");
+};
+
+/**
+ * task 的「项目规则（必读）」段。
+ * 只列实际存在 AGENTS.md 的工作路径（getTaskWorkRepoPaths：隔离任务是 worktree 路径 = agent 实际干活的目录）；
+ * 哪些要补按后端区分（selectProjectRulesFiles），cwd 用 getTaskCwd——和 Agent.create 起的 cwd 同一个口径。
+ * chat 侧用同样的 selectProjectRulesFiles / formatProjectRulesSection（chat-runner 的 buildInitialPrompt）。
+ * 默认 isCursorBackend = true：保持旧行为（旧调用方没传 = 按 Cursor 列全部）。
+ */
+export const renderProjectRulesSection = async (task: Task, isCursorBackend = true): Promise<string> => {
+  const found: string[] = [];
+  for (const repoPath of getTaskWorkRepoPaths(task)) {
+    const file = findProjectRulesFile(repoPath); // 没有 / 读不到 = null：不列（fail-open，不为此挡住起 Run）
+    if (file) found.push(file);
+  }
+  return formatProjectRulesSection(selectProjectRulesFiles(found, getTaskCwd(task), isCursorBackend));
 };
 
 /**
@@ -980,150 +1079,30 @@ export const buildTaskUpdateHint = (
   ].join("\n");
 };
 
-// ----------------- directive 构造（批次 / review 范围 / replan / dev 推送） -----------------
+// ----------------- directive 构造（dev 推送） -----------------
 
-// 构造 build 的「本次做哪批」指令段（注入 NEXT_ACTION、放用户指令之后）
-//
-// - 无批次（plan 没拆 / 没 plan）→ undefined、不注入本段、build 退化「做全部」老流程
-// - requestedBatchIds 空（V0.6.29 批次选填）→「自由改动」指令——修 bug / 跨批次散改、
-//   只做用户指令里的事、不开做未完成批次、不计批次进度（老语义「空=全做」已废、想全做点全选）
-// - 进度（累计 X/Y 批）派生自 computeBatchProgress、纯算不存计数器
-export const buildBatchDirective = (
-  task: Task,
-  requestedBatchIds?: string[],
-): string | undefined => {
-  const { batches, doneIds, total } = computeBatchProgress(task);
-  if (batches.length === 0) return undefined;
-
-  // V0.6.29：用户没勾批次 = 自由改动（多见于多轮之后回头修 bug、忘了 / 不属于哪个批次）
-  if (!requestedBatchIds || requestedBatchIds.length === 0) {
-    const doneCount = batches.filter((b) => doneIds.has(b.effectiveId)).length;
-    return [
-      `[BUILD_BATCHES] 本需求 plan 共拆 ${total} 个批次（已完成 ${doneCount}/${total}）、但**本次 build 不绑定批次**——用户没有勾选批次、这是一次自由改动（修 bug / 跨批次散改）：`,
-      "- **范围**：只做用户指令里点到的事、范围以指令为准",
-      "- **不要顺手开做未完成批次**——批次推进要用户在推进 dialog 里显式勾选、不归这次",
-      "- **进度**：本次不计入批次进度、artifact 总览「本次完成批次」写「无（自由改动）」",
-    ].join("\n");
-  }
-
-  const selected = batches.filter((b) => requestedBatchIds.includes(b.effectiveId));
-  if (selected.length === 0) return undefined;
-
-  const isAll = selected.length === batches.length;
-  const afterIds = new Set([...doneIds, ...selected.map((b) => b.effectiveId)]);
-  const afterDone = batches.filter((b) => afterIds.has(b.effectiveId)).length;
-
-  const lines: string[] = [
-    `[BUILD_BATCHES] 本需求 plan 共拆 ${total} 个批次、本次 build 只做下面 ${selected.length} 个${
-      isAll ? "（= 全部批次）" : "（挑批：其它批次的 task 这次一行都不要碰）"
-    }：`,
-  ];
-  for (const b of selected) {
-    const redo = doneIds.has(b.effectiveId)
-      ? "　⚠️ 这批之前 build 过、本次是返工"
-      : "";
-    lines.push(
-      `  - [${b.rawId} / 来源方案 #${b.sourceActionN}] ${b.title}　测试策略=${TEST_STRATEGY_LABEL[b.testStrategy]}　含：${
-        b.taskRefs.length > 0 ? b.taskRefs.join(" / ") : "见 plan §5"
-      }${redo}`,
-    );
-  }
-  lines.push(
-    "",
-    "分批 build 规则：",
-    "- **范围**：只做上面列出批次对应的 plan §5 task、属于其它批次的 task 这次不要碰",
-    "- **测试策略**：TDD 批先写测试看红 → 实现到绿；实现后测试批先实现再补关键路径；免测批跳过测试",
-    "- **留痕**：build artifact 总览写明「本次完成批次：<id 列表>」、给 review / 进度核对用",
-    `- **进度**：做完本次累计 ${afterDone}/${total} 批${
-      afterDone >= total
-        ? "（全部批次做完、后续可推整体 review 看批次之间是否打架）"
-        : ""
-    }`,
-  );
-  return lines.join("\n");
-};
-
-// 构造 review 的「本次复核范围」指令段（注入 NEXT_ACTION、放用户指令之后）
-//
-// 大需求分批 build 时、review 分两层：增量（还有批次没做完、聚焦新批 + 衔接）vs
-// 集成（全部批次做完、重点查批次之间打不打架）。这里纯派生进度、给 agent 明确信号、
-// 省得它自己猜「这次该增量还是全量」（对应用户原始疑问）。
-// - 无批次 → undefined、常规单次 review、不注入本段
-export const buildReviewScopeDirective = (task: Task): string | undefined => {
-  const { total, done } = computeBatchProgress(task);
-  if (total === 0) return undefined;
-  const allDone = done >= total;
-  return [
-    `[REVIEW_SCOPE] 本需求 plan 分了 ${total} 批 build、目前已完成 ${done}/${total} 批。`,
-    allDone
-      ? "→ 本次按**集成 review**：常规差值 + bug 复审之外、重点查「批次之间是否打架」（接口对接 / 数据流 / 重复实现 / 类型冲突）。详见 review prompt §4.5。"
-      : `→ 本次按**增量 review**：聚焦最近 build 的批次改动、并检查它跟已完成批次的衔接（还剩 ${total - done} 批没 build、别把「没做的批次」误判成漏实现 / 未完成 task）。详见 review prompt §4.5。`,
-  ].join("\n");
-};
-
-// V0.8.12 A（治本、动态硬指令）：append 模式下、若该 task 此前已分过批次、
-// 基于真实批次状态注入「必须出 ≥1 新批次」硬要求——不给 agent「补充小就不分批」的口子
-// （对应 plan prompt §5.3 例外）。这是 A 能否真生效的关键：静态 prompt 规则容易被
-// agent 自判「这次小」绕过、动态指令贴着真实状态（已拆 N 批）下硬命令、绕不过去。
-export const buildPlanReplanDirective = (
-  action: ActionRecord,
-  task: Task,
-): string | undefined => {
-  if (action.type !== "plan" || !action.replanMode) return undefined;
-  if (action.replanMode === "append") {
-    const { total } = computeBatchProgress(task);
-    const lines = [
-      "[REPLAN_MODE append] 本次 plan 是在已有方案 / 批次基础上追加补充需求。",
-    ];
-    if (total > 0) {
-      // 已分批 task：硬要求出新批次（不留「小可跳过」余地）
-      lines.push(
-        `- ⚠️ **本 task 已拆 ${total} 批、追加需求必须调 set_plan_batches 出 ≥1 新批次**（即使补充很小）——已分批的 task 追加范围不进批次会让进度断裂（看着像全完成）、用户无法按批推进。这是硬要求、见 plan prompt §5.3 例外。`,
-        "- set_plan_batches 只上报新增 / 补充批次 delta、不要重复旧 plan 已有批次；旧批次和进度由系统从历史 action 自动派生。",
-      );
-    } else {
-      // 没分批历史的 append（少见）：维持原弹性、按规模自判
-      lines.push(
-        "- 如果需要继续分批：`set_plan_batches` 只上报新增 / 补充批次 delta，不要重复旧 plan 已有批次。",
-        "- 旧批次和已完成进度由系统从历史 action 自动派生，你只负责新增范围。",
-      );
-    }
-    lines.push(
-      "- 如果你认为用户其实要求完整重拆，请先在方案里说明风险，并按用户指令优先；不要把旧批次重复上报。",
-    );
-    return lines.join("\n");
-  }
-  return [
-    "[REPLAN_MODE rebuild] 本次 plan 是重建后续方案。",
-    "- 可以重新上报完整的后续批次；系统会把此前仍 pending 的旧批次派生为已被替代，已完成批次作为历史保留。",
-    "- artifact 里说明哪些旧范围被新方案替代，方便用户核对。",
-  ].join("\n");
-};
-
-// V0.x：联调（dev action）推送方式指令——根据 action.devPushMode 钉「直推 / 提 PR」、两套流程细节在 action-dev.md。
+// V0.x：联调（dev action）推送方式指令——根据 action.devPushMode 钉「直推 / 提 PR」；playbook（action-dev.md）里
+//   也只带这一套流程（applyPlaybookConditionals 按同一个 devPushMode 取舍）。
 //   仅 dev action 有值（其它 action 返 undefined）。复用 buildNextActionDirective 通道注入（它已持 action、
-//   不必再走 buildSuperPrompt / internalStartAgent 那一长串传参）。
+//   不必再走 buildSuperPromptWithBudget / internalStartAgent 那一长串传参）。
 const buildDevDirective = (action: ActionRecord): string | undefined => {
   if (action.type !== "dev") return undefined;
-  const mode = action.devPushMode ?? "direct";
-  if (mode === "mr") {
+  if (resolveDevPushMode(action) === "mr") {
     return [
       "[DEV_PUSH_MODE] 本次联调走「提 PR」：",
-      "- push feature 到 origin、调 submit_mr（target = 该仓 dev 分支、见上方「仓库分支配置」段）建 feature→dev 的 MR。",
-      "- 冲突处理按 action-dev.md「提 PR」段走（同 ship 的 __conflict 智能解 / 用户自己解）。",
+      "- push feature 到 origin、调 submit_mr（target = 该仓 dev 分支、见上方「仓库分支配置」段）建 feature→dev 的 MR；有冲突按 playbook「冲突处理」里提 PR 的那条走（先 `ask_user`：AI 智能解还是用户自己解；AI 解走 `__conflict` 一次性分支）。",
       "- 不要走直推（不在本地 merge dev、不 push dev 分支）。",
     ].join("\n");
   }
   return [
     "[DEV_PUSH_MODE] 本次联调走「直推」：",
     // 不能再写「切本地 dev」：任务工作区与主仓共享分支 refs，checkout -B dev 会把用户主仓同名本地 dev 一并重置（review #10）
-    "- 基于 origin/dev 切 detached HEAD（git checkout --detach origin/<dev>、不创建 / 不重置任何本地 dev 分支）、把 feature merge 进来、git push origin HEAD:refs/heads/<dev> 直推（feature 分支全程不动）。",
-    "- 冲突处理按 action-dev.md「直推」段走（在 detached HEAD 上 AI 智能解 / 用户自己解）。",
+    "- 基于 origin/dev 切 detached HEAD（git checkout --detach origin/<dev>、不创建 / 不重置任何本地 dev 分支）、把 feature merge 进来、git push origin HEAD:refs/heads/<dev> 直推（feature 分支全程不动）；有冲突按 playbook「冲突处理」里直推的那条走（先 `ask_user`：AI 智能解还是用户自己解；AI 解在 detached HEAD 上解）。",
     "- 不要走提 PR（不调 submit_mr）。",
   ].join("\n");
 };
 
-// 构造一个 [NEXT_ACTION ...] 头部 + 任务字段热更 + 用户指令 + 批次指令 + 附件段 + branch checkout hint
+// 构造一个 [NEXT_ACTION ...] 头部 + 任务字段热更 + 用户指令 + 附件段 + branch checkout hint
 // V0.6.27：续接路径（用户勾「续用当前 agent」）可传 actionPlaybook——super prompt 只注入了启动时
 // 那个 action 的 playbook、续接的新 action 指令必须随载荷下发（同类型也附、利用新近性强化遵循）
 export const buildNextActionDirective = (input: {
@@ -1138,9 +1117,6 @@ export const buildNextActionDirective = (input: {
   attachedFilePaths?: string[];
   branchCheckoutHint?: string;
   taskUpdateHint?: string;
-  batchDirective?: string;
-  // V0.8.12 A：plan append 硬指令（由调用方外部算好传入、拿得到 task 判断已分批）
-  replanDirective?: string;
   actionPlaybook?: string;
 }): string => {
   const {
@@ -1151,8 +1127,6 @@ export const buildNextActionDirective = (input: {
     attachedFilePaths,
     branchCheckoutHint,
     taskUpdateHint,
-    batchDirective,
-    replanDirective,
     actionPlaybook,
   } = input;
   const head = buildNextActionHead({
@@ -1174,13 +1148,6 @@ export const buildNextActionDirective = (input: {
     lines.push(userInstruction.trim(), "");
   } else {
     lines.push("（用户没填具体指令、按本 action 标准流程执行）", "");
-  }
-  if (replanDirective && replanDirective.trim().length > 0) {
-    lines.push(replanDirective.trim(), "");
-  }
-  // V0.6.23：build 分批指令（仅 build 且 plan 有批次时有值）放用户指令后、让 agent 先框定本次范围
-  if (batchDirective && batchDirective.trim().length > 0) {
-    lines.push(batchDirective.trim(), "");
   }
   // V0.x：联调推送方式指令（仅 dev action 有值）——直推 / 提 PR 二选一、从 action.devPushMode 算
   const devDirective = buildDevDirective(action);

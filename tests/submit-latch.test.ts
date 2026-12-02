@@ -3,17 +3,18 @@
  *
  * 背景：D7-03 让「提交在途编辑器仍可输入」之后，Enter 键路径的防双发只剩
  *   ① `ConversationComposer.handleSubmit` 对 submitting 的拦截（`composerSubmitBlock`）；
- *   ② `event-stream.submitVia` 的同步闩（`createSubmitLatch` / `startLatchedSubmit`）——
+ *   ② `useConversationComposer.handleSubmit` 的同步闩（`createSubmitLatch` / `startLatchedSubmit`；原先在
+ *      event-stream.submitVia，现在 chat / task 共用）——
  *      React 的 `isSubmitting` 晚一帧才更新，同一帧连按两次 Enter 只有同步闩能拦；
  *   发送键 `disabled` 只防鼠标。第四轮复核：同时拆掉①②，27 个测试文件全绿（唯一的防线没人看着）。
- * 这里用真实纯函数 + 真实 `runOptimisticSubmit`（与 event-stream.submitVia 同接线）驱动「连按 Enter」序列。
+ * 这里用真实纯函数 + 真实 `runOptimisticSubmit`（与 handleSubmit 同接线）驱动「连按 Enter」序列；
+ * 真 hook 的同一组保证（同帧连按只发一次 / 落定后闩释放 / 失败合并恢复读最新值）见 tests/use-conversation-composer.test.ts。
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { shouldReleaseSubmitLock } from "@/lib/chat-submit-controller";
-import { deriveComposeEnabled } from "@/lib/chat-pending-display";
 import {
   composerSubmitBlock,
   createSubmitLatch,
@@ -137,7 +138,7 @@ describe("startLatchedSubmit：带闩的提交入口", () => {
   });
 });
 
-/** 与 event-stream.submitVia + ConversationComposer.handleSubmit 同接线的 chat 输入岛（真实纯函数 + 真实 runOptimisticSubmit） */
+/** 与 useConversationComposer.handleSubmit + ConversationComposer.handleSubmit 同接线的输入区（真实纯函数 + 真实 runOptimisticSubmit） */
 const makeChatComposer = (initialText: string) => {
   const st = {
     text: initialText,
@@ -395,39 +396,9 @@ describe("提交 token 锁：旧请求不得解开新请求的锁", () => {
   });
 });
 
-describe("deriveComposeEnabled：提交在途编辑器不锁（防双发不靠锁编辑器，所以上面两道必须有测试）", () => {
-  it("穷举：submitting=true 时恒可输入；其余按 awaitingUser / awaitingAsk / (running && 允许排队)", () => {
-    for (const awaitingUser of [false, true])
-      for (const awaitingAsk of [false, true])
-        for (const isRunning of [false, true])
-          for (const allowQueueWhileRunning of [false, true])
-            for (const submitting of [false, true]) {
-              const got = deriveComposeEnabled({
-                awaitingUser,
-                awaitingAsk,
-                isRunning,
-                allowQueueWhileRunning,
-                submitting,
-              });
-              const want =
-                awaitingUser || awaitingAsk || (isRunning && allowQueueWhileRunning) || submitting;
-              expect(got).toBe(want);
-              if (submitting) expect(got).toBe(true);
-            }
-  });
-});
-
 describe("接线（源码契约，仅钉位置——行为见上）", () => {
-  const stream = source("src/components/tasks/event-stream.tsx");
   const composer = source("src/components/conversation-composer.tsx");
   const chatView = source("src/components/tasks/chat-view.tsx");
-
-  it("event-stream.submitVia 走 startLatchedSubmit + 持久的 sendingLatch（不再是裸 ref 布尔）", () => {
-    expect(stream).toContain("startLatchedSubmit({");
-    expect(stream).toMatch(/latch:\s*sendingLatch/);
-    expect(stream).toMatch(/useState\(createSubmitLatch\)/);
-    expect(stream).not.toContain("sendingLockRef");
-  });
 
   it("ConversationComposer：Enter（handleSubmit）与发送键 disabled 同用 composerSubmitBlock", () => {
     expect(composer).toMatch(/const block = composerSubmitBlock\(\{ disabled, submitting, hasContent \}\);/);
@@ -435,11 +406,6 @@ describe("接线（源码契约，仅钉位置——行为见上）", () => {
     // 提交在途按 Enter 的反馈（Q6-10）：只在 block === "submitting" 时触发
     expect(composer).toMatch(/if \(block === "submitting"\) flashSendHint\(\);/);
     expect(composer).toContain("正在发送…");
-  });
-
-  it("失败恢复读的是 ref 里的最新路径 / 图片（不是渲染闭包里的陈旧值，R5-01）", () => {
-    expect(stream).toContain("currentPaths: () => pathsRef.current,");
-    expect(stream).toContain("currentImages: () => imagesRef.current,");
   });
 
   it("chat-view 的 finally 用 shouldReleaseSubmitLock 判 token", () => {

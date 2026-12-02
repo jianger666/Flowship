@@ -6,6 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { NON_OWNER_TURN_ALLOWED_TOOLS } from "@/lib/group-non-owner-prompt";
 import { UNTRUSTED_REMINDER } from "@/lib/server/browser/content";
+import { redactSensitiveText } from "@/lib/server/browser/redact-text";
+import { __resetGroupReplyStateForTest, hasGroupReplies, rememberGroupReply } from "@/lib/server/feishu-bridge/group-shared";
+import { shouldAttachBrowserNote } from "@/lib/server/browser/activity";
+import { __resetNonOwnerTurnGuardForTest, beginNonOwnerTurn } from "@/lib/server/non-owner-turn-guard";
 import { __resetBrowserSettingsForTest } from "@/lib/server/browser/settings";
 import {
   BROWSER_TOOL_NAMES,
@@ -17,6 +21,8 @@ import { BrowserBridgeError } from "@/lib/server/browser/types";
 import { interruptWaits } from "@/lib/server/session-wait";
 import type { FlowshipToolDef, FlowshipToolResult } from "@/lib/server/flowship-tools";
 
+import { createActivityLog } from "../electron-app/browser/activity-log.mjs";
+import { BrowserSession } from "../electron-app/browser/session.mjs";
 import { NEVER, OpError, installFakeBrowser, userEntry, type FakeBrowser } from "./helpers/browser-bridge-fake";
 
 const TASK = "task-1";
@@ -41,6 +47,7 @@ beforeEach(() => {
 afterEach(() => {
   fake?.cleanup();
   fake = null;
+  __resetNonOwnerTurnGuardForTest();
   vi.restoreAllMocks();
 });
 
@@ -97,7 +104,7 @@ describe("getBrowserTools：注册条件", () => {
 
   it("描述精炼（≤2 句）；参数 schema 是 object；浏览器工具不在非属主放行白名单里", () => {
     withBrowser();
-    __resetBrowserSettingsForTest({ evaluateEnabled: true, advancedTools: true }); // 高级调试组默认关；描述守卫要继续覆盖高级组
+    __resetBrowserSettingsForTest({ evaluateEnabled: true, advancedTools: true }); // 显式全开（高级调试组出厂也是开）；描述守卫要继续覆盖高级组
     for (const t of getBrowserTools({ taskId: TASK })) {
       const sentences = t.description.split("。").filter((s) => s.trim()).length;
       expect(sentences, `${t.name} 描述过长`).toBeLessThanOrEqual(2);
@@ -346,6 +353,23 @@ describe("console / network / tabs / evaluate", () => {
     expect(f.calls.filter((c) => c.op === "evaluate").at(-1)!.args).toEqual({ expression: "document.title" });
   });
 
+  it("evaluate 的返回值不脱敏（r31 P2-3，设置页 storage 文案的事实依据）：关掉 storageAccess、开着页面脚本，脚本读到的 cookie 明文原样回给 AI；同一设置下 browser_storage 要明文被就地拒", async () => {
+    const SECRET = "session=ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD; theme=dark";
+    // 前提：要是这段文字经过了工具通用的脱敏（页面文字 / 网络详情走的那个），它是会被改写的——否则下面的「原样回来」证明不了什么
+    expect(redactSensitiveText(SECRET)).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD");
+    const f = withBrowser({ evaluate: () => ({ type: "string", value: SECRET }) });
+    __resetBrowserSettingsForTest({ evaluateEnabled: true, storageAccess: false });
+
+    const viaScript = textOf(await tool("browser_evaluate").handler({ expression: "document.cookie" }, "tok", { taskId: TASK }));
+    expect(viaScript).toContain(SECRET);
+
+    const calls = f.calls.length;
+    const viaStorage = await tool("browser_storage").handler({ action: "cookies_list", reveal: true }, "tok", { taskId: TASK });
+    expect(viaStorage.isError).toBe(true);
+    expect(textOf(viaStorage)).toContain("允许 AI 读写登录态");
+    expect(f.calls.length, "storageAccess 关着：明文读取不该走到主进程").toBe(calls);
+  });
+
   it("evaluate：主进程回 DENIED（用户拒绝 / 超时 / 取消审批卡）→ isError + 「不要反复重试」的可执行文案", async () => {
     withBrowser({
       evaluate: () => {
@@ -451,6 +475,44 @@ describe("用户活动附带（路径 1）", () => {
     expect(f.calls.length).toBe(before);
   });
 
+  it.each(["desktop", "all"] as const)(
+    "群里非属主触发的一轮（scope=%s：同权轮 / 引用外来内容的轮）：不拉、不附用户操作摘要——也不 markSeen，留给所有者自己的下一轮",
+    async (scope) => {
+      const f = withBrowser({
+        click: () => ({ tabId: "t1", url: "https://a.test/", title: "t" }),
+        status: () => ({ exists: true, pendingCount: 2, url: "https://a.test/", title: "当前页" }),
+        user_activity: () => ({
+          entries: [userEntry(1, "在文本框「搜索」输入了 hunter2-private-plan")],
+          pendingCount: 0,
+        }),
+      });
+      beginNonOwnerTurn(TASK, Date.now(), scope);
+      const during = textOf(await call("browser_click", { ref: "e1" }));
+      expect(during).toContain("已点击 e1");
+      expect(during).not.toContain("[用户刚才的操作]");
+      expect(during).not.toContain("hunter2");
+      // 一次 status / user_activity 都没发：拉了就会 markSeen、摘要被这一轮吞掉
+      expect(f.calls.map((c) => c.op)).toEqual(["click"]);
+
+      // 这一轮结束（标记清掉）：所有者自己的下一次工具调用照常附带，摘要没丢
+      __resetNonOwnerTurnGuardForTest();
+      const after = textOf(await call("browser_click", { ref: "e1" }));
+      expect(after).toContain("[用户刚才的操作]");
+      expect(after).toContain("hunter2-private-plan");
+      expect(f.calls.find((c) => c.op === "user_activity")!.args).toMatchObject({ markSeen: true });
+    },
+  );
+
+  it("别的任务在非属主轮里：不影响本任务照常附带（标记按任务分）", async () => {
+    withBrowser({
+      click: () => ({ tabId: "t1", url: "https://a.test/", title: "t" }),
+      status: () => ({ exists: true, pendingCount: 1 }),
+      user_activity: () => ({ entries: [userEntry(1, "点击了链接「设置」")] }),
+    });
+    beginNonOwnerTurn("some-other-task", Date.now(), "desktop");
+    expect(textOf(await call("browser_click", { ref: "e1" }))).toContain("点击了链接「设置」");
+  });
+
   it("拉活动失败不影响工具结果", async () => {
     withBrowser({
       click: () => ({ tabId: "t1", url: "u", title: "t" }),
@@ -486,6 +548,86 @@ describe("ask_user_to_act", () => {
     expect(text).toContain("browser_snapshot");
   });
 
+  it.each(["desktop", "all"] as const)(
+    "群里非属主触发的一轮（scope=%s）：请求明说 withActivity:false（壳侧才是送达点，不返回也不标已读）；就算壳返回了条目也不渲染；留言照常给",
+    async (scope) => {
+      const f = withBrowser({
+        ask_user_to_act: () => ({
+          outcome: "done",
+          note: "登录好了",
+          entries: [userEntry(1, "在文本框「搜索」输入了 hunter2-private-plan")],
+        }),
+      });
+      beginNonOwnerTurn(TASK, Date.now(), scope);
+      const text = textOf(await call("browser_ask_user_to_act", { message: "请登录" }));
+      expect(f.calls.find((c) => c.op === "ask_user_to_act")!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000, withActivity: false });
+      expect(text).toContain("用户已完成操作");
+      expect(text).toContain("用户留言：登录好了"); // 所有者在界面里亲手填的留言是对这次请求的主动回应，照常给
+      expect(text).not.toContain("[用户刚才的操作]");
+      expect(text).not.toContain("hunter2");
+      // 也没有顺手去拉 user_activity（拉了就 markSeen）
+      expect(f.calls.map((c) => c.op)).toEqual(["ask_user_to_act"]);
+
+      // 这一轮结束（标记清掉）：属主轮照旧——请求不带 withActivity、条目照常渲染
+      __resetNonOwnerTurnGuardForTest();
+      const after = textOf(await call("browser_ask_user_to_act", { message: "请登录" }));
+      expect(f.calls.filter((c) => c.op === "ask_user_to_act").at(-1)!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000 });
+      expect(after).toContain("hunter2-private-plan");
+    },
+  );
+
+  it("等待期间这一轮变成群轮（属主轮里中途并入群里别人写的内容）：请求时没带 false，渲染时再看一次——不渲染条目（宁可丢也不外送）", async () => {
+    const f = withBrowser({
+      ask_user_to_act: () => {
+        beginNonOwnerTurn(TASK, Date.now(), "desktop"); // 挂着的这 30 分钟里并入了外来内容
+        return { outcome: "done", entries: [userEntry(1, "在文本框「搜索」输入了 hunter2-private-plan")] };
+      },
+    });
+    const text = textOf(await call("browser_ask_user_to_act", { message: "请登录" }));
+    expect(f.calls.find((c) => c.op === "ask_user_to_act")!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000 });
+    expect(text).toContain("用户已完成操作");
+    expect(text).not.toContain("hunter2");
+  });
+
+  it("别的任务在非属主轮里：不影响本任务的 ask（标记按任务分）", async () => {
+    const f = withBrowser({
+      ask_user_to_act: () => ({ outcome: "done", entries: [userEntry(1, "点击了按钮「同意协议」")] }),
+    });
+    beginNonOwnerTurn("some-other-task", Date.now(), "desktop");
+    const text = textOf(await call("browser_ask_user_to_act", { message: "请登录" }));
+    expect(f.calls.find((c) => c.op === "ask_user_to_act")!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000 });
+    expect(text).toContain("点击了按钮「同意协议」");
+  });
+
+  it("skipped / timeout：壳返回的条目也渲染（壳侧已标已读，不渲染就丢了——第 38 轮评审 P3-3）；群轮两种结局仍一律不渲染", async () => {
+    const f = withBrowser();
+    f.handlers.ask_user_to_act = () => ({ outcome: "skipped", note: "不想登录", entries: [userEntry(1, "点击了链接「设置」")] });
+    const skipped = textOf(await call("browser_ask_user_to_act", { message: "x" }));
+    expect(skipped).toContain("放弃");
+    expect(skipped).toContain("用户留言：不想登录");
+    expect(skipped).toContain("[用户刚才的操作]");
+    expect(skipped).toContain("点击了链接「设置」");
+
+    f.handlers.ask_user_to_act = () => ({ outcome: "timeout", entries: [userEntry(2, "滚动页面到约 62%")] });
+    const timeout = textOf(await call("browser_ask_user_to_act", { message: "x" }));
+    expect(timeout).toContain("超时");
+    expect(timeout).toContain("滚动页面到约 62%");
+    // 条目证明用户动过：不能再说「一直没有响应」
+    expect(timeout).not.toContain("一直没有响应");
+    // 没有条目时照旧只有那句话
+    f.handlers.ask_user_to_act = () => ({ outcome: "timeout", entries: [] });
+    expect(textOf(await call("browser_ask_user_to_act", { message: "x" }))).not.toContain("[用户刚才的操作]");
+
+    // 群轮：这两种结局同样不渲染（宁可丢也不外送）；请求里 withActivity:false，壳本来就不会返回
+    beginNonOwnerTurn(TASK, Date.now(), "desktop");
+    for (const outcome of ["skipped", "timeout"] as const) {
+      f.handlers.ask_user_to_act = () => ({ outcome, entries: [userEntry(3, "在文本框「搜索」输入了 hunter2-private-plan")] });
+      const t = textOf(await call("browser_ask_user_to_act", { message: "x" }));
+      expect(t).not.toContain("[用户刚才的操作]");
+      expect(t).not.toContain("hunter2");
+    }
+  });
+
   it("skipped / timeout / cancelled 各自给下一步建议", async () => {
     const f = withBrowser();
     f.handlers.ask_user_to_act = () => ({ outcome: "skipped", note: "不想登录" });
@@ -494,6 +636,193 @@ describe("ask_user_to_act", () => {
     expect(textOf(await call("browser_ask_user_to_act", { message: "x" }))).toContain("超时");
     f.handlers.ask_user_to_act = () => ({ outcome: "cancelled" });
     expect(textOf(await call("browser_ask_user_to_act", { message: "x" }))).toContain("取消");
+  });
+});
+
+describe("跨层：壳真产出的用户操作条目 → 经 bridge 到工具层渲染（第 40 轮评审 P3-4）", () => {
+  // 此前两半各测各的：壳侧（browser-session.test）用真 BrowserSession 但没有 server；server 侧（本文件上面）用真 bridge，但返回的条目是手写的 `userEntry`——
+  // 壳真产出的条目长什么样、server 认不认、渲染出什么，从没连起来过（server 只渲染 actor 为 user / system 的条目，壳那边若改了形状，两边的单测照样全绿）。
+  // 这里把假主进程的 ask_user_to_act 直接委托给真 session.askUserToAct（配真 activityLog），条目从 activityLog.ingest 进、经 session 送出、过 bridge、进 server 渲染。
+  const clickEvent = (ts: number, name: string) => ({
+    type: "click",
+    ts,
+    tabId: "t1",
+    url: "https://a.test/",
+    target: { tag: "button", role: "button", name },
+  });
+
+  const makeRealSession = () => {
+    const activityLog = createActivityLog();
+    const timers = new Map<number, () => void>();
+    let seq = 0;
+    const session = new BrowserSession({
+      taskId: TASK,
+      host: {
+        createTab: () => {
+          throw new Error("本组用例不开标签");
+        },
+        getMainWindow: () => null,
+        getParkingWindow: () => null,
+        onChange: () => {},
+        emitEvent: () => {},
+        emitPicked: () => {},
+        startPicker: () => ({ cancel: () => {} }),
+      } as never,
+      activityLog,
+      graceMs: 8_000,
+      now: () => 1_000,
+      setTimeoutFn: ((fn: () => void) => {
+        const id = ++seq;
+        timers.set(id, fn);
+        return id;
+      }) as never,
+      clearTimeoutFn: ((id: number) => {
+        timers.delete(id);
+      }) as never,
+    });
+    return {
+      session,
+      activityLog,
+      /** 让 session 已登记的定时器全部到点（ask 的超时就靠它） */
+      fireTimers: () => {
+        for (const [id, fn] of [...timers]) {
+          timers.delete(id);
+          fn();
+        }
+      },
+    };
+  };
+
+  /** 假主进程的 ask_user_to_act 直接委托真 session：args 就是 server 发来的请求参数 */
+  const delegateAsk = (session: BrowserSession) => (args: Record<string, unknown>) =>
+    session.askUserToAct({
+      message: String(args.message),
+      timeoutMs: args.timeoutMs as number,
+      withActivity: args.withActivity as boolean | undefined,
+      signal: undefined,
+    });
+  const asked = (session: BrowserSession) => vi.waitFor(() => expect(session.getState().askRequest).not.toBeNull());
+
+  it.each([
+    ["done", "用户已完成操作"],
+    ["skipped", "用户选择放弃这一步"],
+    ["timeout", "等待用户操作超时"],
+  ] as const)(
+    "属主轮 %s：壳产出的条目（ask 之前 + 等待期间）经 bridge 被工具层渲染出来，且壳已把它们标成已读",
+    async (outcome, headline) => {
+      const { session, activityLog, fireTimers } = makeRealSession();
+      const f = withBrowser({ ask_user_to_act: delegateAsk(session) });
+      activityLog.ingest(clickEvent(1_500, "同意协议")); // ask 之前就有的未读
+      const pending = call("browser_ask_user_to_act", { message: "请登录" });
+      await asked(session); // 请求真的走过 bridge 到了壳：session 已挂起
+      activityLog.ingest(clickEvent(2_000, "提交")); // 等待期间用户做的
+      expect(activityLog.pendingCount()).toBeGreaterThanOrEqual(2);
+      if (outcome === "timeout") fireTimers();
+      else session.answerAsk(outcome, "我答了");
+      const text = textOf(await pending);
+      expect(text).toContain(headline);
+      if (outcome !== "timeout") expect(text).toContain("用户留言：我答了");
+      expect(text).toContain("[用户刚才的操作]");
+      expect(text).toContain("同意协议");
+      expect(text).toContain("提交");
+      expect(activityLog.pendingCount()).toBe(0); // 送达即标已读：不会在下一次 user_activity / 自动附带里再送一遍
+      expect(f.calls.find((c) => c.op === "ask_user_to_act")!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000 });
+    },
+  );
+
+  it("群里非属主触发的一轮：请求带 withActivity:false，壳真的不返回条目、也不标已读——摘要原样留给所有者自己的下一次送达", async () => {
+    const { session, activityLog } = makeRealSession();
+    const f = withBrowser({ ask_user_to_act: delegateAsk(session) });
+    beginNonOwnerTurn(TASK, Date.now(), "desktop");
+    activityLog.ingest(clickEvent(1_500, "同意协议"));
+    const pending = call("browser_ask_user_to_act", { message: "请登录" });
+    await asked(session);
+    activityLog.ingest(clickEvent(2_000, "提交"));
+    const before = activityLog.pendingCount();
+    expect(before).toBeGreaterThanOrEqual(2);
+    session.answerAsk("done");
+    const text = textOf(await pending);
+    expect(f.calls.find((c) => c.op === "ask_user_to_act")!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000, withActivity: false });
+    expect(text).toContain("用户已完成操作");
+    expect(text).not.toContain("[用户刚才的操作]");
+    expect(text).not.toContain("同意协议");
+    expect(activityLog.pendingCount()).toBe(before); // 壳没标已读
+  });
+});
+
+describe("属主本人在群里说话（回复会发到群）：按属主轮处理（第 38 轮评审 P3-1 的口径）", () => {
+  /**
+   * 属主在群里说话时的真实状态：这一轮的结果要回群（owner 通道登记 `registered`），但没有「别人在驱动」的标记（那是非属主 / 外来内容才登记的）。
+   * 同一套调用在「登记挂着 / 没挂」两种状态下各跑一遍，返回工具层的渲染与 ask 请求形状，供逐字对照（第 39 轮评审 P3-3：
+   * 此前只跑「挂着」一种，删掉 `rememberGroupReply` 照样绿——登记到底有没有被工具层读到，测试里看不出来）。
+   */
+  const scenario = async (registered: boolean) => {
+    if (registered) {
+      rememberGroupReply(TASK, {
+        chatId: "oc_req",
+        requesterOpenId: "ou_owner",
+        requesterName: "属主",
+        kind: "question",
+        channel: "owner",
+        sourceMessageId: "om_owner_1",
+      });
+    }
+    try {
+      expect(hasGroupReplies(TASK)).toBe(registered); // 前提：登记挂没挂着与本次要的一致，别空转
+      const f = withBrowser({
+        click: () => ({ tabId: "t1", url: "https://a.test/", title: "t" }),
+        status: () => ({ exists: true, pendingCount: 1, url: "https://a.test/", title: "当前页" }),
+        user_activity: () => ({ entries: [userEntry(1, "点击了按钮「同意协议」")], pendingCount: 0 }),
+        ask_user_to_act: () => ({ outcome: "done", entries: [userEntry(2, "点击了链接「设置」")] }),
+      });
+      const click = textOf(await call("browser_click", { ref: "e1" }));
+      const ask = textOf(await call("browser_ask_user_to_act", { message: "请登录" }));
+      return { click, ask, askArgs: f.calls.find((c) => c.op === "ask_user_to_act")!.args };
+    } finally {
+      __resetGroupReplyStateForTest();
+    }
+  };
+
+  it("回群登记（owner 通道）挂着、没有非属主标记：工具返回照常附带用户操作；ask 请求不带 withActivity:false、条目照常渲染；登记挂不挂渲染结果逐字一致（工具层按「谁在驱动」的标记判，不读回群登记）；消息尾部那条通路按 source 一律不附（更保守的超集）", async () => {
+    const registered = await scenario(true);
+    const unregistered = await scenario(false);
+    expect(registered.click).toContain("[用户刚才的操作]");
+    expect(registered.click).toContain("点击了按钮「同意协议」");
+    expect(registered.askArgs).toEqual({ message: "请登录", timeoutMs: 1_800_000 });
+    expect(registered.ask).toContain("点击了链接「设置」");
+    // 对照：没有回群登记时同样如此——两种状态下工具层的输出一字不差。工具层若改成读回群登记（登记挂着就不附 / 不渲染），这一句先红
+    expect(registered).toEqual(unregistered);
+    // 消息尾部：只看 source、分不出属主 / 非属主，feishu_group 一律不附——与上面不是同一条判据（口径见 BROWSER-AUTOMATION §10）
+    expect(shouldAttachBrowserNote({ source: "feishu_group", groupSender: "属主", groupSenderOpenId: "ou_owner" })).toBe(false);
+  });
+
+  it("对照：同样挂着回群登记，但本轮登记了非属主标记（别人在驱动）→ 不附、ask 请求带 withActivity:false——证明上面那条「照常附带」不是工具层根本没在判", async () => {
+    rememberGroupReply(TASK, {
+      chatId: "oc_req",
+      requesterOpenId: "ou_other",
+      requesterName: "同事",
+      kind: "question",
+      channel: "owner",
+      sourceMessageId: "om_other_1",
+    });
+    beginNonOwnerTurn(TASK, Date.now(), "desktop");
+    try {
+      const f = withBrowser({
+        click: () => ({ tabId: "t1", url: "https://a.test/", title: "t" }),
+        status: () => ({ exists: true, pendingCount: 1, url: "https://a.test/", title: "当前页" }),
+        user_activity: () => ({ entries: [userEntry(1, "点击了按钮「同意协议」")], pendingCount: 0 }),
+        ask_user_to_act: () => ({ outcome: "done", entries: [userEntry(2, "点击了链接「设置」")] }),
+      });
+      const click = textOf(await call("browser_click", { ref: "e1" }));
+      expect(click).not.toContain("[用户刚才的操作]");
+      expect(click).not.toContain("同意协议");
+      const ask = textOf(await call("browser_ask_user_to_act", { message: "请登录" }));
+      expect(f.calls.find((c) => c.op === "ask_user_to_act")!.args).toEqual({ message: "请登录", timeoutMs: 1_800_000, withActivity: false });
+      expect(ask).not.toContain("点击了链接「设置」");
+    } finally {
+      __resetNonOwnerTurnGuardForTest();
+      __resetGroupReplyStateForTest();
+    }
   });
 });
 

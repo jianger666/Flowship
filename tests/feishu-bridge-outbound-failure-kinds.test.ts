@@ -39,7 +39,6 @@ vi.mock("@/lib/server/task-stream", async (importOriginal) => {
 vi.mock("@/lib/server/feishu-bridge/bridge-config", () => ({
   isFeishuChatBridgeEnabled: vi.fn(async () => true),
   getBridgeDataDir: async () => "/tmp/feishu-bridge-kinds-test",
-  isBridgeTestInstance: () => true,
   isFeishuBridgeKeepAwakeEnabled: async () => true,
   isFeishuBridgeStreamingEnabled: vi.fn(async () => true),
 }));

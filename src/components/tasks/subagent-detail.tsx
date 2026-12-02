@@ -333,7 +333,7 @@ const RunProcess = ({
                 group={item}
                 taskId={task.id}
                 task={task}
-                variant="chat"
+                layout="centered"
                 // 专门来看过程的面板：打开就是展开的，完成了也不自动收起
                 defaultExpanded
                 isRunningTail={running && isLast}
@@ -364,7 +364,7 @@ const RunProcess = ({
               ev={item}
               taskId={task.id}
               task={task}
-              variant="chat"
+              layout="centered"
               runActive={running}
             />
           );

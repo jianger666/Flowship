@@ -18,12 +18,7 @@ import path from "node:path";
 import { parseFrontmatter } from "./frontmatter";
 
 import { dataRoot, writePrivateFileAtomic } from "./data-root";
-import {
-  findSkillByName,
-  getAppSkillsDir,
-  parseSkillFile,
-  scanSkillsDir,
-} from "./skills-loader";
+import { getAppSkillsDir, scanSkillsDir } from "./skills-loader";
 import { readSettingsFile, withSettingsWriteLock } from "./settings-fs";
 // 路径 + 白名单零依赖（不 import team-library、防循环）
 import {
@@ -82,10 +77,6 @@ export const isAppActionId = (id: string): boolean =>
 
 export const isTeamActionId = (id: string): boolean =>
   id.startsWith(TEAM_ACTION_ID_PREFIX);
-
-/** app: / team: 派生 id（非旧 custom-actions 目录名） */
-export const isDerivedActionId = (id: string): boolean =>
-  isAppActionId(id) || isTeamActionId(id);
 
 export const appActionIdFor = (skillName: string): string =>
   `${APP_ACTION_ID_PREFIX}${skillName}`;
@@ -147,30 +138,6 @@ const isPathInside = (absRoot: string, absDest: string): boolean => {
   if (dest === root) return true;
   const prefix = root.endsWith(path.sep) ? root : root + path.sep;
   return dest.startsWith(prefix);
-};
-
-/** 递归删除目录树内全部 symlink（导入 bundle 后清仓外链接） */
-const stripSymlinksUnder = async (root: string): Promise<number> => {
-  let removed = 0;
-  const walk = async (dir: string): Promise<void> => {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (ent.isSymbolicLink()) {
-        await fs.rm(full, { force: true });
-        removed += 1;
-        continue;
-      }
-      if (ent.isDirectory()) await walk(full);
-    }
-  };
-  await walk(root);
-  return removed;
 };
 
 // ----------------- .flowship-action.json -----------------
@@ -771,167 +738,6 @@ export const ensureCustomActionById = async (
     ...(input.requiresCompanyEnv === true ? { requiresCompanyEnv: true } : {}),
   });
   return "created";
-};
-
-// ----------------- 导出 / 导入 -----------------
-
-/** 校验绝对路径且是已存在的目录；失败抛带中文说明的 Error（route 转 400） */
-const assertExistingAbsDir = async (
-  dir: string,
-  label: string,
-): Promise<string> => {
-  if (typeof dir !== "string" || !dir.trim()) {
-    throw new Error(`${label} 必填`);
-  }
-  const abs = path.resolve(dir.trim());
-  if (!path.isAbsolute(abs)) {
-    throw new Error(`${label} 必须是绝对路径`);
-  }
-  let st;
-  try {
-    st = await fs.stat(abs);
-  } catch {
-    throw new Error(`${label} 不存在：${abs}`);
-  }
-  if (!st.isDirectory()) {
-    throw new Error(`${label} 不是目录：${abs}`);
-  }
-  return abs;
-};
-
-/**
- * 导出单个自定义 action：把主 skill 整目录拷到 `<targetDir>/<skill名>/`，
- * 并写/覆盖 .flowship-action.json（含 requiresKnowledge）。
- */
-export const exportCustomAction = async (
-  id: string,
-  targetDir: string,
-): Promise<{ skillDir: string; skillName: string }> => {
-  const absTarget = await assertExistingAbsDir(targetDir, "targetDir");
-  const def = await getCustomAction(id);
-  if (!def) throw new Error(`custom action 不存在：${id}`);
-  if (def.legacyPlaybook) {
-    throw new Error(
-      "旧格式 action 已停用、无法导出——把原内容建成 skill 后重新新建挂载",
-    );
-  }
-
-  const skillName = sanitizeSkillName(def.skill);
-  if (!skillName) {
-    throw new Error(`主 skill 名非法「${def.skill}」、拒绝导出`);
-  }
-  const skillEntry = await findSkillByName(skillName);
-  if (!skillEntry) {
-    throw new Error(
-      `主 skill「${skillName}」本机找不到、无法导出（先确认 skill 已安装）`,
-    );
-  }
-  const srcSkillDir = path.dirname(skillEntry.absPath);
-  const destSkillDir = path.join(absTarget, skillName);
-  if (!isPathInside(absTarget, destSkillDir)) {
-    console.warn(
-      `[custom-action-fs] 导出跳过：dest 越出 targetDir（skill=${skillName}）`,
-    );
-    throw new Error(`导出路径越界、拒绝写出：${skillName}`);
-  }
-
-  await fs.cp(srcSkillDir, destSkillDir, { recursive: true, force: true });
-
-  const meta: ExportedActionMeta = {
-    label: def.label,
-    ...(def.output ? { output: def.output } : {}),
-    ...(def.placeholder ? { placeholder: def.placeholder } : {}),
-    ...(typeof def.order === "number" && Number.isFinite(def.order)
-      ? { order: def.order }
-      : {}),
-    ...(def.requiresKnowledge === true ? { requiresKnowledge: true } : {}),
-    ...(def.requiresCompanyEnv === true ? { requiresCompanyEnv: true } : {}),
-    exportedAt: Date.now(),
-  };
-  await writeFlowshipActionJson(destSkillDir, meta);
-  return { skillDir: destSkillDir, skillName };
-};
-
-/**
- * 从本机文件夹导入：须含 SKILL.md → 拷进自管 skills（同名不覆盖）。
- * 若带 .flowship-action.json → **保留**为事实源、派生 app action（不再删 json 再 create）。
- */
-export const importCustomActionBundle = async (
-  sourceDir: string,
-): Promise<{
-  skillName: string;
-  skillDir: string;
-  action: CustomActionDef | null;
-  actionError?: string;
-}> => {
-  const absSource = await assertExistingAbsDir(sourceDir, "sourceDir");
-  const skillMd = path.join(absSource, "SKILL.md");
-  if (!(await pathExists(skillMd))) {
-    throw new Error("所选文件夹缺少 SKILL.md、不是合法 skill 包");
-  }
-
-  const skillName = sanitizeSkillName(path.basename(absSource));
-  if (!skillName) {
-    throw new Error(
-      `skill 目录名非法「${path.basename(absSource)}」（只用字母 / 数字 / 中文 / _ - .，不以 . 开头）`,
-    );
-  }
-
-  let parsed;
-  try {
-    parsed = await parseSkillFile(skillMd);
-  } catch {
-    throw new Error("SKILL.md 缺 description / 格式不合法");
-  }
-  if (!parsed) {
-    throw new Error("SKILL.md 缺 description / 格式不合法");
-  }
-  if (parsed.name !== skillName) {
-    throw new Error(
-      `SKILL.md frontmatter name「${parsed.name}」与目录名「${skillName}」不一致`,
-    );
-  }
-
-  const destSkillDir = path.join(getAppSkillsDir(), skillName);
-  if (await pathExists(destSkillDir)) {
-    throw new Error(`同名 skill 已存在：${skillName}`);
-  }
-
-  await fs.mkdir(getAppSkillsDir(), { recursive: true });
-  await fs.cp(absSource, destSkillDir, { recursive: true });
-  const nSym = await stripSymlinksUnder(destSkillDir);
-  if (nSym > 0) {
-    console.warn(
-      `[custom-action-fs] 导入已删除 ${nSym} 个 symlink：${skillName}`,
-    );
-  }
-
-  // json 是事实源：保留在自管目录；解析失败 → action=null + actionError，skill 仍留下
-  const importedMetaPath = path.join(destSkillDir, FLOWSHIP_ACTION_JSON);
-  let action: CustomActionDef | null = null;
-  let actionError: string | undefined;
-  if (await pathExists(importedMetaPath)) {
-    try {
-      const meta = parseFlowshipActionMeta(
-        await fs.readFile(importedMetaPath, "utf-8"),
-      );
-      if (!meta) {
-        throw new Error(".flowship-action.json 无效（缺 label）");
-      }
-      action = await getCustomAction(appActionIdFor(skillName));
-      if (!action) {
-        throw new Error("挂载壳写入后读回失败");
-      }
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[custom-action-fs] 导入 skill 成功但挂壳解析失败：${skillName}`,
-        err,
-      );
-    }
-  }
-
-  return { skillName, skillDir: destSkillDir, action, actionError };
 };
 
 // ---------- 迁移：旧 custom-actions → skill 托管 json ----------

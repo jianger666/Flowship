@@ -4,10 +4,10 @@
  * V0.6.x「停止」——中断当前正在跑 / 等 ack 的 action。
  *
  * 用户选错 action 起跑了、或不想继续当前 action 时点「停止」。
- * 收尾逻辑在共享的 `stopTaskAgent`（`lib/server/stop-task.ts`、与 action-exclude
- * 的自动停止共用单一源）：abort Run + 关会话 + 清 ask + action 标 cancelled + idle。
+ * 收尾逻辑在共享的 `stopTaskAgent`（`lib/server/stop-task.ts`）：
+ * abort Run + 关会话 + 清 ask + action 标 cancelled + idle。
  *
- * 停止 ≠ 删除：action 记录 / artifact 都还在（chip 显示已取消）、需要再「划除」(/action-exclude)。
+ * 停止 ≠ 删除：action 记录 / artifact 都还在（chip 显示已取消）。
  *
  * # 错误语义
  * - task 不存在 → 404
