@@ -5,7 +5,6 @@
  * 组件只负责接线（tests/queue-banner.test.ts）。
  */
 import { shouldHideLocalPlaceholder } from "./chat-pending-reconcile";
-import { capabilitiesOf, type ConversationKind } from "./conversation-capabilities";
 import { isImeComposing, type ImeEventLike } from "./ime";
 import { isCursorProvider } from "./types";
 
@@ -86,17 +85,17 @@ export const effectiveQueueCount = (args: {
 // ───────────── 立即发送：会不会打断 ─────────────
 
 /**
- * 「立即发送」的两种落地方式（服务端 sendQueuedChatMessageNow 同口径）：
+ * 「立即发送」的两种落地方式（服务端 sendQueuedChatMessageNow / sendQueuedTalkMessageNow 同口径）：
  * - steer：插进正在跑的这一轮，AI 当前步骤结束后读到，不中断；
  * - interrupt：先停止正在进行的回复，再用这条消息重新开始（其余排队消息服务端会放回队列）。
  */
 export type SendNowMode = "steer" | "interrupt";
 
 /**
- * 按窗口绑定的 provider 预判。服务端 `canSteerChatRun`：有会话、run 在消费、拿得到本轮 run 句柄
+ * 按会话绑定的 provider 预判。服务端 `canSteerChatRun` / `canSteerTaskRun`：有会话、run 在消费、拿得到本轮 run 句柄
  * 且它带 steer——只有 Cursor 本地 run 带；自定义 HTTP provider（pi 自研后端）没有，一律打断重发。
- * 「冷启动占位 / 刚收尾的空窗」这类瞬时情形客户端看不到，预判不了——偏差只会是「说会插话、实际打断」，
- * 窗口极短，且此时排队条本来就在 run 进行中才出现。
+ * 「冷启动占位 / 刚收尾的空窗 / task 自动重连的退避期」这类瞬时情形客户端看不到，预判不了——偏差只会是「说会插话、实际打断」，
+ * 窗口是秒级（重连退避期最长约 30 秒，详见 {@link sendNowCopyFor}），且此时排队条本来就在 run 进行中才出现。
  */
 export const predictSendNowMode = (providerId: string | undefined): SendNowMode =>
   isCursorProvider(providerId) ? "steer" : "interrupt";
@@ -124,13 +123,17 @@ export const sendNowCopy = (mode: SendNowMode): SendNowCopy =>
         },
       };
 
+/** agent 没在跑时的文案：这条本来就会在 1 秒内被送出，「立即发送」只是不等那一拍，没有插话也没有打断、不用确认 */
+const IDLE_SEND_NOW_COPY: SendNowCopy = { tooltip: "立即发送", confirm: null };
+
 /**
- * task 模式的「立即发送」文案。task 只有「打断重发」一条路（task-talk-queue-send-now 顶部说明了为什么没有 steer）：
+ * 「打断重发」落在 task 的 action 上时的文案（chat 的 {@link sendNowCopy}("interrupt") 说的是「一轮回复」）：
  * - `runActive`（agent 正在跑）：服务端会先中断这一轮再发这条，要先确认、如实说明后果——
  *   task 比 chat 多一层 action 容器，打断的是当前 action 的运行，agent 正在改代码 / 写产物时可能留下半成品
  *   （与「停止当前 action？」确认框同一口径、同一句话，见 lib/stop-copy 的 stopConfirmDescription）；
- *   中断后用这条消息继续本步（注入端走唤醒续跑）；
- * - 没在跑：这条本来就会在 1 秒内被送出，「立即发送」只是不等那一拍，没有副作用、不用确认。
+ *   中断后用这条消息继续本步（注入端走唤醒续跑）。不写「当前模型不支持中途插话」：task 里会走到这里的
+ *   不只是 provider 不支持（群属主的话也只能打断重发），不能把原因说死；
+ * - 没在跑：同 {@link IDLE_SEND_NOW_COPY}。
  * 其余排队消息两种情形下都会保留、之后依次发送（服务端在 stop 之前把它们救出来再放回）。
  */
 export const taskSendNowCopy = (runActive: boolean): SendNowCopy =>
@@ -144,25 +147,42 @@ export const taskSendNowCopy = (runActive: boolean): SendNowCopy =>
           confirmLabel: "停止并发送",
         },
       }
-    : { tooltip: "立即发送", confirm: null };
+    : IDLE_SEND_NOW_COPY;
 
 /**
- * 某种会话形态下「立即发送」的文案——排队条两个适配器（chat / task）的统一入口。
- * 能不能走「插话」由能力登记表 `sendNowSteer` 决定：
- * - 能（chat）：按窗口绑定的 provider 预判插话还是打断（不支持插话的 provider 退回「打断重发」）；
- * - 不能（task）：只有「打断重发」，文案还要如实说明 action 容器的后果（见 {@link taskSendNowCopy}）。
- * 以后 task 补上插话：把登记表改成 { both: true } 即可，适配器不用动。
+ * 某条排队消息「立即发送」的文案——排队条两个适配器（chat / task）的统一入口。
+ *
+ * 两种形态走同一套判法，差异只由入参表达（共享层不按形态分叉）：
+ * 1. agent 没在跑（`runActive` 为假）：这条本来就会在一拍内送出，既不插话也不打断——「立即发送」，不用确认；
+ * 2. 能插话：这条消息本身能插话（`steerable` 缺省 = 能）、且按 provider 预判走 steer（只有 Cursor 本地 run 带 run.steer）——
+ *    「插话、不中断」，不用确认；
+ * 3. 其余 = 打断重发，先确认。打断的是什么由 `interrupts` 说清：chat 是「一轮回复」，task 是「action 的运行」
+ *    （正在改代码 / 写产物时会留半成品，见 {@link taskSendNowCopy}）。
+ *
+ * 预判与服务端实际不一致的窗口：客户端看不到「问一问 run / 等收尾窗口 / 自动重连的退避期 / 刚收尾的空窗」这类瞬时情形——
+ * 偏差只会是「说会插话、实际没插话」。多数是服务端等它收尾再发、或此刻没有在改代码的 run 可打断（问一问 run）；
+ * 另有两个瞬间走的是「回 busy → 停止 → 再发」，**确实会停止**：task 自动重连的退避期（约 2–30 秒：旧 record 还在、
+ * action 仍是 running，但那条 run 已死、没法 steer），和 run 刚收尾的空窗（流已结束、句柄已摘，action 还没落终态）——
+ * 停掉重连 / 把还没落终态的 action 标成已取消，再用这条消息起新 run，而按钮预告的是「插话、不中断」且免确认。
+ * 这两个瞬间都没有活着的 run 可打断（打断不到正在改代码的 agent），只是文案说轻了。
+ * （显式选了模型的消息不在此列：快照带 `hasForceModel`，预判与服务端同源。）
  */
 export const sendNowCopyFor = (p: {
-  kind: ConversationKind;
-  /** 会话绑定的 provider（能插话的形态用它预判；其余形态不看） */
+  /** 会话绑定的 provider（预判能不能插话） */
   provider?: string;
-  /** agent 当前是不是正在跑（只有「不能插话」的形态看：没在跑就不用确认） */
+  /** agent 当前是不是正在跑。chat 的排队条本来就只在 run 进行中才出现（effectiveQueueCount），传 true */
   runActive: boolean;
-}): SendNowCopy =>
-  capabilitiesOf(p.kind).sendNowSteer
-    ? sendNowCopy(predictSendNowMode(p.provider))
-    : taskSendNowCopy(p.runActive);
+  /** 这一条消息本身能不能插话；缺省 = 能。task 里群属主的话、显式选了模型的话不能插话（见 lib/talk-queue 的 canSteerTalkQueueItem） */
+  steerable?: boolean;
+  /** 打断重发时停掉的是什么：`reply`（chat 的一轮回复，缺省）/ `action`（task 的 action 运行） */
+  interrupts?: "reply" | "action";
+}): SendNowCopy => {
+  if (!p.runActive) return IDLE_SEND_NOW_COPY;
+  if (p.steerable !== false && predictSendNowMode(p.provider) === "steer") {
+    return sendNowCopy("steer");
+  }
+  return p.interrupts === "action" ? taskSendNowCopy(true) : sendNowCopy("interrupt");
+};
 
 // ───────────── 行内编辑的快捷键 ─────────────
 

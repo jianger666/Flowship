@@ -8,7 +8,7 @@
  *   群侧**不预登记**（登记由出向从 user_reply 事件现建）；
  *   queueIfBusy.source=group_other（带 senderKey / clientItemId）；忙时不被群侧忙线闸拒收
  * - 没有活会话 → 原只读旁路不变（降级通道）：restrictToQuestion:true、预登记 restricted
- *   （唯一的例外：开关关 + 真人 + 有落盘锚点时先唤醒再并入，见文件末尾「开关已关 + 休眠会话」）
+ *   （唯一的例外：（开关关，或任务写了所有者备注）+ 真人 + 有落盘锚点时先唤醒再并入，见文件末尾「休眠会话 → 先接回会话」）
  * - 属主 / 答 pendingAsk 不受影响；机器人：设置「受理其他机器人」关 → 仍被准入闸拒（放开后的语义见 group-bots-allowed.test.ts）
  * - 202 排队：限流名额不退（重放不再过准入闸，不能让排队绕过 per-sender 滑动窗）
  * - 带图 + 主链正忙：图还是待下载句柄 → 进群问题队（零下载），主链空闲后回放才下载直送；
@@ -688,7 +688,7 @@ describe("所有者尾注：只写为真的半句（评审：排队 / 回复他�
   });
 });
 
-describe("开关已关 + 休眠会话 → 先接回会话、再按同会话并入（只对非属主真人）", () => {
+describe("休眠会话 → 先接回会话、再按同会话并入（开关关，或所有者留了备注；只对非属主真人）", () => {
   const dormantTask = (over: Partial<Task> = {}): Task =>
     fullTask({ sessionAgentId: "agent_persisted", ...over });
 
@@ -757,7 +757,7 @@ describe("开关已关 + 休眠会话 → 先接回会话、再按同会话并�
     expect(metaOf(handleTaskQuestionInject)).toHaveProperty("restrictedRunTag");
   });
 
-  it("开关开着（默认）→ 一律不唤醒，走只读旁路", async () => {
+  it("开关开着（默认）且没留所有者备注 → 不唤醒，走只读旁路", async () => {
     const { wakeTaskSessionForGroup, handleTaskQuestionInject } = setup({
       isGroupNonOwnerGuardEnabled: async () => true,
     });
@@ -966,6 +966,164 @@ describe("开关已关 + 休眠会话 → 先接回会话、再按同会话并�
     expect(optsOf(handleTaskQuestionInject)).toMatchObject({
       restrictToQuestion: false,
       groupNonOwner: { name: "李四" },
+    });
+  });
+
+  // ── 所有者备注：授权存在 task 上、不随会话走 ──
+  // 2026-12-03，现场反馈：宿主口头授权了好几次，agent 过几轮又答「只读通道、造不了」。根因：会话被空闲回收后，开关开着（默认）时
+  // 群成员落进旁路——旁路读不到备注、也没有造数工具。有备注就把会话接回来再并入；备注每条消息现读，所以所有者清掉它（口头取消授权）后立刻不再触发。
+  const NOTE_DOC = {
+    id: "doc-note",
+    title: "所有者备注",
+    content: "群里 @ 你的造数请求，test 环境直接执行",
+    type: "text",
+    createdAt: 1,
+  } as const;
+  const notedTask = (over: Partial<Task> = {}): Task =>
+    dormantTask({ contextDocs: [{ ...NOTE_DOC }], ...over });
+
+  it("开关开着（默认）+ 所有者留了备注 → 照样先接回会话、再并入同会话（授权存在 task 上，不随会话被空闲回收而失效）", async () => {
+    const { order, wakeTaskSessionForGroup, handleTaskQuestionInject } = setup({
+      isGroupNonOwnerGuardEnabled: async () => true,
+      getTask: async () => notedTask(),
+    });
+
+    const r = await routeGroupInboundMessage(groupMsg(), ctx);
+
+    expect(r).toMatchObject({ kind: "sent", taskId: "task-1" });
+    expect(order).toEqual(["wake", "inject"]);
+    // 凭据仍取自服务端设置，不来自发言人
+    expect(callArgs(wakeTaskSessionForGroup)).toEqual([
+      "task-1",
+      { apiKey: "sk-test", model: { id: "m1" } },
+    ]);
+    // 按同会话口径并入（备注由注入链送达时现读、拼进约束段），不是只读旁路
+    expect(optsOf(handleTaskQuestionInject)).toMatchObject({
+      restrictToQuestion: false,
+      groupNonOwner: { name: "李四", openId: STRANGER },
+    });
+    expect(metaOf(handleTaskQuestionInject)).not.toHaveProperty(
+      "restrictedRunTag",
+    );
+  });
+
+  it("有备注、但会话接不回来（唤醒失败）→ 落回只读旁路，口径与开关关时的失败一致", async () => {
+    const wake = makeWake(false);
+    const { handleTaskQuestionInject } = setup({
+      isGroupNonOwnerGuardEnabled: async () => true,
+      getTask: async () => notedTask(),
+      wakeTaskSessionForGroup: wake,
+    });
+
+    await routeGroupInboundMessage(groupMsg(), ctx);
+
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(optsOf(handleTaskQuestionInject)).toMatchObject({
+      restrictToQuestion: true,
+    });
+    expect(metaOf(handleTaskQuestionInject)).toHaveProperty("restrictedRunTag");
+  });
+
+  it.each<[string, Task["contextDocs"]]>([
+    ["任务没有任何上下文文档", undefined],
+    ["备注全是空白", [{ ...NOTE_DOC, content: "  \n " }]],
+    [
+      "同标题但不是文本文档（路径 / 链接按内容猜出来的类型）",
+      [{ ...NOTE_DOC, type: "path" }],
+    ],
+    ["标题不是「所有者备注」", [{ ...NOTE_DOC, title: "背景说明" }]],
+  ])(
+    "开关开着 + %s → 不算备注：不唤醒，照旧只读旁路",
+    async (_why, contextDocs) => {
+      const { wakeTaskSessionForGroup, handleTaskQuestionInject } = setup({
+        isGroupNonOwnerGuardEnabled: async () => true,
+        getTask: async () => dormantTask({ contextDocs }),
+      });
+
+      await routeGroupInboundMessage(groupMsg(), ctx);
+
+      expect(wakeTaskSessionForGroup).not.toHaveBeenCalled();
+      expect(optsOf(handleTaskQuestionInject)).toMatchObject({
+        restrictToQuestion: true,
+      });
+    },
+  );
+
+  it("机器人发言人 + 有备注 → 不唤醒：备注只对真人放行，机器人不会因它把休眠会话拉起来", async () => {
+    const { wakeTaskSessionForGroup, handleTaskQuestionInject } = setup({
+      isGroupNonOwnerGuardEnabled: async () => true,
+      getTask: async () => notedTask(),
+    });
+
+    await routeGroupInboundMessage(
+      groupMsg({
+        sender_id: "ou_otherbot",
+        sender_name: "别家机器人",
+        sender_type: "app",
+      }),
+      ctx,
+    );
+
+    expect(wakeTaskSessionForGroup).not.toHaveBeenCalled();
+    expect(optsOf(handleTaskQuestionInject)).toMatchObject({
+      restrictToQuestion: true,
+    });
+  });
+
+  it("没有落盘锚点 + 有备注 → 不唤醒：没起过会话（或被停止清了）不是「休眠」，没得接，落回只读旁路", async () => {
+    const { wakeTaskSessionForGroup, handleTaskQuestionInject } = setup({
+      isGroupNonOwnerGuardEnabled: async () => true,
+      getTask: async () => fullTask({ contextDocs: [{ ...NOTE_DOC }] }),
+    });
+
+    await routeGroupInboundMessage(groupMsg(), ctx);
+
+    expect(wakeTaskSessionForGroup).not.toHaveBeenCalled();
+    expect(optsOf(handleTaskQuestionInject)).toMatchObject({
+      restrictToQuestion: true,
+    });
+  });
+
+  it("拿不到启动凭据 + 有备注 → 不唤醒，走只读旁路", async () => {
+    const { wakeTaskSessionForGroup, handleTaskQuestionInject } = setup({
+      isGroupNonOwnerGuardEnabled: async () => true,
+      getTask: async () => notedTask(),
+    });
+
+    await routeGroupInboundMessage(groupMsg(), {
+      ...ctx,
+      loadBootContext: async () => null,
+    });
+
+    expect(wakeTaskSessionForGroup).not.toHaveBeenCalled();
+    expect(optsOf(handleTaskQuestionInject)).toMatchObject({
+      restrictToQuestion: true,
+    });
+  });
+
+  it("备注是每条消息现读的：所有者清掉备注（口头取消授权）后，下一条消息不再唤醒、回到只读旁路", async () => {
+    let docs: Task["contextDocs"] = [{ ...NOTE_DOC }];
+    const wake = makeWake(true);
+    const { handleTaskQuestionInject } = setup({
+      isGroupNonOwnerGuardEnabled: async () => true,
+      getTask: async () => dormantTask({ contextDocs: docs }),
+      wakeTaskSessionForGroup: wake,
+    });
+
+    await routeGroupInboundMessage(groupMsg(), ctx);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(optsOf(handleTaskQuestionInject, 0)).toMatchObject({
+      restrictToQuestion: false,
+    });
+
+    // 所有者说「取消授权」→ agent 把备注清掉；之后会话又被空闲回收
+    docs = undefined;
+    agentSessions.delete("task-1");
+    await routeGroupInboundMessage(groupMsg({ message_id: "om_g2" }), ctx);
+
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(optsOf(handleTaskQuestionInject, 1)).toMatchObject({
+      restrictToQuestion: true,
     });
   });
 });

@@ -53,6 +53,7 @@ import { Agent, resolveProviderIdForCreate } from "./agent-backend";
 
 import type { ModelSelection } from "@cursor/sdk";
 
+import { findOwnerNote } from "@/lib/owner-note";
 import type { Task } from "@/lib/types";
 
 import { buildReadonlyUserMessage, getPendingAsk } from "./chat-pending";
@@ -275,6 +276,8 @@ const buildRestrictedPrompt = (args: {
   companyEnvSection?: string;
   /** 群上下文各段；缺省 = 旧版 prompt（老调用方 / 单测） */
   groupSections?: GroupPromptSections;
+  /** 任务上有「所有者备注」：能走到旁路就说明这一轮没把会话接回来，「边界」里多一句事实陈述；绝不贴备注原文 */
+  ownerNoted?: boolean;
 }): string => {
   const g = args.groupSections;
   const section = (heading: string, body: string[]): string[] =>
@@ -311,10 +314,19 @@ const buildRestrictedPrompt = (args: {
     "# 边界",
     "- 非属主只读答疑，三条红线：不改任何文件、不执行命令（你手里只有 read / grep 这类只读工具，没有 shell）；部署、发布、上线与线上分支先找属主确认；查不到的如实说查不到，别猜",
     // 2026-11-19：旁路读不到「限制群里非宿主成员」开关，它是「没有进行中的会话、又没接回来」时的只读通道。
-    // 开关关着时，休眠会话会在进旁路之前被群入向接回来（group-route 的唤醒段）；能走到这里说明没接回（开关开着 / 机器人 / 无锚点 / 在忙 / 失败）。
+    // 开关关着、或任务写了所有者备注时，休眠会话会在进旁路之前被群入向接回来（group-route 的唤醒段）；
+    // 能走到这里说明没接回（开关开着且没备注 / 机器人 / 无锚点 / 在忙 / 冷却 / 失败）。
     // 以前这里一字不提，模型只能瞎猜拒绝的理由（玉灵的机器人答「得先让她确认限制开关关了没有」）。只讲事实、不提开关：模型看不到开关状态。
-    // 不教「请所有者唤醒会话再来 @ 你」：开关开着（默认）时会话醒了非属主也不能动手，那句话是错指引（评审）；统一指向「属主本人处理」。
+    // 不教「请所有者唤醒会话再来 @ 你」：开关开着且没备注时会话醒了非属主也不能动手，那句话是错指引（评审）；统一指向「属主本人处理」。
     "- 你这一路是「任务此刻没有进行中的会话」时的只读通道，只能读文件 / 搜索。对方要你做事（造数据、改代码、跑命令、改配置）时，如实说这条通道只读、这一轮做不到，需要动手的事请任务属主本人处理",
+    // 有备注的任务例外（2026-12-03，现场的 agent 明明被授权了、却反复答「只读通道、造不了」，还自责「没按备注判断」）：
+    // 备注在这条通道**本来就看不到**（旁路是无记忆、只读的隔离通道，从不读备注），上面那句话术只会被说成「没授权」。
+    // 这里只补一句事实——授权在、缺的是会话——让所有者去把会话接回来；不贴备注原文、不放行任何动作（执行层照旧只读）。
+    ...(args.ownerNoted
+      ? [
+          "- 所有者给这个任务留过备注（授权 / 约定），只是这一轮没接回会话、备注在这条通道不生效：如实说明是缺会话、不是没授权，请所有者在 Flowship 里说句话接回后再 @ 你",
+        ]
+      : []),
     "- 答完自然结束回复",
     ...(g
       ? [
@@ -526,6 +538,8 @@ export const startRestrictedGroupQuestion = (
         }),
         companyEnvSection,
         groupSections,
+        // 备注以盘上最新为准（起 agent 前重读的 gateTask）：所有者刚清掉 / 刚补上备注，这一轮就按最新说
+        ownerNoted: findOwnerNote(gateTask.contextDocs) !== undefined,
       });
       const perf = createRunPerfTracker({
         taskId: task.id,

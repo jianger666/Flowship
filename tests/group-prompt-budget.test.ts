@@ -18,7 +18,9 @@
  * 基线（UTF-8 字节；HEAD = 本轮改动前已提交的版本，「—」= HEAD 里没有这个面）：
  *   面                         HEAD    本轮    说明
  *   tool.expect_group_reply    3201    2942    合并重复的占位 / 有效期 / 去重句
- *   tool.set_owner_note        1169    1499    +330：玉灵 bug 的防回归（所有者在群里的授权被当成别人的话），tests/owner-note.test.ts 钉着
+ *   tool.set_owner_note        1169    1556    +330：玉灵 bug 的防回归（所有者在群里的授权被当成别人的话），tests/owner-note.test.ts 钉着
+ *                                            1499 → 1556（+57，12-03 用户：授权存在 task 上、授过一次就一直跟着任务走、只有所有者口头取消才收回）：
+ *                                            补「默认长期有效、换会话 / 换模型都在、取消就删对应条目」，同时删了一句只讲动机的后半句（「之后别人 @ 你时你仍会被限制成只答疑」）
  *   guard.human（开关开）      1138    1230    +92：凭据条款 + 回复去向（共享句，评审后已收紧 −12）
  *   guard.human+note（带备注）  —     1782    有所有者备注时的固定部分：+ 第 3 条例外 + 第 5 条的 pi / MCP 披露（备注原文另算）
  *   guard.bot                  1590    1576
@@ -30,6 +32,7 @@
  *                                            排队 / 回复他人消息时只带为真的半句（102B / 241B）
  *   denied                      271     183    去掉一句只对部分工具成立的括号解释
  *   restricted.sessionLine        —     285    旁路提示词一句话（上一轮曾是 915）
+ *   restricted.noteLine           —     241    新增（12-03）：**只有**任务写了所有者备注、却没接回会话的旁路那一轮才多这一句（授权在、缺的是会话）；没备注的任务一个字都不付
  *   _super.md                 38659   17387    压缩（工具手册 / USER_MESSAGE / ask_user 的重复删掉，单一源 = 消息脚注与工具 description）；仍无常驻群文案
  *                                            （16986 → 17387：审代码 r30 补回的硬约束——advance_next 的 custom / dev 必填参数、登记 ≠ 执行；上限 17500 不变）
  */
@@ -59,6 +62,19 @@ const restrictedSessionLine = (): string => {
     .split("\n")
     .find((l) => l.includes("你这一路是「任务此刻没有进行中的会话」"));
   if (!line) throw new Error("找不到旁路边界里「没有进行中的会话」那一行");
+  return line;
+};
+
+/** 旁路「# 边界」里「所有者留过备注」那一行（任务有备注时才会多出来；同样按源码取） */
+const restrictedNoteLine = (): string => {
+  const src = readFileSync(
+    path.join(root, "src/lib/server/restricted-question.ts"),
+    "utf-8",
+  );
+  const line = src
+    .split("\n")
+    .find((l) => l.includes("所有者给这个任务留过备注"));
+  if (!line) throw new Error("找不到旁路边界里「所有者留过备注」那一行");
   return line;
 };
 
@@ -139,6 +155,13 @@ const SURFACES: Surface[] = [
     kind: "per-bypass-turn",
     budget: 305,
     text: restrictedSessionLine,
+  },
+  {
+    // 只有「任务写了所有者备注、却没接回会话」的旁路那一轮才多这一句（条件性：没备注的任务一个字都不付）
+    id: "restricted.noteLine",
+    kind: "per-bypass-turn",
+    budget: 260,
+    text: restrictedNoteLine,
   },
 ];
 

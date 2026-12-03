@@ -29,9 +29,13 @@ export interface ArchiveResultToastOptions {
   action?: ArchiveToastAction;
 }
 
-/** sonner 的 `toast` 结构上满足它；测试里用假的 */
+/**
+ * sonner 的 `toast` 结构上满足它；测试里用假的。
+ * `loading` 的 `action` 只能是 undefined（显式给）：同 id 的第二次归档，sonner 按 key 合并历史里的旧 toast，
+ * 缺省会把上一次结果 toast 的「撤销」带到这条还在 loading 的 toast 上（点它会在归档进行中触发旧的撤销闭包）。
+ */
 export interface ArchiveToastApi {
-  loading(message: string, options: { id: string; description?: string }): unknown;
+  loading(message: string, options: { id: string; description?: string; action?: undefined }): unknown;
   success(message: string, options: ArchiveResultToastOptions): unknown;
   warning(message: string, options: ArchiveResultToastOptions): unknown;
   error(message: string, options: ArchiveResultToastOptions): unknown;
@@ -68,7 +72,7 @@ export async function runArchiveWithFeedback<T>(input: RunArchiveWithFeedbackInp
   const toastId = archiveToastId(task.id);
   const pendingTimer = setTimeout(() => {
     const pending = buildArchivePendingToast(task.title, input.willCleanup);
-    toast.loading(pending.message, { id: toastId, description: pending.description });
+    toast.loading(pending.message, { id: toastId, description: pending.description, action: undefined });
   }, ARCHIVE_PENDING_TOAST_DELAY_MS);
 
   try {

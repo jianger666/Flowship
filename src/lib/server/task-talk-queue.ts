@@ -12,6 +12,7 @@
 import {
   TALK_QUEUE_EDIT_MAX_CHARS,
   TALK_QUEUE_SEND_NOW_SOURCES,
+  bodyHasForceModel,
   canEditTalkQueueItem,
   type TalkQueueItem,
   type TalkQueueSource,
@@ -68,7 +69,14 @@ export type TalkQueueStoredItem = {
   /** 发言人稳定 id（group_other 的每人槽位按它算；展示名经常拿不到） */
   senderKey?: string;
   preview: string;
+  /** 用户发出这条的时刻：快照排序（buildTalkQueueSnapshot / 放回合并）与「几点发的」都按它，插话没送达排回队首也**不改**它 */
   createdAt: number;
+  /**
+   * TTL 重新计时的起点（缺省 = createdAt）。只有「插话没送达、又排回队首」的条目会带——它在内存里等插话落定的那段时间
+   * 不该算进 30 分钟，排回后重新计；而 `createdAt` 要保住原来的发送时刻，否则按 createdAt 排序的快照 / 放回合并
+   * 会把它排到比它晚入队的那些条后面，一转头它又排在队尾、违背「排回队首」。
+   */
+  ttlStartAt?: number;
   /** 幂等键：app clientItemId / group_other 的飞书 message_id（其余群来源不传） */
   dedupeKey?: string;
   /**
@@ -160,6 +168,7 @@ const ownedToView = (item: TalkQueueStoredItem): TalkQueueItem => ({
   preview: item.preview,
   createdAt: item.createdAt,
   ...(attachmentCountOf(item.rawBody) > 0 ? { hasAttachments: true as const } : {}),
+  ...(bodyHasForceModel(item.rawBody) ? { hasForceModel: true as const } : {}),
 });
 
 /** 条目的 dedupeKey + 正文指纹（含编辑前的别名）是否命中 (key, fingerprint) */
@@ -323,12 +332,47 @@ export const buildReplayOptions = (
 ): TaskQuestionInjectOptions => ({
   ...item.options,
   queueIfBusy: undefined,
+  // 含函数、不是纯数据：条目里本来就不该有；要插话由「立即发送」在这份选项之上显式加（见 task-talk-queue-send-now）
+  steerIfBusy: undefined,
   userReplyMetaExtra: {
     ...(item.options.userReplyMetaExtra ?? {}),
     fromQueue: true,
     queuedAt: item.createdAt,
   },
 });
+
+/**
+ * 插话（steer）没送达时，把那条消息排回**队首**重放。至少一次：宁可偶尔重复，也不能让用户收到过 200 的消息悄悄丢掉。
+ *
+ * 与 {@link putBackToHead} 的区别：这条早已被「立即发送」取走、气泡也已经落过——所以置 `skipPersistUserReply`
+ * （重放不再写第二个气泡）；TTL 从排回这一刻重新计（`ttlStartAt`：它在 steer 里挂了多久不该算进排队 TTL，
+ * 否则可能一排回来就过期）。`createdAt` **不改**——快照排序 / 放回合并都按它，改成现在就会让这条「队首」排到
+ * 比它晚入队的那些条后面（用户看到它掉到队尾，下一次放回合并时真的排到队尾）。
+ * `opts.browserNote`：这次插话在注入时取走的浏览器活动摘要（取走即标记已读，插话没送达就没人带了），
+ * 并进重放的 agentContext，保证 agent 最终还是看到它——与普通入队（tryQueueWhenBusy）同一种拼法。
+ * 同步、不判队列已满（这条消息用户早已收到过 200，丢了就是静默丢消息）；
+ * 任务正在停止 / 删除 / 终结（lifecycle 非空）时不放——与入队同一道闸，返回 false，调用方当作废处理。
+ */
+export const requeueSteeredTalkItem = (
+  taskId: string,
+  item: TalkQueueStoredItem,
+  opts?: { browserNote?: string | null },
+): boolean => {
+  if (getChatLifecycle(taskId) !== null) return false;
+  const agentContext = opts?.browserNote
+    ? [item.options.agentContext, opts.browserNote].filter(Boolean).join("\n\n")
+    : item.options.agentContext;
+  putBackToHead(taskId, {
+    ...item,
+    options: {
+      ...item.options,
+      skipPersistUserReply: true,
+      ...(agentContext ? { agentContext } : {}),
+    },
+    ttlStartAt: Date.now(),
+  });
+  return true;
+};
 
 // ----------------- group_other 被丢弃时给群里的人回一句 -----------------
 //
@@ -392,9 +436,11 @@ const sweepExpired = (taskId: string): void => {
   const q = st.queues.get(taskId);
   if (!q || q.length === 0) return;
   const now = Date.now();
-  const keep = q.filter((e) => now - e.createdAt < TALK_QUEUE_TTL_MS);
+  // 起算点：排回队首的插话条目带 ttlStartAt（排回那一刻重新计），其余就是入队时刻
+  const aliveSince = (e: TalkQueueStoredItem): number => e.ttlStartAt ?? e.createdAt;
+  const keep = q.filter((e) => now - aliveSince(e) < TALK_QUEUE_TTL_MS);
   if (keep.length === q.length) return;
-  const expired = q.filter((e) => now - e.createdAt >= TALK_QUEUE_TTL_MS);
+  const expired = q.filter((e) => now - aliveSince(e) >= TALK_QUEUE_TTL_MS);
   if (keep.length === 0) st.queues.delete(taskId);
   else st.queues.set(taskId, keep);
   for (const e of expired) {
@@ -649,8 +695,10 @@ export type UpdateTalkQueueItemResult =
 /**
  * 原地改一条排队消息的正文（同步、无 await——和 drain 的 shift 之间没有交错窗口）。
  *
- * - 位置、`createdAt`（TTL 起点）、图片 / 文件都不变；`rawBody.text` 与 `preview` 同步更新，
- *   重放的就是编辑后的文本；
+ * - 位置、`createdAt`（排序与「几点发的」；TTL 起点是它，插话排回的条目是 `ttlStartAt`）、图片 / 文件都不变；
+ *   `rawBody.text` 与 `preview` 同步更新，重放的就是编辑后的文本；
+ * - 插话没送达、排回队首的条目（带 `skipPersistUserReply`）文字真的改了 → 摘掉这个标记：旧文本的气泡早落过了，
+ *   重放的是另一句话，要写它自己的气泡，否则对话里只剩旧文本、agent 收到的却是新文本；文字没变就保留；
  * - 只认 app 来源（canEditTalkQueueItem）；群来源 / 回执不是「用户自己的话」；
  * - 已出队（drain 已 shift、正在重放 / 立即发送中）找不到 → `gone`，调用方回 409；
  * - 清空文字只在这条带图片 / 文件时允许（注入端要求 text / images / attachments 至少一项非空）；
@@ -685,6 +733,9 @@ export const updateTalkQueueItemText = (
       ];
       item.bodyFingerprint = nextFingerprint;
     }
+  }
+  if (item.options.skipPersistUserReply && next !== bodyTextOf(item).trim()) {
+    item.options = { ...item.options, skipPersistUserReply: undefined };
   }
   item.rawBody = rawBody;
   item.preview = previewFromBody(rawBody);

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   runArchiveWithFeedback,
-  type ArchiveResultToastOptions,
+  type ArchiveToastAction,
   type RunArchiveWithFeedbackInput,
 } from "@/lib/archive-feedback";
 import { ARCHIVE_PENDING_TOAST_DELAY_MS, archiveToastId } from "@/lib/worktree-report";
@@ -14,7 +14,8 @@ import { ARCHIVE_PENDING_TOAST_DELAY_MS, archiveToastId } from "@/lib/worktree-r
 type ToastCall = {
   kind: "loading" | "success" | "warning" | "error";
   message: string;
-  options: { id: string; description?: string } & Partial<ArchiveResultToastOptions>;
+  /** 假 toast 记下的选项：要能接住 ArchiveToastApi 四个方法各自的实参（loading 的 action 只能是 undefined，结果档的 description 只能是 undefined），所以取它们的超集 */
+  options: { id: string; description?: string; action?: ArchiveToastAction };
 };
 
 interface Deferred<T> {
@@ -127,6 +128,9 @@ describe("runArchiveWithFeedback：进行中反馈", () => {
       id: archiveToastId("t1"),
       description: "正在停止 agent、清理隔离工作区，可以先去做别的",
     });
+    // loading 也显式给 action: undefined（key 在才算）：同 id 的第二次归档，sonner 按 key 合并历史里的旧 toast，
+    // 缺省会把上一次结果 toast 的「撤销」带到这条还在 loading 的 toast 上（真 sonner 的行为见 toast-sonner-contract.test.ts）
+    expect("action" in h.toasts[0].options && h.toasts[0].options.action === undefined).toBe(true);
 
     h.archive.resolve({ tag: "ok" });
     await p;

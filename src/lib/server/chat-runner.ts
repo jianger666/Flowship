@@ -156,6 +156,11 @@ import {
 } from "./sdk-deadline";
 import { CANCEL_WAIT_GRACE_MS, createCancelEscape } from "./run-wait";
 import {
+  raceSteer,
+  STEER_OUTCOME_DELIVERED,
+  STEER_TOTAL_TIMEOUT_MS,
+} from "./steer-race";
+import {
   beginForeignContentMidRun,
   endMidRunForeignContent,
   isGroupNonOwnerTurnActive,
@@ -3730,18 +3735,9 @@ export type SteerChatOpts = {
   onTimeout?: () => void;
 };
 
-/** run 结束后再等 steer 落定的宽限；超时就按 run 终态收尾，不让「立即发送」永远悬着 */
-const STEER_SETTLE_GRACE_MS = 5000;
-
-/**
- * 一次 steer 从发出到落定的总期限。
- * 为什么要有：steer 要等「这一轮真正收下」才 resolve；主 AI 卡在跑得很久的工具里、run 又一直不结束时，
- * 既不 resolve / reject，STEER_SETTLE_GRACE_MS 也不会起算（它从 run 结束才开始计）——
- * 「立即发送」会永远悬在「已落盘未送达」，消息在界面上既没送达也没失败。
- * 取 30 分钟：要长于绝大多数前台长工具（构建 / 测试 / 子代理），避免把还会被收下的插话误判失败，
- * 又远短于整轮 24h 硬顶——到期按失败处理（返回 cancelled）并在事件流里如实说明。
- */
-export const STEER_TOTAL_TIMEOUT_MS = 30 * 60 * 1000;
+// steer 的竞速内核 / 宽限 / 总期限已抽到 ./steer-race（chat 与 task 共用一份）；
+// 总期限常量仍从这里导出，老的 import 路径不变
+export { STEER_TOTAL_TIMEOUT_MS };
 
 /**
  * 把本轮已缓冲的半截回复先落成 assistant_message（best-effort，失败只告警）。
@@ -3837,72 +3833,29 @@ const steerChatRunInner = async (
   prompt: string,
   opts?: SteerChatOpts,
 ): Promise<SteerChatResult> => {
-  const settleGraceMs = opts?.settleGraceMs ?? STEER_SETTLE_GRACE_MS;
   const totalTimeoutMs = opts?.totalTimeoutMs ?? STEER_TOTAL_TIMEOUT_MS;
   const rec = runningChats.get(taskId);
   const run = rec?.currentRun;
   if (!rec || !run || typeof run.steer !== "function") return "followup";
   const instanceId = rec.instanceId;
 
-  let steerPromise: Promise<
-    { kind: "outcome"; outcome: string } | { kind: "error"; err: unknown }
-  >;
-  try {
-    steerPromise = run.steer(prompt).then(
-      (outcome) => ({ kind: "outcome" as const, outcome }),
-      (err: unknown) => ({ kind: "error" as const, err }),
-    );
-  } catch (err) {
-    console.warn(`[chat-runner] steer task=${taskId} 同步抛错、降级排队:`, err);
+  // 竞速（steer 落定 / run 先结束的宽限 / 摘表唤醒 / 总期限）交给共享内核——task 同用一份，见 steer-race.ts。
+  // 「实例被自动重连换掉」这条腿是 chat 独有的：断流后 steer / wait 是拒绝还是挂起没验证过，别指望它们一定落定——
+  // 重连链摘实例时（markChatInstanceReplacedByReconnect）直接唤醒本次等待
+  const raced = await raceSteer(run, prompt, {
+    settleGraceMs: opts?.settleGraceMs,
+    totalTimeoutMs,
+    registerReplacedWake: (wake) => {
+      (rec.replacedWaiters ??= new Set()).add(wake);
+      return () => rec.replacedWaiters?.delete(wake);
+    },
+  });
+  if (raced.kind === "sync_throw") {
+    console.warn(`[chat-runner] steer task=${taskId} 同步抛错、降级排队:`, raced.err);
     return "followup";
   }
-
-  // run 先结束（自然收尾 / 被停止）：steer 本该很快落定，给个宽限、超时按 run 终态收尾
-  const grace: { timer: NodeJS.Timeout | null; done: boolean } = {
-    timer: null,
-    done: false,
-  };
-  const endedFirst = run
-    .wait()
-    .then(
-      (r) => r.status as string,
-      () => "error",
-    )
-    .then(
-      (status) =>
-        new Promise<{ kind: "ended"; status: string }>((resolve) => {
-          if (grace.done) return;
-          grace.timer = setTimeout(
-            () => resolve({ kind: "ended", status }),
-            settleGraceMs,
-          );
-        }),
-    );
-
-  // 实例被自动重连换掉：断流后 steer / wait 是拒绝还是挂起没验证过，别指望它们一定落定——
-  // 重连链摘实例时（markChatInstanceReplacedByReconnect）直接唤醒本次等待
-  let wakeReplaced!: () => void;
-  const replacedFirst = new Promise<{ kind: "replaced" }>((resolve) => {
-    wakeReplaced = () => resolve({ kind: "replaced" });
-  });
-  (rec.replacedWaiters ??= new Set()).add(wakeReplaced);
-
-  // 总期限：steer / run.wait / 摘表唤醒三条路都没落定时的最后兜底（见 STEER_TOTAL_TIMEOUT_MS）
-  const total: { timer: NodeJS.Timeout | null } = { timer: null };
-  const timedOutFirst = new Promise<{ kind: "timeout" }>((resolve) => {
-    total.timer = setTimeout(() => resolve({ kind: "timeout" }), totalTimeoutMs);
-  });
-
-  const settled = await Promise.race([
-    steerPromise,
-    endedFirst,
-    replacedFirst,
-    timedOutFirst,
-  ]);
-  grace.done = true;
-  if (grace.timer) clearTimeout(grace.timer);
-  if (total.timer) clearTimeout(total.timer);
-  rec.replacedWaiters?.delete(wakeReplaced);
+  if (raced.kind === "unsupported") return "followup";
+  const settled = raced;
 
   const stillCurrent = runningChats.get(taskId)?.instanceId === instanceId;
   // 摘表的是系统（重连 / error 收尾 / 懒重启，而非用户停止）：先于一切「会话被摘除 → cancelled」判断，
@@ -3933,7 +3886,7 @@ const steerChatRunInner = async (
     return "cancelled";
   }
   if (settled.kind === "outcome") {
-    if (settled.outcome === "complete_delivered") return "delivered";
+    if (settled.outcome === STEER_OUTCOME_DELIVERED) return "delivered";
     // "revert_to_followup"：SDK 明确说这条没被收下、按普通后续消息发
     if (stillCurrent) return "followup";
     return replacedByReconnect ? "replaced" : "cancelled";

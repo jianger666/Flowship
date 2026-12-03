@@ -24,6 +24,7 @@ import type { TaskFieldsSnapshot } from "./task-prompts";
 import type { ClaimHandle } from "./action-side-effects";
 import type { TaskOwnershipState } from "./task-op";
 import type { TalkQueueItem } from "@/lib/talk-queue";
+import type { SteerableRun } from "./steer-race";
 
 // ----------------- 工具截断 -----------------
 
@@ -129,6 +130,14 @@ export interface RunningTaskRecord {
    * 再 revoke，最后 await 它落盘完成。绝不抛。
    */
   flushPartialOutput?: () => Promise<void>;
+  /**
+   * 当前这一轮 run 的句柄——只给 steer（插话）用：把消息直接塞进正在跑的这一轮，不停止（见 task-steer.ts）。
+   * 只有 consumeSessionRun 里真正在消费 action 那一轮流的 record 才有；预登记的 record、问一问 run
+   * （questionRun：约定只在「action 运行中」插话，问一问仍走「先试注入、busy 才停」）都没有；
+   * provider 没有 steer 能力时 run 上无 steer 方法（先判 `typeof run.steer === "function"`）。
+   * 结构化最小面——task-stream 保持零 SDK 依赖。
+   */
+  currentRun?: SteerableRun;
 }
 
 /**

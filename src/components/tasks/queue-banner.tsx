@@ -51,6 +51,13 @@ export interface QueueRow {
   text: string;
   canEdit: boolean;
   canSendNow: boolean;
+  /**
+   * 这一行的「立即发送」能不能走插话（不停止、塞进正在跑的这一轮）：缺省 = 能（按 provider 预判，chat 的行都是这样）；
+   * false = 这一行的立即发送一定会打断（task：群属主在群里说的话，回答要按那一轮的回群登记投到群里，塞不进别人那一轮；
+   * 显式选了模型的话，换模型要另起 run、不能插话——快照的 `hasForceModel`，见 lib/talk-queue 的 `canSteerTalkQueueItem`）。
+   * 只影响「立即发送」的文案与确认框（{@link QueueBannerAdapter.sendNowCopy}）。
+   */
+  sendNowSteerable?: boolean;
   /** 保存编辑时允许清空文字（这条带图片 / 文件，只剩附件也能发） */
   allowEmptyEdit?: boolean;
   /** 文本上方的一行附加信息（task：来源标签 / 发话人 / 机器人标）；chat 没有 */
@@ -77,8 +84,8 @@ export interface QueueBannerAdapter {
    * 面板按 {@link sendNowCopy} 决定要不要先确认，确认后才调这个闭包。
    */
   prepareSendNow: (row: QueueRow) => (() => Promise<"sent" | "gone">) | null;
-  /** 立即发送的 hover 提示 + 确认框文案（会打断当前回复时带 confirm）；按需读（打开面板后 / 点击时） */
-  sendNowCopy: () => SendNowCopy;
+  /** 这一行「立即发送」的 hover 提示 + 确认框文案（会打断当前回复时带 confirm）；按需读（打开面板后 / 点击时） */
+  sendNowCopy: (row: QueueRow) => SendNowCopy;
 }
 
 interface Props {
@@ -255,7 +262,7 @@ export const QueueBanner = ({
     if (!run) return;
 
     // 会打断当前回复的路径：如实说明、让用户确认，别让「立即发送」悄悄把正在进行的回复停掉
-    const confirmCopy = adapter.sendNowCopy().confirm;
+    const confirmCopy = adapter.sendNowCopy(row).confirm;
     if (confirmCopy && !(await confirm(confirmCopy))) return;
 
     setSendingNow((prev) => new Set(prev).add(row.id));
@@ -326,8 +333,6 @@ export const QueueBanner = ({
 
   // 常驻挂载、0 条不渲染（R6-01）：必须在所有 hook 之后——条数在 0 与 N 之间来回时 hook 顺序不能变
   if (queuedCount <= 0) return null;
-
-  const sendCopy = adapter.sendNowCopy();
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
@@ -482,7 +487,9 @@ export const QueueBanner = ({
                     </Tooltip>
                   ) : null}
                   {row.canSendNow ? (
-                    <Tooltip content={locked ? QUEUE_ROW_HELD_TIP : sendCopy.tooltip}>
+                    <Tooltip
+                      content={locked ? QUEUE_ROW_HELD_TIP : adapter.sendNowCopy(row).tooltip}
+                    >
                       <span className="inline-flex">
                         <button
                           type="button"

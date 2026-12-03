@@ -64,6 +64,16 @@ describe("设置页文案 ↔ 实现", () => {
     expect(block).toContain("所有者备注");
   });
 
+  it("所有者备注的两条承诺都写进了开关说明：开着时写了备注的任务例外（休眠会话照样自动接回）；备注跟着任务走、口头取消 / 删掉才算收回", () => {
+    // 与 group-route 唤醒条件 `(hasOwnerNote || !guardEnabled)` 对齐（tests/group-same-session-route.test.ts 钉行为）
+    expect(block).toContain("例外：任务写了「所有者备注」");
+    expect(block).toContain("会先把休眠会话自动接回来");
+    expect(block).toContain("备注跟着任务走，换会话、换模型都在");
+    expect(block).toContain("口头说取消、或自己删掉，才算收回");
+    // 「接不回来」的几种情形里要点到换过模型提供方（provider 切换会清掉落盘锚点，需要所有者先说一句重建会话）
+    expect(block).toContain("换过模型提供方");
+  });
+
   // ── S-1（2026-11-24 评审）：「关 = 同权」不能说成「不限制工具」——同权轮里仍有一批工具由代码恒拒 ──
   // 行内 hint 受字数上限约束，只点名四个最常被问到的 + 「浏览器里的敏感能力」一个类别；完整清单在折叠区（R20-13）
   const HINT_DENIED = ["备注", "定时", "推进", "电脑操作", "浏览器里的敏感能力"];

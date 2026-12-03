@@ -3,7 +3,7 @@
  *
  * 背景（2026-11-19 玉灵）：「限制群里非宿主成员」关了，机器人还是拒绝造线索——开关只管会话存活的 12~22 分钟，
  * 会话被空闲回收后群成员走只读旁路、旁路不读开关。修法：开关关时，群入向在送进去之前先把落盘会话接回来
- * （路由层的判定见 tests/group-same-session-route.test.ts「开关已关 + 休眠会话」）；本文件钉**唤醒函数本身**的边界。
+ * （路由层的判定见 tests/group-same-session-route.test.ts「休眠会话 → 先接回会话」）；本文件钉**唤醒函数本身**的边界。
  *
  * 钉死的语义：
  * - 只 resume：成功 = 表里有会话；绝不起新 agent（`Agent.create` 一次都不许调）；
@@ -503,7 +503,9 @@ describe("接线契约：唤醒只在群入向、注入链的「非属主不唤�
         "!!task.sessionAgentId", // 没有落盘锚点不是「休眠」
         'task.runStatus !== "running"',
         "!runningTasks.has(taskId)", // 一次性 agent / 启动中
-        "!(await deps.isGroupNonOwnerGuardEnabled())", // 开关开着（默认）不唤醒、不读凭据
+        // 开关关着、或所有者留了授权备注（授权跟着任务走）才唤醒；开关开着（默认）且没备注：不唤醒、不读凭据。
+        // 「|| 的左边是备注」要钉死：写反成 &&（= 回到「只有开关关才唤醒」）或漏掉备注，休眠后授权就悄悄失效，tests/group-same-session-route.test.ts 的行为用例也会红
+        "(hasOwnerNote || !(await deps.isGroupNonOwnerGuardEnabled()))",
       ].sort(),
     );
   });

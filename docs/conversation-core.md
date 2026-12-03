@@ -40,7 +40,8 @@
                  │ HTTP / SSE
  ┌───────────────▼───────────────────────────────────────────────────────────┐
  │ 服务端：各自的 runner / 注入链（chat-inject / task-question-inject）独立，        │
- │ 共享 user-turn.composeUserTurnText（技能指令 + 正文 + 上下文的拼装）               │
+ │ 共享 user-turn.composeUserTurnText（技能指令 + 正文 + 上下文的拼装）、             │
+ │ steer-race.raceSteer（「立即发送」插话的竞速内核；落定后的善后两边各写各的）        │
  └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -50,7 +51,7 @@
 
 | 形态 | 写法 | 例子 |
 |---|---|---|
-| **功能有无** | 登记表 `{ chat, task, why }`，共享层读 `capabilitiesOf(kind)` | `rewind`（回退）、`sendNowSteer`（立即发送能不能插话） |
+| **功能有无** | 登记表 `{ chat, task, why }`，共享层读 `capabilitiesOf(kind)` | `rewind`（回退） |
 | **数据驱动** | 事件在就画、容器给了回调就出按钮；不看会话形态 | 后台子代理条（SSE 帧带清单才画）、分享到群（`hasRequirementGroupEntry(task)`）、action 归属标（事件带 action 才画） |
 | **跟着页面形态走的呈现** | `StreamLayout = "centered" \| "panel"`（栏宽 / 字号 / 浮动搜索 / 轮次胶囊 / 标题栏，以及下面「版式也管的几件事」）、`ConversationDockLayout = "island" \| "footer"` | chat 居中宽列 vs task 右栏通栏；输入岛 vs 栏底条 |
 
@@ -66,12 +67,22 @@
 
 ## 4. 现存的有意差异
 
-登记表（`src/lib/conversation-capabilities.ts`）目前 3 项：`thinkingLive`（思考实时态）**两边一样**（`{ both: true }`——登记它是为了让事件流 / 状态行读表、而不是读 `isChat`，所以不算差异）；下面两项是**真差异**（`tests/conversation-capabilities.test.ts` 的「差异清单」会在多 / 少一项时变红）：
+登记表（`src/lib/conversation-capabilities.ts`）目前 2 项：`thinkingLive`（思考实时态）**两边一样**（`{ both: true }`——登记它是为了让事件流 / 状态行读表、而不是读 `isChat`，所以不算差异）；下面一项是**真差异**（`tests/conversation-capabilities.test.ts` 的「差异清单」会在多 / 少一项时变红）：
 
 | 能力 | chat | task | 为什么 |
 |---|---|---|---|
 | `rewind`：回退到某条用户消息（含原地编辑） | 有 | 无 | 回退靠 chat 每条用户消息前的 git tree 文件检查点 + `/rewind` 路由（服务端只接 chat）；task 有 action 链和隔离 worktree，「回到某条消息」回到哪个 action、已交卷的产物怎么办，语义没定 |
-| `sendNowSteer`：排队消息「立即发送」能不能插话 | 能（Cursor 本地 run；其余 provider 退回打断重发） | 只有打断重发 | task-runner 没有 `run.steer` 登记表与收下回执；action 状态机与插话的交互没有现成语义（见 `task-talk-queue-send-now`） |
+
+**「立即发送能不能插话」不再是差异**（原登记项 `sendNowSteer` 已拆除）：两边都用 `run.steer()` 把排队消息塞进正在跑的这一轮、不停止（Cursor 本地 run；pi 等没有 steer 的后端仍是打断重发，文案由 `sendNowCopyFor` 按 provider 预判）。task 一侧多出来的条件由它的 action 体系 / 队列来源决定，不是对话能力的有无：
+
+- **只插「应用内自己排的」消息**（`source: "app"`，`canSteerTalkQueueItem`）；飞书群里属主 / 回复 / 非属主的排队项、问一问 run、受限旁路、定时 / 浏览器「交还」触发、对 `ask_user` 的答案、外来内容（所有者引用了别人的消息）、选了强制模型的消息仍走「先试注入、busy 才停止再重发」。「选了强制模型」服务端闸和客户端预判用同一个 `bodyHasForceModel`（排队快照带 `hasForceModel`，`canSteerTalkQueueItem` 据此让文案说「会停止当前轮」，而不是预告「插话」后实际打断）；
+- **只在 action 正在 `running`、没有未答 `ask_user`、不在 ack 窗口时插话**（`canSteerTaskRun` + 注入链的 busy 闸）；其余状态保持原来的路径。自动重连的退避期间旧 `RunningTaskRecord` 还挂在表里（action 仍是 `running`），但那条 run 已死：`consumeSessionRun` 在流结束 / 抛错时就把 `currentRun` 摘掉（`retireSteerHandle`，按 identity、不误摘后继 run 重新登记的），否则「立即发送」会往死 run 上 steer。**这是有代价的取舍**：重连退避期（约 2–30 秒）里客户端看不到 run 已死、仍预告「插话、不中断」并免确认，而服务端此刻回 busy、`send-now` 走 `stop` → 重发——实际是**硬停**（停掉重连、用这条消息起新 run）。那一刻没有活着的 run、打断不到正在改代码的 agent、不丢数据，只是文案说轻了；要消除得让排队快照带「重连中」，没做。**刚收尾的空窗走的是同一条路**（第 44 轮评审指出，原先写成了「唯一例外」）：流一结束 `consumeSessionRun` 就摘句柄（`task-runner.ts` 流结束处的 `retireSteerHandle()`），而 action 要等收尾才落终态——这段空窗里注入也回 busy，`send-now` 走 `stop`（把还没落终态的 action 标成已取消）→ 重发，同样是文案说轻了；
+- 落定后的善后：SDK 收下 → 完事；SDK 回 `revert_to_followup` / 这一轮结束 / 自动重连换了 run → 排回队首、**不再放第二个气泡**（至少一次语义）。重放项的 `createdAt` **不动**（队列快照和 send-now 的归位都按它排序，刷新会把它排到后来的消息后面），30 分钟 TTL 另起 `ttlStartAt`；这条消息进注入链时取走的浏览器操作摘要随重放带回（取走即标记已读，不带回就丢了）；重放前先复查「用户是不是已经停了」——停了就不排回，和「落定时用户已点过停止」一样作废，并在事件流留一张「已停止，N 条排队消息未送达、请重新发送」卡；排回这一步本身排不回去（任务正在收尾）同样落这张卡、不静默；重放项被用户改过文字后清掉 `skipPersistUserReply`（改过的文字没有气泡，要落一个）；30 分钟仍没被这一轮收下 → 只记一条 info、不重发；
+- 编排期间（暂存其余排队消息之后、`send-now` 返回之前）别人点了停止：暂存区里 app 来源的其余条目躲得过那次 stop 的清队（清队只清得到 `queues`），原样放回会在停止之后被 drain 重放成一次意外的新 run。所以 `sendQueuedTalkMessageNow` 暂存后记 stop / DELETE 的世代号（我们自己为打断重发调的那次 stop 之后重取），收尾时世代号变了、或此刻正处在 stop / 删除的收尾窗口，就按停止语义处理：app 来源的不放回、落「未送达」卡，群来源照放回。最容易撞上的窗口是插话刚因用户停止而作废（注入仍回 200、气泡已落盘）；
+- **排回队首只保证 drain 先送它，不保证排队条里的显示位置**（不丢、不重复，但显示顺序与送出顺序可能不一致）：steer 排回走 `requeueSteeredTalkItem` → `putBackToHead`（直接 `unshift` 到 `queues` 队首，drain 先送它）；而快照按 `createdAt` 排、`endTalkQueueSendNow` 合并也按 `createdAt` 排再把目标条放队首——所以面板仍把它显示在原位置，之后任一次「立即发送」收尾的合并还可能把它排到比它早入队的几条后面。这套「按 `createdAt` 显示、按队列次序送出」的设计 HEAD 就有（「立即发送」失败时 `endTalkQueueSendNow` 把目标条放队首同样如此）；drain 重放失败的 `putBackToHead` 放回的是刚摘走的队首，只有队里有更早入队的 `group_other`（drain 让它们垫后）时才错位，而 steer 排回的是用户从队中间点出来的那条，前面只要还有更早入队的条目就错位，所以比 drain 失败放回更常见。steer 排回沿用这套设计、没改；要消除得给条目加「队首标记」并让快照 / 合并认它（会动队列模型和一批排序用例），没做；
+- 插话进去的那条消息的 prompt 带「这是本轮中途插入的消息」脚注（`MID_RUN_USER_MESSAGE_FOOTNOTE`），免得 agent 当成新一轮而提前收尾。
+
+（实现：竞速内核 `src/lib/server/steer-race.ts`——chat / task 共用；task 侧 `task-steer.ts` + `task-runner.consumeSessionRun` 登记的 `currentRun` + `task-question-inject.ts` 的 `steerIfBusy` 分叉 + `task-talk-queue-send-now.ts` 编排。）
 
 不属于对话能力、由容器自己负责的结构性差异（不登记）：task 的 ActionTimeline / ArtifactPanel / 推进弹窗 / ack / 「重新推进」/ 终态（已合入 / 已放弃）只读隐藏输入条 / 「跟 AI 说」的模型覆盖（`TaskTalkLeading`）；chat 的提供方 + 模型选择器 / 工作目录 / 分支 / MCP 选择 / 浏览器分栏。
 
@@ -82,7 +93,7 @@
 这几项两边确实不一样，但不是有意的、也没有登记成能力——只是这次没做完，留给后续：
 
 1. **task 的排队消息没有流内气泡**：chat 把排队中的消息画成事件流尾部的「排队中」气泡（可直改直删，数据来自本地 ledger）；task 的排队只在输入区上方的排队条里（数据来自 SSE `talk_queue` 快照，快照里 `preview` 只有 ≤120 字，直改要另取全文）。补的话要给气泡行加「这一条能不能编辑」的逐行开关。
-2. **立即发送的服务端编排骨架**没合：chat（steer 或 stop + 重发）与 task（只有 stop + 重发）各一份。
+2. **立即发送的服务端编排骨架**没合：chat（steer 或 stop + 重发）与 task（steer 或 stop + 重发，外加 action 状态机 / 队列来源的闸）各一份；steer 的**竞速内核**已合成一份（`steer-race.ts`），落定之后的善后（chat 重排进本地 ledger / task 排回内存队列队首）仍各写各的。
 3. **启动阶段进度的生产者**：chat 服务端推送分阶段的启动进度（`boot-progress`，ephemeral 的 `bootStage` info，隐藏闸藏它、由底部「准备环境…」进度行表达）；task 没有这个生产者。task 落盘的启动 `info`（`meta.subkind === "boot"`：「正在准备工作区…」「正在启动 agent…」等）**不会被隐藏闸藏起来**——它们进事件流、被折进「工作过程」组（`isBootInfoItem`），流尾只剩这种组时底部状态行 / 进度行照常说话（`isBootOnlyWorkGroup`）。所以两边界面**不完全一致**：chat 是分阶段进度行，task 是较粗的「准备环境…」+ 折叠起来的启动提示。
 4. **错误卡按会话形态给文案 / 入口**（`conversation-no-kind-branches` 白名单里的三处）：上下文超长时，「开新对话」入口只给 chat（task 没有「新对话」）、提示文案 chat / task 各一句（`error-classify.ts`）；回扫不到触发源（窗口被截过）时，只有 task 退到「重新推进」（`chat-turns.ts`）。它们是 task 的 action 体系（理由①）决定的真差异，但现在是纯函数的 `opts.mode` 入参、不是登记表能力。收敛方向：把「错误恢复入口」提成登记表能力，纯函数改读 `capabilitiesOf(kind)`，白名单随之清空。
 5. **版式承担了少量行为**：见 §3「版式也管的几件事」（输入区自动聚焦、panel 的回复折叠头 / 元信息、`ask_user_reply` 两种画法）。它们不是视觉，也没有登记；留着是因为各有合理的页面形态理由，但每一条都是漂移点。
@@ -122,15 +133,15 @@
 | 事件流的纯逻辑 | `src/lib/event-stream-rhythm.ts`（回合节奏：每条上方留多少空白，两种版式共用一套间距数值，只有列表首尾的留白按版式区分）、`src/lib/chat-turns.ts`（`groupChatRenderItems` 工作过程分组 / `deriveActiveStatus` 粘性状态行 / `resolveErrorRecovery` 错误卡恢复入口的单点判定）、`src/lib/error-classify.ts`（错误卡按失败类型给说明 + 入口）、`src/lib/stream-pending.ts`（流式回复与本地占位的尾部排序）、`src/lib/stream-handoff.ts`（流式 → 定稿事件接管同一个 Virtuoso key 的判定）、`src/lib/chat-stream-display.ts`（`user_reply` 的展示文本与来源判定〔定时触发 / 飞书群 / 机器人〕、「未送达」卡的取文本、超长用户消息折叠、轮次分割线与粘顶轮次头、启动进度行〔boot stage〕判定——名字带 chat，但 task 的事件流同一份在用；服务端 chat-runner / chat-reclaim / advance-chain 也复用其中的 `isScheduleBoilerplateText`） |
 | 事件流的导航 / 播报 | `src/lib/stream-outline.ts`（左侧「提问时间线」：服务端扫盘与前端合并同一份口径）、`src/lib/stream-search-follow.ts`（搜索与「跟随最新」的配合）、`src/lib/stream-announce.ts`（关键事件读屏播报的纯函数）、`src/hooks/use-stream-announcement.ts`、`src/components/tasks/stream-announcer.tsx`（列表外的 sr-only 播报区）、`src/components/tasks/stream-outline-rail.tsx`（「提问时间线」的把手 + 展开面板，EventStream 无条件挂载，`anchor` 随版式：centered 贴居中内容列左缘外侧、panel 贴最左缘）、`src/lib/event-stream-search.ts`（事件流内联搜索的纯函数：按实际渲染条目建命中索引、命中集合变化后按身份找回当前命中、「仅搜索已加载的最近 N 条」范围提示） |
 | 事件流的滚动 / 跟随 | `src/hooks/use-stream-follow.ts`（「贴底跟随」控制器：DOM 手势接线 + 跟随态托管，`useStreamFollow` / `useIsFollowing` / `useIsAwayFromBottom` / `StreamFollowContext`；EventStream、工作过程组、子代理抽屉共用）、`src/lib/scroll-follow.ts`（跟随态状态机 `nextFollowing` / 「N 条新内容」计数 / 「回到最新」缓动 / 工作过程组自动折叠的钉住判定，纯函数） |
-| 排队 | `src/components/tasks/queue-banner.tsx`（面板）、`chat-queue-banner.tsx` / `talk-queue-banner.tsx`（适配器）、`src/lib/queue-banner.ts`（纯逻辑 + `sendNowCopyFor`）、`src/lib/talk-queue.ts` |
-| 后端共享点 | `src/lib/server/user-turn.ts`（`composeUserTurnText` / `attachmentOnlyFallback`）；两条注入链 `chat-inject.ts` / `task-question-inject.ts` 各自调它 |
+| 排队 | `src/components/tasks/queue-banner.tsx`（面板）、`chat-queue-banner.tsx` / `talk-queue-banner.tsx`（适配器）、`src/lib/queue-banner.ts`（纯逻辑 + `sendNowCopyFor`：按 provider 预判插话 / 打断，task 逐行用 `canSteerTalkQueueItem` 声明能不能插话）、`src/lib/talk-queue.ts` |
+| 后端共享点 | `src/lib/server/user-turn.ts`（`composeUserTurnText` / `attachmentOnlyFallback`）；两条注入链 `chat-inject.ts` / `task-question-inject.ts` 各自调它；`src/lib/server/steer-race.ts`（「立即发送」插话的竞速内核：`chat-runner` 与 `task-steer` 共用，两边落定后的善后各写各的，见 §5 债务 2） |
 | 守护 | `tests/conversation-no-kind-branches.test.ts`（不许按形态分叉）、`tests/conversation-capabilities.test.ts`（登记表）、`tests/conversation-wiring-contract.test.ts`（接线 AST 契约）；规则 `.cursor/rules/conversation-parity.mdc` |
 
 ## 8. 守护它的测试
 
-- **机器守「不许分叉」**：`conversation-no-kind-branches`（AST 扫共享层的**直写形式**——操作数以 kind / mode 结尾、直接与 `"chat"` / `"task"` 字面量比较、`isChat`、`variant="log"`——白名单棘轮；**拦不住**先赋给变量再比、`(t.mode ?? "chat") === "chat"`、`task["mode"]`、解构别名、改名；`SHARED_LAYER` 是手写清单，新增共享文件要自己补（有一道「兜底」反查：整个客户端层里有形态判断的文件必须落在 `SHARED_LAYER` 或登记过的 `NON_SHARED_BRANCH_FILES`，新文件两边都不在就红——只抓得到「新文件里已经写了判断」，没有判断的新共享文件漏补不会红，之后往里加分叉也就没人扫；登记的文件里形态判断的**处数**钉死、多一处就红；另有「对账」——`conversation-parity.mdc` 的 globs 展开后每个文件都得在 `SHARED_LAYER` / `NON_SHARED_BRANCH_FILES` / `PARITY_GLOB_NOT_SHARED`（各自的容器 / 通道适配器 / 服务端注入链）三者之一；反过来 `SHARED_LAYER` 展开后的每个文件也都得被 globs 命中、写进 §7 文件地图，globs 里每一条还得至少命中一个文件；但对账只拿「已经在某一份清单里的文件」去对另几份，**四份清单**（globs / `SHARED_LAYER` / `NON_SHARED_BRANCH_FILES` / `PARITY_GLOB_NOT_SHARED`）里都没有、自己又没有形态判断的文件，机器同样发现不了——第 41 轮评审的 5 个事件流共享件就是这样漏的，现已补齐，实例与判据见 §6 第 7 条；服务端整体不在反查范围内〔按形态分叉在那里是常态：两条注入链 `chat-inject.ts` / `task-question-inject.ts` 各有一处入口处的 `task.mode` 判断，不红也不登记〕，只有 `user-turn.ts` 在 `SHARED_LAYER` 里）；按形态取值的表 `STREAM_EMPTY_HINT` / `COMPOSER_COPY` / `COMPOSER_DRAFT_SCOPE` 不在它的视野里——它是防手滑的棘轮，不是防绕行的闸）、`conversation-capabilities`（形状 / 理由 / 解析 / 差异清单棘轮）。
+- **机器守「不许分叉」**：`conversation-no-kind-branches`（AST 扫共享层的**直写形式**——操作数以 kind / mode 结尾、直接与 `"chat"` / `"task"` 字面量比较、`isChat`、`variant="log"`——白名单棘轮；**拦不住**先赋给变量再比、`(t.mode ?? "chat") === "chat"`、`task["mode"]`、解构别名、改名；`SHARED_LAYER` 是手写清单，新增共享文件要自己补（有一道「兜底」反查：整个客户端层里有形态判断的文件必须落在 `SHARED_LAYER` 或登记过的 `NON_SHARED_BRANCH_FILES`，新文件两边都不在就红——只抓得到「新文件里已经写了判断」，没有判断的新共享文件漏补不会红，之后往里加分叉也就没人扫；登记的文件里形态判断的**处数**钉死、多一处就红；另有「对账」——`conversation-parity.mdc` 的 globs 展开后每个文件都得在 `SHARED_LAYER` / `NON_SHARED_BRANCH_FILES` / `PARITY_GLOB_NOT_SHARED`（各自的容器 / 通道适配器 / 服务端注入链）三者之一；反过来 `SHARED_LAYER` 展开后的每个文件也都得被 globs 命中、写进 §7 文件地图，globs 里每一条还得至少命中一个文件；但对账只拿「已经在某一份清单里的文件」去对另几份，**四份清单**（globs / `SHARED_LAYER` / `NON_SHARED_BRANCH_FILES` / `PARITY_GLOB_NOT_SHARED`）里都没有、自己又没有形态判断的文件，机器同样发现不了——第 41 轮评审的 5 个事件流共享件就是这样漏的，现已补齐，实例与判据见 §6 第 7 条；服务端整体不在反查范围内〔按形态分叉在那里是常态：两条注入链 `chat-inject.ts` / `task-question-inject.ts` 各有一处入口处的 `task.mode` 判断，不红也不登记〕，只有 `user-turn.ts` 与 `steer-race.ts` 两个共享件在 `SHARED_LAYER` 里）；按形态取值的表 `STREAM_EMPTY_HINT` / `COMPOSER_COPY` / `COMPOSER_DRAFT_SCOPE` 不在它的视野里——它是防手滑的棘轮，不是防绕行的闸）、`conversation-capabilities`（形状 / 理由 / 解析 / 差异清单棘轮）。
 - **接线契约（AST，不依赖写法 / 格式）**：`conversation-wiring-contract`——装配只经 Pane、能力接线跟登记表走、运行态都接 `live.mainRunActive`、发送通道 / 停止键 / 编辑回退 / SSE 追加的接线、必填 prop 不能变可选、`ScheduleChip` 只由 Dock 挂、推进判定单一来源。
-- **行为级**：`conversation-live` + `use-conversation-live`、`use-conversation-composer`、`conversation-composer`、`use-reply-actions`（含「task 形态容器误传 `editRewind` 也不越权」）、`use-task-channel`（含认领占位去重与开发期 StrictMode 双挂）、`use-stop-control`、`use-stream-event-append`、`watch-stable-connection`（含 StrictMode）、`queue-banner`（含 `sendNowCopyFor`）、`talk-queue-banner-adapter`（task 排队条外壳）、`user-turn`（与旧 chat 内联公式的穷举等价）+ `task-question-inject-attachment-only`（task 注入链侧）、`event-stream-hidden`、`chat-pending-display`、`stream-announce`、整树渲染 `conversation-pane-render`。hook 测试靠 `tests/helpers/react-hook-stub.ts`（两段式 effect、memo 记忆化、`strictRemount()` 模拟开发期 StrictMode；自检见 `react-hook-stub.test.ts`）。
+- **行为级**：`conversation-live` + `use-conversation-live`、`use-conversation-composer`、`conversation-composer`、`use-reply-actions`（含「task 形态容器误传 `editRewind` 也不越权」）、`use-task-channel`（含认领占位去重与开发期 StrictMode 双挂）、`use-stop-control`、`use-stream-event-append`、`watch-stable-connection`（含 StrictMode）、`queue-banner`（含 `sendNowCopyFor`）、`talk-queue-banner-adapter`（task 排队条外壳）、`chat-queue-banner-adapter`（chat 排队条适配器，真渲染：钉住「立即发送」文案按 provider 预判、`runActive` 恒为真、不读 `task.runStatus`）、`user-turn`（与旧 chat 内联公式的穷举等价）+ `task-question-inject-attachment-only`（task 注入链侧）、`event-stream-hidden`、`chat-pending-display`、`stream-announce`、整树渲染 `conversation-pane-render`。hook 测试靠 `tests/helpers/react-hook-stub.ts`（两段式 effect、memo 记忆化、`strictRemount()` 模拟开发期 StrictMode；自检见 `react-hook-stub.test.ts`）。
 - **仍有的源码文本钉子（如实说明，不是「没有」）**：`task-queue-chat-parity` 对共用面板 `queue-banner.tsx` 与 chat 外壳仍读源码（面板的交互 effect 在无 jsdom 的 node 环境跑不起来；task 外壳那一半已换成上面的行为测试）。仓库里另有大量历史遗留的源码文本钉子（`event-stream-*-contract`、`error-card-recovery` 等旧契约测试，没有逐个清点）。**新增接线约束写成 AST / 行为测试，不要再加读源码文本的 `toContain` 钉子。**
 
 ## 9. 这次重构有意统一的用户可见行为

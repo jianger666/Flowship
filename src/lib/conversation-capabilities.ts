@@ -57,18 +57,6 @@ export const CAPABILITY_SPECS = {
     task: false,
     why: "回退依赖 chat 的 git tree 文件检查点与 /rewind 路由（服务端只接 chat）；task 有 action 链和隔离 worktree，「回到某条消息」回到哪个 action、已交卷的产物怎么办，语义没定",
   },
-  /**
-   * 排队消息的「立即发送」能不能走「插话」（不中断、把这条插进正在跑的那一轮）。
-   * chat（Cursor 本地 run）有 `run.steer` 登记表、收下回执与失败回退，所以能插话（不支持的 provider 退回打断重发）；
-   * task 的 agent 跑在 task-runner 的 run 里，没有这套基础设施，且 action 状态机（running / awaiting_ack / ackContext）
-   * 与 steer 的交互没有现成语义（插话算不算「用户在审阅中改需求」）——task 只有「打断重发」一条路，见 task-talk-queue-send-now。
-   * 消费方：排队条的「立即发送」文案与确认框（lib/queue-banner.sendNowCopyFor）。
-   */
-  sendNowSteer: {
-    chat: true,
-    task: false,
-    why: "task-runner 没有 run.steer 的登记表与收下回执，且 action 状态机与插话的交互没有现成语义；task 的立即发送只有「打断重发」",
-  },
 } satisfies Record<string, CapabilitySpec<unknown>>;
 
 type SpecValue<S> = S extends { both: infer T }

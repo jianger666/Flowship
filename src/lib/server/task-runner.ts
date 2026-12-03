@@ -153,6 +153,7 @@ import {
   withSdkDeadline,
 } from "./sdk-deadline";
 import { CANCEL_WAIT_GRACE_MS, createCancelEscape } from "./run-wait";
+import type { SteerableRun } from "./steer-race";
 import { loadSkillsForTask, type SkillEntry } from "./skills-loader";
 import {
   resolveTaskMcpServers,
@@ -4769,6 +4770,22 @@ const consumeSessionRun = async (
   // stop 专用：在 revoke 之前同步起跑、把在飞的半截思考 + 正文落盘（见 RunningTaskRecord.flushPartialOutput）。
   // 与上面一样：assistantCtx 在 try 里才创建，所以先声明、后赋值；创建前 stop 到来 = no-op
   let flushForStop: (() => Promise<void>) | undefined;
+  // steer 用的「本轮已落定」信号：consume 拿到终态（含 cancelEscape 逃生口）或走完任何出口都会 resolve。
+  // 不把裸 run.wait() 交给 steer：取消后它可能永不 settle（见 run-wait.ts），在途的 steer 会白等到总期限
+  let settleSteerRun: (r: { status: string }) => void = () => {};
+  const steerRunSettled = new Promise<{ status: string }>((resolve) => {
+    settleSteerRun = resolve;
+  });
+  // 登记在 runningTasks 上的 run 句柄（steer 用；问一问 run 不登记）。流一结束 / 抛错，这条 run 就不能再被 steer 了，
+  // 要把句柄从表里摘掉（chat-runner 同款，见 `rec.currentRun = undefined`）：自动重连会在退避（2/4/8/15/30 秒）期间
+  // 让旧 record 和旧句柄原样挂在表里（action 仍是 running），不摘的话「立即发送」会把消息 steer 给一条已死的 run，
+  // 界面说「已发出」、实际要等重连后的整轮结束才送出。按 identity 摘，不误摘后继 run 重新登记的句柄
+  let steerHandle: SteerableRun | undefined;
+  const retireSteerHandle = (): void => {
+    if (!steerHandle) return;
+    const rec = runningTasks.get(task.id);
+    if (rec && rec.currentRun === steerHandle) rec.currentRun = undefined;
+  };
 
   try {
     // 同 gen claim（B 尚未登记 runner）时 isTaskOpCurrent=false——
@@ -4824,6 +4841,17 @@ const consumeSessionRun = async (
     }
 
     myInstanceId = myInstanceId ?? allocTaskRunInstanceId();
+    // 本轮 run 句柄给 steer（立即发送插话，见 task-steer.ts）。问一问 run（questionRun）不登记：
+    // 约定只在「action 运行中」插话，问一问不是 action 的一轮，仍走「先试注入、busy 才停」
+    steerHandle = opts.questionRun
+      ? undefined
+      : {
+          steer:
+            typeof run.steer === "function"
+              ? (text: string) => run.steer!(text)
+              : undefined,
+          wait: () => steerRunSettled,
+        };
     runningTasks.set(task.id, {
       instanceId: myInstanceId,
       agentId: agent.agentId,
@@ -4838,6 +4866,7 @@ const consumeSessionRun = async (
         cancelEscape.arm();
       },
       flushPartialOutput: () => flushForStop?.() ?? Promise.resolve(),
+      ...(steerHandle ? { currentRun: steerHandle } : {}),
     });
 
     hardTimer = setTimeout(() => {
@@ -4927,6 +4956,8 @@ const consumeSessionRun = async (
         isTaskOpCurrent(opts.opHandle),
       );
     }
+    // 流已结束：这一轮不再能插话（steer 只对在跑的 run 有意义）。句柄摘掉后「立即发送」按旧路径走（见 retireSteerHandle）
+    retireSteerHandle();
     // stream 结束后 flush 也绑 op——失主跳过，避免迟到 assistant_message
     if (!lostStartOwner()) {
       await flushThinkingBuffer(task.id, assistantCtx, () =>
@@ -4982,6 +5013,7 @@ const consumeSessionRun = async (
         unregisterMidRunRotationTrigger(task.id, fireMidRunRotation);
       }
     });
+    settleSteerRun(result);
     await failpoint("consume.afterWait");
     // P3-1：run 恰好自然完成瞬间触发 rotation → run.cancel() 是 noop，计数白扣一次，这里回退
     // 脚注：显式排除 hardTimedOut（它恒置 cancelled=true，这里双保险；24h 超时恰逢触发的概率趋近于零）
@@ -5553,6 +5585,11 @@ const consumeSessionRun = async (
   } catch (err) {
     if (hardTimer) clearTimeout(hardTimer);
     cancelEscape.dispose();
+    // 这条 run 已经死了：在途的 steer 现在就落定。不能等 finally——自动重连会在下面递归消费完整个新 run 才回到 finally，
+    // 那样 steer 要白等一整轮（甚至到总期限）、而它本该立刻排回队首。
+    // 句柄也要现在就摘：重连退避期间旧 record 还挂在表里，句柄不摘，「立即发送」会往死 run 上 steer（见 retireSteerHandle）
+    retireSteerHandle();
+    settleSteerRun({ status: "error" });
     // 流中途抛错 / 断线：先把已缓冲、用户屏幕上早已看到的尾部回复和思考落成事件，
     // 再走下面任何分支（问一问失败 error / 自动重连「连接中断」info / 放弃时的 error / cancel 收尾）。
     // 必须先于这些事件写入，才能保持时序（正文在前、错误在后）；
@@ -5647,6 +5684,8 @@ const consumeSessionRun = async (
       }
     }
   } finally {
+    // 任何出口都让在途的 steer 落定（已 resolve 过则 no-op）：它不该一直挂到总期限
+    settleSteerRun({ status: "error" });
     // 非属主轮结束：先于一切收尾释放按轮次的工具硬拒标记（按 token，不误清后继）
     endNonOwnerTurn(task.id, opts.nonOwnerTurnToken);
     // 本轮进行中才补登的标记（非属主答了 agent 挂着的 ask_user、答案写进 curl stdout 同一轮继续）：没有 send 起点、没有 token，
@@ -5979,11 +6018,12 @@ export const __resetGroupWakeCooldownForTest = (): void => {
 };
 
 /**
- * 群里**非属主真人**的消息撞上休眠会话、且设置「限制群里非宿主成员」已关时，由群入向调用：把落盘锚点的会话接回来
- * （{@link resumeTaskSession}），之后这条消息按「活会话 + 开关关」的既有路径并入——和属主在群里说话同一个标准。
+ * 群里**非属主真人**的消息撞上休眠会话、且（设置「限制群里非宿主成员」已关，**或任务写了「所有者备注」**）时，
+ * 由群入向调用：把落盘锚点的会话接回来（{@link resumeTaskSession}），之后这条消息按「活会话」的既有路径并入——
+ * 开关关 = 和属主在群里说话同一个标准；有备注 = 所有者留的授权跟着任务走，不能随会话被空闲回收而失效（接回后备注在约束段里现读生效）。
  *
- * 为什么不放进注入链：task-question-inject 对非属主「绝不唤醒、不带 creds」是硬契约，那里不读开关才不会误唤醒。
- * 唤醒由群入向在**送进去之前**单独做（且只在开关关时），注入链原样不动。
+ * 为什么不放进注入链：task-question-inject 对非属主「绝不唤醒、不带 creds」是硬契约，那里不读开关 / 备注才不会误唤醒。
+ * 唤醒由群入向在**送进去之前**单独做（且只在开关关或有备注时），注入链原样不动。
  *
  * 任一条件不满足 / 任何一步失败都返回 false，调用方落回只读旁路（行为与没有本函数时一致）：
  * - 只 resume，**绝不**起新 agent / 一次性 agent / 唤醒模式：没有落盘锚点、凭据缺、任务已归档、在跑 / 启动中 / 终态 / 停止中、

@@ -23,8 +23,10 @@ import { stoppableQueuedCount } from "@/lib/stop-copy";
 import {
   TALK_QUEUE_EDITABLE_SOURCES,
   TALK_QUEUE_SEND_NOW_SOURCES,
+  TALK_QUEUE_STEER_SOURCES,
   canEditTalkQueueItem,
   canSendNowTalkQueueItem,
+  canSteerTalkQueueItem,
   type TalkQueueSource,
 } from "@/lib/talk-queue";
 import {
@@ -82,6 +84,14 @@ describe("一行能做什么：来源矩阵（客户端按钮显隐与服务端�
     expect([...TALK_QUEUE_EDITABLE_SOURCES]).toEqual(["app"]);
     expect([...TALK_QUEUE_SEND_NOW_SOURCES]).toEqual(["app", "group_owner"]);
   });
+
+  it("立即发送能插话的来源：只有 app（群属主的话回答要按这一轮的回群登记投群，插不进别人那一轮）；且是立即发送来源的子集", () => {
+    expect(sources.filter((source) => canSteerTalkQueueItem({ source }))).toEqual(["app"]);
+    expect([...TALK_QUEUE_STEER_SOURCES]).toEqual(["app"]);
+    for (const s of TALK_QUEUE_STEER_SOURCES) {
+      expect(TALK_QUEUE_SEND_NOW_SOURCES).toContain(s);
+    }
+  });
 });
 
 describe("暂存（held）行：立即发送窗口内照常显示但不可操作（task-talk-queue 评审系列 N1）", () => {
@@ -120,7 +130,7 @@ describe("暂存（held）行：立即发送窗口内照常显示但不可操作
   });
 });
 
-describe("task 的立即发送文案", () => {
+describe("task 的立即发送文案（打断重发的那一种；能插话的行 / provider 见 talk-queue-banner-adapter 与 queue-banner 的 sendNowCopyFor）", () => {
   it("agent 在跑：先确认、如实说会停止这一轮，其余排队保留；没在跑：不打扰", () => {
     const running = taskSendNowCopy(true);
     expect(running.confirm).toMatchObject({ confirmLabel: "停止并发送" });
@@ -135,7 +145,7 @@ describe("task 的立即发送文案", () => {
     expect(idle.tooltip).not.toContain("中断");
   });
 
-  it("task 不套用 chat 的「当前模型不支持中途插话」（那是 provider 能力问题，task 没有 steer 这一说）", () => {
+  it("task 的打断文案不套用 chat 的「当前模型不支持中途插话」（task 走到打断的原因不止 provider：群属主的话模型支持也只能打断）", () => {
     expect(taskSendNowCopy(true).confirm?.description).not.toContain("不支持中途插话");
     // chat 的文案没被改动
     expect(sendNowCopy("interrupt").confirm?.description).toContain("当前模型不支持中途插话");

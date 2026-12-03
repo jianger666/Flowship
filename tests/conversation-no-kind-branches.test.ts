@@ -37,7 +37,8 @@
  *    `scroll-follow.ts` / `event-stream-search.ts` / `stream-outline-rail.tsx` 五个事件流共享件就是这样漏的（调用方都在 EventStream 内部、却没人把它们写进任何一处），
  *    靠人工评审才发现，现已三处补齐。新建 / 拆出事件流、输入区的文件时要自己问一句「事件流 / 输入区的共享件是不是在用它」（grep 调用方；名字里带 chat 不算依据）；
  *  - 服务端（`src/lib/server`、`src/app/api`）整体**不在**兜底反查范围内：按形态分叉在那里是常态（各自的注入链 / runner / 路由，实扫 33 个文件有这类判断），
- *    纳进来只会逼出一大批没有信息量的登记。规则点名的服务端共享件（`src/lib/server/user-turn.ts`，两条注入链共用的文本拼装）放进了 SHARED_LAYER；
+ *    纳进来只会逼出一大批没有信息量的登记。规则点名的服务端共享件放进了 SHARED_LAYER：`src/lib/server/user-turn.ts`（两条注入链共用的文本拼装）、
+ *    `src/lib/server/steer-race.ts`（「立即发送」插话的竞速内核，chat-runner 与 task-steer 共用）；
  *    两条注入链本身（chat-inject / task-question-inject）也在这个「不扫」里：它们各有一处入口处的 `task.mode` 判断（走错路由就 409），不红、也不登记；
  *  - 按形态取值的表（`Record<ConversationKind, …>`：`STREAM_EMPTY_HINT`、`COMPOSER_COPY`、`COMPOSER_DRAFT_SCOPE`）不在它的视野里——
  *    它们是「形态本身的映射」，今天只装文案 / 草稿作用域，往里塞功能开关不会红，靠评审与 conversation-core.md §3 的约定守。
@@ -99,8 +100,11 @@ const SHARED_LAYER: readonly string[] = [
   "src/lib/queue-banner.ts",
   // 属主 run 信号：task 页 onEvent / onDone 共用的纯判定（第 39 轮评审 P3-8：在规则 globs 里、却漏在清单外）
   "src/lib/owner-run-signal.ts",
-  // 服务端里唯一的共享件：chat-inject / task-question-inject 两条注入链共用的用户消息拼装（注入链本身各自按形态写、不在此列）
+  // 服务端里的共享件（注入链 / runner 本身各自按形态写、不在此列）：
+  // - user-turn.ts：chat-inject / task-question-inject 两条注入链共用的用户消息拼装
+  // - steer-race.ts：「立即发送」插话的竞速内核，chat-runner 与 task-steer 共用（两边落定后的善后各写各的，见 conversation-core.md §5 债务 2）
   "src/lib/server/user-turn.ts",
+  "src/lib/server/steer-race.ts",
 ];
 
 /**
@@ -389,7 +393,7 @@ describe("共享对话层里没有按会话形态分叉的判断（白名单 = �
 });
 
 describe("兜底：SHARED_LAYER 是手写清单、新文件不登记就漏扫——再按整个客户端层反查一遍「谁有形态判断」", () => {
-  /** 客户端层 = components / hooks / lib / app 去掉服务端（lib/server、app/api）：服务端按形态分叉是常态，不在「共享对话层」的讨论里（只有规则点名的 user-turn.ts 放进了 SHARED_LAYER） */
+  /** 客户端层 = components / hooks / lib / app 去掉服务端（lib/server、app/api）：服务端按形态分叉是常态，不在「共享对话层」的讨论里（只有规则点名的 user-turn.ts / steer-race.ts 放进了 SHARED_LAYER） */
   const CLIENT_ROOTS = ["src/components", "src/hooks", "src/lib", "src/app"];
   /**
    * 每个根目录至少扫到多少个文件（实扫：components 279 / hooks 54 / lib 312 / app 11，下限约 80%）：

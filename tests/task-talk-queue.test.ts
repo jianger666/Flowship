@@ -43,13 +43,18 @@ const {
   TALK_QUEUE_TTL_MS,
   __resetTaskTalkQueueForTest,
   __tickTalkQueueDrainForTest,
+  beginTalkQueueSendNow,
   buildTalkQueueSnapshot,
   clearTalkQueue,
+  endTalkQueueSendNow,
   enqueueTalkMessage,
   listTalkQueue,
   removeTalkQueueItems,
+  requeueSteeredTalkItem,
+  updateTalkQueueItemText,
 } = await import("@/lib/server/task-talk-queue");
 const { readEvents } = await import("@/lib/server/task-fs-core");
+const { canSteerTalkQueueItem } = await import("@/lib/talk-queue");
 
 if (!taskDir("probe").startsWith(TMP_ROOT)) {
   throw new Error(`task-talk-queue DATA_DIR 未隔离：${taskDir("probe")}`);
@@ -479,5 +484,209 @@ describe("task-talk-queue TTL（忙时也过期、写 info 不静默）", () => 
         events.some((e) => e.kind === "info" && e.text?.includes("已过期")),
       ).toBe(true);
     });
+  });
+});
+
+describe("task-talk-queue 插话没送达、排回队首（requeueSteeredTalkItem）", () => {
+  const MIN = 60_000;
+
+  beforeEach(() => {
+    // 只拟 Date（同 TTL 那组）：时间推进靠 setSystemTime，写 info 要走真实文件 IO
+    vi.useFakeTimers({ toFake: ["Date"] });
+    mockInject.mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetTaskTalkQueueForTest();
+    runningTasks.clear();
+  });
+
+  const enq = (taskId: string, text: string, options: Record<string, unknown> = {}) => {
+    const r = enqueueTalkMessage(taskId, { source: "app", rawBody: { text }, options });
+    if (!r.ok) throw new Error("应入队");
+    return r.itemId;
+  };
+  /** 模拟「立即发送」把这条取走去 steer：begin 取出 + end 不放回（其余原样放回） */
+  const takeOut = (taskId: string, itemId: string) => {
+    const begun = beginTalkQueueSendNow(taskId, itemId);
+    if (!begun.ok) throw new Error(`应能取出：${begun.reason}`);
+    endTalkQueueSendNow(taskId, { putBack: undefined, rest: begun.rest });
+    return begun.item;
+  };
+  /** 读队里存着的原条目（begin 取出看一眼、再原样放回） */
+  const peekStored = (taskId: string, itemId: string) => {
+    const begun = beginTalkQueueSendNow(taskId, itemId);
+    if (!begun.ok) throw new Error(`应能取出：${begun.reason}`);
+    endTalkQueueSendNow(taskId, { putBack: begun.item, rest: begun.rest });
+    return begun.item;
+  };
+
+  it("发送时刻（createdAt）原样保留：快照按它排序，这条仍排在比它晚入队的条前面；带「不再写气泡」标记", () => {
+    const taskId = "tq-requeue-order";
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const a = enq(taskId, "先发的插话");
+    vi.setSystemTime(t0 + 1000);
+    const b = enq(taskId, "后来排的");
+    vi.setSystemTime(t0 + 1500);
+    enq(taskId, "更后来的");
+    vi.setSystemTime(t0 + 2000);
+    const item = takeOut(taskId, a);
+
+    // 插话在 steer 里挂了一会儿、没送达，排回
+    vi.setSystemTime(t0 + 60_000);
+    expect(requeueSteeredTalkItem(taskId, item)).toBe(true);
+
+    // createdAt 若被刷成「排回的此刻」，按 createdAt 排序的快照会把它排到最后面
+    const snap = buildTalkQueueSnapshot(taskId);
+    expect(snap.map((s) => s.preview)).toEqual(["先发的插话", "后来排的", "更后来的"]);
+    expect(snap[0]!.createdAt).toBe(t0);
+    expect(listTalkQueue(taskId).map((s) => s.preview)).toEqual([
+      "先发的插话",
+      "后来排的",
+      "更后来的",
+    ]);
+    const stored = peekStored(taskId, a);
+    expect(stored.createdAt).toBe(t0);
+    expect(stored.options.skipPersistUserReply).toBe(true);
+
+    // 放回合并也按 createdAt：用户这时对「后来排的」点立即发送——其余（含排回的这条）被救出、送完又放回，
+    // 排回的这条不能因为 createdAt 被刷新而排到「更后来的」后面
+    const begun = beginTalkQueueSendNow(taskId, b);
+    if (!begun.ok) throw new Error("应能取出");
+    endTalkQueueSendNow(taskId, { putBack: undefined, rest: begun.rest });
+    expect(listTalkQueue(taskId).map((s) => s.preview)).toEqual(["先发的插话", "更后来的"]);
+  });
+
+  it("TTL 从排回起重新计（ttlStartAt）：在 steer 里挂了 29 分钟再排回，过了发送时刻的 30 分钟线也不会被扫掉；排回后再满 30 分钟才过期", async () => {
+    const taskId = "tq-requeue-ttl";
+    await mkTask(taskId, "running");
+    runningTasks.set(taskId, {
+      instanceId: 1,
+      agentId: "a",
+      startedAt: Date.now(),
+      startSnapshot: { title: "" },
+      cancel: () => {},
+    });
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const item = takeOut(taskId, enq(taskId, "挂了很久的插话"));
+
+    vi.setSystemTime(t0 + 29 * MIN);
+    expect(requeueSteeredTalkItem(taskId, item)).toBe(true);
+    expect(peekStored(taskId, item.itemId).ttlStartAt).toBe(t0 + 29 * MIN);
+
+    // 离发送已 35 分钟（过了 TTL），离排回才 6 分钟：不能被扫
+    vi.setSystemTime(t0 + 35 * MIN);
+    await __tickTalkQueueDrainForTest(taskId);
+    expect(listTalkQueue(taskId)).toHaveLength(1);
+    expect(mockInject).not.toHaveBeenCalled();
+
+    // 离排回满 30 分钟：过期，写 info
+    vi.setSystemTime(t0 + 29 * MIN + TALK_QUEUE_TTL_MS + 1000);
+    await __tickTalkQueueDrainForTest(taskId);
+    expect(listTalkQueue(taskId)).toHaveLength(0);
+    await vi.waitFor(async () => {
+      const events = await readEvents(taskId);
+      expect(events.some((e) => e.kind === "info" && e.text?.includes("已过期"))).toBe(true);
+    });
+  });
+
+  it("没有 ttlStartAt 的普通条目仍按 createdAt 过期（对照）", async () => {
+    const taskId = "tq-requeue-ttl-plain";
+    await mkTask(taskId, "running");
+    runningTasks.set(taskId, {
+      instanceId: 1,
+      agentId: "a",
+      startedAt: Date.now(),
+      startSnapshot: { title: "" },
+      cancel: () => {},
+    });
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    enq(taskId, "普通排队");
+    vi.setSystemTime(t0 + TALK_QUEUE_TTL_MS - MIN);
+    await __tickTalkQueueDrainForTest(taskId);
+    expect(listTalkQueue(taskId)).toHaveLength(1);
+    vi.setSystemTime(t0 + TALK_QUEUE_TTL_MS + 1000);
+    await __tickTalkQueueDrainForTest(taskId);
+    expect(listTalkQueue(taskId)).toHaveLength(0);
+  });
+
+  it("带浏览器摘要排回：并进 agentContext（原有上下文在前、空一行）；不带摘要就原样不动", () => {
+    const taskId = "tq-requeue-note";
+    const withCtx = takeOut(taskId, enq(taskId, "有上下文", { agentContext: "原有上下文" }));
+    expect(requeueSteeredTalkItem(taskId, withCtx, { browserNote: "[浏览器]\n- 点了提交" })).toBe(
+      true,
+    );
+    expect(peekStored(taskId, withCtx.itemId).options.agentContext).toBe(
+      "原有上下文\n\n[浏览器]\n- 点了提交",
+    );
+
+    const noCtx = takeOut(taskId, enq(taskId, "没上下文"));
+    requeueSteeredTalkItem(taskId, noCtx, { browserNote: "[浏览器]\n- 点了提交" });
+    expect(peekStored(taskId, noCtx.itemId).options.agentContext).toBe("[浏览器]\n- 点了提交");
+
+    const plain = takeOut(taskId, enq(taskId, "没摘要", { agentContext: "只有原来的" }));
+    requeueSteeredTalkItem(taskId, plain, { browserNote: null });
+    expect(peekStored(taskId, plain.itemId).options.agentContext).toBe("只有原来的");
+  });
+
+  it("任务正在收尾（lifecycle 非空）时不排回，返回 false", async () => {
+    const chatGate = await import("@/lib/server/chat-gate");
+    const taskId = "tq-requeue-closing";
+    const item = takeOut(taskId, enq(taskId, "收尾中"));
+    vi.mocked(chatGate.getChatLifecycle).mockReturnValueOnce("stopping");
+    expect(requeueSteeredTalkItem(taskId, item)).toBe(false);
+    expect(listTalkQueue(taskId)).toHaveLength(0);
+  });
+
+  it("编辑排回队首的插话条目：文字真的改了才摘掉「不再写气泡」标记（旧文本的气泡已落过，新文本要有自己的气泡）；文字没变就保留", () => {
+    const taskId = "tq-requeue-edit";
+    const item = takeOut(taskId, enq(taskId, "原话"));
+    requeueSteeredTalkItem(taskId, item);
+    expect(peekStored(taskId, item.itemId).options.skipPersistUserReply).toBe(true);
+
+    // 提交的文字与原来一致（trim 后）：不是另一句话，标记保留
+    expect(updateTalkQueueItemText(taskId, item.itemId, " 原话 ").ok).toBe(true);
+    expect(peekStored(taskId, item.itemId).options.skipPersistUserReply).toBe(true);
+
+    // 改了：重放的是另一句话，要写它自己的气泡
+    expect(updateTalkQueueItemText(taskId, item.itemId, "改过的话").ok).toBe(true);
+    const stored = peekStored(taskId, item.itemId);
+    expect(stored.options.skipPersistUserReply).toBeUndefined();
+    // 其余字段不受影响
+    expect(stored.createdAt).toBe(item.createdAt);
+  });
+
+  it("普通排队条目的编辑不受影响（本来就没有这个标记）", () => {
+    const taskId = "tq-requeue-edit-plain";
+    const id = enq(taskId, "原话");
+    expect(updateTalkQueueItemText(taskId, id, "改过").ok).toBe(true);
+    expect(peekStored(taskId, id).options.skipPersistUserReply).toBeUndefined();
+  });
+});
+
+describe("task-talk-queue 快照的 hasForceModel（排队条据它预判「立即发送」会不会打断）", () => {
+  afterEach(() => {
+    __resetTaskTalkQueueForTest();
+  });
+
+  it("显式选了模型（forceModel.id）的 app 条目标 true；没选 / forceModel 没带 id 不带这个字段；能不能插话据此判", () => {
+    const taskId = "tq-force-model";
+    for (const rawBody of [
+      { text: "换模型", forceModel: { id: "other-model" } },
+      { text: "没选模型" },
+      { text: "forceModel 没带 id", forceModel: {} },
+    ]) {
+      expect(enqueueTalkMessage(taskId, { source: "app", rawBody, options: {} }).ok).toBe(true);
+    }
+    const snap = buildTalkQueueSnapshot(taskId);
+    expect(snap.map((s) => s.hasForceModel)).toEqual([true, undefined, undefined]);
+    expect(snap.map((s) => "hasForceModel" in s)).toEqual([true, false, false]);
+    // 客户端预判与服务端 send-now 的判据同一份：来源 app 且没换模型才能插话
+    expect(snap.map((s) => canSteerTalkQueueItem(s))).toEqual([false, true, true]);
+    // 群属主的话（不管换没换模型）本来就不能插话
+    expect(canSteerTalkQueueItem({ source: "group_owner" })).toBe(false);
   });
 });

@@ -198,6 +198,23 @@ describe("set_owner_note 工具", () => {
     expect(d).toContain("必须先真的调用本工具");
   });
 
+  it("描述：授权默认长期有效、换会话 / 换模型都在（不必等所有者说「一直有效」）；所有者说取消 / 收回就删对应条目；只有明说「仅这次」的才不记", () => {
+    // 2026-12-03，用户：「授权状态应该要存在 task 上，授过一次权了，就一直跟随这个 task，不管是新对话还是换模型，她都应该生效。
+    // 除非属主口头取消授权」。旧说明要求所有者明说「之后一直有效」才记、且「一次性的要求别写」：口头授权没带这几个字就不落盘，
+    // 换了会话 / 换了模型后 agent 就「忘了自己被授权过」、又答「只读通道」（现场的 agent）。
+    const d = def.description;
+    expect(d).toContain("默认长期有效");
+    expect(d).toContain("换会话 / 换模型都在");
+    expect(d).toContain("不必等他说「一直有效」");
+    expect(d).toContain("取消 / 收回");
+    expect(d).toContain("从备注里删掉对应条目");
+    expect(d).toContain("仅这次");
+    // 旧的高门槛说法不许回来
+    expect(d).not.toContain("明确说了「之后一直有效」");
+    expect(d).not.toContain("只记长期有效的");
+    expect(d).not.toContain("一次性的要求别写");
+  });
+
   it("描述里的「所有者群消息抬头」与 server 实际拼的抬头对得上：所有者无后缀、非属主带「非任务所有者」", async () => {
     const { buildNonOwnerGroupHeader } = await import("@/lib/group-non-owner-prompt");
     // 非属主抬头必含「非任务所有者」——说明里就是靠这几个字区分的

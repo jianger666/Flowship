@@ -7,7 +7,9 @@
  *   编辑 / 删除 / 立即发送后服务端都会再推一帧快照，列表与条数自然更新；
  * - 一行能做什么由来源决定（lib/talk-queue 的 canEditTalkQueueItem / canSendNowTalkQueueItem，服务端同样校验）：
  *   我自己输入条排的（app）可编辑 / 立即发送 / 删除；群里属主的话可立即发送 / 删除；群回执、群提问只能删；
- * - 「立即发送」只有「打断重发」一条路（task-talk-queue-send-now）：agent 在跑时先确认再停这一轮；
+ * - 「立即发送」两条路（task-talk-queue-send-now，文案由 lib/queue-banner.sendNowCopyFor 按行预判）：
+ *   我自己输入条排的（app，且没显式选模型）+ action 在跑 + Cursor 本地 run → 插话，不中断；
+ *   其余（群属主的话 / 显式选了模型的话 / 自定义 provider 等）→ 打断重发：先确认、再停这一轮；
  * - 编辑要完整正文：快照里的 preview 只有 ≤120 字，点「编辑」时才 GET ?full=1 取，别把长消息截断了。
  *
  * 与 chat 的排队条一致：排队从无到有时自动弹开一次（用户要常驻感知），关了等下一轮 0→N 再弹。
@@ -18,10 +20,13 @@ import { useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { QueueBanner, type QueueBannerAdapter, type QueueRow } from "@/components/tasks/queue-banner";
+import { resolveTaskProvider } from "@/lib/agent-provider";
+import { getSettings } from "@/lib/local-store";
 import { sendNowCopyFor, shouldAutoOpenQueue } from "@/lib/queue-banner";
 import {
   canEditTalkQueueItem,
   canSendNowTalkQueueItem,
+  canSteerTalkQueueItem,
   TALK_QUEUE_SOURCE_LABEL,
 } from "@/lib/talk-queue";
 import {
@@ -45,6 +50,7 @@ const rowOf = (it: TalkQueueItem): QueueRow => ({
   text: it.preview,
   canEdit: canEditTalkQueueItem(it),
   canSendNow: canSendNowTalkQueueItem(it),
+  sendNowSteerable: canSteerTalkQueueItem(it),
   allowEmptyEdit: it.hasAttachments === true,
   held: it.held === true,
   prefix: (
@@ -97,8 +103,15 @@ export const TalkQueueBanner = ({ task, talkQueue }: Props) => {
     },
     // bootArgs（apiKey / model）入队时已随消息存在服务端，不用再传
     prepareSendNow: (row) => () => sendTalkQueueItemNow(taskId, row.id),
-    sendNowCopy: () =>
-      sendNowCopyFor({ kind: "task", runActive: task.runStatus === "running" }),
+    // 按任务绑定的 provider + 这一行的来源预判「立即发送」会插话还是打断（读设置，只在面板打开后 / 点击时调用）；
+    // 打断的是 action 的运行，文案要如实说明半成品风险
+    sendNowCopy: (row) =>
+      sendNowCopyFor({
+        provider: resolveTaskProvider(task, getSettings()),
+        runActive: task.runStatus === "running",
+        steerable: row.sendNowSteerable,
+        interrupts: "action",
+      }),
   };
 
   return (

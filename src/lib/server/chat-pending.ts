@@ -739,6 +739,11 @@ export type AgentMessage = {
   // 保留 [USER_MESSAGE] 抬头（协议信号 / 通道不变），但脚注不能再说「这是用户的插话、先判断纯疑问还是修改要求」——
   // 那会和 _super.md 里「定时消息不走二分类」、以及这条脚注自己说的「不要走二分类」自相矛盾
   scheduled?: boolean;
+  // user_message：这条是 action **正在跑的这一轮里**被插进去的（排队条「立即发送」走 steer，不停止当前轮）。
+  // 默认脚注（「不要调 submit_work、处理完自然结束本轮回复」）是给「任务空闲时的插话」写的——用在这里会让 agent
+  // 以为该收摊了、半路放下手上的活；所以换成「答完 / 调整完，接着把当前阶段做完、照常交卷」的脚注。
+  // 不与 scheduled / ackContext / 群非属主三类同时出现（注入链只在属主自己的、action 运行中的消息上置位）。
+  midRun?: boolean;
   // user_message：这条是需求群里**非属主**发来的、**且提示词开关开着**——脚注换成「只答疑」约束段
   //（见 group-non-owner-prompt）。取代而不是追加默认脚注：默认脚注里「修改要求才动手改」与约束互相打架，
   // 且约束必须是整条消息的最后一段。开关关 / 属主消息都不传。
@@ -838,6 +843,14 @@ export const buildExternalEffectNote = (actionType: ActionType | undefined): str
 };
 
 /**
+ * 「立即发送」插话（steer）进 action 正在跑的这一轮时的脚注（`AgentMessage.midRun`）。
+ * 与默认插话脚注的区别只在收尾：默认的是「处理完自然结束本轮、进度停在原地」，那是任务空闲时的说法；
+ * 这里 agent 手上还有没做完的阶段，要它答完 / 调整完接着干、照常交卷。导出给单测钉字面。
+ */
+export const MID_RUN_USER_MESSAGE_FOOTNOTE =
+  "（这是你正在执行当前阶段的过程中，用户插进来的消息、不是推进指令，也不改变你手头这一阶段的任务。先判断性质：**纯疑问**就先简短答一句（回答本身不要改文件）；**修改 / 补充要求**就按它调整做法——明确的小改动直接改并说明改了什么，其余先向用户复述确认。处理完这条之后，接着把手上这一阶段做完、照常按原流程交卷，不要因为这条消息就提前收尾或放下手上的活；用户明说要你停手 / 换方向的除外，那就照办。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。）";
+
+/**
  * 把用户操作序列化成发给 agent 的消息文本（`agent.send(text)`）。
  * 头部信号字面量（[NEXT_ACTION] / [USER_MESSAGE] / [USER_REPLY]…）与 prompts 的
  * 解读约定一致、由 tests/protocol-signals.test.ts 守护。
@@ -893,6 +906,8 @@ export const buildAgentMessage = (msg: AgentMessage): string => {
       lines.push(
         `〈产出审阅中〉你有一份产出正在等用户审阅（action_id=${msg.ackContext.actionId}${msg.ackContext.artifactPath ? `、artifact=${msg.ackContext.artifactPath}` : ""}）。先判断这条消息的性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改意见**才动 artifact / 代码（明确的小改动直接改，其余先 ask_user 复述确认）。无论问还是改：做完该做的（问类查清、改类改完）后，先调 submit_work（同 action_id）重新交卷，拿到 \`[SUBMITTED]\` 后再把答案 / 改动说明说给用户，然后结束回复。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${externalNote ? `\n${externalNote}` : ""}`,
       );
+    } else if (msg.midRun) {
+      lines.push(MID_RUN_USER_MESSAGE_FOOTNOTE);
     } else {
       lines.push(
         "（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（明确的小改动直接改并说明改了什么，其余先向用户复述确认）。不要调 submit_work / submit_mr 推进任务链——进度停在原地、等用户自己推进（用户点名要跑某个 action 才用 advance_next 登记）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。处理完自然结束本轮回复。）",

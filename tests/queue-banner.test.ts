@@ -151,30 +151,72 @@ describe("predictSendNowMode / sendNowCopy：「立即发送」会不会打断�
   });
 });
 
-describe("sendNowCopyFor：能不能插话看能力登记表，两个适配器走同一个入口", () => {
-  it("chat（能插话）：按 provider 预判——Cursor 不确认，自定义 provider 打断重发并确认", () => {
-    expect(sendNowCopyFor({ kind: "chat", provider: "cursor", runActive: true })).toEqual(
-      sendNowCopy("steer"),
-    );
-    expect(sendNowCopyFor({ kind: "chat", provider: "cp_abc123", runActive: true })).toEqual(
+describe("sendNowCopyFor：两个适配器（chat / task）走同一个入口、同一套判法，差异只靠入参", () => {
+  it("chat（打断的是一轮回复）：按 provider 预判——Cursor 插话不确认，自定义 provider 打断重发并确认", () => {
+    expect(sendNowCopyFor({ provider: "cursor", runActive: true })).toEqual(sendNowCopy("steer"));
+    expect(sendNowCopyFor({ provider: "cp_abc123", runActive: true })).toEqual(
       sendNowCopy("interrupt"),
     );
   });
 
-  it("chat 的文案不看 runActive（排队条本来就只在 run 进行中出现）", () => {
-    expect(sendNowCopyFor({ kind: "chat", provider: "cursor", runActive: false })).toEqual(
-      sendNowCopyFor({ kind: "chat", provider: "cursor", runActive: true }),
+  it("task（打断的是 action 的运行）：Cursor 本地 run + 能插话的行 → 插话、不确认（与 chat 同一句）", () => {
+    expect(sendNowCopyFor({ provider: "cursor", runActive: true, interrupts: "action" })).toEqual(
+      sendNowCopy("steer"),
+    );
+    // 缺省 provider（老任务）按 Cursor 算；steerable 显式为 true 与缺省等价
+    expect(
+      sendNowCopyFor({ runActive: true, steerable: true, interrupts: "action" }),
+    ).toEqual(sendNowCopy("steer"));
+  });
+
+  it("task：自定义 provider、或这一行本身不能插话（群属主的话）→ 打断重发，用 action 口径的确认（说半成品风险）", () => {
+    const viaProvider = sendNowCopyFor({
+      provider: "cp_abc123",
+      runActive: true,
+      interrupts: "action",
+    });
+    const viaRow = sendNowCopyFor({
+      provider: "cursor",
+      runActive: true,
+      steerable: false,
+      interrupts: "action",
+    });
+    expect(viaProvider).toEqual(taskSendNowCopy(true));
+    expect(viaRow).toEqual(taskSendNowCopy(true));
+    expect(viaRow.confirm).not.toBeNull();
+    expect(viaRow.confirm?.description).toContain("半成品");
+    // 不把原因说死成「当前模型不支持」：群属主的话走到这里时模型明明支持插话
+    expect(viaRow.confirm?.description).not.toContain("不支持中途插话");
+  });
+
+  it("chat 的行不声明 steerable、interrupts 缺省 = reply：打断文案还是 chat 的「当前模型不支持中途插话」", () => {
+    const c = sendNowCopyFor({ provider: "cp_abc123", runActive: true });
+    expect(c.confirm?.description).toContain("当前模型不支持中途插话");
+    expect(c.confirm?.description).not.toContain("半成品");
+  });
+
+  it("只有显式 steerable:false 才强制打断：undefined 当「能」（chat 的行都不声明）", () => {
+    expect(sendNowCopyFor({ provider: "cursor", runActive: true, steerable: undefined })).toEqual(
+      sendNowCopy("steer"),
+    );
+    expect(sendNowCopyFor({ provider: "cursor", runActive: true, steerable: false })).toEqual(
+      sendNowCopy("interrupt"),
     );
   });
 
-  it("task（不能插话）：只有打断重发——agent 在跑要确认并如实提示，没在跑直接发；provider 不影响", () => {
-    const running = sendNowCopyFor({ kind: "task", runActive: true });
-    expect(running).toEqual(taskSendNowCopy(true));
-    expect(running.confirm).not.toBeNull();
-    expect(sendNowCopyFor({ kind: "task", provider: "cursor", runActive: true })).toEqual(running);
-    expect(sendNowCopyFor({ kind: "task", runActive: false })).toEqual(taskSendNowCopy(false));
-    expect(sendNowCopyFor({ kind: "task", runActive: false }).confirm).toBeNull();
+  it("agent 没在跑：这条一拍内就送出，既不插话也不打断——「立即发送」、不用确认（与 provider / 行来源 / 形态都无关）", () => {
+    const idle = taskSendNowCopy(false);
+    expect(idle.confirm).toBeNull();
+    for (const p of [
+      { provider: "cursor" },
+      { provider: "cp_abc123" },
+      { provider: "cursor", steerable: false },
+    ]) {
+      expect(sendNowCopyFor({ ...p, runActive: false })).toEqual(idle);
+      expect(sendNowCopyFor({ ...p, runActive: false, interrupts: "action" })).toEqual(idle);
+    }
   });
+
 });
 
 describe("真实 ledger + chat-view 同款订阅逻辑：自动弹开 tick 只在「从无到有」的实时 dispatch 上递增（R6-01）", () => {

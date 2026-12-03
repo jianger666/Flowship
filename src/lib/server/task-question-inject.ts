@@ -70,6 +70,7 @@ import {
 } from "@/lib/server/task-runner";
 import {
   agentSessions,
+  flushRunningTaskPartialOutput,
   getTaskOpGeneration,
   PERSIST_FAIL_RETRY_MESSAGE,
   PERSIST_WARNING_DELIVERED,
@@ -79,11 +80,18 @@ import {
   writeEventAndPublish,
   writeUserEventAndPublishStrict,
 } from "@/lib/server/task-stream";
+import { buildAgentMessage } from "@/lib/server/chat-pending";
+import {
+  canSteerTaskRun,
+  steerTaskRun,
+  type SteerTaskResult,
+} from "@/lib/server/task-steer";
 import {
   getChatLifecycle,
   type ChatLifecyclePhase,
 } from "@/lib/server/chat-gate";
 import { resolveSessionModel } from "@/lib/task-model";
+import { bodyHasForceModel } from "@/lib/talk-queue";
 import { buildSkillDirective } from "@/lib/protocol-signals";
 import {
   attachmentOnlyFallback,
@@ -231,6 +239,38 @@ export interface TaskQuestionInjectOptions {
     /** 幂等键（app 前端生成 / group_other 取飞书 message_id；同键重复入队只算一条） */
     clientItemId?: string;
   };
+  /**
+   * agent 在跑时**插话**而不是回 409 busy：只给任务页排队条的「立即发送」用（task-talk-queue-send-now），对应 chat 的 steer。
+   * 约定的适用面（用户拍板）：只在 **action 运行中**（当前 action = running）、没有未答提问、这一轮是 Cursor 本地 run
+   * （有 `run.steer`；pi 等没有）、属主自己的消息（非群非属主 / 回执 / 定时 / 外来内容）、没显式换模型时才生效。
+   * 其余情况原样走旧路径（回 409 busy，由调用方决定停不停）。
+   *
+   * 生效时：先把半截回复落盘 → 落 user_reply 气泡 → **fire-and-forget** 地 steer → 立即回 200 `{ steered: true }`。
+   * steer 要等这一轮真正收下才落定（主 AI 卡在长工具里能挂很久），HTTP 绝不等它；落定结果经 `onSettled` 交给调用方
+   * （没送达要排回队首，见 {@link SteerTaskResult}），同时附上收尾要用的信息（{@link SteerSettleInfo}）。
+   *
+   * ⚠️ 含函数、**不是纯数据**：绝不能存进队列条目的 options（tryQueueWhenBusy 会剥掉它）。
+   */
+  steerIfBusy?: {
+    onSettled: (settled: Promise<SteerTaskResult>, info?: SteerSettleInfo) => void;
+  };
+  /**
+   * 这条消息的 user_reply 气泡已经落过盘：不再写第二个。steer 没送达、排回队首重放时置位
+   * （纯数据，随排队条目一起存；`requeueSteeredTalkItem` 写进去）。
+   */
+  skipPersistUserReply?: boolean;
+}
+
+/**
+ * 插话落定后，调用方收尾（没送达要排回队首）要用到、而只有注入链手里才有的两样东西：
+ * - `browserNote`：这次注入取走的内置浏览器活动摘要。取走即标记已读，插话没送达、重放时不会再拿到它——
+ *   调用方要把它随条目带回（并进 agentContext），否则 agent 永远看不到这段浏览器动作；
+ * - `isStale`：这次插话的意图是不是已被 stop / DELETE 作废（按入场 opGen 判）。落定到排回之间用户可能刚点了停止，
+ *   调用方排回前再判一次，不能在停止之后把消息又重放出来。
+ */
+export interface SteerSettleInfo {
+  browserNote: string | null;
+  isStale: () => boolean;
 }
 
 /** 非属主并入活会话但会话不在 / 送不进去时的回话（群入向原样回群，所以写给群里的人看） */
@@ -556,6 +596,22 @@ const decideDedupe = (key: string): DedupeVerdict => {
   return { kind: "claim", claim: claimInflight(key, now) };
 };
 
+/**
+ * 撤销一条消息的「已送达」登记。只给插话（steer）用：插话当时回了 200（登记为已送达），事后才知道这一轮没收下、
+ * 要把它排回队首重放——重放走同一条注入链、带同一个 clientItemId + 同一份正文，不撤销的话会被已送达表当成重复
+ * 回 200 `deduped`，这条消息就悄悄丢了。没带幂等键 / 没登记过 = no-op。
+ */
+export const forgetTaskQuestionDelivered = (
+  taskId: string,
+  rawBody: unknown,
+): void => {
+  const itemId = deliveredDedupeIdOf(rawBody);
+  if (!itemId) return;
+  getDedupeState().delivered.delete(
+    dedupeKeyOf(taskId, itemId, fingerprintTaskQuestionBody(rawBody)),
+  );
+};
+
 /** 等在途项 settle，最多 timeoutMs；timer 一律清掉（不留悬挂定时器） */
 const awaitInflight = async (
   entry: InflightEntry,
@@ -809,6 +865,8 @@ const runTaskQuestionInject = async (
       options: {
         ...options,
         queueIfBusy: undefined,
+        // 含函数、不是纯数据，绝不能进队列（见 steerIfBusy）
+        steerIfBusy: undefined,
         ...(browserNote
           ? { agentContext: [options.agentContext, browserNote].filter(Boolean).join("\n\n") }
           : {}),
@@ -883,6 +941,8 @@ const runTaskQuestionInject = async (
   const askTail = await sendTimed("tailEvents", getTaskWithTailEvents(id, 200));
   const askEvents = askTail?.events ?? [];
   const pendingAskOpen = !!findPendingAskEvent(askEvents);
+  // 本条走「插话」分支（见下方 busy 判定里的 steerable）：为真时在送达点分叉成直接塞进当前这一轮，不起新 run
+  let steerPlan = false;
 
   // run 还在表里：真·干活中 → 409；下面两类只是收尾还没 drain → 等 runner 退出再发。
   // - 已交卷（awaiting_ack）但收尾旁白未完：UI 已放开输入框，runningTasks 还占着
@@ -903,8 +963,24 @@ const runTaskQuestionInject = async (
       drainStatus === "cancelled" ||
       drainStatus === "error" ||
       task.runStatus === "idle";
-    // 非属主不等排空、不强清假死 run（abortStuckRunForSend 会掐掉属主正在流的收尾旁白）：忙就排队
-    if (waitingForDrain && !nonOwner) {
+    // 插话（options.steerIfBusy，只有「立即发送」会带）：action 真在跑（当前 action = running，不是等审阅 / 收尾窗口）、
+    // 这一轮能 steer（Cursor 本地 run）、属主自己的消息、没显式换模型 → 不回 busy，往下照常处理（存图 / 分支守卫 / 落气泡），
+    // 在送达点分叉成「直接塞进当前这一轮」。其余仍走旧路径：回 busy，调用方按「忙」停掉再发。
+    // 没有未答提问由外层 `!pendingAskOpen` 保证（有未答提问时这条话本来就是答 / 跳过那组提问，不进这个分支）。
+    const steerable =
+      !!options.steerIfBusy &&
+      !waitingForDrain &&
+      !guarded &&
+      !options.correlatedAnswer &&
+      !options.scheduledTrigger &&
+      options.foreignContentTurn !== true &&
+      // 与排队快照的 hasForceModel 同一个判据（客户端据它预判「立即发送」会不会打断，不能两边各写一份）
+      !bodyHasForceModel(body) &&
+      drainStatus === "running" &&
+      canSteerTaskRun(task.id);
+    if (steerable) {
+      steerPlan = true;
+    } else if (waitingForDrain && !nonOwner) {
       let stopped = await sendTimed("drainWait", waitForTaskToStop(task.id, 20_000));
       if (!stopped) {
         // 排空超时 = run 假死（stop 后收尾卡住、runningTasks 永不摘除）——
@@ -998,10 +1074,10 @@ const runTaskQuestionInject = async (
     body.bootArgs?.model && typeof body.bootArgs.model.id === "string"
       ? { id: body.bootArgs.model.id, params: body.bootArgs.model.params }
       : undefined;
-  const forceModel =
-    body.forceModel && typeof body.forceModel.id === "string"
-      ? { id: body.forceModel.id, params: body.forceModel.params }
-      : undefined;
+  // 判据与插话闸、排队快照的 hasForceModel 是同一个 bodyHasForceModel；这里只是判据成立后把 id / params 取出来
+  const forceModel = bodyHasForceModel(body)
+    ? { id: body.forceModel.id, params: body.forceModel.params }
+    : undefined;
   // 跟说话条同口径：最近 action.agentModel → task.model → 客户端 boot.model。
   // 只用 boot.model 会拿建任务时的旧模型（如 grok），跟输入条显示的 Composer 对不上。
   const sessionModel = resolveSessionModel(task);
@@ -1013,7 +1089,8 @@ const runTaskQuestionInject = async (
   // questionOnly 恒不送达（见选项注释）→ 必须有起一次性 agent 的凭据，否则这里就 400。
   const canDeliver = !questionOnly && !forceModel && agentSessions.has(task.id);
   const hasWakeCreds = hasApiKey && !!fallbackModel;
-  if (!canDeliver && !hasWakeCreds) {
+  // 插话直接塞进在跑的 run、不起 agent，不需要凭据
+  if (!steerPlan && !canDeliver && !hasWakeCreds) {
     return errorResponse("缺 bootArgs（apiKey / model）、agent 起不来", 400);
   }
 
@@ -1169,6 +1246,90 @@ const runTaskQuestionInject = async (
     }
   }
 
+  // user_reply 气泡（用户原文）。送达路径与插话路径共用同一份，免得两边的 meta 漂移。
+  // skipPersistUserReply：这条的气泡早已落过（steer 没送达、排回队首重放）——不再写第二个，返回 true 让调用方照常往下走
+  const persistUserReply = async (): Promise<unknown> => {
+    if (options.skipPersistUserReply) return true;
+    return await writeUserEventAndPublishStrict(task.id, {
+      kind: "user_reply",
+      actionId: task.currentActionId ?? undefined,
+      // 纯附件消息气泡不放占位文案（2026-07-20 用户拍板，chat 同口径）——缩略图 / chip 本身就是内容
+      text,
+      meta: {
+        kind: "question",
+        ...(savedImages && savedImages.length > 0 ? { images: savedImages } : {}),
+        // 前端 extractUserReplyAttachments 读 meta.attachments（对象数组）渲染路径 chips
+        ...(attachmentPaths.length > 0
+          ? { attachments: attachResult.metas }
+          : {}),
+        // 桥接来源标记（需求群回流带 source / 提问人）——放最后、允许覆盖上面的展示字段
+        ...(options.userReplyMetaExtra ?? {}),
+      },
+    });
+  };
+
+  // —— 插话分支（steerPlan，见 options.steerIfBusy）：action 正在跑，不停止、不起新 run，把消息直接塞进当前这一轮 ——
+  // 顺序与 chat 的立即发送一致：半截回复先落盘 → user_reply 气泡落盘 → fire-and-forget 地 steer → 立即回 200。
+  // steer 要等这一轮真正收下才落定（主 AI 卡在长工具里能挂很久），HTTP 绝不等它；结果经 onSettled 交给调用方。
+  if (steerPlan && options.steerIfBusy) {
+    // 与送活会话同款分支守卫（用户可能在 IDE 里把仓库切走了）：提醒附在这条消息后面；切不回来 → 这条没送给 AI
+    let steerText = agentText;
+    try {
+      const notice = await sendTimed(
+        "branchGuard",
+        guardTaskBranchForUserTurn(task, () => !isTaskOpStale(task.id, opGen)),
+      );
+      if (notice) steerText = `${agentText}\n\n${notice}`;
+    } catch (err) {
+      if (err instanceof WorktreeLeaseLostError) return staleResponse(task.id);
+      if (err instanceof TaskBranchGuardError) {
+        return errorResponse(err.message, 409, { code: TASK_BRANCH_GUARD_CODE });
+      }
+      throw err;
+    }
+    // 守卫是长 await：期间 stop / DELETE 可能整个跑完——用户停了就不要再往一个已作废的意图里落气泡 / 发消息
+    if (isTaskOpStale(task.id, opGen)) return staleResponse(task.id);
+    // 半截回复先落盘：assistant 文本按「一段」缓冲、遇到工具调用 / 收尾才写盘，而插话的气泡直接落盘——
+    // 不先冲，半截话会排到用户插话「后面」，读起来像 AI 先听见了再说（与 chat 同口径）。绝不抛
+    await sendTimed("flushPartial", flushRunningTaskPartialOutput(task.id));
+    // 气泡先落盘：失败 → 5xx、什么都没发，调用方放回队列（与「送出前落盘失败」同口径）
+    try {
+      const wrote = await sendTimed("persistUserReply", persistUserReply());
+      if (!wrote) return errorResponse("not_found", 404);
+    } catch (persistErr) {
+      console.error(`[question] 插话前落盘失败 task=${task.id}:`, persistErr);
+      return errorResponse(PERSIST_FAIL_RETRY_MESSAGE, 500);
+    }
+    const settled = steerTaskRun(
+      task.id,
+      // midRun：脚注换成「接着把手上这一阶段做完、照常交卷」，不是默认插话脚注的「处理完结束本轮」
+      buildAgentMessage({
+        kind: "user_message",
+        text: steerText,
+        imagePaths: imageAbsPaths,
+        attachmentPaths: attachmentPaths.length > 0 ? attachmentPaths : undefined,
+        midRun: true,
+      }),
+      { isStale: () => isTaskOpStale(task.id, opGen) },
+    ).catch((err: unknown): SteerTaskResult => {
+      // steerTaskRun 自己不抛；万一抛了按「没送达」处理，宁可偶尔重复也不丢
+      console.warn(`[question] 插话异常 task=${task.id}、按未送达处理:`, err);
+      return "followup";
+    });
+    options.steerIfBusy.onSettled(settled, {
+      browserNote,
+      isStale: () => isTaskOpStale(task.id, opGen),
+    });
+    timing?.("steer=fired");
+    // 回包里的 task 只是顺手带上：steer 已经发出、气泡已落盘，这一步读盘失败不能把整个请求变成 5xx——
+    // 调用方会当成「没发出去」把条目放回队里，agent 却收到了、重放后又收到一遍
+    const fresh = await getTaskMeta(task.id).catch(() => null);
+    return new Response(
+      JSON.stringify({ ok: true, steered: true, task: fresh ?? task }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }
+
   // 用户显式选了模型 → 不续会话（会话模型锁死换不了）；
   // questionOnly（群里非属主）→ 同样不碰活会话：那是属主的全权限 agent（见选项注释）；
   // 否则先送达存活会话（同 ask-reply 顺序约定：送不到不写事件、防假已发）、接不回走下面分流
@@ -1307,25 +1468,7 @@ const runTaskQuestionInject = async (
   // - !sent（resume/oneshot、start 前）：失败 → 5xx、不继续、不清 pending
   let persistWarning: string | undefined;
   try {
-    const wrote = await sendTimed(
-      "persistUserReply",
-      writeUserEventAndPublishStrict(task.id, {
-      kind: "user_reply",
-      actionId: task.currentActionId ?? undefined,
-      // 纯附件消息气泡不放占位文案（2026-07-20 用户拍板，chat 同口径）——缩略图 / chip 本身就是内容
-      text,
-      meta: {
-        kind: "question",
-        ...(savedImages && savedImages.length > 0 ? { images: savedImages } : {}),
-        // 前端 extractUserReplyAttachments 读 meta.attachments（对象数组）渲染路径 chips
-        ...(attachmentPaths.length > 0
-          ? { attachments: attachResult.metas }
-          : {}),
-        // 桥接来源标记（需求群回流带 source / 提问人）——放最后、允许覆盖上面的展示字段
-        ...(options.userReplyMetaExtra ?? {}),
-      },
-      }),
-    );
+    const wrote = await sendTimed("persistUserReply", persistUserReply());
     if (!wrote) {
       if (sent) {
         persistWarning = PERSIST_WARNING_DELIVERED;

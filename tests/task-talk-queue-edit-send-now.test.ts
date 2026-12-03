@@ -33,7 +33,7 @@ vi.mock("@/lib/server/chat-gate", async (importOriginal) => {
 });
 
 const { writeMeta, readEvents } = await import("@/lib/server/task-fs-core");
-const { subscribeTaskStream } = await import("@/lib/server/task-stream");
+const { revokeTaskOps, subscribeTaskStream } = await import("@/lib/server/task-stream");
 const {
   __resetTaskTalkQueueForTest,
   __tickTalkQueueDrainForTest,
@@ -676,13 +676,16 @@ describe("sendQueuedTalkMessageNow（编排）", () => {
     expect(listTalkQueue(taskId).map((i) => i.id)).toEqual([b, a]);
   });
 
-  it("stop 本身抛错：条目全部放回、drain 锁释放（之后还能点）", async () => {
+  it("stop 本身抛错：条目全部放回、drain 锁释放（之后还能点）；不能因为 stop 已 bump 世代号就把「我们自己的 stop 失败」当成「别人点了停止」", async () => {
     const taskId = "sn-stop-throws";
     const a = enq(taskId, "A");
     const b = enq(taskId, "B");
     mockInject.mockResolvedValueOnce(BUSY());
     const { deps } = makeDeps({
       stop: vi.fn(async () => {
+        // 与真实 stopTaskAgent 同序：第一步 revokeTaskOps（bump 世代号）在所有可能抛错的 await 之前，之后落盘 / 加锁才会抛
+        // （第 44 轮评审 P2：mock 的 stop 不 bump 世代号时这条一直绿，和生产不一致）
+        revokeTaskOps(taskId);
         throw new Error("boom");
       }),
     });

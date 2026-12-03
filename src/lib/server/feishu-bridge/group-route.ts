@@ -23,7 +23,8 @@
  *     （注入链的 groupNonOwner：不 snapshot 产物 / 不把 awaiting_ack 打回 running / 不认领待答 ask 的隐式跳过 / 不唤醒 /
  *     不新起 agent；不传 creds、没送进会话就 409）；提示词约束与系统工具硬拒由设置里的「只答疑」开关决定；
  *   ② **没有活会话** → 降级走 `restrictToQuestion` 只读旁路（只答疑、不复用属主的活会话、不改产物、不唤醒全权限 agent）。
- *     「只答疑」开关已关时，选路之前会先试着把休眠会话接回来再走 ①（wakeTaskSessionForGroup，任何一步不成立都落回 ②）。
+ *     「只答疑」开关已关、**或任务写了所有者备注**（授权跟着任务走，不能因为会话被空闲回收就失效）时，选路之前会先试着把休眠会话接回来再走 ①
+ *     （wakeTaskSessionForGroup，任何一步不成立都落回 ②）。
  *   **chat 型任务没有这条受限通道 → 非属主普通文本直接拒**（GROUP_CHAT_NOT_OWNER）。
  *   答 ask_user 不受限（那是 agent 主动问的、跨角色答题正是本功能的意义）。
  * - 以「属主语义」进会话（不是 restrictToQuestion）的只有：属主本人；以及出问登记命中（两门：发件人==被问目标 / 窗口期内，
@@ -50,6 +51,7 @@ import { getPendingAsk } from "@/lib/server/chat-pending";
 import { handleChatReplyInject } from "@/lib/server/chat-inject";
 import { buildGroupQaSummaryEvent, cleanGroupQuestionText } from "@/lib/group-qa";
 import { buildNonOwnerGroupHeader, buildOwnerGroupNote } from "@/lib/group-non-owner-prompt";
+import { findOwnerNote } from "@/lib/owner-note";
 import {
   isGroupBotsAllowed,
   isGroupNonOwnerGuardEnabled,
@@ -1387,12 +1389,16 @@ const injectGroupMessage = async (args: {
     if (denied) return denyRestrictedQa(denied);
   }
 
-  // 开关已关 + 非属主**真人** + 休眠会话（有落盘锚点、没在跑）：把会话接回来，接回后按「活会话」口径并入，
+  // （开关已关，**或任务写了所有者备注**）+ 非属主**真人** + 休眠会话（有落盘锚点、没在跑）：把会话接回来，接回后按「活会话」口径并入，
   // 和属主在群里说话同一个标准——开关只管会话存活的那 12~22 分钟，产品上说不通（玉灵：关了开关机器人还是拒绝造线索）。
+  // 备注同理（2026-12-03，用户：授权存在 task 上、授过一次就一直跟着任务走）：授权落在 task 的上下文文档里、本来就不随会话走，
+  // 可会话一被空闲回收，开关开着时群成员就掉进旁路——旁路读不到备注、也没有造数工具，授权悄悄失效（现场的 agent 反复答「只读通道」）。
+  // 有备注就把会话接回来再并入，备注才在约束段里生效（每条现读：换模型 / 新会话都在；所有者清掉备注后这里自然不再触发）。
   // 放在准入闸之后：被拒的发件人不该顺手拉起 agent。只 resume，**绝不**起新 agent / 一次性 agent；机器人（含「同权」）、
   // 关联回执、答 pendingAsk、chat 型、排队回放（fromPump：由出向的 done / 终态事件调起，不该在那条链上再阻塞一次 resume）不在此列；
   // 任一条件不成立或唤醒失败，sameSessionNonOwner 保持 false、照旧走只读旁路。
-  // 开关开着（默认）这里一个字都不碰：不读凭据、不唤醒。
+  // 开关开着（默认）且没写备注：这里一个字都不碰（不读凭据、不唤醒）。
+  const hasOwnerNote = findOwnerNote(task.contextDocs) !== undefined;
   if (
     !sameSessionNonOwner &&
     !isOwner &&
@@ -1404,7 +1410,7 @@ const injectGroupMessage = async (args: {
     !!task.sessionAgentId &&
     task.runStatus !== "running" &&
     !runningTasks.has(taskId) &&
-    !(await deps.isGroupNonOwnerGuardEnabled())
+    (hasOwnerNote || !(await deps.isGroupNonOwnerGuardEnabled()))
   ) {
     // 唤醒是尽力而为：取凭据 / 唤醒任何一步抛错都只意味着「没接回」，绝不能把这条群消息变成路由失败
     try {

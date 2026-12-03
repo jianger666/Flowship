@@ -1,37 +1,56 @@
 /**
- * task 模式排队消息「立即发送」server 编排（对齐 chat 的 chat-queue-send-now，但只有「打断重发」一条路径）
+ * task 模式排队消息「立即发送」server 编排（对齐 chat 的 chat-queue-send-now：能插话就插话，不能才打断重发）
  *
- * 为什么只有打断、没有 chat 那条「steer 插话」：
- * task 模式的 agent 跑在 task-runner 的 run 里，其中没有 chat-runner 那套 `run.steer` 的登记表
- * （`rec.currentRun`、canSteerChatRun / registerInflightSteer / message_op 回执），要插话得先给 task-runner
- * 补一整套「当前 run 句柄 + 收下回执 + 失败回退」的基础设施，且 action 状态机（running / awaiting_ack /
- * ackContext）与 steer 的交互没有现成语义（插话算不算「用户在审阅中改需求」？）。这次不做，见 HANDOFF。
+ * 两条路径：
+ * - **插话（steer，不停止）**：属主自己输入条的消息（`app` 来源）、action 正在跑、这一轮是 Cursor 本地 run、
+ *   没有未答提问、不在等审阅窗口 → 把消息直接塞进当前这一轮（`run.steer`），不停止、不起新 run。
+ *   判定都在注入链里（task-question-inject 的 `steerIfBusy`），这里只是「带上插话的意愿」；
+ * - **打断重发**：其余情况（群属主的消息、pi 等没有 steer 的后端、问一问 run、有未答提问……）仍是旧路径：
+ *   先注入、注入回 busy 才停当前这一轮再发。
+ * 群属主（`group_owner`）的消息不插话：它的回答要按「这一轮的回群登记」投到群里，塞进别人那一轮的话回不了群。
  *
- * 流程（乐观注入，先试再停）：
+ * 流程：
  * 1. 同步取出目标条 + 把 stop 会清掉的来源（app）的**其余排队救出来**（进暂存区、快照里仍显示并标 held，
  *    条数不跳变），并占住该任务的 drain 锁（{@link beginTalkQueueSendNow}）。必须在 stop 之前取：
  *    stop 的清队会把 app 来源整队清掉；
- * 2. **先直接注入**（与 drain 重放同一套选项）。任务空闲 / 在等收尾 / 有未答提问时这一步就成功，**不用停任何东西**；
+ * 2. **先直接注入**（与 drain 重放同一套选项；app 来源额外带 `steerIfBusy`）。任务空闲 / 在等收尾 / 有未答提问 /
+ *    action 运行中能插话时这一步就成功，**不用停任何东西**；
  * 3. 注入回「agent 还在跑」（task_busy）才 stopTaskAgent，再注入一次（与用户手动「停止 → 再发一句」同一条链路：
- *    action 被标 cancelled、会话关闭，注入端走唤醒续跑）；
+ *    action 被标 cancelled、会话关闭，注入端走唤醒续跑）。这一次不再带插话意愿；
  * 4. 无论成败，finally 里把没送出去的（目标条放回队首）+ 救出来的其余条放回队列（{@link endTalkQueueSendNow}）。
  *
+ * 插话是**异步落定**的：steer 要等这一轮真正收下才结束（主 AI 卡在长工具里能挂很久），HTTP 在 steer 发出、
+ * 气泡落盘后就回 200。之后由 {@link watchSteer} 在后台收尾——没送达（run 刚好结束 / SDK 要求当后续消息 / 被系统换掉）
+ * 就排回队首重放（至少一次，宁可偶尔重复也不丢；重放不再写第二个气泡）；用户停了就作废（落「未送达」卡，
+ * 气泡已经在对话里了、不能让它不明不白地悬着）；等满总期限没落定就向用户说明、不重发。
+ *
  * 撞上**别人**发起的 stop（注入回 phase=stopping）：app 来源的条目按 stop 的清队语义处理——不放回、落「未送达」卡；
- * 群来源（group_owner）照常放回，stop 结束后送达。
+ * 群来源（group_owner）照常放回，stop 结束后送达。注入没来得及回 stopping、编排结束时才发现别人刚点过停止
+ * （世代号变了 / 正处在 stop·删除的收尾窗口，比如插话刚因用户停止而作废、HTTP 仍回 200）同样处理——
+ * 暂存区里的 app 来源条目躲过了那次 stop 的清队，原样放回会在停止之后被重放成一次意外的新 run。
+ * 这类「别人的停止」另有两道前置复查：等 drain 锁的轮询结束、刚拿到暂存时（任务已在停止 / 删除 / 归档收尾 → 原样放回、不往下走），
+ * 以及我们自己要调 stop 之前（别人已经停过了 → 不再自己调 stop，免得与那次合并后把「别人的停止」当成自己的吞掉、再把这条发出去）。
+ * 反过来，我们自己调的 stop（含它抛错）不算别人的停止：它之后（无论成败）世代号重取，抛错时条目全部放回。
  */
 
 import { getChatLifecycle } from "@/lib/server/chat-gate";
 import { errorResponse } from "@/lib/server/route-helpers";
+import { STEER_TOTAL_TIMEOUT_MS } from "@/lib/server/steer-race";
 import { stopTaskAgent } from "@/lib/server/stop-task";
 import {
   TASK_INJECT_BUSY_CODE,
 } from "@/lib/server/task-inject-shared";
+import { getTaskOpGeneration } from "@/lib/server/task-op";
 import { getTask } from "@/lib/server/task-fs";
 import {
+  forgetTaskQuestionDelivered,
   handleTaskQuestionInject,
   lifecycleBlockedResponse,
+  type SteerSettleInfo,
   type TaskQuestionInjectOptions,
 } from "@/lib/server/task-question-inject";
+import type { SteerTaskResult } from "@/lib/server/task-steer";
+import { writeEventAndPublish } from "@/lib/server/task-stream";
 import {
   beginTalkQueueSendNow,
   buildReplayOptions,
@@ -39,9 +58,14 @@ import {
   endTalkQueueSendNow,
   isStopClearedTalkSource,
   noticeTalkQueueSendNowDropped,
+  requeueSteeredTalkItem,
   type TalkQueueStoredItem,
 } from "@/lib/server/task-talk-queue";
-import { TALK_QUEUE_GONE_CODE } from "@/lib/talk-queue";
+import {
+  bodyHasForceModel,
+  canSteerTalkQueueItem,
+  TALK_QUEUE_GONE_CODE,
+} from "@/lib/talk-queue";
 import type { ChatLifecyclePhase } from "@/lib/server/chat-gate";
 import type { Task } from "@/lib/types";
 
@@ -59,7 +83,28 @@ export interface TalkSendNowDeps {
   stop: (task: Task) => Promise<unknown>;
   getLifecycle: (id: string) => ChatLifecyclePhase | null;
   sleep: (ms: number) => Promise<void>;
+  /** 撤销「已送达」登记（插话没送达要排回队首重放，见 forgetTaskQuestionDelivered）；缺省用真实实现 */
+  forgetDelivered?: (taskId: string, rawBody: unknown) => void;
+  /** 把没送达的插话排回队首（见 requeueSteeredTalkItem）；`opts.browserNote` = 注入时取走的浏览器摘要，随条目重放；缺省用真实实现 */
+  requeueSteered?: (
+    taskId: string,
+    item: TalkQueueStoredItem,
+    opts?: { browserNote?: string | null },
+  ) => boolean;
+  /** 插话等满总期限仍没落定：向用户说明（info 事件）；缺省写进事件流 */
+  noteSteerTimeout?: (taskId: string) => Promise<void>;
+  /** 插话没送达、用户又停了：这条作废，向用户说明（「未送达」卡，同 stop 清队）；缺省落 noticeTalkQueueSendNowDropped */
+  noteSteerCancelled?: (taskId: string, item: TalkQueueStoredItem) => Promise<void>;
+  /**
+   * 任务的 stop / DELETE 世代号（stop 的第一步 revokeTaskOps 会 bump）；缺省读真实的 getTaskOpGeneration。
+   * 用来发现「编排期间别人点了停止」：暂存区里的 app 来源条目躲过了那次 stop 的清队，收尾时不能原样放回（见 finally）
+   */
+  getOpGen?: (id: string) => number;
 }
+
+const STEER_TIMEOUT_NOTICE = (): string =>
+  `一条插话等了 ${Math.max(1, Math.round(STEER_TOTAL_TIMEOUT_MS / 60_000))} 分钟仍没被这一轮收下，按失败处理（没有重发）；` +
+  "若 AI 稍后仍读到它，会按这条插话继续，不想要可以停止本轮";
 
 const defaultDeps: TalkSendNowDeps = {
   getTask: (id) => getTask(id),
@@ -67,20 +112,93 @@ const defaultDeps: TalkSendNowDeps = {
   stop: (task) => stopTaskAgent(task),
   getLifecycle: (id) => getChatLifecycle(id),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  // 这几个都包成箭头函数（调用时才读 import）：不少测试用工厂 mock 掉 task-question-inject / task-stream，
+  // 模块求值阶段就去读没给的导出会直接抛
+  forgetDelivered: (taskId, rawBody) => forgetTaskQuestionDelivered(taskId, rawBody),
+  requeueSteered: (taskId, item, opts) => requeueSteeredTalkItem(taskId, item, opts),
+  noteSteerTimeout: async (taskId) => {
+    await writeEventAndPublish(taskId, { kind: "info", text: STEER_TIMEOUT_NOTICE() });
+  },
+  noteSteerCancelled: (taskId, item) => noticeTalkQueueSendNowDropped(taskId, [item]),
+  getOpGen: (id) => getTaskOpGeneration(id),
 };
 
 const goneResponse = (): Response =>
   errorResponse("这条消息已经送出或被移除", 409, { code: TALK_QUEUE_GONE_CODE });
 
-const okResponse = (itemId: string): Response =>
-  new Response(JSON.stringify({ ok: true, itemId }), {
+/**
+ * 「未送达」卡落盘：尽力而为。调用时队列已经放回 / 消息已经送达，卡片写失败（正常实现内部已吞错，这里是兜底）
+ * 不能让整个请求抛出去——已经成功的 200 会被调用方当成没发出去、放回队里重复送。
+ */
+const noticeDroppedBestEffort = async (
+  taskId: string,
+  items: readonly TalkQueueStoredItem[],
+): Promise<void> => {
+  try {
+    await noticeTalkQueueSendNowDropped(taskId, items);
+  } catch (err) {
+    console.warn(`[task-talk-queue-send-now] 「未送达」卡落盘失败 task=${taskId}:`, err);
+  }
+};
+
+const okResponse = (itemId: string, steered: boolean): Response =>
+  new Response(JSON.stringify({ ok: true, itemId, ...(steered ? { steered: true } : {}) }), {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
 
 /**
+ * 插话落定后的后台收尾（HTTP 早已回了 200，所以这里不能抛、也不能让人等）：
+ * - `delivered`：这一轮收下了，没别的事；
+ * - `followup`：没送达、用户也没停——排回队首重放。**先撤销「已送达」登记**：重放带同一个 clientItemId，
+ *   不撤销会被已送达表当成重复挡掉、这条消息就丢了。注入时取走的浏览器活动摘要（取走即标记已读）随条目带回，
+ *   免得 agent 永远看不到它；排回前再判一次用户是不是在「落定 → 这里」之间点了停止（`info.isStale`），
+ *   点了就按作废处理，不能在停止之后把消息又重放出来；
+ * - `cancelled`：用户停了 / 任务被删，作废（与 stop 的清队语义一致：app 来源的不再送）。气泡早已在对话里了，
+ *   所以落一张「未送达」卡（可「放回输入框」），不能让用户看着一条发出去的消息既没回应也没提示；
+ * - `timeout`：等满总期限仍没落定——既没确认送达也没确认失败，不重发（稍后仍可能被收下，重发会变两条），向用户说明。
+ */
+const watchSteer = (
+  taskId: string,
+  item: TalkQueueStoredItem,
+  settled: Promise<SteerTaskResult>,
+  deps: TalkSendNowDeps,
+  info?: SteerSettleInfo,
+): void => {
+  const forget = deps.forgetDelivered ?? defaultDeps.forgetDelivered!;
+  const requeue = deps.requeueSteered ?? defaultDeps.requeueSteered!;
+  const noteTimeout = deps.noteSteerTimeout ?? defaultDeps.noteSteerTimeout!;
+  const noteCancelled = deps.noteSteerCancelled ?? defaultDeps.noteSteerCancelled!;
+  void settled
+    .then(async (result) => {
+      if (result === "followup" && !info?.isStale()) {
+        forget(taskId, item.rawBody);
+        if (!requeue(taskId, item, { browserNote: info?.browserNote })) {
+          // 任务正在收尾（lifecycle 非空）排不回去：气泡已经在对话里了，不能悄悄丢——与作废同样落一张「未送达」卡。
+          // （上面 isStale 已含 lifecycle 判断，生产里基本走不到这里；留着是让「排不回去」这条路径不会静默）
+          console.warn(
+            `[task-talk-queue-send-now] 插话没送达、但任务正在收尾，不再排回 task=${taskId} item=${item.itemId}`,
+          );
+          await noteCancelled(taskId, item);
+        }
+      } else if (result === "cancelled" || result === "followup") {
+        // followup 走到这里 = 落定后用户又停了（见上），与 cancelled 同样处理
+        await noteCancelled(taskId, item);
+      } else if (result === "timeout") {
+        await noteTimeout(taskId);
+      }
+    })
+    .catch((err: unknown) => {
+      console.warn(
+        `[task-talk-queue-send-now] 插话收尾失败 task=${taskId} item=${item.itemId}:`,
+        err,
+      );
+    });
+};
+
+/**
  * 「立即发送」完整编排。返回：
- * - 200 `{ ok, itemId }`：已送出（可能没停任何东西）；
+ * - 200 `{ ok, itemId }`：已送出（可能没停任何东西）；插话（`steered: true`）时是「已发出、气泡已落盘」，是否被这一轮收下在后台落定；
  * - 409 `code: queue_item_gone`：这条已不在队里（已被 drain 送出 / 被删 / 正在送出）——客户端静默对齐列表；
  * - 其余：注入端的原样错误（目标条已放回队首，其余已放回），客户端弹出原因。
  */
@@ -119,31 +237,81 @@ export const sendQueuedTalkMessageNow = async (
   }
 
   const { item, rest } = begun;
+  // 开头那次 lifecycle 检查在上面等 drain 锁的轮询（最久 3 秒）之前：期间别人可能刚点了停止 / 删除 / 归档。
+  // begin 若恰好夹在那次 stop 的 revoke 与清队之间，刚救进暂存区的 app 来源条目就躲过了它的清队（暂存区不在 queues 里）。
+  // 所以成功拿到之后再复查一次：不往下注入，原样放回、让对方的清队去处理（app 来源的由它清 + 落「已停止，N 条未送达」卡，群来源它本就保留）。
+  // 此刻放回是安全的：lifecycle 非空时入队被同一道闸挡着，暂存区里的一定是它之前就排着的条目
+  const lifeAfterBegin = deps.getLifecycle(taskId);
+  if (lifeAfterBegin !== null) {
+    endTalkQueueSendNow(taskId, { putBack: item, rest });
+    return lifecycleBlockedResponse(lifeAfterBegin);
+  }
+  const getOpGen = deps.getOpGen ?? defaultDeps.getOpGen!;
+  // stop / DELETE 世代号：在「暂存之后」才取——只覆盖暂存之后发生的停止（暂存之前的停止，清队已经把当时队里的 app 条目清掉了）。
+  // 我们自己为打断重发调的那次 stop 也会 bump，所以它之后要重取（见下）；收尾时据此发现「别人点了停止」（见 finally）
+  let opGen = getOpGen(taskId);
   // 放回名单：默认全放回；确认送出 / 被 stop 语义清掉的从这里摘
   let putBack: TalkQueueStoredItem | undefined = item;
   let restToPutBack: readonly TalkQueueStoredItem[] = rest;
   try {
-    const attempt = (): Promise<Response> =>
-      deps.inject(taskId, item.rawBody, buildReplayOptions(item));
+    // 注入链真的走了插话分支才会把落定的 promise（和收尾要用的信息）交过来（用盒子装：闭包里赋值，流分析看不到）
+    const steerBox: { settled?: Promise<SteerTaskResult>; info?: SteerSettleInfo } = {};
+    const attempt = (steer: boolean): Promise<Response> =>
+      deps.inject(taskId, item.rawBody, {
+        ...buildReplayOptions(item),
+        ...(steer
+          ? {
+              steerIfBusy: {
+                onSettled: (settled: Promise<SteerTaskResult>, info?: SteerSettleInfo) => {
+                  steerBox.settled = settled;
+                  steerBox.info = info;
+                },
+              },
+            }
+          : {}),
+      });
+    // 能不能插话：来源 + 有没有显式换模型。口径与客户端排队条的文案预判同源（lib/talk-queue 的 canSteerTalkQueueItem，
+    // 快照里的 hasForceModel 就是这里算的同一个判据）
+    const steerable = canSteerTalkQueueItem({
+      source: item.source,
+      ...(bodyHasForceModel(item.rawBody) ? { hasForceModel: true as const } : {}),
+    });
 
-    let res = await attempt();
+    let res = await attempt(steerable);
     if (res.ok) {
       putBack = undefined;
-      return okResponse(item.itemId);
+      if (steerBox.settled) watchSteer(taskId, item, steerBox.settled, deps, steerBox.info);
+      return okResponse(item.itemId, steerBox.settled !== undefined);
     }
 
     let conflict = await classifyReplayConflict(res);
     if (conflict === "busy") {
-      // agent 真在跑：停掉它再发（与手动「停止 → 再发一句」同链路）
+      // 不能插话（或插话条件不满足）而 agent 真在跑：停掉它再发（与手动「停止 → 再发一句」同链路）
       const fresh = await deps.getTask(taskId);
       if (!fresh) return errorResponse("not_found", 404);
-      await deps.stop(fresh);
-      res = await attempt();
-      if (res.ok) {
-        putBack = undefined;
-        return okResponse(item.itemId);
+      // 调 stop 之前先看一眼：从暂存到现在（注入 + 读任务，可能几百毫秒）别人若已经点了停止（世代号变了）或任务正处在
+      // 停止 / 删除 / 归档的收尾，就不再自己调 stop——stop 会与那次合并，随后我们把世代号重取成新值，
+      // 「别人点了停止」就被吞掉，紧接着的再注入还会在停止之后把这条当新消息发出去。按「撞上别人的停止」处理（下面同一个分支）
+      const lifeBeforeStop = deps.getLifecycle(taskId);
+      if (lifeBeforeStop !== null || getOpGen(taskId) !== opGen) {
+        res = lifecycleBlockedResponse(lifeBeforeStop ?? "stopping");
+        conflict = "stopping";
+      } else {
+        try {
+          await deps.stop(fresh);
+        } finally {
+          // 这次 stop 是我们自己调的（暂存区里的其余条目正是为躲它才救出来的），不算「别人点了停止」：世代号重取。
+          // 抛错时也要重取——stopTaskAgent 的第一步 revokeTaskOps 在所有可能抛错的 await 之前，世代号早已 bump；
+          // 不重取的话收尾会把「我们自己的 stop 失败」误判成「别人点了停止」，没送出去的 app 条目被当清队丢掉（本该全部放回）
+          opGen = getOpGen(taskId);
+        }
+        res = await attempt(false);
+        if (res.ok) {
+          putBack = undefined;
+          return okResponse(item.itemId, false);
+        }
+        conflict = await classifyReplayConflict(res);
       }
-      conflict = await classifyReplayConflict(res);
     }
 
     if (conflict === "stopping") {
@@ -154,10 +322,28 @@ export const sendQueuedTalkMessageNow = async (
       ];
       if (isStopClearedTalkSource(item.source)) putBack = undefined;
       restToPutBack = rest.filter((e) => !isStopClearedTalkSource(e.source));
-      if (dropped.length > 0) await noticeTalkQueueSendNowDropped(taskId, dropped);
+      if (dropped.length > 0) await noticeDroppedBestEffort(taskId, dropped);
     }
     return res;
   } finally {
+    // 编排期间别人（用户点停止 / 任务被删）动过这个任务：stop 的清队只清得到 `queues`、清不到暂存区——
+    // 暂存区里 app 来源的条目（本是为躲「我们自己」那次 stop 救出来的）也就躲掉了别人的这次 stop，原样放回的话，
+    // 会在停止之后被 drain 重放成一次意外的新 run。按停止语义处理：app 来源的不放回、落「未送达」卡；群来源的照放回。
+    // 最容易撞上的窗口：插话分支里 steer 因用户停止而作废（注入仍回 200、气泡已落盘），这里紧接着就跑。
+    // 判据：世代号变了（stop / DELETE 的第一步 revokeTaskOps），或此刻正处在 stop / 删除的收尾窗口（那次 stop 的清队还没跑到 / 刚跑完）
+    const phase = deps.getLifecycle(taskId);
+    const stoppedMeanwhile =
+      getOpGen(taskId) !== opGen || phase === "stopping" || phase === "deleting";
+    const droppedByStop: TalkQueueStoredItem[] = [];
+    if (stoppedMeanwhile) {
+      if (putBack && isStopClearedTalkSource(putBack.source)) {
+        droppedByStop.push(putBack);
+        putBack = undefined;
+      }
+      droppedByStop.push(...restToPutBack.filter((e) => isStopClearedTalkSource(e.source)));
+      restToPutBack = restToPutBack.filter((e) => !isStopClearedTalkSource(e.source));
+    }
     endTalkQueueSendNow(taskId, { putBack, rest: restToPutBack });
+    if (droppedByStop.length > 0) await noticeDroppedBestEffort(taskId, droppedByStop);
   }
 };

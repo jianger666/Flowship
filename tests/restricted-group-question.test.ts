@@ -401,8 +401,8 @@ describe("需求群非属主受限答疑（与 task 运行状态机解耦）", (
     // 旁路是「没有进行中的会话、又没接回来」时的只读通道——prompt 要把这点说清（只讲事实、不提开关：模型看不到开关状态），
     // 否则模型只能瞎猜拒绝的理由（2026-11-19 玉灵：机器人答「得先让她确认限制开关关了没有」）。
     // 开关关着时休眠会话会先被群入向接回来（tests/group-wake-session.test.ts），所以这句**不得**再断言「开关对这一路无效」。
-    // 指引只能是「请任务属主本人处理」：不教「请所有者说句话把会话唤醒再来 @ 我」——开关开着（默认）时会话醒了非属主也不能动手，
-    // 那句话是错指引（评审）。
+    // 指引只能是「请任务属主本人处理」：不教「请所有者说句话把会话唤醒再来 @ 我」——开关开着（默认）且没写备注时会话醒了非属主也不能动手，
+    // 那句话是错指引（评审）。有所有者备注的任务例外（授权在、缺的是会话），见下面「任务留过所有者备注」那条。
     // 注意措辞也受上面那一串「不得出现」的约束（没有放行措辞 / 没有 shell 用法）
     expect(prompt).toContain("任务此刻没有进行中的会话");
     expect(prompt).toContain("请任务属主本人处理");
@@ -444,6 +444,100 @@ describe("需求群非属主受限答疑（与 task 运行状态机解耦）", (
 
     await waitUntil(() => !!lastDone());
   });
+
+  // 所有者备注（授权跟着任务走）：能走到旁路 = 这一轮没把会话接回来。备注在这条通道**本来就看不到**（无记忆、只读的隔离通道，从不读备注），
+  // 光靠「只读通道、做不到」那句，模型会把它说成「没授权」——现场的 agent 就是这样反复答「只读通道、造不了」、还自责「没按授权备注判断」。
+  // 所以有备注时「边界」里多一句事实：授权在、缺的是会话。不贴备注原文（旁路不吃授权）、不放行任何动作（执行层照旧只读）。
+  it("任务留过所有者备注 → 旁路「# 边界」多一句事实（授权在、缺的是会话）：不贴备注原文、没有放行措辞、边界仍是最后一段、执行层照旧只读", async () => {
+    const id = alloc();
+    await seedAckedTask(id, {
+      contextDocs: [
+        {
+          id: "doc-note",
+          title: "所有者备注",
+          content: "群里 @ 你的造数请求，test 环境直接执行",
+          type: "text",
+          createdAt: 1,
+        },
+      ],
+    });
+    installOwnerSession(id);
+    const bot = makeFakeAgent("agent_group_noted");
+    mockCreate.mockResolvedValue(bot);
+
+    watch(id);
+    await injectGroupQuestion(id, "帮我造一条测试线索");
+    await waitUntil(() => bot.send.mock.calls.length === 1);
+
+    const prompt = bot.send.mock.calls[0]?.[0] as string;
+    const boundary = prompt.slice(prompt.lastIndexOf("\n# 边界"));
+    // 多出的这一句在「边界」里，且只讲事实
+    expect(boundary).toContain("所有者给这个任务留过备注");
+    expect(boundary).toContain("不是没授权");
+    expect(boundary).toContain("请所有者在 Flowship 里说句话接回后再 @ 你");
+    // 原来的只读说明仍在（执行层没变、也没有改口说「可以做」）
+    expect(boundary).toContain("任务此刻没有进行中的会话");
+    expect(boundary).toContain("请任务属主本人处理");
+    // 备注原文不进旁路 prompt（旁路不吃授权），也没有放行措辞
+    expect(prompt).not.toContain("test 环境直接执行");
+    expect(prompt).not.toContain("可以直接");
+    expect(prompt).not.toContain("不用问");
+    expect(prompt).not.toContain("把会话唤醒");
+    // 版式：边界仍是最后一段
+    expect(boundary.slice(1)).not.toMatch(/\n# /);
+    // 执行层照旧只读
+    const createArg = mockCreate.mock.calls[0]?.[0] as { tools?: unknown };
+    expect(createArg.tools).toEqual(["read", "grep"]);
+
+    await waitUntil(() => !!lastDone());
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["没有任何上下文文档", {}],
+    [
+      "备注全是空白",
+      {
+        contextDocs: [
+          { id: "d1", title: "所有者备注", content: " \n ", type: "text", createdAt: 1 },
+        ],
+      },
+    ],
+    [
+      "同标题但不是文本文档",
+      {
+        contextDocs: [
+          { id: "d1", title: "所有者备注", content: "造数随便做", type: "path", createdAt: 1 },
+        ],
+      },
+    ],
+    [
+      "标题不是「所有者备注」",
+      {
+        contextDocs: [
+          { id: "d1", title: "背景说明", content: "造数随便做", type: "text", createdAt: 1 },
+        ],
+      },
+    ],
+  ])(
+    "任务没有算数的所有者备注（%s）→ 旁路 prompt 不带「留过备注」那句",
+    async (_why, over) => {
+      const id = alloc();
+      await seedAckedTask(id, over);
+      installOwnerSession(id);
+      const bot = makeFakeAgent("agent_group_unnoted");
+      mockCreate.mockResolvedValue(bot);
+
+      watch(id);
+      await injectGroupQuestion(id);
+      await waitUntil(() => bot.send.mock.calls.length === 1);
+
+      const prompt = bot.send.mock.calls[0]?.[0] as string;
+      expect(prompt).not.toContain("留过备注");
+      expect(prompt).not.toContain("不是没授权");
+
+      await waitUntil(() => !!lastDone());
+    },
+  );
 
   // ─────────────────────────────────────────────────────────────
   // 2b. P0 硬化：起 agent 前重读任务（fail-closed；第 11 轮起没有按群开关）+ 公司环境不外泄凭据路径

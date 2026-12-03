@@ -83,9 +83,8 @@ describe("对话能力登记表：已登记的能力", () => {
     expect(capabilitiesOf("task").rewind).toBe(false);
   });
 
-  it("sendNowSteer：chat 能插话，task 只有打断重发（task-runner 没有 steer 基础设施）", () => {
-    expect(capabilitiesOf("chat").sendNowSteer).toBe(true);
-    expect(capabilitiesOf("task").sendNowSteer).toBe(false);
+  it("sendNowSteer 已从登记表撤销：排队的「立即发送」两边都能插话，不再是功能差异（task 补齐后无差异可登记）", () => {
+    expect(Object.keys(CAPABILITY_SPECS)).not.toContain("sendNowSteer");
   });
 });
 
@@ -101,6 +100,6 @@ describe("对话能力登记表：差异清单的棘轮", () => {
       listCapabilityDiffs()
         .map((d) => d.key)
         .sort(),
-    ).toEqual(["rewind", "sendNowSteer"]);
+    ).toEqual(["rewind"]);
   });
 });

@@ -34,6 +34,11 @@ export interface TalkQueueItem {
   /** 这条带图片 / 文件（编辑时允许把文字清空——只剩附件也能发；快照只带这个布尔、不带附件本体） */
   hasAttachments?: true;
   /**
+   * 这条在输入条里显式选了模型（请求体带 `forceModel.id`）。会话的模型锁死换不了，送达要另起 run，所以不能插话——
+   * 快照带这个布尔，排队条才能把「立即发送」说对（见 {@link canSteerTalkQueueItem}）。
+   */
+  hasForceModel?: true;
+  /**
    * 正在为「立即发送」让位：这条被暂存起来（stop 清不到它），窗口结束后放回队列。
    * 列表里照常显示（条数不跳变），但暂时不可编辑 / 立即发送 / 删除（服务端同样拒：409 queue_item_gone）。
    */
@@ -63,12 +68,39 @@ export const TALK_QUEUE_SEND_NOW_SOURCES: readonly TalkQueueSource[] = [
   "group_owner",
 ];
 
+/**
+ * 立即发送时能走「插话」（不停止、把这条塞进正在跑的那一轮）的来源：只有 `app`。
+ * `group_owner` 虽然也能立即发送，但只能打断重发——它的回答要按「这一轮的回群登记」投到群里，
+ * 塞进别人那一轮回不了群。服务端的插话判定（task-talk-queue-send-now）与客户端排队条的文案预判共用这一份。
+ */
+export const TALK_QUEUE_STEER_SOURCES: readonly TalkQueueSource[] = ["app"];
+
 export const canEditTalkQueueItem = (it: Pick<TalkQueueItem, "source">): boolean =>
   TALK_QUEUE_EDITABLE_SOURCES.includes(it.source);
 
 export const canSendNowTalkQueueItem = (
   it: Pick<TalkQueueItem, "source">,
 ): boolean => TALK_QUEUE_SEND_NOW_SOURCES.includes(it.source);
+
+/**
+ * 请求体显式选了模型（`forceModel.id` 是字符串）？注入链的插话闸、注入链取 `forceModel` 本身、排队快照的 `hasForceModel`
+ * 都认这一个判据——客户端预判「不中断」而服务端因为换模型打断了正在改代码的 action（还没弹确认），就是两边各写一份漂出来的。
+ * 写成类型守卫：判据成立后调用方可以直接读 `body.forceModel.id`，不必再手写一遍 `typeof ... === "string"`。
+ * 泛型（`T & …`）是为了让窄化保留调用方原有的类型——否则对已有明确类型的请求体（注入链的 `TaskQuestionBody`）
+ * 调一次，守卫之后的 `body` 会被收窄成只剩 `{ forceModel }` 的并集类型、别的字段读不了。
+ */
+export const bodyHasForceModel = <T>(rawBody: T): rawBody is T & { forceModel: { id: string } } => {
+  const fm = (rawBody as { forceModel?: { id?: unknown } } | null | undefined)?.forceModel;
+  return !!fm && typeof fm.id === "string";
+};
+
+/**
+ * 这一条「立即发送」能不能走插话：来源要对（{@link TALK_QUEUE_STEER_SOURCES}），且没有显式换模型
+ * （换模型要另起 run，注入链不会插话——客户端据此预判才不会说「不中断」却把 action 停了）。
+ */
+export const canSteerTalkQueueItem = (
+  it: Pick<TalkQueueItem, "source" | "hasForceModel">,
+): boolean => TALK_QUEUE_STEER_SOURCES.includes(it.source) && it.hasForceModel !== true;
 
 /** 编辑后正文的字数上限（与 chat 排队编辑同值；task 的普通发送路径没有单独的字数上限、只受请求体大小限制） */
 export const TALK_QUEUE_EDIT_MAX_CHARS = 20000;
