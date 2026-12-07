@@ -401,6 +401,12 @@ export const createHandlers = (deps) => {
           if (st.trace) abortTrace(st, "会话结束");
           if (st.coverage) abortCoverage(st, "会话结束");
         },
+        /** 闲置回收的豁免（session.lifecycleSnapshot 调用）：这个标签上有进行中的 trace / 覆盖率统计——渲染进程一没，数据就没了 */
+        blocksDiscard(tab) {
+          if (st.trace?.tab === tab) return "tracing";
+          if (st.coverage?.tab === tab) return "coverage";
+          return null;
+        },
       };
       return st;
     });

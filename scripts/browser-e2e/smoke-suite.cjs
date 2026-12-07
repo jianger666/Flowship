@@ -514,10 +514,17 @@ flow("截图与 PDF：full_page + annotate / save pdf 横向页范围，密码�
   const sizeOf = (r) => (r.dataBase64 || "").length;
   c.check("full_page 与 annotate 截图都有产物且大小合理", sizeOf(full) > 1000 && sizeOf(ann) > 1000 && ann.annotated === true, { full: sizeOf(full), ann: sizeOf(ann) });
   const pdf = await c.tryCall("save", { kind: "pdf", landscape: true, pageRanges: "1" });
-  // 实际落点是下载目录下的 Flowship-browser 子目录（不是 <taskDir>）：以结果里的 path 为准，要求它在 downloads 子目录内
-  const pdfs = pdf.ok && pdf.value.path && path.dirname(pdf.value.path).startsWith(DL) && path.dirname(pdf.value.path) !== DL ? [pdf.value.path] : [];
+  // 落点：本任务自己的数据目录 <userData>/data/tasks/<taskId>/browser-saves（2026-12-05 起；此前写进系统下载目录的 Flowship-browser 子目录，用户反馈和对话脱钩）
+  const saveDir = path.join(c.taskDir(), "browser-saves");
+  const pdfs = pdf.ok && pdf.value.path && path.dirname(pdf.value.path) === saveDir ? [pdf.value.path] : [];
   const mode = pdfs[0] ? fs.statSync(pdfs[0]).mode & 0o777 : null;
-  c.check("PDF 落 downloads 子目录、%PDF 头、大小合理", pdf.ok && pdfs.length >= 1 && fs.readFileSync(pdfs[0]).subarray(0, 4).toString() === "%PDF" && fs.statSync(pdfs[0]).size > 1000, { pdf: pdf.ok ? pdf.value : pdf.message, pdfs });
+  c.check("PDF 落本任务 browser-saves 目录、%PDF 头、大小合理", pdf.ok && pdfs.length >= 1 && fs.readFileSync(pdfs[0]).subarray(0, 4).toString() === "%PDF" && fs.statSync(pdfs[0]).size > 1000, { pdf: pdf.ok ? pdf.value : pdf.message, pdfs });
+  c.check(
+    "[sec] 不再写进系统下载目录（downloads 里没有 Flowship-browser 子目录，也没有这份 PDF）",
+    !fs.existsSync(path.join(DL, "Flowship-browser")) && !fs.readdirSync(DL).some((n) => pdfs[0] && n.includes(path.basename(pdfs[0]))),
+    fs.readdirSync(DL),
+  );
+  if (process.platform !== "win32") c.check("browser-saves 目录权限 0700", (fs.statSync(saveDir).mode & 0o777) === 0o700, (fs.statSync(saveDir).mode & 0o777).toString(8));
   // 曾是 KNOWN 缺陷（writeFileUnique 用默认 umask 0644）；已修为 0600（Windows 无此语义，跳过）
   if (process.platform !== "win32") c.check("PDF 文件权限 0600", mode === 0o600, { mode: mode && mode.toString(8) });
   c.check("[sec] 截图元数据 / PDF 结果里没有密码值，页面 input 仍是 password", !meta.includes("supersecretPW123") && !JSON.stringify(pdf).includes("supersecretPW123") && (await c.ev("document.querySelector('input').type")) === "password");
@@ -657,6 +664,8 @@ const main = async () => {
 
   const makeCtx = (idx) => {
     const taskId = `smoke-${idx}`;
+    // 真实运行里任务目录（<数据目录>/tasks/<taskId>）建任务时就有了；browser_save 要求它已存在、不替已删除的任务重建，所以这里先建好
+    fs.mkdirSync(path.join(USERDATA, "data", "tasks", taskId), { recursive: true });
     const outputs = [];
     const checks = [];
     const closers = [];

@@ -44,6 +44,7 @@ import {
 } from "@/components/markdown-text";
 import { MediaMessageScope } from "@/components/media/media-message-scope";
 import { SearchHighlightText } from "@/components/ui/search-highlight-text";
+import { PickChipList } from "@/components/pick-chip";
 import {
   isCompactionInfo,
   isCompactionRunning,
@@ -62,6 +63,7 @@ import {
   SelectionFloatButton,
   useSelectionFloat,
 } from "@/components/ui/selection-float";
+import { usePickAwareDraft } from "@/hooks/use-pick-aware-draft";
 import { useRowViewState } from "@/hooks/use-row-view-state";
 import { useShareToGroup } from "@/hooks/use-share-to-group";
 import {
@@ -87,8 +89,9 @@ import {
   isMarkdownUserReply,
   isScheduleUserReply,
   shouldCollapseUserMessage,
-  userReplyDisplayText,
+  userReplyBody,
 } from "@/lib/chat-stream-display";
+import { splitPickBlocks } from "@/lib/pick-blocks";
 import {
   autoEventCollapsed,
   isLiveThinkingMeta,
@@ -382,8 +385,13 @@ export const PendingLocalReplyRow = memo(
     onDelete?: (itemId: string) => void;
   }) => {
     const [editing, setEditing] = useState(false);
+    // 草稿是**原文**（块 + 文字）：编辑框里块拆成卡片、textarea 只放用户的话，保存时拼回原文（见 usePickAwareDraft）
     const [draft, setDraft] = useState(text);
     const [saving, setSaving] = useState(false);
+    const pick = usePickAwareDraft(draft, setDraft);
+    // 展示用：页面元素块（内置浏览器点选的结果，十几行样板）拆成卡片、正文只剩用户的话——
+    // 与落盘后的真气泡同一套画法（PickChipList），占位 → 真气泡不跳变；编辑 / 保存仍走原文（text）
+    const shown = useMemo(() => splitPickBlocks(text), [text]);
     const editable = !!itemId && !!onEdit && !uncertain;
     const deletable = !!itemId && !!onDelete && !uncertain;
     // 同步外部文本更新（队列面板改了、气泡跟着变）
@@ -391,7 +399,7 @@ export const PendingLocalReplyRow = memo(
       if (!editing) setDraft(text);
     }, [text, editing]);
     const save = () => {
-      const next = draft.trim();
+      const next = pick.finalText;
       if (!next || !itemId || !onEdit) return;
       if (next === text) {
         setEditing(false);
@@ -405,12 +413,22 @@ export const PendingLocalReplyRow = memo(
         })
         .finally(() => setSaving(false));
     };
+    // 只发了卡片、没写字：不留一个空文字块（会多出一截空白）
+    const showWords = shown.text.length > 0 || shown.blocks.length === 0;
     if (mode === "inflight") {
       return (
         <div className={USER_REPLY_BUBBLE}>
-          <div className={USER_REPLY_TEXT}>
-            <SearchHighlightText ownerId={ownerId} field="extra0" text={text} />
-          </div>
+          <PickChipList
+            blocks={shown.blocks}
+            side="bottom"
+            chipClassName="bg-background"
+            className={shown.text ? "mb-2" : undefined}
+          />
+          {showWords && (
+            <div className={USER_REPLY_TEXT}>
+              <SearchHighlightText ownerId={ownerId} field="extra0" text={shown.text} />
+            </div>
+          )}
         </div>
       );
     }
@@ -456,9 +474,17 @@ export const PendingLocalReplyRow = memo(
           </span>
           {editing ? (
             <span className="block">
+              <PickChipList
+                blocks={pick.blocks}
+                onRemove={saving ? undefined : pick.removeBlock}
+                side="bottom"
+                chipClassName="bg-background"
+                className="mb-1.5"
+              />
               <Textarea
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                ref={pick.textareaRef}
+                value={pick.words}
+                onChange={(e) => pick.onWordsChange(e.target.value)}
                 rows={2}
                 autoFocus
                 disabled={saving}
@@ -489,13 +515,23 @@ export const PendingLocalReplyRow = memo(
                 >
                   取消
                 </Button>
-                <Button size="xs" disabled={saving || !draft.trim()} onClick={save}>
+                <Button size="xs" disabled={saving || !pick.hasContent} onClick={save}>
                   {saving ? "保存中…" : "保存"}
                 </Button>
               </span>
             </span>
           ) : (
-            <SearchHighlightText ownerId={ownerId} field="extra0" text={text} />
+            <>
+              <PickChipList
+                blocks={shown.blocks}
+                side="bottom"
+                chipClassName="bg-background"
+                className={shown.text ? "mb-1.5" : undefined}
+              />
+              {showWords && (
+                <SearchHighlightText ownerId={ownerId} field="extra0" text={shown.text} />
+              )}
+            </>
           )}
         </div>
       </div>
@@ -1053,8 +1089,9 @@ const EventRowImpl = ({
         typeof ev.meta?.scheduleSeq === "number"
           ? ev.meta.scheduleSeq
           : null;
-      // 展示文本与粘顶轮次头同一份判定（userReplyDisplayText）
-      const displayText = userReplyDisplayText(ev);
+      // 展示文本与粘顶轮次头同一份判定（userReplyBody 与 userReplyDisplayText 同源）。
+      // 页面元素块（内置浏览器点选的结果，十几行「摘自网页」样板）抽出来画成卡片，正文只剩用户自己写的话，折叠判定也只算正文
+      const { text: displayText, blocks: pickBlocks } = userReplyBody(ev);
       const userCollapsible = shouldCollapseUserMessage(displayText);
       // 飞书群里机器人发来的按 markdown 渲染（真人 / 自己输入的 / 定时触发的仍是纯文本）
       const userMarkdown = isMarkdownUserReply(ev);
@@ -1138,22 +1175,33 @@ const EventRowImpl = ({
               )}
             </div>
           )}
-          <div
-            className={cn(
-              userMarkdown ? USER_REPLY_MD_TEXT : USER_REPLY_TEXT,
-              userCollapsible &&
-                !userExpanded &&
-                (userMarkdown ? USER_REPLY_MD_COLLAPSED : "line-clamp-8"),
-            )}
-          >
-            {userMarkdown ? (
-              // 用户输入不进事件流搜索索引（见 lib/event-stream-search），所以这里不传 searchOwnerId。
-              // blockImages：别家机器人的内容不可信，不加载其中的图片（远程图 = 追踪像素，能得知你的打开时刻和 IP）
-              <MarkdownText text={displayText} baseDir={markdownBaseDir} blockImages />
-            ) : (
-              <SearchHighlightText ownerId={ev.id} field="body" text={displayText} />
-            )}
-          </div>
+          {/* 页面元素卡片排在正文上方（发给 AI 的文本里块也在用户那句话之前）；点开是随这条消息发出的原文；
+              只读（不给 onRemove）。等待中的本地气泡用同一个 PickChipList，占位 → 真气泡不跳变 */}
+          <PickChipList
+            blocks={pickBlocks}
+            side="bottom"
+            chipClassName="bg-background"
+            className={displayText ? "mb-2" : undefined}
+          />
+          {/* 只发了卡片、没写字：不留一个空文字块（会多出一截空白） */}
+          {(displayText || pickBlocks.length === 0) && (
+            <div
+              className={cn(
+                userMarkdown ? USER_REPLY_MD_TEXT : USER_REPLY_TEXT,
+                userCollapsible &&
+                  !userExpanded &&
+                  (userMarkdown ? USER_REPLY_MD_COLLAPSED : "line-clamp-8"),
+              )}
+            >
+              {userMarkdown ? (
+                // 用户输入不进事件流搜索索引（见 lib/event-stream-search），所以这里不传 searchOwnerId。
+                // blockImages：别家机器人的内容不可信，不加载其中的图片（远程图 = 追踪像素，能得知你的打开时刻和 IP）
+                <MarkdownText text={displayText} baseDir={markdownBaseDir} blockImages />
+              ) : (
+                <SearchHighlightText ownerId={ev.id} field="body" text={displayText} />
+              )}
+            </div>
+          )}
           {userCollapsible && (
             <button
               type="button"

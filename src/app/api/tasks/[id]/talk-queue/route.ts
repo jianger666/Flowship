@@ -103,7 +103,7 @@ export const PUT = async (req: Request, { params }: Ctx) => {
     case "not_editable":
       return errorResponse("这类排队消息不支持编辑");
     case "too_long":
-      return errorResponse(`text 过长（最多 ${TALK_QUEUE_EDIT_MAX_CHARS} 字）`);
+      return errorResponse(`text 过长（最多 ${TALK_QUEUE_EDIT_MAX_CHARS} 字；页面元素卡片的内容也算在内）`);
     case "empty":
       return errorResponse("text 不能为空");
   }

@@ -241,7 +241,7 @@ export const createHandlers = (deps) => {
   };
 
   const runMouse = (session, a, signal) =>
-    session.runAction({ op: "mouse", tabId: a.tabId, signal }, (ctx) =>
+    session.runAction({ op: "mouse", tabId: a.tabId, signal, coordinates: true }, (ctx) =>
       I.aiScope(ctx.tab, async () => {
         const tab = ctx.tab;
         let dispatching = false;

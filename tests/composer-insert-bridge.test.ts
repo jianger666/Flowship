@@ -4,9 +4,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  addPickToComposer,
   appendToDraft,
   insertIntoComposer,
   registerComposerInsert,
+  registerComposerPick,
 } from "@/lib/composer-insert-bridge";
 import { dispatchGitBranchChanged, onGitBranchChanged } from "@/lib/changes/events";
 
@@ -40,6 +42,57 @@ describe("composer 桥", () => {
 
     offB();
     expect(insertIntoComposer("t2", "3")).toBe(false);
+  });
+});
+
+describe("composer 桥：页面元素卡片（与文本投递各走各的、互不串）", () => {
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()?.();
+  });
+
+  it("按 taskId 投递并把接收方的结果原样带回；没有接收者返回 null（调用方据此退回剪贴板）", () => {
+    const got: string[] = [];
+    cleanups.push(
+      registerComposerPick("p1", (b) => {
+        got.push(b);
+        return got.length > 1 ? "duplicate" : "added";
+      }),
+    );
+    expect(addPickToComposer("p1", "块A")).toBe("added");
+    expect(addPickToComposer("p1", "块A")).toBe("duplicate");
+    expect(got).toEqual(["块A", "块A"]);
+    expect(addPickToComposer("other", "x")).toBeNull();
+  });
+
+  it("文本接收者与卡片接收者互相独立：只注册文本接收者时点选拿不到输入框；反之亦然", () => {
+    const text = vi.fn();
+    cleanups.push(registerComposerInsert("p2", text));
+    expect(addPickToComposer("p2", "块")).toBeNull();
+    expect(text).not.toHaveBeenCalled();
+
+    const pick = vi.fn(() => "added" as const);
+    cleanups.push(registerComposerPick("p3", pick));
+    expect(insertIntoComposer("p3", "字")).toBe(false);
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  it("注销后不再接收；重复注册以后者为准，旧的注销不误伤新的", () => {
+    const a = vi.fn(() => "added" as const);
+    const b = vi.fn(() => "added" as const);
+    const offA = registerComposerPick("p4", a);
+    const offB = registerComposerPick("p4", b);
+    cleanups.push(offB);
+    addPickToComposer("p4", "1");
+    expect(a).not.toHaveBeenCalled();
+    expect(b).toHaveBeenCalledWith("1");
+
+    offA();
+    expect(addPickToComposer("p4", "2")).toBe("added");
+    expect(b).toHaveBeenCalledTimes(2);
+
+    offB();
+    expect(addPickToComposer("p4", "3")).toBeNull();
   });
 });
 

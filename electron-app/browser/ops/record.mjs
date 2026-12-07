@@ -279,6 +279,10 @@ export const createHandlers = (deps) => {
           if (st.active) finalize(session, st, st.active, "session_closed");
           st.pending = null;
         },
+        /** 闲置回收的豁免（session.lifecycleSnapshot 调用）：正在录的那个标签不能收 */
+        blocksDiscard(tab) {
+          return st.active?.tab === tab ? "recording" : null;
+        },
       };
       return st;
     });

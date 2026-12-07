@@ -100,14 +100,16 @@ export const normalize = (op, args, h) => {
 /**
  * 暂停闸门（index.mjs 的 dispatchOp 在分发前调；单测直接喂假 session）。
  * 放行返回 undefined；tab 暂停中且 op 需要页面主线程 → 抛 TIMEOUT。tab 不存在时不报（交给 op 自己报 TAB_NOT_FOUND）。
- * @param {{ getTab: (id?: string) => any }} session
+ * @param {{ getTab: (id?: string, opts?: { touch?: boolean }) => any }} session
  * @param {string} op
  * @param {{ tabId?: string }} [args]
  */
 export const debugPauseGate = (session, op, args) => {
   let tab;
   try {
-    tab = session.getTab(args?.tabId);
+    // 只读探查，不算「用了这个标签」：每个 op（含不指定 tab 的 tabs list / status、以及要关掉它的 tabs close）都会先过这道闸，
+    // 默认的 touch + 唤醒会让 AI 看一眼标签列表就把被闲置回收的标签全唤醒——真要操作它的 op 自己会在 runAction 里 getTab 唤醒
+    tab = session.getTab(args?.tabId, { touch: false });
   } catch {
     return;
   }

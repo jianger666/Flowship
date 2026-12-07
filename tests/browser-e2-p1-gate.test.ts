@@ -2,6 +2,8 @@
  * E2·P1 · A8 页面权限闸（electron-app/browser/permission-gate.mjs）：请求 / 检查处理器的行为。
  * 真 BrowserSession（真 PromptHub / 真活动日志）+ 假 tab / 假 wc（tests/helpers/browser-e2-p1-fakes.ts）。
  */
+import fs from "node:fs";
+import path from "node:path";
 import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +18,7 @@ import {
 } from "../electron-app/browser/permission-gate.mjs";
 
 import { APP_ORIGIN, FakeTab, firstPrompt, flush, makeEnv, type P1Config } from "./helpers/browser-e2-p1-fakes";
+import { readSource } from "./helpers/source-text";
 
 const A = "https://a.example.com";
 const B = "https://b.example.com";
@@ -596,6 +599,156 @@ describe("通知：不弹系统通知（代理 + fail closed）", () => {
     s.request("notifications");
     await flush();
     expect(s.tab.sent).toHaveLength(3);
+  });
+
+  /** 装好通知代理（首次安装），回「会话重放钩子」——debugger 重连 / 回收后唤醒重建会话时重放安装的入口（只主会话）。`ctl` 可让 add 失败 / remove 失败 / binding 失败 */
+  const installedNotifStub = async () => {
+    const s = await setup();
+    const ctl = { seq: 0, addFails: false, removeFails: false, bindingFails: false };
+    s.tab.sendImpl = async (method) => {
+      if (method === "Runtime.addBinding" && ctl.bindingFails) throw new Error("cdp down");
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        if (ctl.addFails) throw new Error("cdp down");
+        return { identifier: `notif-${++ctl.seq}` };
+      }
+      if (method === "Page.removeScriptToEvaluateOnNewDocument" && ctl.removeFails) throw new Error("No script with given id found");
+      return {};
+    };
+    getPermissionState(s.session).grants.allow(A, "notifications", "user");
+    s.request("notifications");
+    await flush();
+    expect(s.check("notifications")).toBe(true);
+    // 首次安装：没有旧编号可摘，序列与以前一样
+    expect(s.tab.sent.map((x) => x.method)).toEqual(["Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]);
+    const [hook] = [...s.tab.sessionHooks];
+    expect(hook).toBeDefined();
+    const replay = async () => {
+      s.tab.sent.length = 0;
+      await hook!(null);
+      return s.tab.sent.map((x) => x.method);
+    };
+    /** 本次重放里被摘的编号（没发 remove 就是 undefined） */
+    const removedId = () => s.tab.sent.find((x) => x.method === "Page.removeScriptToEvaluateOnNewDocument")?.params.identifier;
+    return { s, ctl, replay, removedId };
+  };
+
+  it("重放安装（会话重建时钩子再走一遍）：先注册新的、成功后再摘上一次注册的，存活的注册始终只有一份；摘除失败也照常装（评审 r56 P3-5）", async () => {
+    const { ctl, replay, removedId } = await installedNotifStub();
+    expect(await replay()).toEqual([
+      "Runtime.addBinding",
+      "Page.addScriptToEvaluateOnNewDocument",
+      "Page.removeScriptToEvaluateOnNewDocument",
+      "Runtime.evaluate",
+    ]);
+    expect(removedId()).toBe("notif-1");
+    // 再重放一次：摘的是上一次登记的 notif-2，不是第一份——存活的注册始终只有一份
+    await replay();
+    expect(removedId()).toBe("notif-2");
+
+    // 摘除失败：不影响安装，新编号照常登记，下一次摘的就是它
+    ctl.removeFails = true;
+    expect(await replay()).toEqual([
+      "Runtime.addBinding",
+      "Page.addScriptToEvaluateOnNewDocument",
+      "Page.removeScriptToEvaluateOnNewDocument",
+      "Runtime.evaluate",
+    ]);
+    ctl.removeFails = false;
+    await replay();
+    expect(removedId()).toBe("notif-4");
+  });
+
+  it("重放时新注册失败（CDP 抛错）：旧注册原样留着、不摘（不能让新文档裸奔）；下次重放成功再摘旧的（评审 r57 P3-5）", async () => {
+    const { s, ctl, replay, removedId } = await installedNotifStub();
+    ctl.addFails = true;
+    s.tab.sent.length = 0;
+    await expect(replay()).rejects.toThrow("cdp down"); // 钩子的失败由 tab 记日志；门闸此刻仍报已授予，所以旧桩必须留着
+    expect(s.tab.sent.map((x) => x.method)).toEqual(["Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument"]); // 没有 remove、也没有补装当前文档
+    expect(s.check("notifications")).toBe(true);
+    // 恢复后的重放：摘的还是第一次登记的 notif-1（失败那次没有动记录）
+    ctl.addFails = false;
+    await replay();
+    expect(removedId()).toBe("notif-1");
+  });
+
+  it("debugger 重新 attach（调试会话代数变了）：旧编号作废，重放时不拿它去摘（新会话里编号重新数，可能撞上别的脚本）；之后同一代内重放摘的是新编号（评审 r57 P3-4）", async () => {
+    const { s, replay, removedId } = await installedNotifStub();
+    s.tab.debuggerEpoch += 1; // 模拟 debugger 真掉线后重新 attach：旧会话里注册的脚本已随会话消失
+    expect(await replay()).toEqual(["Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]);
+    expect(removedId()).toBeUndefined();
+    // 新会话里登记的 notif-2 属于新一代：再重放就摘它
+    await replay();
+    expect(removedId()).toBe("notif-2");
+  });
+
+  it("debugger 重新 attach 之后重放，新注册失败：旧注册已随旧会话消失、新文档没有桩 → 闸门别再报已授予；下一次请求通知重新装好才恢复（评审 r58 P3-1）", async () => {
+    const { s, ctl, replay } = await installedNotifStub();
+    s.tab.debuggerEpoch += 1; // 模拟 debugger 真掉线后重新 attach：旧会话里的桩与 binding 都没了
+    ctl.addFails = true;
+    await expect(replay()).rejects.toThrow("cdp down");
+    expect(s.check("notifications")).toBe(false); // 没有桩就不能报 granted，否则页面 `new Notification` 会弹真的系统通知
+    // 未就绪期间会话钩子不再重放（它只在代理就绪时才跑，免得和重装抢）
+    expect(await replay()).toEqual([]);
+    // 下一次请求通知：重新装（这回装得上），回调 true、闸门恢复；旧代的旧编号不摘
+    ctl.addFails = false;
+    s.tab.sent.length = 0;
+    const cb = s.request("notifications");
+    await flush();
+    expect(cb).toHaveBeenCalledWith(true);
+    expect(s.check("notifications")).toBe(true);
+    expect(s.tab.sent.map((x) => x.method)).toEqual(["Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]);
+  });
+
+  it("重放时失败发生在 binding 这一步：同一代内保持已授予（旧桩与 binding 还在），换代之后同样不再报已授予（评审 r58 P3-1）", async () => {
+    const { s, ctl, replay } = await installedNotifStub();
+    ctl.bindingFails = true;
+    await expect(replay()).rejects.toThrow("cdp down");
+    expect(s.check("notifications")).toBe(true); // 同一代内：旧桩还在，照样拦通知
+    s.tab.debuggerEpoch += 1;
+    await expect(replay()).rejects.toThrow("cdp down");
+    expect(s.check("notifications")).toBe(false); // 换代后失败：旧的都没了
+  });
+
+  it("源码契约：权限闸读的代数字段就是 tab 写的那个——改名要两边一起改，否则闸会静默按 0 算、其余测试照绿（评审 r58 P3-4）", () => {
+    const gate = readSource("electron-app/browser/permission-gate.mjs");
+    const tab = readSource("electron-app/browser/tab.mjs");
+    const field = gate.match(/typeof tab\.(\w+) === "number" \? tab\.\1 : 0/)?.[1];
+    expect(field, "permission-gate 的 epochOf 应当读 tab 上的一个数字字段").toBe("debuggerEpoch");
+    // tab：构造时归零，全文件只有「真的新 attach」那一处 +1
+    expect(tab).toMatch(new RegExp(`this\\.${field} = 0;`));
+    expect(tab.match(new RegExp(`this\\.${field} \\+= 1;`, "g"))?.length).toBe(1);
+    // 闸：两类登记（查询桩 / 通知桩）都把代数记进去，摘旧前比对
+    expect(gate.match(/\{ id: added\.identifier, epoch \}/g)?.length).toBe(2);
+    expect(gate.match(/old\.epoch === epoch/g)?.length).toBe(2);
+  });
+
+  it("代数设计依赖的 Chromium 行为由真机脚本 cdp-script-ids.cjs 钉住：断言一条不少、文档与脚本头写的 --timeout 一致（评审 r59 P3-1）", () => {
+    const root = path.resolve(import.meta.dirname, "..");
+    const rel = "scripts/browser-e2e/cdp-script-ids.cjs";
+    const raw = fs.readFileSync(path.join(root, rel), "utf-8"); // 脚本头的运行命令在注释里，要读原文
+    // 断言 id 的清单与顺序：悄悄删一条断言（保绿）会在这里红；新增一条要同步改这份清单和文档
+    const ids = [...readSource(rel).matchAll(/\bcheck\("([\w-]+)"/g)].map((m) => m[1]);
+    expect(ids).toEqual([
+      "ids-form",
+      "exec-order",
+      "remove-all",
+      "a-runs",
+      "detach-drops-old",
+      "ids-restart",
+      "b-runs",
+      "stale-remove-resolves",
+      "stale-remove-collides",
+      "crash-attached",
+      "crash-keeps-script",
+      "crash-ids-continue",
+      "crash-both-run",
+      "no-uncaught",
+    ]);
+    // 文档 §22.7 引用这个脚本并写了运行命令；脚本头与文档的 --timeout 不能一个 120 一个 300（同 capture-emulation-race 的先例，第九轮评审 P3-7）
+    const doc = fs.readFileSync(path.join(root, "docs/BROWSER-AUTOMATION.md"), "utf-8");
+    const timeoutOf = (text: string) => text.match(/cdp-script-ids\.cjs --timeout (\d+)/)?.[1];
+    expect(timeoutOf(raw), "脚本头写了运行命令").toBeDefined();
+    expect(timeoutOf(doc), "文档写了同一条运行命令").toBe(timeoutOf(raw));
   });
 
   it("代理装不上（CDP 失败）→ 不授予：请求回调 false，检查也是 false", async () => {

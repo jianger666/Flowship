@@ -8,6 +8,8 @@
  */
 import { describe, expect, it } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks, splitPickBlocks } from "@/lib/pick-blocks";
 import {
   DROPPED_META_TEXT_MAX,
   DROPPED_NOTICE_LIST_MAX,
@@ -165,5 +167,70 @@ describe("buildDroppedQueueNotice：图片 / 文件占位（Q6-04）", () => {
     expect(extractDroppedAttachments(undefined)).toEqual([]);
     expect(extractDroppedAttachments({ droppedAttachments: "x" })).toEqual([]);
     expect(extractDroppedAttachments({ droppedAttachments: ["ok", 1, "  ", null] })).toEqual(["ok"]);
+  });
+});
+
+// ---------- 评审 r53 P2-A / P3-7：带页面元素块的消息 ----------
+
+describe("buildDroppedQueueNotice：页面元素块（内置浏览器点选的结果）", () => {
+  const pick = (over: Partial<Parameters<typeof composePickedText>[0]> = {}) =>
+    composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      outerHTML: `<button class="primary">${"修改".repeat(400)}</button>`,
+      text: "修改",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: "src/pages/order/detail.tsx", line: 42, component: "OrderCard" },
+      ...over,
+    });
+  const block = pick();
+  // 字段都顶着上限的块（HTML 1500 字 + 300 字文本 + 长路径）：单块就超过 meta 的 2000 字上限
+  const bigBlock = pick({
+    outerHTML: `<button>${"x".repeat(1600)}</button>`,
+    text: "字".repeat(400),
+    reactSource: { file: `src/${"deep/".repeat(60)}a.tsx`, line: 7, component: "OrderCard" },
+  });
+
+  it("摘要行里块收成 ［页面元素：名称］ 标签，不摆「摘自网页」样板", () => {
+    const out = buildDroppedQueueNotice({
+      header: "H",
+      count: 2,
+      items: [item("a", joinPickBlocks([block], "把这个按钮改成红色")), item("b", joinPickBlocks([block], ""))],
+    });
+    const lines = out.text.split("\n");
+    expect(lines[1]).toBe("- ［页面元素：修改 Billing 国家］ 把这个按钮改成红色");
+    expect(lines[2]).toBe("- ［页面元素：修改 Billing 国家］");
+    for (const leak of ["摘自网页", "选择器", "detail.tsx", "网页内容到此结束"]) expect(out.text).not.toContain(leak);
+  });
+
+  it("meta 单条超长（单块就超过上限 + 很长的话）：块整块保留、认得回卡片；被截的是用户的话", () => {
+    expect(Array.from(bigBlock).length).toBeGreaterThan(DROPPED_META_TEXT_MAX);
+    const wire = joinPickBlocks([bigBlock], "话".repeat(DROPPED_META_TEXT_MAX + 100));
+    const out = buildDroppedQueueNotice({ header: "H", count: 1, items: [item("a", wire)] });
+    const stored = out.meta!.droppedTexts[0]!;
+    const r = splitPickBlocks(stored);
+    expect(r.blocks).toEqual([bigBlock]);
+    expect(r.text).toBe(`${"话".repeat(DROPPED_META_TEXT_MAX)}…`);
+    // 前端读者（卡片）据此画「小卡片 + 用户的话」，不会把样板当正文
+    expect(extractDroppedTexts(out.meta)).toEqual([stored]);
+    // 对照：旧写法（整段按 2000 字硬截）会把块的末行标记截没，样板整段变成正文
+    const hardCut = `${Array.from(wire).slice(0, DROPPED_META_TEXT_MAX).join("")}…`;
+    expect(splitPickBlocks(hardCut).blocks).toEqual([]);
+  });
+
+  it("两块 + 用户的话：每块都完整保留、顺序不变；没超长的消息一个字都不动", () => {
+    const b2 = pick({ name: "取消", selector: "button.cancel" });
+    expect(Array.from(joinPickBlocks([block, b2], "短话")).length).toBeGreaterThan(DROPPED_META_TEXT_MAX);
+    const long = buildDroppedQueueNotice({
+      header: "H",
+      count: 1,
+      items: [item("a", joinPickBlocks([block, b2], "短话"))],
+    });
+    expect(splitPickBlocks(long.meta!.droppedTexts[0]!)).toEqual({ text: "短话", blocks: [block, b2] });
+    const short = buildDroppedQueueNotice({ header: "H", count: 1, items: [item("a", "没有块的短消息")] });
+    expect(short.meta!.droppedTexts[0]).toBe("没有块的短消息");
   });
 });

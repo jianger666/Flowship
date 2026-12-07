@@ -226,6 +226,11 @@ describe("按 id 摘除 / 只读视图", () => {
     expect(v).not.toHaveProperty("boot");
   });
 
+  it("视图的预览按码点截 120：第 120 个字符落在 emoji 中间时不劈成孤立代理项（评审 r56 P3-2）", () => {
+    enqueueGroupQuestion(TASK, entry("om_emoji", `${"字".repeat(119)}😀😀😀`));
+    expect(listGroupQuestionQueueView(TASK)[0]?.preview).toBe(`${"字".repeat(119)}😀`);
+  });
+
   it("视图不剔除过期条目（过期由入队 / pump 清理并通知）", () => {
     enqueueGroupQuestion(TASK, entry("om_old"), 1);
     expect(listGroupQuestionQueueView(TASK)).toHaveLength(1);

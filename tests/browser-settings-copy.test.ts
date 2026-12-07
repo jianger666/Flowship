@@ -44,6 +44,10 @@ const html = renderToStaticMarkup(
       onAdvancedToolsChange: noop,
       maxTabs: 20,
       onMaxTabsChange: noop,
+      tabSaver: "balanced",
+      onTabSaverChange: noop,
+      tabSaverKeepAlive: [],
+      onTabSaverKeepAliveChange: noop,
     }),
   ),
 );
@@ -63,7 +67,7 @@ const escHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 
 describe("浏览器卡文案：一句话 hint + 气泡 detail", () => {
-  it("取到了全部 9 项（别让下面的循环空转）", () => {
+  it("取到了全部 11 项（别让下面的循环空转）", () => {
     expect(entries.map((e) => e.key)).toEqual([
       "evaluate",
       "storage",
@@ -73,6 +77,8 @@ describe("浏览器卡文案：一句话 hint + 气泡 detail", () => {
       "advancedTools",
       "loopbackCerts",
       "maxTabs",
+      "tabSaver",
+      "keepAlive",
       "clearData",
     ]);
   });
@@ -207,7 +213,7 @@ describe("浏览器卡渲染：按数据出行", () => {
 
   it("有 detail 的行有 ⓘ（读屏名字「<名称>：更多说明」）、没有 detail 的行没有", () => {
     for (const e of withDetail) expect(html, e.label).toContain(`aria-label="${e.label}：更多说明"`);
-    expect(withDetail).toHaveLength(8);
+    expect(withDetail).toHaveLength(10);
     expect((html.match(/：更多说明"/g) ?? []).length).toBe(withDetail.length);
     // 气泡悬停才挂载；读屏另有一份常驻 sr-only 文本（S-3）。detail 在整页里只出现一次、且就在 sr-only 容器里——可见文字里没有它
     for (const e of withDetail) {

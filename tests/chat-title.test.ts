@@ -7,6 +7,8 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks } from "@/lib/pick-blocks";
 import type { Task } from "@/lib/types";
 
 const mockPrompt = vi.fn();
@@ -88,6 +90,12 @@ describe("sanitizeGeneratedChatTitle", () => {
     expect(sanitizeGeneratedChatTitle("为对话生成中文标题")).toBeNull();
     expect(sanitizeGeneratedChatTitle("为这段对话生成一个标题")).toBeNull();
   });
+
+  it("超长截断按码点：第 24 个字符落在 emoji 中间时不劈成孤立代理项（评审 r55 小项）", () => {
+    // 23 个汉字 + 两个 emoji：UTF-16 的 slice(0, 24) 会留下半个 emoji
+    expect(sanitizeGeneratedChatTitle(`${"字".repeat(23)}😀😀`)).toBe(`${"字".repeat(23)}😀`);
+    expect(sanitizeGeneratedChatTitle(`${"字".repeat(24)}😀`)).toBe("字".repeat(24));
+  });
 });
 
 describe("maybeGenerateChatTitle", () => {
@@ -122,6 +130,48 @@ describe("maybeGenerateChatTitle", () => {
       kind: "task",
       task: committed,
     });
+  });
+
+  it("首条消息带页面元素块：送进标题模型的是「标签 + 用户的话」，不是样板（块在用户的话前面，截 500 字会把用户的话整个截掉）", async () => {
+    mockGetTask.mockResolvedValue(baseTask());
+    mockPrompt.mockResolvedValue({ id: "run-1", status: "finished", result: "改按钮颜色" });
+    mockCommit.mockResolvedValue(baseTask({ title: "改按钮颜色", titleAutoPending: undefined }));
+    const block = composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > div.card > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      outerHTML: `<button class="primary">${"修改".repeat(300)}</button>`,
+      text: "修改",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: "src/pages/order/detail.tsx", line: 42, component: "OrderCard" },
+    });
+    const full = joinPickBlocks([block], "把这个按钮改成红色");
+    // 块本身就超过 500 字：以前整段送进去再截 500，用户的话（排在块后面）一个字都进不了标题模型
+    expect(block.length).toBeGreaterThan(500);
+
+    maybeGenerateChatTitle("t-chat-1", "key-x", full);
+    await waitUntil(() => mockPublish.mock.calls.length > 0);
+
+    const promptText = String(mockPrompt.mock.calls[0]![0]);
+    expect(promptText).toContain("［页面元素：修改 Billing 国家］");
+    expect(promptText).toContain("把这个按钮改成红色");
+    for (const leak of ["摘自网页", "网页内容到此结束", "选择器", "detail.tsx", "<button"]) {
+      expect(promptText).not.toContain(leak);
+    }
+    expect(mockCommit).toHaveBeenCalledWith("t-chat-1", "改按钮颜色");
+  });
+
+  it("首条消息第 500 个字符落在 emoji 中间：送进模型的原文按码点截，不带孤立代理项（评审 r55 小项）", async () => {
+    mockGetTask.mockResolvedValue(baseTask());
+    mockPrompt.mockResolvedValue({ id: "run-1", status: "finished", result: "一个标题" });
+    mockCommit.mockResolvedValue(baseTask({ title: "一个标题", titleAutoPending: undefined }));
+    maybeGenerateChatTitle("t-chat-1", "key-x", `${"字".repeat(499)}😀😀😀`);
+    await waitUntil(() => mockPublish.mock.calls.length > 0);
+    const promptText = String(mockPrompt.mock.calls[0]![0]);
+    expect(promptText.endsWith(`${"字".repeat(499)}😀`)).toBe(true);
+    expect(promptText.includes("😀😀")).toBe(false);
   });
 
   it("titleAutoPending 缺失/false → 不调 prompt", async () => {

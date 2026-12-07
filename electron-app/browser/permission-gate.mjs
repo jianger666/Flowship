@@ -404,7 +404,16 @@ const createTabState = () => ({
   notifReady: false,
   notifInstalling: null,
   notifHooked: false,
-  /** 页内 `permissions.query` 桩已注册的「新文档脚本」：会话键（主会话 "main" / 子会话 id）→ CDP 返回的 identifier；重装时先摘旧的，免得同一会话里重复注册 */
+  /**
+   * 通知代理的页内桩已注册的「新文档脚本」：`{ id, epoch }`（只有主会话；没装过 = null）。id = CDP 返回的 identifier，epoch = 登记时 tab 的调试会话代数（{@link epochOf}）。
+   * 重放安装（debugger 重连 / 回收后唤醒重建会话）时摘旧的，免得每次多叠一份（评审 r56）；编号只在同一个调试会话内有效，代数变了（debugger 重新 attach 过）就不摘（评审 r57 P3-4）；
+   * 代数变了而重放又没装上 = 新文档没有桩，`notifReady` 置假（评审 r58 P3-1，见 `installNotifOnSession`）
+   */
+  notifStubScript: null,
+  /**
+   * 页内 `permissions.query` 桩已注册的「新文档脚本」：会话键（主会话 "main" / 子会话 id）→ `{ id, epoch }`（id = CDP 返回的 identifier，epoch = 登记时 tab 的调试会话代数）；
+   * 重装时先摘旧的，免得同一会话里重复注册；代数变了（debugger 重新 attach 过）就不摘，理由同 `notifStubScript`
+   */
   queryStubScripts: new Map(),
   /** R23-3：页内查询桩没装上的会话：会话键 → `{ at, message }`（下一次装成功 / 子会话 detach 时清掉）；`permissions list` 读它 */
   queryStubProblems: new Map(),
@@ -419,6 +428,14 @@ const createTabState = () => ({
   /** 本 tab 最近一次弹过权限提示所在的会话（tab 销毁 / 导航时取消用） */
   session: null,
 });
+
+/**
+ * tab 当前的调试会话代数（`BrowserTab.debuggerEpoch`：每次真的新 attach +1）。登记「新文档脚本」编号时一并记下它：CDP 的编号只在同一个调试会话内有效，
+ * debugger 重新 attach 后旧会话里的注册随会话消失、新会话的编号重新数，旧编号拿去 remove 会撞上新会话里编号相同的脚本——真 Electron 42.4 / Chromium 148 实测
+ * （docs/BROWSER-AUTOMATION.md §22.7；评审 r57 P3-4 / r58 P3-3）。
+ * 没有这个字段的 tab（单测里的假 tab / 老接口）一律按 0 算——永远同代，行为与不比对时一样；字段名必须与 tab.mjs 的一致，tests/browser-e2-p1-gate.test.ts 有源码契约钉着（评审 r58 P3-4）
+ */
+const epochOf = (tab) => (typeof tab.debuggerEpoch === "number" ? tab.debuggerEpoch : 0);
 
 const fallbackTabStates = new WeakMap();
 const tabStateOf = (tab) => {
@@ -569,11 +586,39 @@ export const createPermissionGate = (deps) => {
   };
 
   const installNotifOnSession = async (tab, sessionId) => {
-    await tab.send("Runtime.addBinding", { name: NOTIFY_BINDING_NAME }, sessionId);
-    // 之后的每个新文档都先装好代理（binding 在新文档里同样存在）；当前文档立刻装
-    await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: NOTIFICATION_STUB_SOURCE }, sessionId);
-    if (sessionId === null) {
-      await tab.send("Runtime.evaluate", { expression: NOTIFICATION_STUB_SOURCE, returnByValue: true }, null);
+    const ts = tabStateOf(tab);
+    const old = ts.notifStubScript;
+    // 入口时旧注册就已经作废了吗？debugger 重新 attach 过（代数变了）：旧会话里的桩与 binding 都随旧会话消失（真 Electron 42.4 / Chromium 148 实测，
+    // docs/BROWSER-AUTOMATION.md §22.7）——这种情况下这一次要是装不上，新文档里就没有桩了（见下面的 catch）
+    const staleAtEntry = !!old && old.epoch !== epochOf(tab);
+    try {
+      await tab.send("Runtime.addBinding", { name: NOTIFY_BINDING_NAME }, sessionId);
+      // 之后的每个新文档都先装好代理（binding 在新文档里同样存在）；当前文档立刻装。
+      // 重放安装（debugger 重连 / 回收后唤醒重建会话时，会话钩子再走一遍这里）：debugger 没掉线时上一次注册的新文档脚本还在，
+      // 摘掉旧的，免得每次多叠一份、无上限累积（评审 r56；只记主会话——通知代理不装子框架）。
+      // **先注册新的、成功了再摘旧的**（评审 r57 P3-5；与 `installQueryStub` 的先摘后加不同）：这个钩子的失败只写日志、`notifReady` 仍为真，门闸照样报「已授予」——
+      // 先摘后加的话，add 一失败新文档就没有桩，页面读到 granted 后 `new Notification` 会弹出真的系统通知；先加后摘，**同一代内** add 失败时旧注册原样留着。
+      // 同一个调试会话内新编号一定不同于旧编号，两份并存的一瞬幂等无害。查询桩没有这个问题：装不上会记进 `queryStubProblems`，页面读到 denied 而不发请求，方向是保守的。
+      // 旧编号只在登记它的那个调试会话里有效：debugger 重新 attach 过（代数变了）就不摘——旧会话的注册已随会话消失（实测，见上），旧编号拿到新会话里会撞上编号相同的脚本（评审 r57 P3-4）；
+      // 代数变了的这一支里旧注册已经没了、「旧桩留着兜底」不成立，所以失败时另有处理（见 catch）
+      const epoch = epochOf(tab); // add 之前读：add 期间若又换代了，这条登记按旧代数记——下次不摘（宁可漏摘一份幂等脚本，也不误摘别的）
+      const added = await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: NOTIFICATION_STUB_SOURCE }, sessionId);
+      if (added?.identifier) {
+        ts.notifStubScript = { id: added.identifier, epoch };
+        if (old && old.epoch === epoch) {
+          await tab.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old.id }, sessionId).catch(() => {});
+        }
+      }
+      if (sessionId === null) {
+        await tab.send("Runtime.evaluate", { expression: NOTIFICATION_STUB_SOURCE, returnByValue: true }, null);
+      }
+    } catch (err) {
+      // 旧注册已作废、这一次又没装上（binding / 注册 / 补装当前文档任何一步失败）：新文档里没有桩，而 `notifReady` 仍为真、闸门照报「已授予」——
+      // 页面读到 granted 后 `new Notification` 会弹出真的系统通知（评审 r58 P3-1）。所以把 `notifReady` 置假：闸门改报未授予，
+      // 下一次请求通知 / AI grant 走 `ensureNotifStub` 重新装好才恢复；会话钩子在此期间不再重放（它只在 `notifReady` 时才跑，免得和那次重装抢）。
+      // 同一代内（旧注册还在）失败不动它：旧桩照样拦通知，保持已授予
+      if (sessionId === null && staleAtEntry) ts.notifReady = false;
+      throw err;
     }
   };
 
@@ -615,13 +660,15 @@ export const createPermissionGate = (deps) => {
     const ts = tabStateOf(tab);
     const key = sessionId ?? "main";
     const old = ts.queryStubScripts.get(key);
+    const epoch = epochOf(tab); // 取在 add 之前，理由同 `installNotifOnSession`
     if (old) {
       ts.queryStubScripts.delete(key);
-      await tab.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old }, sessionId).catch(() => {});
+      // 旧编号只在登记它的那个调试会话里有效：debugger 重新 attach 过（代数变了）就不摘——旧会话的注册已随会话消失（真 Electron 42 实测），旧编号拿到新会话里会撞上编号相同的脚本（评审 r57 P3-4）
+      if (old.epoch === epoch) await tab.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old.id }, sessionId).catch(() => {});
     }
     const added = await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: MEDIA_QUERY_STUB_SOURCE }, sessionId);
     // 安装期间子会话可能已经 detach（detach 的清理先于这里跑完）：会话没了就不再登记，免得往已清理过的表里写回一条永远清不掉的幽灵记录（第二十四轮 P3-1）
-    if (added?.identifier && stubSessionAlive(tab, key)) ts.queryStubScripts.set(key, added.identifier);
+    if (added?.identifier && stubSessionAlive(tab, key)) ts.queryStubScripts.set(key, { id: added.identifier, epoch });
     // 当前文档补一遍。早钩子（R23-3）可能赶在文档的主世界执行上下文建好之前：此时 `Runtime.evaluate` 会失败（没有默认执行上下文），但那说明文档还没跑过任何脚本——
     // 上面登记的「新文档脚本」会在上下文建好时先于页面脚本执行，所以这里失败只记日志、不算桩没装上（真正装不上的情形——会话没了 / 命令超时——登记那条就已经抛了）。
     try {

@@ -11,14 +11,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EXTRA_OPS, OP_MODULES } from "../electron-app/browser/ops/index.mjs";
 import { OP_HELPERS } from "../electron-app/browser/index.mjs";
 import { PDF_MAX_BYTES } from "../electron-app/browser/output-caps.mjs";
+import { looksLikePath } from "../src/lib/path-utils";
 import {
   OPS,
-  SAVE_SUBDIR,
+  SAVE_DIR_NAME,
+  SAVE_NAME_MAX_BYTES,
+  assertTaskRootExists,
   buildSavePath,
   createHandlers,
+  ensureSaveDir,
   formatStamp,
   normalize,
   pickBaseName,
+  saveDirFor,
   sanitizeFileName,
   sanitizeInspectResult,
   truncateUtf8,
@@ -26,6 +31,9 @@ import {
 } from "../electron-app/browser/ops/read.mjs";
 
 const norm = (op: string, args: Record<string, unknown>) => normalize(op, args, OP_HELPERS);
+
+/** buildSavePath 纯函数测试用的保存目录（不碰磁盘） */
+const FAKE_SAVE_DIR = path.join("/ud", "data", "tasks", "t1", SAVE_DIR_NAME);
 
 describe("ops/read：注册与参数校验", () => {
   it("OPS = read / inspect / network_detail / save，且都进了 EXTRA_OPS、与别的模块互不相交", () => {
@@ -80,7 +88,7 @@ describe("ops/read：注册与参数校验", () => {
 });
 
 describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () => {
-  it("sanitizeFileName：只留字母数字中文与 ._- 空格；路径分隔 / 控制字符 / 引号冒号都变 _；不以 . 开头；主体 ≤120 字节", () => {
+  it("sanitizeFileName：只留字母数字中文与 ._- 空格；路径分隔 / 控制字符 / 引号冒号都变 _；不以 . 开头；主体 ≤60 字节", () => {
     expect(sanitizeFileName("我的 页面_v1.2-final")).toBe("我的 页面_v1.2-final");
     expect(sanitizeFileName("../../etc/passwd")).toBe("etc_passwd");
     expect(sanitizeFileName("a/b\\c:d*e?f\"g<h>i|j")).toBe("a_b_c_d_e_f_g_h_i_j");
@@ -89,12 +97,13 @@ describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () =>
     expect(sanitizeFileName("   ")).toBe("page");
     expect(sanitizeFileName("///")).toBe("page");
     expect(sanitizeFileName(undefined)).toBe("page");
-    expect(sanitizeFileName("x".repeat(200))).toHaveLength(120); // ASCII 一字节一字符：主体上限 120 字节 = 120 字符
+    expect(SAVE_NAME_MAX_BYTES).toBe(60);
+    expect(sanitizeFileName("x".repeat(200))).toHaveLength(60); // ASCII 一字节一字符：主体上限 60 字节 = 60 字符
     // R1-22：旧版这里断言「100 个汉字截成 80 个码点」，等于把 240 字节的超长文件名固化成了期望（加前缀 / 扩展名就 >255 字节 → ENAMETOOLONG）。
-    // 现在按 UTF-8 字节截：汉字 3 字节，120 字节 = 40 个
+    // 现在按 UTF-8 字节截：汉字 3 字节，60 字节 = 20 个（评审 r54 P2-2：主体上限从 120 降到 60，见 SAVE_NAME_MAX_BYTES 的注释）
     const zh = sanitizeFileName("中".repeat(100));
-    expect(Array.from(zh)).toHaveLength(40);
-    expect(Buffer.byteLength(zh, "utf8")).toBe(120);
+    expect(Array.from(zh)).toHaveLength(20);
+    expect(Buffer.byteLength(zh, "utf8")).toBe(60);
     expect(sanitizeFileName("Résumé 简历")).toBe("Résumé 简历");
     expect(sanitizeFileName("CON.txt")).toBe("CON.txt"); // 保留名由「时间戳前缀」兜底，见 buildSavePath
   });
@@ -103,7 +112,7 @@ describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () =>
     const stamp = "20261107-210000";
     /** 拼出 save 最终会用到的完整文件名（含时间前缀、去重后缀、扩展名），逐字节量 */
     const fullNameBytes = (base: string, ext = "html", index = 99) =>
-      Buffer.byteLength(path.basename(buildSavePath({ downloadsDir: "/dl", stamp, base, ext, index }).file), "utf8");
+      Buffer.byteLength(path.basename(buildSavePath({ dir: FAKE_SAVE_DIR, stamp, base, ext, index }).file), "utf8");
 
     it("truncateUtf8：不超限原样返回；超限在字素簇边界截，字节数 ≤ 上限", () => {
       expect(truncateUtf8("abc", 3)).toBe("abc");
@@ -139,35 +148,49 @@ describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () =>
       expect(truncateUtf8(`${family}x`, 18)).toBe(family);
     });
 
-    it("汉字 / 超长标题：主体 ≤120 字节，完整文件名（时间前缀 + 去重后缀 + 扩展名）远小于 255 字节", () => {
+    it("汉字 / 超长标题：主体 ≤60 字节，完整文件名（时间前缀 + 去重后缀 + 扩展名）远小于 255 字节", () => {
       for (const raw of ["中".repeat(100), "中".repeat(1000), "𠀀".repeat(300), "Résumé 简历 ".repeat(50), "a".repeat(5000), "中a".repeat(200)]) {
         const base = sanitizeFileName(raw);
-        expect(Buffer.byteLength(base, "utf8"), raw.slice(0, 6)).toBeLessThanOrEqual(120);
+        expect(Buffer.byteLength(base, "utf8"), raw.slice(0, 6)).toBeLessThanOrEqual(60);
         for (const ext of ["pdf", "png", "html"]) expect(fullNameBytes(base, ext)).toBeLessThanOrEqual(255);
-        // 实际预算：16 + 120 + 3 + 5 = 144
-        expect(fullNameBytes(base, "html")).toBeLessThanOrEqual(144);
+        // 实际预算：16 + 60 + 3 + 5 = 84
+        expect(fullNameBytes(base, "html")).toBeLessThanOrEqual(84);
       }
     });
 
     it("旧版的问题输入：80 个汉字（240 字节）+ 前缀 + 扩展名 > 255 字节——现在被截到安全范围", () => {
       const oldBehaviour = "中".repeat(80); // 旧版 sanitizeFileName 原样保留 80 个汉字
       expect(Buffer.byteLength(`${stamp}-${oldBehaviour}.html`, "utf8")).toBeGreaterThan(255); // 复现：这种 base 直接拼会超
-      expect(() => buildSavePath({ downloadsDir: "/dl", stamp, base: oldBehaviour, ext: "html", index: 0 })).toThrow(/文件名过长/); // 兜底也拦得住
+      expect(() => buildSavePath({ dir: FAKE_SAVE_DIR, stamp, base: oldBehaviour, ext: "html", index: 0 })).toThrow(/文件名过长/); // 兜底也拦得住
       expect(fullNameBytes(sanitizeFileName(oldBehaviour), "html", 0)).toBeLessThanOrEqual(255);
     });
 
     it("pickBaseName：nameHint（≤200 字符 = 最多 600 字节）/ 标题 / 主机名都走同一个字节上限", () => {
       for (const p of [{ nameHint: "报".repeat(200) }, { title: "题".repeat(500) }, { title: " ", url: `https://${"a".repeat(60)}.${"b".repeat(60)}.example.com/` }]) {
         const base = pickBaseName(p);
-        expect(Buffer.byteLength(base, "utf8")).toBeLessThanOrEqual(120);
+        expect(Buffer.byteLength(base, "utf8")).toBeLessThanOrEqual(60);
         expect(fullNameBytes(base)).toBeLessThanOrEqual(255);
       }
     });
 
     it("截断后首尾的点 / 空格 / 下划线被清掉，不会留下以 . 开头或以分隔符结尾的名字", () => {
-      const base = sanitizeFileName(`${"中".repeat(39)}. _-${"尾".repeat(10)}`); // 第 40 个字符位置正好落在标点上
-      expect(base).toBe("中".repeat(39));
+      const base = sanitizeFileName(`${"中".repeat(19)}. _-${"尾".repeat(10)}`); // 第 20 个字符位置（57 字节之后）正好落在标点上
+      expect(base).toBe("中".repeat(19));
       expect(sanitizeFileName(`.${"中".repeat(100)}`).startsWith(".")).toBe(false);
+    });
+
+    // 评审 r54 P2-2：落点搬进任务数据目录之后整条路径变长，聊天里要靠 looksLikePath 识别成可点链接（Windows 的 MAX_PATH 也只有 260）
+    it("路径预算：最长的保存路径（60 字节主体 + `-99` 去重 + .html）在典型安装下 ≤200 字符，且聊天里仍认得出是路径", () => {
+      const userData = "/Users/chenlujiang/Library/Application Support/fe-ai-flow"; // 11 个字符的用户名
+      const taskId = "t_1795052010814_mpc0id"; // 真实 taskId 22 个字符
+      const dir = saveDirFor(userData, taskId)!;
+      const longest = sanitizeFileName("a".repeat(500));
+      const { file } = buildSavePath({ dir, stamp: "20261205-173000", base: longest, ext: "html", index: 99 });
+      expect(file.length).toBeLessThanOrEqual(200);
+      expect(looksLikePath(file)).toBe(true);
+      // Windows：MAX_PATH 260
+      const win = `C:\\Users\\chenlujiang\\AppData\\Roaming\\fe-ai-flow\\data\\tasks\\${taskId}\\browser-saves\\20261205-173000-${longest}-99.html`;
+      expect(win.length).toBeLessThan(260);
     });
   });
 
@@ -184,16 +207,27 @@ describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () =>
     expect(pickBaseName({})).toBe("page");
   });
 
-  it("buildSavePath：落在 <downloads>/Flowship-browser 下，文件名 = 时间戳-名.扩展名，带序号时加 -N", () => {
-    const { dir, file } = buildSavePath({ downloadsDir: "/dl", stamp: "20261107-210000", base: "报告", ext: "pdf" });
-    expect(dir).toBe(path.join("/dl", SAVE_SUBDIR));
-    expect(file).toBe(path.join("/dl", SAVE_SUBDIR, "20261107-210000-报告.pdf"));
-    expect(buildSavePath({ downloadsDir: "/dl", stamp: "s", base: "b", ext: "png", index: 2 }).file).toBe(path.join("/dl", SAVE_SUBDIR, "s-b-2.png"));
-    // 即便 base 没经过清洗（防御：清洗逻辑被改坏），也不许写出目录
-    expect(() => buildSavePath({ downloadsDir: "/dl", stamp: "s", base: "../x", ext: "pdf" })).toThrow(/路径/);
+  it("saveDirFor：<userData>/data/tasks/<taskId>/browser-saves；taskId 不安全 / userData 为空 → null（不拼路径）", () => {
+    expect(saveDirFor("/ud", "task_1-a")).toBe(path.join("/ud", "data", "tasks", "task_1-a", "browser-saves"));
+    expect(SAVE_DIR_NAME).toBe("browser-saves");
+    for (const bad of ["", "../x", "a/b", "a\\b", "a b", "..", ".", "x".repeat(201), undefined, null]) {
+      expect(saveDirFor("/ud", bad as any), String(bad)).toBeNull();
+    }
+    expect(saveDirFor("", "t")).toBeNull();
+    expect(saveDirFor(undefined as any, "t")).toBeNull();
   });
 
-  describe("writeFileUnique（真文件系统，临时目录）", () => {
+  it("buildSavePath：落在传入的保存目录下，文件名 = 时间戳-名.扩展名，带序号时加 -N", () => {
+    const dir0 = path.join("/ud", "data", "tasks", "t1", SAVE_DIR_NAME);
+    const { dir, file } = buildSavePath({ dir: dir0, stamp: "20261107-210000", base: "报告", ext: "pdf" });
+    expect(dir).toBe(dir0);
+    expect(file).toBe(path.join(dir0, "20261107-210000-报告.pdf"));
+    expect(buildSavePath({ dir: dir0, stamp: "s", base: "b", ext: "png", index: 2 }).file).toBe(path.join(dir0, "s-b-2.png"));
+    // 即便 base 没经过清洗（防御：清洗逻辑被改坏），也不许写出目录
+    expect(() => buildSavePath({ dir: dir0, stamp: "s", base: "../x", ext: "pdf" })).toThrow(/路径/);
+  });
+
+  describe("ensureSaveDir / writeFileUnique（真文件系统，临时目录）", () => {
     const tmps: string[] = [];
     afterEach(() => {
       for (const d of tmps.splice(0)) fs.rmSync(d, { recursive: true, force: true });
@@ -203,40 +237,52 @@ describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () =>
       tmps.push(d);
       return d;
     };
+    /** 造一个「用户数据目录 + 已存在的任务目录」，返回 userData */
+    const mkUserData = (taskId = "t1") => {
+      const userData = mk();
+      fs.mkdirSync(path.join(userData, "data", "tasks", taskId), { recursive: true });
+      return userData;
+    };
+    const nodeStyle = (code: string, syscall: string, p: string) =>
+      Object.assign(new Error(`${code}: boom, ${syscall} '${p}'`), { code, syscall, path: p });
 
-    it("自动建子目录；同名不覆盖，加序号；内容与长度正确", () => {
-      const downloadsDir = mk();
-      const args = { downloadsDir, stamp: "20261107-210000", base: "same", ext: "html" };
+    it("同名不覆盖，加序号；内容与长度正确", () => {
+      const dir = mk();
+      const args = { dir, stamp: "20261107-210000", base: "same", ext: "html" };
       const a = writeFileUnique({ ...args, data: Buffer.from("第一份") });
       const b = writeFileUnique({ ...args, data: Buffer.from("第二份") });
       expect(path.basename(a)).toBe("20261107-210000-same.html");
       expect(path.basename(b)).toBe("20261107-210000-same-1.html");
       expect(fs.readFileSync(a, "utf8")).toBe("第一份");
       expect(fs.readFileSync(b, "utf8")).toBe("第二份");
-      expect(path.dirname(a)).toBe(path.join(downloadsDir, SAVE_SUBDIR));
+      expect(path.dirname(a)).toBe(dir);
+    });
+
+    it("writeFileUnique 不再自己建目录：目录不存在就报错（建目录归 ensureSaveDir，带安全检查）", () => {
+      const dir = path.join(mk(), "no-such-dir");
+      expect(() => writeFileUnique({ dir, stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/保存文件失败/);
+      expect(fs.existsSync(dir)).toBe(false);
     });
 
     it.skipIf(process.platform === "win32")("落盘文件权限 0600（仅属主可读写；冒烟套件发现原先是默认 0644）", () => {
-      const downloadsDir = mk();
-      const f = writeFileUnique({ downloadsDir, stamp: "20261109-080000", base: "perm", ext: "pdf", data: Buffer.from("x") });
+      const dir = mk();
+      const f = writeFileUnique({ dir, stamp: "20261109-080000", base: "perm", ext: "pdf", data: Buffer.from("x") });
       expect(fs.statSync(f).mode & 0o777).toBe(0o600);
     });
 
     it("非 EEXIST 的写入错误立即停止（不重试）；序号用完后报错", () => {
       const calls: string[] = [];
-      const boom = { mkdirSync: () => {}, writeFileSync: (f: string) => { calls.push(f); throw Object.assign(new Error("denied"), { code: "EACCES" }); } };
-      expect(() => writeFileUnique({ fs: boom as any, downloadsDir: "/dl", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/没有写入权限/);
+      const boom = { writeFileSync: (f: string) => { calls.push(f); throw Object.assign(new Error("denied"), { code: "EACCES" }); } };
+      expect(() => writeFileUnique({ fs: boom as any, dir: "/sv", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/没有写入权限/);
       expect(calls).toHaveLength(1);
-      const always = { mkdirSync: () => {}, writeFileSync: () => { throw Object.assign(new Error("exists"), { code: "EEXIST" }); } };
-      expect(() => writeFileUnique({ fs: always as any, downloadsDir: "/dl", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/同名文件过多/);
+      const always = { writeFileSync: () => { throw Object.assign(new Error("exists"), { code: "EEXIST" }); } };
+      expect(() => writeFileUnique({ fs: always as any, dir: "/sv", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/同名文件过多/);
     });
 
     // R1-22：旧版 `throw err` 把 Node 的原始错误（message 里是完整路径，如「ENAMETOOLONG: name too long, open '/Users/me/Downloads/…'」）
     // 经 toErrorPayload 一路带给了 AI。
-    it("R1-22：写入 / 建目录失败抛 BrowserError(INTERNAL)，文案只有原因 + errno 码，不含完整路径与用户名", () => {
-      const secretDir = "/Users/secret-name/Downloads";
-      const nodeStyle = (code: string, syscall: string, p: string) =>
-        Object.assign(new Error(`${code}: boom, ${syscall} '${p}'`), { code, syscall, path: p });
+    it("R1-22：写入失败抛 BrowserError(INTERNAL)，文案只有原因 + errno 码，不含完整路径与用户名", () => {
+      const secretDir = "/Users/secret-name/Library/Application Support/fe-ai-flow/data/tasks/t1/browser-saves";
       const cases: Array<[string, string, RegExp]> = [
         ["ENAMETOOLONG", "文件名过长", /ENAMETOOLONG/],
         ["EACCES", "没有写入权限", /EACCES/],
@@ -245,40 +291,158 @@ describe("ops/read：文件名与落盘路径（AI 不能指定路径）", () =>
         ["EWEIRD", "写入出错", /EWEIRD/],
       ];
       for (const [code, human, codeRe] of cases) {
-        const fsx = { mkdirSync: () => {}, writeFileSync: (f: string) => { throw nodeStyle(code, "open", f); } };
+        const fsx = { writeFileSync: (f: string) => { throw nodeStyle(code, "open", f); } };
         let err: any;
         try {
-          writeFileUnique({ fs: fsx as any, downloadsDir: secretDir, stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") });
+          writeFileUnique({ fs: fsx as any, dir: secretDir, stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") });
         } catch (e) {
           err = e;
         }
         expect(err, code).toMatchObject({ name: "BrowserError", code: "INTERNAL" });
         expect(err.message).toContain(human);
         expect(err.message).toMatch(codeRe);
-        expect(err.message).not.toMatch(/secret-name|Downloads|Flowship-browser|\/Users|open '/);
+        expect(err.message).not.toMatch(/secret-name|fe-ai-flow|browser-saves|Application Support|\/Users|open '/);
       }
-      // mkdir 失败同样不带路径
-      const noDir = { mkdirSync: () => { throw nodeStyle("EACCES", "mkdir", `${secretDir}/Flowship-browser`); }, writeFileSync: () => {} };
-      let err2: any;
-      try {
-        writeFileUnique({ fs: noDir as any, downloadsDir: secretDir, stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") });
-      } catch (e) {
-        err2 = e;
-      }
-      expect(err2).toMatchObject({ code: "INTERNAL" });
-      expect(err2.message).not.toMatch(/secret-name|Downloads|\/Users/);
       // 没有 code 的异常（不是 fs 错误）：不泄露 message，只说「写入出错」
-      const odd = { mkdirSync: () => {}, writeFileSync: () => { throw new Error("内部细节 /Users/secret-name/x"); } };
-      expect(() => writeFileUnique({ fs: odd as any, downloadsDir: "/dl", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/写入出错/);
-      expect(() => writeFileUnique({ fs: odd as any, downloadsDir: "/dl", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).not.toThrow(/secret-name/);
+      const odd = { writeFileSync: () => { throw new Error("内部细节 /Users/secret-name/x"); } };
+      expect(() => writeFileUnique({ fs: odd as any, dir: "/sv", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).toThrow(/写入出错/);
+      expect(() => writeFileUnique({ fs: odd as any, dir: "/sv", stamp: "s", base: "b", ext: "pdf", data: Buffer.from("x") })).not.toThrow(/secret-name/);
     });
 
     it("R1-22：真文件系统里写入超长字节名的真实表现——sanitize 后的汉字标题能落盘，文件名 ≤255 字节", () => {
-      const downloadsDir = mk();
+      const dir = mk();
       const base = pickBaseName({ nameHint: "报".repeat(200), url: "https://a.test/" });
-      const file = writeFileUnique({ downloadsDir, stamp: "20261107-210000", base, ext: "html", data: Buffer.from("x") });
+      const file = writeFileUnique({ dir, stamp: "20261107-210000", base, ext: "html", data: Buffer.from("x") });
       expect(fs.existsSync(file)).toBe(true);
       expect(Buffer.byteLength(path.basename(file), "utf8")).toBeLessThanOrEqual(255);
+    });
+
+    it.skipIf(process.platform === "win32")("ensureSaveDir：在已存在的任务目录下建 browser-saves（0700）；重复调用幂等；返回路径 = saveDirFor", () => {
+      const userData = mkUserData("t1");
+      const dir = ensureSaveDir({ userData, taskId: "t1" });
+      expect(dir).toBe(saveDirFor(userData, "t1"));
+      expect(fs.statSync(dir).isDirectory()).toBe(true);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      fs.writeFileSync(path.join(dir, "keep.txt"), "x");
+      expect(ensureSaveDir({ userData, taskId: "t1" })).toBe(dir);
+      expect(fs.readFileSync(path.join(dir, "keep.txt"), "utf8")).toBe("x"); // 重复调用不动里面的文件
+    });
+
+    it("ensureSaveDir：任务目录不存在（任务已删 / 从未建过）→ 报错，不会替它把任务目录建出来", () => {
+      const userData = mk();
+      let err: any;
+      try {
+        ensureSaveDir({ userData, taskId: "ghost" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toMatchObject({ name: "BrowserError", code: "INTERNAL" });
+      expect(err.message).toMatch(/找不到本任务的数据目录/);
+      expect(err.message).not.toContain(userData);
+      expect(fs.existsSync(path.join(userData, "data"))).toBe(false); // 一个目录都没建
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "ensureSaveDir：预检通过之后任务目录才被删（竞态）→ 同一句话报错，且没有把任务目录重建出来（评审 r54：mkdir -p 会复活空壳）",
+      () => {
+        const userData = mkUserData("t1");
+        const taskRoot = path.join(userData, "data", "tasks", "t1");
+        let rootLstats = 0;
+        const mkdirCalls: string[] = [];
+        const racy = {
+          ...fs,
+          lstatSync: (p: any, ...rest: any[]) => {
+            // 第 1 次（预检）放行；第 2 次（ensureSafeDir 自己的 lstat）之前任务被删
+            if (p === taskRoot && ++rootLstats === 2) fs.rmSync(taskRoot, { recursive: true, force: true });
+            return (fs.lstatSync as any)(p, ...rest);
+          },
+          mkdirSync: (p: any, o: any) => {
+            mkdirCalls.push(String(p));
+            return fs.mkdirSync(p, o);
+          },
+        };
+        let err: any;
+        try {
+          ensureSaveDir({ fs: racy as any, userData, taskId: "t1" });
+        } catch (e) {
+          err = e;
+        }
+        expect(rootLstats).toBe(2); // 确实走到了「预检之后」
+        expect(err).toMatchObject({ name: "BrowserError", code: "INTERNAL" });
+        expect(err.message).toMatch(/找不到本任务的数据目录/);
+        expect(err.message).not.toContain(userData);
+        expect(mkdirCalls).toEqual([]); // 一个 mkdir 都没发
+        expect(fs.existsSync(taskRoot)).toBe(false);
+      },
+    );
+
+    it.skipIf(process.platform === "win32")("ensureSaveDir：任务目录本身是符号链接（指向别处）→ 拒绝，链接目标里什么都不会写", () => {
+      const userData = mk();
+      const elsewhere = mk();
+      fs.mkdirSync(path.join(userData, "data", "tasks"), { recursive: true });
+      fs.symlinkSync(elsewhere, path.join(userData, "data", "tasks", "t1"));
+      expect(() => ensureSaveDir({ userData, taskId: "t1" })).toThrow(/保存文件失败.*任务目录/);
+      expect(fs.readdirSync(elsewhere)).toEqual([]);
+    });
+
+    it("assertTaskRootExists：只 lstat 一次、不创建；任务目录在就返回保存目录路径，不在 / taskId 不安全就报错", () => {
+      const userData = mkUserData("t1");
+      expect(assertTaskRootExists({ userData, taskId: "t1" })).toBe(saveDirFor(userData, "t1"));
+      expect(fs.existsSync(saveDirFor(userData, "t1")!)).toBe(false); // 不创建 browser-saves
+      expect(() => assertTaskRootExists({ userData, taskId: "ghost" })).toThrow(/找不到本任务的数据目录/);
+      expect(() => assertTaskRootExists({ userData, taskId: "../t1" })).toThrow(/无法确定本任务的保存位置/);
+      expect(fs.existsSync(path.join(userData, "data", "tasks", "ghost"))).toBe(false);
+    });
+
+    it("ensureSaveDir：taskId 不安全 / userData 取不到 → 报错，不碰磁盘", () => {
+      const userData = mkUserData("t1");
+      for (const taskId of ["../t1", "a/b", "", undefined]) {
+        expect(() => ensureSaveDir({ userData, taskId: taskId as any }), String(taskId)).toThrow(/无法确定本任务的保存位置/);
+      }
+      expect(() => ensureSaveDir({ userData: "", taskId: "t1" })).toThrow(/无法确定本任务的保存位置/);
+      expect(fs.existsSync(path.join(userData, "data", "tasks", "t1", SAVE_DIR_NAME))).toBe(false);
+    });
+
+    it.skipIf(process.platform === "win32")("ensureSaveDir：browser-saves 被换成符号链接（指向别处）→ 拒绝，链接目标里什么都不会写", () => {
+      const userData = mkUserData("t1");
+      const elsewhere = mk();
+      fs.symlinkSync(elsewhere, path.join(userData, "data", "tasks", "t1", SAVE_DIR_NAME));
+      let err: any;
+      try {
+        ensureSaveDir({ userData, taskId: "t1" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toMatchObject({ name: "BrowserError", code: "INTERNAL" });
+      expect(err.message).toMatch(/保存文件失败/);
+      expect(err.message).not.toContain(elsewhere);
+      expect(fs.readdirSync(elsewhere)).toEqual([]);
+    });
+
+    it.skipIf(process.platform === "win32")("ensureSaveDir：browser-saves 是个普通文件（不是目录）→ 拒绝", () => {
+      const userData = mkUserData("t1");
+      fs.writeFileSync(path.join(userData, "data", "tasks", "t1", SAVE_DIR_NAME), "i am a file");
+      expect(() => ensureSaveDir({ userData, taskId: "t1" })).toThrow(/保存文件失败/);
+    });
+
+    it("ensureSaveDir：建目录失败只报原因 + errno 码，不含完整路径与用户名", () => {
+      const userData = mkUserData("t1");
+      const noDir = {
+        ...fs,
+        mkdirSync: (p: string) => {
+          throw nodeStyle("EACCES", "mkdir", `/Users/secret-name/x/${p}`);
+        },
+      };
+      let err: any;
+      try {
+        ensureSaveDir({ fs: noDir as any, userData, taskId: "t1" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toMatchObject({ name: "BrowserError", code: "INTERNAL" });
+      expect(err.message).toMatch(/没有写入权限/);
+      expect(err.message).toMatch(/EACCES/);
+      expect(err.message).not.toMatch(/secret-name|\/Users|v2-ops-|browser-saves/);
     });
   });
 });
@@ -309,7 +473,15 @@ describe("ops/read：sanitizeInspectResult（主进程再保险）", () => {
 // ───────────────────────── handler 编排（假 tab） ─────────────────────────
 
 const makeEnv = (over: { send?: (m: string, p: any, sid?: any) => any; screenshot?: any; printToPDF?: any; evaluateEnabled?: boolean; networkBodyRead?: boolean } = {}) => {
-  const downloadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "v2-handlers-"));
+  // userData 与 downloads 是两个互不相干的临时目录：save 必须只写 <userData>/data/tasks/task/browser-saves，
+  // downloads 里什么都不许出现（用户反馈过：AI 的截图堆进了系统「下载」，和对话脱钩）
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "v2-handlers-"));
+  const userData = path.join(rootDir, "userData");
+  const downloadsDir = path.join(rootDir, "Downloads");
+  const taskDir = path.join(userData, "data", "tasks", "task");
+  const saveDir = path.join(taskDir, SAVE_DIR_NAME);
+  fs.mkdirSync(taskDir, { recursive: true });
+  fs.mkdirSync(downloadsDir, { recursive: true });
   const sent: Array<{ method: string; params: any; sessionId: any }> = [];
   const tab: any = {
     id: "t1",
@@ -341,12 +513,12 @@ const makeEnv = (over: { send?: (m: string, p: any, sid?: any) => any; screensho
     getConfig: () => ({ evaluateEnabled: over.evaluateEnabled === true, networkBodyRead: over.networkBodyRead !== false }),
     abortable: (p: Promise<unknown>) => p,
     scheduleState,
-    app: { getPath: () => downloadsDir },
+    app: { getPath: (key: string) => (key === "userData" ? userData : key === "downloads" ? downloadsDir : rootDir) },
     now: () => new Date(2026, 10, 7, 21, 0, 5),
     actions: { callOnNode },
     log: () => {},
   });
-  return { handlers, tab, sent, activity, scheduleState, callOnNode, downloadsDir, cleanup: () => fs.rmSync(downloadsDir, { recursive: true, force: true }) };
+  return { handlers, tab, sent, activity, scheduleState, callOnNode, userData, downloadsDir, taskDir, saveDir, cleanup: () => fs.rmSync(rootDir, { recursive: true, force: true }) };
 };
 
 describe("ops/read：handlers", () => {
@@ -454,13 +626,14 @@ describe("ops/read：handlers", () => {
     expect(ok.tab.fetchNetworkResponseBody).toHaveBeenCalledTimes(1);
   });
 
-  it("save html：写到 <downloads>/Flowship-browser/<时间戳>-<清洗后的标题>.html，返回 { tabId, kind, path, bytes }，记活动日志并刷新状态", async () => {
+  it("save html：写到本任务数据目录 <userData>/data/tasks/<taskId>/browser-saves/<时间戳>-<清洗后的标题>.html，返回 { tabId, kind, path, bytes }，记活动日志并刷新状态", async () => {
     const html = "<!DOCTYPE html>\n<html><body>你好</body></html>";
     const e = env({ send: (m) => (m === "Runtime.evaluate" ? { result: { value: html } } : undefined) });
     const r = (await e.handlers.save("task", { kind: "html", fullPage: true }, undefined)) as any;
     expect(r.tabId).toBe("t1");
     expect(r.kind).toBe("html");
-    expect(r.path).toBe(path.join(e.downloadsDir, SAVE_SUBDIR, "20261107-210005-我的_页面.html"));
+    expect(r.path).toBe(path.join(e.userData, "data", "tasks", "task", "browser-saves", "20261107-210005-我的_页面.html"));
+    expect(r.path).toBe(path.join(e.saveDir, "20261107-210005-我的_页面.html"));
     expect(r.bytes).toBe(Buffer.byteLength(html));
     expect(fs.readFileSync(r.path, "utf8")).toBe(html);
     expect(e.activity).toEqual([{ kind: "download", tabId: "t1", url: "https://a.test/p?token=zzz", summary: "保存了页面（html）" }]);
@@ -504,7 +677,7 @@ describe("ops/read：handlers", () => {
 
     const empty = env({ screenshot: vi.fn(async () => ({ dataBase64: "" })) });
     await expect(empty.handlers.save("task", { kind: "screenshot" }, undefined)).rejects.toMatchObject({ code: "INTERNAL" });
-    expect(fs.existsSync(path.join(empty.downloadsDir, SAVE_SUBDIR))).toBe(false);
+    expect(fs.existsSync(empty.saveDir)).toBe(false); // 生成失败不留空目录
   });
 
   it("save pdf 超过 30MB（R1-29）：CDP 路径 → BAD_ARGS 带替代做法，不落盘，且不会被 catch 吞掉后退回 wc.printToPDF 再生成一份", async () => {
@@ -512,7 +685,7 @@ describe("ops/read：handlers", () => {
     const e = env({ send: (m) => (m === "Page.printToPDF" ? { data: bigB64 } : undefined) });
     await expect(e.handlers.save("task", { kind: "pdf" }, undefined)).rejects.toMatchObject({ code: "BAD_ARGS", message: expect.stringMatching(/PDF体积.*30MB 上限.*html/s) });
     expect(e.tab.wc.printToPDF).not.toHaveBeenCalled(); // 上限检查在 try 之外
-    expect(fs.existsSync(path.join(e.downloadsDir, SAVE_SUBDIR))).toBe(false);
+    expect(fs.existsSync(e.saveDir)).toBe(false);
   });
 
   it("save pdf 回退路径（wc.printToPDF 返回 Buffer）超过 30MB 同样拒绝；恰为上限放行", async () => {
@@ -522,7 +695,7 @@ describe("ops/read：handlers", () => {
     };
     const over = env({ send: noCdp, printToPDF: vi.fn(async () => Buffer.alloc(PDF_MAX_BYTES + 1, 1)) });
     await expect(over.handlers.save("task", { kind: "pdf" }, undefined)).rejects.toMatchObject({ code: "BAD_ARGS" });
-    expect(fs.existsSync(path.join(over.downloadsDir, SAVE_SUBDIR))).toBe(false);
+    expect(fs.existsSync(over.saveDir)).toBe(false);
     const exact = env({ send: noCdp, printToPDF: vi.fn(async () => Buffer.alloc(PDF_MAX_BYTES, 1)) });
     const r = (await exact.handlers.save("task", { kind: "pdf" }, undefined)) as any;
     expect(fs.statSync(r.path).size).toBe(PDF_MAX_BYTES);
@@ -532,6 +705,123 @@ describe("ops/read：handlers", () => {
     const big = "x".repeat(20 * 1024 * 1024 + 1);
     const e = env({ send: (m) => (m === "Runtime.evaluate" ? { result: { value: big } } : undefined) });
     await expect(e.handlers.save("task", { kind: "html" }, undefined)).rejects.toMatchObject({ code: "BAD_ARGS" });
-    expect(fs.existsSync(path.join(e.downloadsDir, SAVE_SUBDIR))).toBe(false);
+    expect(fs.existsSync(e.saveDir)).toBe(false);
+  });
+
+  // ───── 落点：本任务自己的数据目录，不进系统「下载」（用户反馈：AI 的截图堆在 ~/Downloads/Flowship-browser，和对话脱钩）─────
+
+  it("save 三种 kind 都只写本任务的 browser-saves，系统下载目录里一个文件都没有；目录权限 0700 / 文件 0600", async () => {
+    const e = env({
+      send: (m) => {
+        if (m === "Runtime.evaluate") return { result: { value: "<html></html>" } };
+        if (m === "Page.printToPDF") return { data: Buffer.from("%PDF-1").toString("base64") };
+        return undefined;
+      },
+    });
+    const paths: string[] = [];
+    for (const kind of ["html", "screenshot", "pdf"] as const) {
+      const r = (await e.handlers.save("task", { kind, nameHint: `n-${kind}` }, undefined)) as any;
+      paths.push(r.path);
+    }
+    for (const p of paths) {
+      expect(path.dirname(p)).toBe(e.saveDir);
+      expect(fs.existsSync(p)).toBe(true);
+    }
+    expect(fs.readdirSync(e.saveDir).sort()).toEqual(paths.map((p) => path.basename(p)).sort());
+    expect(fs.readdirSync(e.downloadsDir)).toEqual([]); // 回归：不能再写进系统下载目录
+    expect(fs.existsSync(path.join(e.downloadsDir, "Flowship-browser"))).toBe(false);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(e.saveDir).mode & 0o777).toBe(0o700);
+      for (const p of paths) expect(fs.statSync(p).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("save 按 taskId 分目录：两个任务各存各的，互不串", async () => {
+    const e = env();
+    const otherTaskDir = path.join(e.userData, "data", "tasks", "task-2");
+    fs.mkdirSync(otherTaskDir, { recursive: true });
+    const a = (await e.handlers.save("task", { kind: "screenshot", nameHint: "same" }, undefined)) as any;
+    const b = (await e.handlers.save("task-2", { kind: "screenshot", nameHint: "same" }, undefined)) as any;
+    expect(path.dirname(a.path)).toBe(e.saveDir);
+    expect(path.dirname(b.path)).toBe(path.join(otherTaskDir, SAVE_DIR_NAME));
+    expect(fs.readdirSync(e.saveDir)).toHaveLength(1);
+    expect(fs.readdirSync(path.join(otherTaskDir, SAVE_DIR_NAME))).toHaveLength(1);
+  });
+
+  it("save：任务目录不存在（任务已删除）→ INTERNAL，不替它重建任务目录、不落任何文件", async () => {
+    const e = env();
+    await expect(e.handlers.save("ghost-task", { kind: "screenshot" }, undefined)).rejects.toMatchObject({
+      code: "INTERNAL",
+      message: expect.stringMatching(/找不到本任务的数据目录/),
+    });
+    expect(fs.existsSync(path.join(e.userData, "data", "tasks", "ghost-task"))).toBe(false);
+    expect(fs.readdirSync(e.downloadsDir)).toEqual([]);
+  });
+
+  it("save：任务已删除时在生成内容之前就报错——PDF 不生成、不连 CDP（别等最长 60 秒的 printToPDF 跑完才发现没处可存）", async () => {
+    const e = env({
+      send: (m) => {
+        if (m === "Page.printToPDF") return { data: Buffer.from("%PDF-1").toString("base64") };
+        return undefined;
+      },
+    });
+    const ensureCdp = vi.fn(async () => {});
+    e.tab.ensureCdp = ensureCdp;
+    fs.rmSync(e.taskDir, { recursive: true, force: true }); // 任务在 AI 调用工具之前 / 之间被删
+    for (const kind of ["pdf", "screenshot", "html"] as const) {
+      await expect(e.handlers.save("task", { kind }, undefined), kind).rejects.toMatchObject({
+        code: "INTERNAL",
+        message: expect.stringMatching(/找不到本任务的数据目录/),
+      });
+    }
+    expect(ensureCdp).not.toHaveBeenCalled();
+    expect(e.sent.filter((x) => x.method === "Page.printToPDF")).toEqual([]);
+    expect(e.tab.screenshot).not.toHaveBeenCalled();
+    expect(fs.existsSync(e.taskDir)).toBe(false); // 也没有把任务目录复活
+  });
+
+  it("save：taskId 里带 ../ 之类 → INTERNAL（无法确定保存位置），不会拐出任务目录写文件", async () => {
+    const e = env();
+    await expect(e.handlers.save("../escape", { kind: "screenshot" }, undefined)).rejects.toMatchObject({
+      code: "INTERNAL",
+      message: expect.stringMatching(/无法确定本任务的保存位置/),
+    });
+    expect(fs.existsSync(path.join(e.userData, "data", "escape"))).toBe(false);
+    expect(fs.existsSync(path.join(e.userData, "escape"))).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("save：browser-saves 被换成指向别处的符号链接 → 拒绝，链接目标里不写任何文件", async () => {
+    const e = env();
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "v2-elsewhere-"));
+    cleanups.push(() => fs.rmSync(elsewhere, { recursive: true, force: true }));
+    fs.symlinkSync(elsewhere, e.saveDir);
+    await expect(e.handlers.save("task", { kind: "screenshot" }, undefined)).rejects.toMatchObject({ code: "INTERNAL" });
+    expect(fs.readdirSync(elsewhere)).toEqual([]);
+  });
+
+  it("save：getPath('userData') 抛错 / 取不到 → INTERNAL（无法确定保存位置），不把原始异常带出去", async () => {
+    const e = env();
+    const broken = createHandlers({
+      requireSession: () => ({ getTab: () => e.tab, activityLog: { addAI: () => {} } }) as any,
+      getConfig: () => ({ evaluateEnabled: false, networkBodyRead: true }),
+      abortable: (p: Promise<unknown>) => p,
+      scheduleState: () => {},
+      app: {
+        getPath: () => {
+          throw new Error("boom /Users/secret-name/x");
+        },
+      },
+      now: () => new Date(2026, 10, 7, 21, 0, 5),
+      actions: { callOnNode: vi.fn() },
+      log: () => {},
+    } as any);
+    let err: any;
+    try {
+      await broken.save("task", { kind: "screenshot" }, undefined);
+    } catch (x) {
+      err = x;
+    }
+    expect(err).toMatchObject({ code: "INTERNAL", message: expect.stringMatching(/无法确定本任务的保存位置/) });
+    expect(err.message).not.toMatch(/secret-name/);
   });
 });

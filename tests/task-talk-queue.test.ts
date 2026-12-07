@@ -13,6 +13,8 @@ import {
   vi,
 } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks, summarizePickBlocks } from "@/lib/pick-blocks";
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
 
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-task-talk-q-"));
@@ -49,6 +51,7 @@ const {
   endTalkQueueSendNow,
   enqueueTalkMessage,
   listTalkQueue,
+  listTalkQueueEditTexts,
   removeTalkQueueItems,
   requeueSteeredTalkItem,
   updateTalkQueueItemText,
@@ -442,6 +445,86 @@ describe("task-talk-queue drain", () => {
     });
     expect(seen.length).toBeGreaterThan(0);
     unsub();
+  });
+
+  it("预览（排队条里那一行）：页面元素块先收成标签再压成一行——不露出样板，也不会被 120 字劈成半截", () => {
+    const taskId = "tq-preview-pick";
+    const block = composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      outerHTML: `<button class="primary">${"修改".repeat(80)}</button>`,
+      text: "修改",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: "src/pages/order/detail.tsx", line: 42, component: "OrderCard" },
+    });
+    // 块远超 120 字：以前是「整段先压成一行再截 120」，块被劈成半截、换行也没了，前端认不出来，排队条就露出样板
+    expect(block.length).toBeGreaterThan(300);
+
+    const withWords = enqueueTalkMessage(taskId, {
+      source: "app",
+      rawBody: { text: joinPickBlocks([block], "这里为什么不对") },
+      options: {},
+    });
+    const cardOnly = enqueueTalkMessage(taskId, {
+      source: "app",
+      rawBody: { text: joinPickBlocks([block], "") },
+      options: {},
+    });
+    expect(withWords.ok && cardOnly.ok).toBe(true);
+
+    const previews = listTalkQueue(taskId).map((e) => e.preview);
+    expect(previews).toEqual([
+      "［页面元素：修改 Billing 国家］ 这里为什么不对",
+      "［页面元素：修改 Billing 国家］",
+    ]);
+    for (const p of previews) {
+      for (const leak of ["摘自网页", "选择器", "<button", "detail.tsx", "网页内容到此结束"]) {
+        expect(p).not.toContain(leak);
+      }
+      // 前端排队条还会对 preview 再摘要一遍：此时已经没有块，是 no-op
+      expect(summarizePickBlocks(p)).toBe(p);
+    }
+    // 快照（SSE 帧）里下发的就是这份
+    expect(buildTalkQueueSnapshot(taskId).map((e) => e.preview)).toEqual(previews);
+    // 完整正文（点「编辑」时按需取）仍是原文：块一个字节没动，编辑表单里再拆成卡片
+    if (!withWords.ok) return;
+    expect(listTalkQueueEditTexts(taskId)[withWords.itemId]).toBe(joinPickBlocks([block], "这里为什么不对"));
+  });
+
+  it("预览：编辑后（updateTalkQueueItemText）同样收成标签；没有块的消息预览与以前一样（压成一行、截 120 字）", () => {
+    const taskId = "tq-preview-pick-edit";
+    const r = enqueueTalkMessage(taskId, {
+      source: "app",
+      rawBody: { text: "第一行\n\n   第二行" },
+      options: {},
+    });
+    if (!r.ok) throw new Error("应入队");
+    expect(listTalkQueue(taskId)[0]?.preview).toBe("第一行 第二行");
+
+    const block = composePickedText({
+      url: "https://example.com/",
+      title: "",
+      selector: "a.link",
+      role: "link",
+      name: "详情",
+      outerHTML: "<a class=\"link\">详情</a>",
+      text: "详情",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: null,
+    });
+    const updated = updateTalkQueueItemText(taskId, r.itemId, joinPickBlocks([block], "改成这个"));
+    expect(updated.ok && updated.item.preview).toBe("［页面元素：详情］ 改成这个");
+  });
+
+  it("预览按码点截 120：第 120 个字符落在 emoji 中间时不劈成孤立代理项；不到 120 字原样（评审 r55 小项）", () => {
+    const taskId = "tq-preview-emoji";
+    const cut = enqueueTalkMessage(taskId, { source: "app", rawBody: { text: `${"字".repeat(119)}😀😀😀` }, options: {} });
+    const short = enqueueTalkMessage(taskId, { source: "app", rawBody: { text: "短消息😀" }, options: {} });
+    expect(cut.ok && short.ok).toBe(true);
+    expect(listTalkQueue(taskId).map((e) => e.preview)).toEqual([`${"字".repeat(119)}😀`, "短消息😀"]);
   });
 });
 

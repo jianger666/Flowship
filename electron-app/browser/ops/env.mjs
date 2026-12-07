@@ -63,13 +63,14 @@ export const describeUpload = (files, label) => {
 };
 
 /**
- * 主进程要豁免的「数据目录内、属于本任务」的子目录：`<userData>/data/tasks/<taskId>/{uploads,workspace}`。
+ * 主进程要豁免的「数据目录内、属于本任务」的子目录：`<userData>/data/tasks/<taskId>/{uploads,workspace,browser-saves}`。
+ * `browser-saves` 是 browser_save 的落点（ops/read.mjs 的 SAVE_DIR_NAME）：AI 存的截图 / PDF 要能再拿去上传。
  * taskId 必须是安全字符（与 server 的 sanitizeId 同规则），否则不豁免——不能让 `../` 之类的 taskId 把豁免范围拐出去。
  */
 export const taskDataAllowDirs = (userData, taskId, extraDataRoots = []) => {
   if (!/^[a-zA-Z0-9_-]+$/.test(String(taskId ?? ""))) return [];
   const roots = [userData ? path.join(userData, "data") : "", ...extraDataRoots].filter(Boolean);
-  return roots.flatMap((r) => [path.join(r, "tasks", taskId, "uploads"), path.join(r, "tasks", taskId, "workspace")]);
+  return roots.flatMap((r) => ["uploads", "workspace", "browser-saves"].map((sub) => path.join(r, "tasks", taskId, sub)));
 };
 
 // ───────────────────────── 页内函数（元素所在 frame 的主世界，`this` = 目标元素） ─────────────────────────

@@ -368,6 +368,32 @@ export const pendingPromptsHint = (raw: unknown): string => {
   return `⏳ 面板上有等待用户处理的事项：${kinds.join("、")}。已请用户处理，这些只能由用户决定——请不要重试同一操作，也不要替用户点；先结束本轮或用 ask_user 说明，处理完再继续。`;
 };
 
+/** 标签页 id 的形状（主进程生成：`t` + 序号）。只有符合它的才会被写进给 AI 的提示——这条提示不拼任何页面来源的文字 */
+const TAB_ID_RE = /^t\d{1,6}$/;
+
+/**
+ * 闲置回收：把主进程结果里的 `revived`（这次操作里被唤醒的标签 `[{ tabId, host }]`）写成一句固定话。
+ * 只拼标签 id（主进程生成、格式固定），不拼 host / 路径（来自页面，不可信）。没有 / 形状不对 → 空串。
+ * 为什么必须告诉 AI：标签被回收后是整页重新加载，页面里没保存的状态（元素 ref、展开的菜单、没提交的输入）都没了，
+ * AI 手里的 snapshot ref 已经对不上；不说它会拿旧 ref 去点、白白失败甚至点错。
+ */
+export const revivedTabsHint = (raw: unknown): string => {
+  if (!Array.isArray(raw) || raw.length === 0) return "";
+  const ids = [
+    ...new Set(
+      raw
+        .map((p) => (p && typeof p === "object" ? (p as { tabId?: unknown }).tabId : undefined))
+        .filter((id): id is string => typeof id === "string" && TAB_ID_RE.test(id)),
+    ),
+  ];
+  if (ids.length === 0) return "";
+  const shown = ids.length > 5 ? `${ids.slice(0, 5).join("、")} 等 ${ids.length} 个` : ids.join("、");
+  return `♻️ 标签页 ${shown} 因闲置被自动回收过，刚才已重新加载：页面里没保存的状态（元素 ref、展开的菜单、没提交的输入）已重置——请先 browser_snapshot 再继续操作。`;
+};
+
+/** tabs 列表里出现「已回收」标签时附的一句说明（固定文案） */
+export const DISCARDED_TABS_NOTE = "标注 [已回收] 的标签页因闲置释放了内存：切换 / 操作它时会自动重新加载（页面里没保存的状态会重置）。";
+
 /** 登记 / 注销「这个 agent 实例（scope）有一个在飞的主进程请求」：停止联动据此决定要不要给主进程发 cancel。desktop_* 工具共用 */
 export const track = (ctx: FlowshipToolContext | undefined, delta: 1 | -1): void => {
   if (!ctx?.scope || !ctx.taskId) return;
@@ -403,6 +429,9 @@ const run = async <R>(ctx: FlowshipToolContext | undefined, spec: RunSpec<R>): P
     })) as R;
     const more = spec.render(result, b);
     if (more) extra = more;
+    // 闲置回收：这次操作里有被自动回收过的标签被唤醒（主进程在结果里带了 revived）→ 一句固定话，告诉 AI 页面状态已重置、旧 ref 作废
+    const revived = revivedTabsHint((result as { revived?: unknown } | null | undefined)?.revived);
+    if (revived) b.trusted(revived);
     // 契约 §15.1：主进程在结果里带了 pendingPrompts（有等待用户处理的认证 / 证书 / 权限 / 授权提示）→ 给 AI 一句固定话，别傻等、别重试
     const hint = pendingPromptsHint((result as { pendingPrompts?: unknown } | null | undefined)?.pendingPrompts);
     if (hint) b.trusted(hint);
@@ -519,7 +548,7 @@ const renderAction =
 
 const tabLines = (tabs: BrowserTabInfo[] | undefined): string =>
   (tabs ?? [])
-    .map((t) => `${t.id}${t.isActive ? " *" : ""}  ${t.title || "（无标题）"}  ${t.url}${t.loading ? "  [加载中]" : ""}${t.incognito ? "  [无痕]" : ""}`)
+    .map((t) => `${t.id}${t.isActive ? " *" : ""}  ${t.title || "（无标题）"}  ${t.url}${t.loading ? "  [加载中]" : ""}${t.incognito ? "  [无痕]" : ""}${t.discarded ? "  [已回收]" : ""}`)
     .join("\n");
 
 const clock = (ts: number): string => {
@@ -953,6 +982,7 @@ const tabsTool: FlowshipToolDef = {
         }[action];
         b.trusted(`${label}，当前活动标签页：${r?.activeTabId ?? "无"}。${action === "list" ? "" : "切换 / 新建 / 关闭后之前的 ref 失效，请重新 browser_snapshot。"}`);
         b.untrusted(tabLines(r?.tabs) || "（没有标签页）");
+        if (r?.tabs?.some((t) => t.discarded)) b.trusted(DISCARDED_TABS_NOTE);
       },
     });
   }),
@@ -1706,7 +1736,7 @@ const saveTool: FlowshipToolDef = {
   name: "browser_save",
   label: "浏览器·保存页面",
   description:
-    "把当前页面存到用户本机下载目录的 Flowship-browser 子目录（路径由系统决定、不能指定）：kind=pdf（可调 landscape / scale / page_ranges / paper_format / margins / print_background / header / footer）/ screenshot（png，full_page 默认整页）/ html。需要把页面留档或交给用户时用。",
+    "把当前页面存成文件，放进本任务（本对话）自己的数据目录（路径由系统决定、不能指定；不写用户的「下载」目录，删除任务时一并清掉）：kind=pdf（可调 landscape / scale / page_ranges / paper_format / margins / print_background / header / footer）/ screenshot（png，full_page 默认整页）/ html。需要把页面留档或交给用户时用，回复里把结果里的完整路径告诉用户。",
   parameters: TBObject({
     kind: TBEnum(["pdf", "screenshot", "html"]),
     full_page: TBOptional(TBBoolean({ description: "仅 screenshot：是否整页（缺省 true）" })),
@@ -1761,7 +1791,7 @@ const saveTool: FlowshipToolDef = {
         b.trusted(`已保存页面为 ${SAVE_KIND_LABEL[r?.kind ?? kind] ?? kind}｜${sizeText(r?.bytes)}。`);
         // 文件名里可能带页面标题（经清洗但仍是页面可控文字）：路径用不可信内联包起来
         b.trusted(`保存路径：${wrapUntrustedInline(String(r?.path ?? ""))}`).markUntrusted();
-        b.trusted("这是用户本机上的文件：可用其它工具读取，或在回复里把路径告诉用户。");
+        b.trusted("文件在本任务的数据目录里（随任务删除一起清掉）：可用其它工具读取，或在回复里把路径告诉用户。");
       },
     });
   }),
@@ -1816,7 +1846,7 @@ const uploadTool: FlowshipToolDef = {
   name: "browser_upload",
   label: "浏览器·上传文件",
   description:
-    "把本机文件上传到页面：ref 是 type=file 的输入框，或点击后会弹出文件选择框的按钮（先 browser_snapshot 拿 ref）；paths 是 1–10 个绝对路径。只允许任务工作目录 / 系统临时目录 / 下载目录里的文件，密钥与凭据类文件一律拒绝。",
+    "把本机文件上传到页面：ref 是 type=file 的输入框，或点击后会弹出文件选择框的按钮（先 browser_snapshot 拿 ref）；paths 是 1–10 个绝对路径。只允许任务工作目录 / 本任务数据目录里的 browser_save 存档与上传附件 / 系统临时目录 / 下载目录里的文件，密钥与凭据类文件一律拒绝。",
   parameters: TBObject({
     ref: REF_SCHEMA,
     paths: TBArray(TBString(), { description: "要上传的文件的绝对路径（1–10 个）" }),

@@ -32,6 +32,8 @@ import {
   type UseImageAttachReturn,
 } from "@/hooks/use-image-attach";
 import { usePathAttach, type UsePathAttachReturn } from "@/hooks/use-path-attach";
+import { usePickAttach, type UsePickAttachReturn } from "@/hooks/use-pick-attach";
+import { MAX_PICKS } from "@/lib/pick-blocks";
 import { MAX_SKILL_REFS } from "@/lib/protocol-signals";
 import {
   buildRichInputPayload,
@@ -41,6 +43,7 @@ import {
   clearAttachmentSnapshot,
   loadAttachmentSnapshot,
   loadDraft,
+  loadDraftPicks,
   saveDraft,
   type DraftScope,
 } from "@/lib/view-memory";
@@ -67,6 +70,11 @@ export interface UseRichInputOptions {
    */
   enablePaths?: boolean;
   /**
+   * 是否提供「页面元素」卡片（内置浏览器点选元素的结果：输入框上方一张 chip、不摊进正文，见 lib/pick-blocks）。
+   * 只有常驻的对话输入条要（它按 taskId 接浏览器面板的投递）；弹窗 / 答题卡不接。默认 false。
+   */
+  enablePicks?: boolean;
+  /**
    * 是否消费跨页 slash handoff。同一页第二个输入框（推进弹窗 / 答题卡）必须 false——
    * 否则会跟常驻输入条抢同一份 pending、skill 落进用户没看的那个框。
    */
@@ -84,6 +92,8 @@ export interface UseRichInputReturn {
   slash: SlashSkillsApi;
   attach: UseImageAttachReturn;
   pathAttach: UsePathAttachReturn;
+  /** 「页面元素」卡片（enablePicks=false 时恒为空、不持久化） */
+  pickAttach: UsePickAttachReturn;
   /** 提交时取四件套 */
   payload: () => RichInputPayload;
   /** 提交成功 / 切上下文时清空（草稿、图、路径、slash 菜单态） */
@@ -106,6 +116,9 @@ export interface UseRichInputReturn {
     onPickPaths?: (mode: "file" | "folder") => void;
     picking?: false | "file" | "folder";
     onPasteLongText?: (content: string) => Promise<boolean>;
+    /** 页面元素卡片原文（仅 enablePicks） */
+    picks?: string[];
+    onRemovePick?: (block: string) => void;
   };
 }
 
@@ -118,6 +131,7 @@ export const useRichInput = (
     disabled,
     maxImages,
     enablePaths = true,
+    enablePicks = false,
     consumePendingSlash = true,
   } = options;
   const draftScope = draft?.scope;
@@ -137,6 +151,8 @@ export const useRichInput = (
   const attach = useImageAttach({ disabled, maxImages, persist });
   // 文件 / 目录路径附件（原生 picker + 粘贴长文本落盘）；同上
   const pathAttach = usePathAttach({ persist });
+  // 页面元素卡片（浏览器点选的结果）；没开 enablePicks 就不持久化、恒为空
+  const pickAttach = usePickAttach({ persist: enablePicks ? persist : null });
   // 编辑器聚焦句柄（自动聚焦 / slash 补全后回落光标）
   const focusRef = useRef<ComposerFocusHandle | null>(null);
   // value 的同步镜像：updater 形式要读「最新值」、又不能把 saveDraft 副作用塞进 setState updater
@@ -172,14 +188,16 @@ export const useRichInput = (
   const hasContent =
     value.trim().length > 0 ||
     attach.images.length > 0 ||
-    (enablePaths && pathAttach.paths.length > 0);
+    (enablePaths && pathAttach.paths.length > 0) ||
+    (enablePicks && pickAttach.picks.length > 0);
 
   const payload = useCallback((): RichInputPayload => {
-    // 组装规则（空值语义 / trim / skill 截断）在 lib 里单测；这里只负责取当前值 + 提示
+    // 组装规则（空值语义 / trim / skill 截断 / 页面元素卡片拼在正文前）在 lib 里单测；这里只负责取当前值 + 提示
     const { payload: built, skillOverflow } = buildRichInputPayload({
       value,
       images: attach.toUploadPayload() ?? [],
       paths: enablePaths ? pathAttach.paths : [],
+      picks: enablePicks ? pickAttach.picks : [],
       skillRefs: slash.references,
     });
     if (skillOverflow) {
@@ -189,24 +207,35 @@ export const useRichInput = (
     }
     return built;
     // attach / slash / pathAttach 每次 render 都是新对象、整个进 deps 等于不 memo；
-    // 这里只跟「真正影响结果的值」（正文 / 图 / 路径 / skill 引用）重建，
+    // 这里只跟「真正影响结果的值」（正文 / 图 / 路径 / 页面元素卡片 / skill 引用）重建，
     // 闭包读到的仍是同一次 render 的 hook 对象、值一致
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value, enablePaths, pathAttach.paths, attach.images, slash.references]);
+  }, [
+    value,
+    enablePaths,
+    enablePicks,
+    pathAttach.paths,
+    pickAttach.picks,
+    attach.images,
+    slash.references,
+  ]);
 
   const attachReset = attach.reset;
   const pathReset = pathAttach.reset;
+  const pickReset = pickAttach.reset;
   const slashReset = slash.reset;
   const attachReplace = attach.replaceAll;
   const pathReplace = pathAttach.replaceAll;
+  const pickReplace = pickAttach.replaceAll;
   const reset = useCallback(() => {
     setValue("");
     attachReset();
     pathReset();
+    pickReset();
     slashReset();
     // 发送成功才清快照：切任务/切页走 restore()、快照要留着回来用
     if (persist) clearAttachmentSnapshot(persist.scope, persist.id);
-  }, [setValue, attachReset, pathReset, slashReset, persist]);
+  }, [setValue, attachReset, pathReset, pickReset, slashReset, persist]);
 
   // 从持久化恢复全文（正文 + 图 + 路径）：切任务不重挂、mount 初值读不到新任务时调。
   // 跟 reset 的区别：不清快照、只读出来装回去；正文直接设 state（值本来就来自存储、
@@ -218,8 +247,11 @@ export const useRichInput = (
     if (!draftScope || !draftId) return;
     const text = loadDraft(draftScope, draftId);
     const snap = loadAttachmentSnapshot(draftScope, draftId);
+    // 页面元素卡片同样先读后清（enablePicks 才有；读出来的列表也守上限）
+    const picks = enablePicks ? loadDraftPicks(draftScope, draftId).slice(0, MAX_PICKS) : [];
     attachReset({ skipPersist: true });
     pathReset({ skipPersist: true });
+    pickReset({ skipPersist: true });
     slashReset();
     valueRef.current = text;
     setValueState(text);
@@ -231,14 +263,18 @@ export const useRichInput = (
       }
       if (snap.paths.length > 0) pathReplace([...snap.paths], { skipPersist: true });
     }
+    if (picks.length > 0) pickReplace(picks, { skipPersist: true });
   }, [
     draftScope,
     draftId,
+    enablePicks,
     attachReset,
     pathReset,
+    pickReset,
     slashReset,
     attachReplace,
     pathReplace,
+    pickReplace,
   ]);
 
   const pickPaths = pathAttach.pickPaths;
@@ -269,6 +305,9 @@ export const useRichInput = (
             ...(taskId ? { onPasteLongText } : {}),
           }
         : {}),
+      ...(enablePicks
+        ? { picks: pickAttach.picks, onRemovePick: pickAttach.removePick }
+        : {}),
     }),
     [
       value,
@@ -276,9 +315,12 @@ export const useRichInput = (
       slash,
       attach,
       enablePaths,
+      enablePicks,
       pathAttach.paths,
       pathAttach.removePath,
       pathAttach.picking,
+      pickAttach.picks,
+      pickAttach.removePick,
       onPickPaths,
       onPasteLongText,
       taskId,
@@ -294,6 +336,7 @@ export const useRichInput = (
     slash,
     attach,
     pathAttach,
+    pickAttach,
     payload,
     reset,
     restore,

@@ -2797,7 +2797,10 @@ describe("BrowserTab：截图与设备模拟 / 视图矩形互斥（并发截图
     expect(src).toMatch(/async #replayEmulation\(queued = false\) \{[\s\S]*?if \(queued\) await this\.#enqueueEmulation\(replay\);\s+else await replay\(\);/);
     expect(src).toContain("await this.#replayEmulation(queueReplay);");
     // 第十八轮 B5：只在「真的新 attach」那一支清欠账（紧跟 attach、同步、无 await）；全文件只有两处 #bgDirty.clear()——补发时标签页已关那一处 + 这一处
-    expect(src).toMatch(/async #attachDebugger\(\{ queueReplay = false \} = \{\}\) \{\s+const dbg = this\.wc\.debugger;\s+if \(!dbg\.isAttached\(\)\) \{\s+dbg\.attach\("1\.3"\);\s+this\.#bgDirty\.clear\(\);\s+\}/);
+    // 评审 r57 P3-4：同一支里紧接着换代（`debuggerEpoch += 1`）并清空 `scriptIds`——旧会话里注册的新文档脚本已随旧会话消失，旧编号作废（同步、无 await）
+    expect(src).toMatch(
+      /async #attachDebugger\(\{ queueReplay = false \} = \{\}\) \{\s+const dbg = this\.wc\.debugger;\s+if \(!dbg\.isAttached\(\)\) \{\s+dbg\.attach\("1\.3"\);\s+this\.#bgDirty\.clear\(\);\s+this\.debuggerEpoch \+= 1;\s+this\.scriptIds\.clear\(\);\s+\}/,
+    );
     expect(src.match(/#bgDirty\.clear\(\)/g)?.length).toBe(2);
     // attach 的顺序（第十一轮评审 P3-4）：主 frame 同步与输入锁在模拟重放（自愈时要排队等在飞的截图）之前
     expect(src).toMatch(/await this\.#syncMainFrameId\(\);\s+if \(this\.desiredIgnore\) await this\.#applyIgnore\(true\);[\s\S]*?await this\.#replayEmulation\(queueReplay\);/);
@@ -3312,12 +3315,32 @@ describe("BrowserTab：截图与设备模拟 / 视图矩形互斥（并发截图
       if (!fatalClean.has(f)) bad.push(`${f}：2026-11-27 新增的脚本，FATAL 出口必须在 exit 之前清理（不能登记进 FATAL_NO_CLEANUP_ALLOWLIST）`);
       if (f in FATAL_NO_CLEANUP_ALLOWLIST) bad.push(`${f}：不能在 FATAL_NO_CLEANUP_ALLOWLIST 里`);
     }
+    // 2026-12-04：tab-discard（标签页闲置回收的真 Electron e2e）两条退出路径（正常收尾 / 抛错）同样共用 cleanupTmp（先销毁窗口、再清 TMP），新脚本从一开始就不进白名单
+    for (const f of ["tab-discard.cjs"]) {
+      // 同 R22-5：新文件漏 `git add` 时本机目录里仍有、这条不会红，只有干净检出才红——先报「文件不存在」
+      if (!files.includes(f)) {
+        bad.push(`${f}：脚本文件不存在（新文件要手动 git add，漏 add 的干净检出会在这里红）`);
+        continue;
+      }
+      if (!fatalClean.has(f)) bad.push(`${f}：2026-12-04 新增的脚本，FATAL 出口必须在 exit 之前清理（不能登记进 FATAL_NO_CLEANUP_ALLOWLIST）`);
+      if (f in FATAL_NO_CLEANUP_ALLOWLIST) bad.push(`${f}：不能在 FATAL_NO_CLEANUP_ALLOWLIST 里`);
+    }
+    // 2026-12-06：cdp-script-ids（CDP 新文档脚本的编号 / detach → attach / 崩溃重载行为的真机哨兵；评审 r59 P3-1：由放在 /tmp 的一次性脚本改为入库）两条退出路径（正常收尾 / 抛错）同样共用 cleanupTmp（关 fixture 服务、销毁窗口、清 TMP），新脚本从一开始就不进白名单
+    for (const f of ["cdp-script-ids.cjs"]) {
+      // 同 R22-5：新文件漏 `git add` 时本机目录里仍有、这条不会红，只有干净检出才红——先报「文件不存在」
+      if (!files.includes(f)) {
+        bad.push(`${f}：脚本文件不存在（新文件要手动 git add，漏 add 的干净检出会在这里红）`);
+        continue;
+      }
+      if (!fatalClean.has(f)) bad.push(`${f}：2026-12-06 新增的脚本，FATAL 出口必须在 exit 之前清理（不能登记进 FATAL_NO_CLEANUP_ALLOWLIST）`);
+      if (f in FATAL_NO_CLEANUP_ALLOWLIST) bad.push(`${f}：不能在 FATAL_NO_CLEANUP_ALLOWLIST 里`);
+    }
     expect(bad).toEqual([]);
     // 精确对账（第十六轮评审 P3-B3：此前 `>= 30` 容忍丢 4 处）。新增 / 删除脚本或清理点要同步改这几个数；匹配写坏了也会在这里红，而不是「没扫到 = 没问题」
-    expect(sites, "e2e 脚本里 fs.rmSync( 的调用点总数（r7-local-html 有 2 处：TMP + 两个小文件的循环；r14-mock-fulfill-probe 的 cleanupTmp 只有 1 处定义、3 处调用（两个正常收尾 + FATAL）；第十八轮 B5 新增 bg-override-reattach 1 处；第十八轮 R-1 给 12 个脚本加 FATAL 清理走各自的 cleanupTmp、没有新增站点（2026-11-27 删了一次性探针 e2-p1-notif-probe / v5-dialog-probe，各减 1 处；同批误删的 exit-chain-e2e / v4-devtools-probe 第 32 轮评审后已恢复）；第二十一轮新增 r21-mic-prompt 1 处，在 cleanupAll 里；2026-11-25 新增 clear-login-data / user-incognito-tab / history-signals 各 1 处，在各自的 cleanupTmp 里；2026-11-27 新增 r22-slides-viewer 1 处，在 cleanupTmp 里）").toBe(51);
-    expect(withSites.size, "含 fs.rmSync( 的脚本数").toBe(50);
-    expect(mkdtempUsers.size, "用 mkdtempSync 的脚本数（都在上面的清理名单里）").toBe(50);
-    expect(fatalClean.size, "FATAL 出口会在 exit 之前清理的脚本数 = R-1 的 12 个 + capture-emulation-race + bg-override-reattach + r7-local-html（R20-19）+ r21-mic-prompt（第二十一轮，三条退出路径共用 cleanupAll）+ clear-login-data + user-incognito-tab + history-signals（2026-11-25，正常收尾 / 抛错两条出口共用 cleanupTmp）+ r22-slides-viewer（2026-11-27，同样共用 cleanupTmp）（其余 30 个登记在 FATAL_NO_CLEANUP_ALLOWLIST）").toBe(20);
+    expect(sites, "e2e 脚本里 fs.rmSync( 的调用点总数（r7-local-html 有 2 处：TMP + 两个小文件的循环；r14-mock-fulfill-probe 的 cleanupTmp 只有 1 处定义、3 处调用（两个正常收尾 + FATAL）；第十八轮 B5 新增 bg-override-reattach 1 处；第十八轮 R-1 给 12 个脚本加 FATAL 清理走各自的 cleanupTmp、没有新增站点（2026-11-27 删了一次性探针 e2-p1-notif-probe / v5-dialog-probe，各减 1 处；同批误删的 exit-chain-e2e / v4-devtools-probe 第 32 轮评审后已恢复）；第二十一轮新增 r21-mic-prompt 1 处，在 cleanupAll 里；2026-11-25 新增 clear-login-data / user-incognito-tab / history-signals 各 1 处，在各自的 cleanupTmp 里；2026-11-27 新增 r22-slides-viewer 1 处，在 cleanupTmp 里；2026-12-04 新增 tab-discard 1 处，在 cleanupTmp 里；2026-12-06 新增 cdp-script-ids 1 处，在 cleanupTmp 里）").toBe(53);
+    expect(withSites.size, "含 fs.rmSync( 的脚本数").toBe(52);
+    expect(mkdtempUsers.size, "用 mkdtempSync 的脚本数（都在上面的清理名单里）").toBe(52);
+    expect(fatalClean.size, "FATAL 出口会在 exit 之前清理的脚本数 = R-1 的 12 个 + capture-emulation-race + bg-override-reattach + r7-local-html（R20-19）+ r21-mic-prompt（第二十一轮，三条退出路径共用 cleanupAll）+ clear-login-data + user-incognito-tab + history-signals（2026-11-25，正常收尾 / 抛错两条出口共用 cleanupTmp）+ r22-slides-viewer（2026-11-27，同样共用 cleanupTmp）+ tab-discard（2026-12-04，同样共用 cleanupTmp）+ cdp-script-ids（2026-12-06，同样共用 cleanupTmp）（其余 30 个登记在 FATAL_NO_CLEANUP_ALLOWLIST）").toBe(22);
     expect(Object.keys(FATAL_NO_CLEANUP_ALLOWLIST).length + fatalClean.size, "FATAL 白名单 + 会清的 = 全部建临时目录的脚本").toBe(mkdtempUsers.size);
     // R-1 的两处不在 `.catch` 里的提前失败出口，机器认不全，单独钉：manager-pick 的「找不到 view」早退、page-scripts 的 watchdog 超时——都要先清再 exit，退出码不变
     const mgrPick = readSource("scripts/browser-e2e/manager-pick-e2e.cjs");

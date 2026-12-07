@@ -81,7 +81,7 @@ export const PUT = async (req: Request, { params }: Ctx) => {
       return errorResponse("text 不能为空");
     }
     if (body.text.trim().length > 20000) {
-      return errorResponse("text 过长（最多 20000 字）");
+      return errorResponse("text 过长（最多 20000 字；页面元素卡片的内容也算在内）");
     }
     itemId = body.itemId.trim();
     text = body.text.trim();

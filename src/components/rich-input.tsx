@@ -55,6 +55,7 @@ import { useComposerSession } from "@/components/composer-session";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { ImageThumb } from "@/components/ui/image-preview";
+import { PickChip } from "@/components/pick-chip";
 import { pathBasename } from "@/lib/path-utils";
 import type { UseImageAttachReturn } from "@/hooks/use-image-attach";
 
@@ -91,6 +92,12 @@ export interface RichInputProps {
   onRemovePath?: (p: string) => void;
   onPickPaths?: (mode: "file" | "folder") => void;
   picking?: false | "file" | "folder";
+  /**
+   * 页面元素卡片（内置浏览器点选的结果）：每项是一块原文，上下文行里画成一张 chip、点开看全文，不进正文。
+   * 不传 / 空 = 没有。
+   */
+  picks?: string[];
+  onRemovePick?: (block: string) => void;
   /**
    * 粘贴超长纯文本 → 转路径附件（父组件调 paste-text API + addAbsPath）。
    * 不传 = 超长文本仍正常插入编辑器；失败应返 false 让编辑器把原文插回。
@@ -140,6 +147,8 @@ export const RichInput = ({
   onRemovePath,
   onPickPaths,
   picking = false,
+  picks,
+  onRemovePick,
   onPasteLongText,
   boxHeight = null,
   boxContainerRef,
@@ -186,8 +195,9 @@ export const RichInput = ({
 
   const images = attach?.images ?? [];
   const pathList = paths ?? [];
-  // 上下文行只剩图 / 路径（skill / @ 已内联进文本、不再单独占一行）
-  const hasContextRow = images.length > 0 || pathList.length > 0;
+  const pickList = picks ?? [];
+  // 上下文行只剩页面元素卡片 / 图 / 路径（skill / @ 已内联进文本、不再单独占一行）
+  const hasContextRow = images.length > 0 || pathList.length > 0 || pickList.length > 0;
 
   return (
     <div
@@ -208,9 +218,17 @@ export const RichInput = ({
       {/* 外壳 slot：拖柄 / 警示条 / 排队条 / 工作目录行 */}
       {header}
 
-      {/* 上下文行：图缩略 + 路径 chips（skill / @ 已内联、不在这里） */}
+      {/* 上下文行：页面元素卡片 + 图缩略 + 路径 chips（skill / @ 已内联、不在这里）。
+          页面元素排最前：发给 AI 的文本里它在用户那句话之前，截图缩略（同一次点选自动附的）紧跟在它后面 */}
       {hasContextRow && (
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-3.5 pt-1.5">
+          {pickList.map((block) => (
+            <PickChip
+              key={block}
+              block={block}
+              onRemove={onRemovePick ? () => onRemovePick(block) : undefined}
+            />
+          ))}
           {images.map((img, i) => (
             <ImageThumb
               key={img.id}

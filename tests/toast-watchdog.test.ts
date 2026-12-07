@@ -244,6 +244,23 @@ describe("startToastWatchdog（轮询）", () => {
     stop();
   });
 
+  it("墙钟被回拨（这一轮的时刻比上一轮还早：校时 / 手动改时间）：按挂起处理、从这一轮重数——计时起点不会落到「未来」、也不用等时钟追平（评审 r46 P3-3）", () => {
+    const t = toastOf("a");
+    const dismiss = vi.fn();
+    const stop = startToastWatchdog({ getToasts: () => [t], dismiss, isHidden: () => false, isHovered: () => false });
+    vi.advanceTimersByTime(2_000); // 它已经显示了 2 秒
+    // 系统时钟往回拨了 1 小时：定时器照常触发，但这一轮的 now 比上一轮还小
+    vi.setSystemTime(Date.now() - 60 * 60_000);
+    vi.advanceTimersByTime(TOAST_WATCHDOG_POLL_MS);
+    expect(dismiss).not.toHaveBeenCalled();
+    // 从回拨后的这一轮重数：软限之前不关、到点才关（没有这条判据时，起点在 1 小时后的「未来」，这里永远等不到）
+    vi.advanceTimersByTime(SOFT - 1);
+    expect(dismiss).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(dismiss).toHaveBeenCalledWith("a");
+    stop();
+  });
+
   it("挂起判据：隔了 pollMs × 倍数之内（主线程只是短暂卡了一下）不当挂起，照常累计", () => {
     const t = toastOf("a");
     const dismiss = vi.fn();

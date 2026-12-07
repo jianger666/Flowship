@@ -242,9 +242,14 @@ describe("UI 接线（review 🟡 修复）", () => {
 
   it("定时触发的 user_reply：气泡与粘顶头用同一份展示文本；最后一条是它时不给「重新生成」（否则样板 / 备忘被当成用户的话重发）", () => {
     const rows = src("src/components/tasks/event-stream/rows.tsx");
-    expect(rows).toContain("userReplyDisplayText(ev)");
+    // 气泡取 userReplyBody（正文 + 页面元素块）、粘顶头 / 大纲取 userReplyDisplayText（块收成一个标签）：
+    // 两者都从同一个 userReplyShownText 出发——定时 / 飞书群的去噪判定只在那里一份
+    expect(rows).toContain("userReplyBody(ev)");
     expect(rows).toContain("isScheduleUserReply(ev)");
-    expect(rows).not.toContain("cleanGroupQuestionText"); // 去噪逻辑只在 userReplyDisplayText 里一份
+    expect(rows).not.toContain("cleanGroupQuestionText"); // 去噪逻辑只在 chat-stream-display 里一份
+    const display = src("src/lib/chat-stream-display.ts");
+    expect(display).toMatch(/userReplyDisplayText = \(ev: UserReplyLike\): string =>\s*summarizePickBlocks\(userReplyShownText\(ev\)\)/);
+    expect(display).toMatch(/userReplyBody = \(ev: UserReplyLike\): SplitPickBlocks =>\s*splitPickBlocks\(userReplyShownText\(ev\)\)/);
     const stream = src("src/components/tasks/event-stream.tsx");
     expect(stream).toContain("const canRegenerateFromLastUserReply = !!lastUserReply && !isScheduleUserReply(lastUserReply);");
     expect(stream).toMatch(/!isRunning &&\s*canRegenerateFromLastUserReply &&\s*item\.id === lastAssistantId/);

@@ -30,7 +30,8 @@ export const CHOICE_RESTORED_NOTE = "已恢复为保存前的值";
 
 /**
  * 单选 / 步进类字段：被服务端拒绝 / 重试放弃之后回滚成已保存的值（R20-10；评审点名前 7 个，`meegleProject` 是同类的下拉选择、一并处理）。
- * 对应的控件：提供方 / 默认模型（选择器）、IDE / 链接打开方式 / 角色 / 提交快捷键（选项按钮）、标签页上限（5–60 的有界数字框，失焦提交）、飞书项目空间（下拉）。
+ * 对应的控件：提供方 / 默认模型（选择器）、IDE / 链接打开方式 / 角色 / 提交快捷键（选项按钮）、标签页上限（5–60 的有界数字框，失焦提交）、闲置标签页回收档位（下拉）、飞书项目空间（下拉）。
+ * 「始终保持活动的站点」是文本框里整块编辑的清单，不在此列（回滚会吃掉用户刚输入的内容）。
  */
 export const CHOICE_FIELDS: ReadonlySet<string> = new Set([
   "provider",
@@ -40,6 +41,7 @@ export const CHOICE_FIELDS: ReadonlySet<string> = new Set([
   "userRole",
   "submitShortcut",
   "browserMaxTabs",
+  "browserTabSaver",
   "meegleProject",
 ]);
 

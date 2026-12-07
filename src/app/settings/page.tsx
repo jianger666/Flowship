@@ -38,11 +38,13 @@ import { Separator } from "@/components/ui/separator";
 import { useSettings } from "@/hooks/use-settings";
 import { useModels } from "@/hooks/use-models";
 import { useApiKeyInfo } from "@/hooks/use-api-key-info";
+import { normalizeBrowserTabSaver } from "@/lib/browser-tab-saver";
 import { getSettings } from "@/lib/local-store";
 import { describeSettingsUnreadable } from "@/lib/settings-unreadable";
 import { describeSettingsLoadFailure } from "@/lib/settings-load-state";
 import { describeRetryPending } from "@/lib/settings-retry-pending";
 import { createScrollSpy, type ScrollSpy } from "@/lib/settings-scroll-end";
+import { scrollAnchorIntoContainer } from "@/lib/scroll-anchor";
 import {
   CURSOR_PROVIDER_ID,
   DEFAULT_MEEGLE_PROJECT,
@@ -201,7 +203,9 @@ const SettingsPage = () => {
     const el = document.getElementById(id);
     if (!el) return;
     scrollSpy.navigate(focus);
-    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    // 只滚主区自己：scrollIntoView 会连带滚外壳（body 是 h-screen overflow-hidden，用户滚不动、脚本照样能滚）——
+    // 点「仓库」这类最靠下的项，主区滚到底也对不齐顶部，浏览器就接着拽外壳：整个应用被往上拽、可视区只剩一截
+    scrollAnchorIntoContainer(el);
     setHighlightId(id);
     window.setTimeout(() => setHighlightId(null), 1600);
   }, [scrollSpy]);
@@ -613,6 +617,12 @@ const SettingsPage = () => {
                 }
                 maxTabs={settings.browserMaxTabs ?? 20}
                 onMaxTabsChange={(v) => saveFieldValue("browserMaxTabs", v)}
+                tabSaver={normalizeBrowserTabSaver(settings.browserTabSaver)}
+                onTabSaverChange={(v) => saveFieldValue("browserTabSaver", v)}
+                tabSaverKeepAlive={settings.browserTabSaverKeepAlive ?? []}
+                onTabSaverKeepAliveChange={(v) =>
+                  saveFieldValue("browserTabSaverKeepAlive", v)
+                }
               />
             </CardContent>
           </Card>,

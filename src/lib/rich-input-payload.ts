@@ -7,12 +7,17 @@
  * hook 里而完全测不到。挪到 lib 后可以直接单测。
  */
 
+import { joinPickBlocks } from "@/lib/pick-blocks";
 import { MAX_SKILL_REFS } from "@/lib/protocol-signals";
 import type { ImagePayload } from "@/lib/task-store";
 
 /** 提交时要交给 API 的四件套（空的一律 undefined、直接进 body 不用再判） */
 export interface RichInputPayload {
-  /** 用户原文（已 trim）。skill / 文件引用以 `/name`、`@rel/path` 内联其中 */
+  /**
+   * 用户原文（已 trim）。skill / 文件引用以 `/name`、`@rel/path` 内联其中。
+   * 挂着「页面元素」卡片时，卡片原文拼在最前面（块在前、用户的话在后、之间空一行，见 lib/pick-blocks）——
+   * 发给 AI 的文本因此与「拾取结果直接摊在输入框里」时逐字节相同，通道 / 重发 / 落盘都不用认识卡片。
+   */
   text: string;
   images?: ImagePayload[];
   /** 原生 picker 选的文件 / 目录绝对路径 */
@@ -27,6 +32,8 @@ export interface BuildRichInputPayloadInput {
   images: ImagePayload[];
   /** 路径附件（调用方在 enablePaths=false 时给空数组） */
   paths: readonly string[];
+  /** 挂着的「页面元素」卡片原文（缺省 / 空 = 没有）；会拼在正文前面，见 {@link RichInputPayload.text} */
+  picks?: readonly string[];
   /** 正文里解析出的 skill 引用（顺序即出现顺序） */
   skillRefs: ReadonlyArray<{ name: string; absPath: string }>;
 }
@@ -52,7 +59,7 @@ export const buildRichInputPayload = (
   const refs = input.skillRefs.slice(0, MAX_SKILL_REFS);
   return {
     payload: {
-      text: input.value.trim(),
+      text: joinPickBlocks(input.picks ?? [], input.value.trim()),
       images: input.images.length > 0 ? input.images : undefined,
       attachments: input.paths.length > 0 ? [...input.paths] : undefined,
       skillRefs:

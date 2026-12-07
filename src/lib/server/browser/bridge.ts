@@ -32,7 +32,9 @@ import {
   type BrowserRequestOptions,
 } from "./types";
 import {
+  normalizeBrowserKeepAlive,
   normalizeBrowserMaxTabs,
+  normalizeBrowserTabSaver,
   refreshBrowserSettings,
   onBrowserSettingsChange,
   toBrowserConfig,
@@ -424,6 +426,9 @@ export const createBrowserBridge = (
       trustLoopbackCerts: cfg.trustLoopbackCerts !== false,
       networkBodyRead: cfg.networkBodyRead !== false,
       maxTabs: normalizeBrowserMaxTabs(cfg.maxTabs),
+      // 闲置标签回收：内存优化、不是权限——老调用方没传就不带这个键（主进程沿用当前值），不替它定档；带了就规整（档位只认枚举、清单去重 / 限条数）
+      ...(cfg.tabSaver !== undefined ? { tabSaver: normalizeBrowserTabSaver(cfg.tabSaver) } : {}),
+      ...(Array.isArray(cfg.tabSaverKeepAlive) ? { tabSaverKeepAlive: normalizeBrowserKeepAlive(cfg.tabSaverKeepAlive) } : {}),
       // 电脑操作：「放开」型，只认显式 true（老调用方没传 = 关）。主进程那头也是同口径，不认就当关
       desktopEnabled: cfg.desktopEnabled === true,
       desktopLockedAccess: cfg.desktopLockedAccess === true,

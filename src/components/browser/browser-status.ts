@@ -29,9 +29,19 @@ export const TOOLTIP_TEXT_MAX = 300;
  */
 export const INCOGNITO_TAB_HINT = "无痕标签页：独立的内存档案，不共享登录态，关闭即销毁；AI 仍可看到并操作它";
 
-/** tab 的 Tooltip 文本：基础文本（标题 / 地址，已 clipOneLine）+ 无痕说明。非无痕原样返回 */
-export const tabTooltipText = (base: string, incognito: boolean | undefined): string =>
-  incognito === true ? (base ? `${base}（${INCOGNITO_TAB_HINT}）` : INCOGNITO_TAB_HINT) : base;
+/**
+ * 闲置回收后的标签页说明：tab 条的 Tooltip 文本与读屏文案共用。用户看到的是带「月亮」徽章的标签，这句话告诉他为什么、点开会怎样。
+ * 回收 = 结束这个标签的渲染进程释放内存（标题 / 图标 / 地址都还在）；点开时自动重新加载，页面里没保存的状态会重置。
+ */
+export const DISCARDED_TAB_HINT = "已回收：为省内存释放了这个页面，点开会自动重新加载";
+
+/** tab 的 Tooltip 文本：基础文本（标题 / 地址，已 clipOneLine）+ 无痕说明 + 已回收说明（各自成立才追加）。都不成立原样返回 */
+export const tabTooltipText = (base: string, incognito: boolean | undefined, discarded?: boolean): string => {
+  const notes = [incognito === true ? INCOGNITO_TAB_HINT : "", discarded === true ? DISCARDED_TAB_HINT : ""].filter(Boolean);
+  if (notes.length === 0) return base;
+  const joined = notes.join("；");
+  return base ? `${base}（${joined}）` : joined;
+};
 
 export type StatusBarModel =
   /** 还没有会话：不画状态条（空状态由面板自己的提示承担） */

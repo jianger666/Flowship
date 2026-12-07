@@ -128,6 +128,11 @@ export interface BrowserTabInfo {
   emulation?: string | null;
   /** 无痕标签（契约 §15 A6）：内存 partition，关闭即销毁 */
   incognito?: boolean;
+  /**
+   * 闲置回收：这个标签的渲染进程已被回收以省内存（只在为真时带）。URL / 标题还在；下次 AI 操作它或用户点开它时会自动重新加载，
+   * 页面里没保存的状态（元素 ref、展开的菜单、输入中的内容）届时已重置。
+   */
+  discarded?: boolean;
 }
 
 export interface BrowserActivityEntry {
@@ -177,6 +182,13 @@ export interface BrowserConfig {
   networkBodyRead?: boolean;
   /** 契约 §15 C6：标签页上限（5–60，缺省 20） */
   maxTabs?: number;
+  /**
+   * 闲置标签页回收档位（off / balanced / aggressive）。缺省 = 不改主进程当前值（主进程出厂 balanced）；主进程再校验一遍枚举（坏值回 balanced）。
+   * 这是内存优化、不是权限，所以不像放开型开关那样「没传 = 关」。
+   */
+  tabSaver?: "off" | "balanced" | "aggressive";
+  /** 「始终保持活动」的站点（规整后的 host / host:port，含子域）：命中的标签永不回收。缺省 = 不改；主进程再规整一遍（去重 / 限 50 条 / 丢非法项） */
+  tabSaverKeepAlive?: string[];
   /** 电脑操作总开关（设置 `computerUse`）：只认显式 true，缺省 = 关；主进程侧二次校验 */
   desktopEnabled?: boolean;
   /** 电脑操作「锁屏时也能用」（设置 `computerUseLockedAccess`）：只认显式 true，缺省 = 关 */

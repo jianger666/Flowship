@@ -17,8 +17,16 @@ import {
   resolveStickyTurn,
   shouldCollapseUserMessage,
   shouldShowTurnDivider,
+  userReplyBody,
   userReplyDisplayText,
 } from "@/lib/chat-stream-display";
+import {
+  PICK_UNTRUSTED_END_NOTICE,
+  PICK_UNTRUSTED_NOTICE,
+  composePickedText,
+} from "@/components/browser/pick-compose";
+import type { PickedElement } from "@/lib/browser-bridge-types";
+import { joinPickBlocks } from "@/lib/pick-blocks";
 import type { TaskEvent } from "@/lib/types";
 
 // 最小事件构造：只填判定用到的字段
@@ -133,6 +141,76 @@ describe("userReplyDisplayText / isScheduleUserReply：user_reply 给人看的�
     expect(userReplyDisplayText({})).toBe("");
     expect(isScheduleUserReply({})).toBe(false);
     expect(isScheduleUserReply({ meta: { source: "feishu" } })).toBe(false);
+  });
+});
+
+describe("页面元素块（内置浏览器点选的结果）在 user_reply 展示里的两种形态", () => {
+  const pickedEl = (name: string): PickedElement => ({
+    url: "https://example.com/orders/1",
+    title: "订单详情",
+    selector: "main > button.primary",
+    role: "button",
+    name,
+    outerHTML: "<button>修改</button>",
+    text: "修改",
+    rect: { x: 0, y: 0, width: 10, height: 10 },
+    reactSource: { file: "/Users/me/worktrees/crm-web/src/pages/track/index.tsx", line: 7, component: "TrackPage" },
+  });
+  const block = composePickedText(pickedEl("修改 Billing 国家"));
+  const wire = joinPickBlocks([block], "这里为什么不对");
+
+  it("userReplyDisplayText（粘顶轮次头 / 大纲）：十几行样板收成一个标签，不把选择器 / 源码路径 / HTML 带进单行场景", () => {
+    const shown = userReplyDisplayText({ text: wire });
+    expect(shown).toBe("［页面元素：修改 Billing 国家］\n这里为什么不对");
+    for (const leak of ["摘自网页", "引用页面元素", "选择器", "/Users/me", "<button", "网页内容到此结束"]) {
+      expect(shown).not.toContain(leak);
+    }
+  });
+
+  it("只发了卡片（没写字）：只剩标签，不是空串（粘顶头 / 大纲不会显示成空行）", () => {
+    expect(userReplyDisplayText({ text: joinPickBlocks([block], "") })).toBe("［页面元素：修改 Billing 国家］");
+  });
+
+  it("userReplyBody（气泡）：正文只剩用户自己的话，块原文原样交给卡片（点开看到的就是发出去的字节）", () => {
+    const body = userReplyBody({ text: wire });
+    expect(body.text).toBe("这里为什么不对");
+    expect(body.blocks).toEqual([block]);
+    // 块原文逐字节 = composePickedText 的输出（含首 / 末行标记）
+    expect(body.blocks[0]!.split("\n")[0]).toBe(PICK_UNTRUSTED_NOTICE);
+    expect(body.blocks[0]!.split("\n").at(-1)).toBe(PICK_UNTRUSTED_END_NOTICE);
+  });
+
+  it("气泡的折叠判定只算正文：一个块十几行也不会把「就一句话」的消息折叠成「显示更多」", () => {
+    expect(block.split("\n").length).toBeGreaterThan(USER_MSG_COLLAPSE_LINES);
+    expect(shouldCollapseUserMessage(wire)).toBe(true); // 摊开算会折叠（旧行为的问题所在）
+    expect(shouldCollapseUserMessage(userReplyBody({ text: wire }).text)).toBe(false);
+  });
+
+  it("没有块的普通消息：两种形态都原样（不 trim、不改写）", () => {
+    for (const text of ["你好", "  前后有空格  ", "多行\n\n文本\n", ""]) {
+      expect(userReplyDisplayText({ text })).toBe(text);
+      expect(userReplyBody({ text })).toEqual({ text, blocks: [] });
+    }
+  });
+
+  it("与定时去噪同源：定时触发的展示文本是 AI 留的话，不会被当成带块的消息", () => {
+    expect(
+      userReplyBody({ text: "[SCHEDULE_FIRED id=a]\n样板", meta: { source: "schedule", scheduleMessage: "查 CI" } }),
+    ).toEqual({ text: "查 CI", blocks: [] });
+  });
+
+  it("粘顶头（resolveStickyTurn）拿到的是收成标签后的文本，普通轮次不受影响", () => {
+    const items = [
+      { id: "u1", kind: "user_reply", text: wire },
+      { id: "a1", kind: "assistant_message", text: "回答" },
+      { id: "u2", kind: "user_reply", text: "普通问题" },
+      { id: "a2", kind: "assistant_message", text: "回答二" },
+    ];
+    expect(resolveStickyTurn(items, 1)).toEqual({
+      id: "u1",
+      text: "［页面元素：修改 Billing 国家］\n这里为什么不对",
+    });
+    expect(resolveStickyTurn(items, 3)).toEqual({ id: "u2", text: "普通问题" });
   });
 });
 

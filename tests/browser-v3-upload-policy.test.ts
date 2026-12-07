@@ -20,6 +20,8 @@ import {
   type UploadPolicyEnv,
 } from "@/lib/server/browser/upload-policy";
 
+import { saveDirFor } from "../electron-app/browser/ops/read.mjs";
+
 import { PLATFORM_SHAPE_VECTORS, SENSITIVE_VECTORS, SHAPE_VECTORS } from "./helpers/browser-v3-vectors";
 
 type FakeEntry = { size?: number; dir?: boolean };
@@ -86,8 +88,13 @@ describe("checkUploadPaths", () => {
     "/Users/me/.ssh/id_rsa": { size: 5 },
     "/data/flowship/tasks/t1/uploads": { dir: true },
     "/data/flowship/tasks/t1/uploads/p.png": { size: 9 },
+    "/data/flowship/tasks/t1/browser-saves": { dir: true },
+    "/data/flowship/tasks/t1/browser-saves/20261205-173000-page.png": { size: 9 },
+    "/data/flowship/tasks/t1/browser-saves-old/20261205-173000-page.png": { size: 9 },
+    "/data/flowship/tasks/t1/browser-traces/trace.json": { size: 9 },
     "/data/flowship/tasks/t1/meta.json": { size: 9 },
     "/data/flowship/tasks/t2/uploads/q.png": { size: 9 },
+    "/data/flowship/tasks/t2/browser-saves/20261205-173000-page.png": { size: 9 },
     "/Work/proj": { dir: true },
     "/Work/proj/a.txt": { size: 1 },
   };
@@ -95,13 +102,16 @@ describe("checkUploadPaths", () => {
     "/tmp": "/private/tmp", // macOS：/tmp 是 /private/tmp 的符号链接
     "/work/proj/link-out.txt": "/etc/hosts",
     "/work/proj/link-ssh.txt": "/Users/me/.ssh/id_rsa",
+    // browser-saves 里被放了指向本任务 meta.json / 别的任务存档的链接：路径本身在豁免目录里，realpath 之后不在
+    "/data/flowship/tasks/t1/browser-saves/to-meta.png": "/data/flowship/tasks/t1/meta.json",
+    "/data/flowship/tasks/t1/browser-saves/to-other.png": "/data/flowship/tasks/t2/browser-saves/20261205-173000-page.png",
   };
   const fsx = makeFs({ ...files, "/work/proj/link-ssh.txt": { size: 5 } }, links);
   const env = (over: Partial<UploadPolicyEnv> = {}): UploadPolicyEnv => ({
     platform: "darwin",
-    allowedRoots: ["/work/proj", "/tmp", "/Users/me/Downloads", "/data/flowship/tasks/t1/uploads"],
+    allowedRoots: ["/work/proj", "/tmp", "/Users/me/Downloads", "/data/flowship/tasks/t1/uploads", "/data/flowship/tasks/t1/browser-saves"],
     dataRoots: ["/data/flowship"],
-    allowedUnderData: ["/data/flowship/tasks/t1/uploads"],
+    allowedUnderData: ["/data/flowship/tasks/t1/uploads", "/data/flowship/tasks/t1/browser-saves"],
     ...over,
   });
   const check = (paths: unknown, over: Partial<UploadPolicyEnv> = {}) => checkUploadPaths(paths, env(over), fsx);
@@ -124,8 +134,22 @@ describe("checkUploadPaths", () => {
     expect(v).toEqual({ ok: true, files: [{ path: "/private/tmp/report.pdf", name: "report.pdf", size: 2048 }] });
   });
 
-  it("下载目录（含 Flowship-browser 子目录）放行", async () => {
+  it("下载目录（含老版本 browser_save 留下的 Flowship-browser 子目录）放行", async () => {
     await expect(check(["/Users/me/Downloads/Flowship-browser/page.pdf"])).resolves.toMatchObject({ ok: true });
+  });
+
+  it("本任务的 browser-saves（browser_save 的落点）放行；别的任务的、同任务的 browser-traces 等内部产物仍按数据目录规则拒", async () => {
+    await expect(check(["/data/flowship/tasks/t1/browser-saves/20261205-173000-page.png"])).resolves.toMatchObject({ ok: true });
+    await rejected(["/data/flowship/tasks/t2/browser-saves/20261205-173000-page.png"], "blacklist", /数据目录/, { allowedRoots: ["/data/flowship"] });
+    await rejected(["/data/flowship/tasks/t1/browser-traces/trace.json"], "blacklist", /数据目录/, { allowedRoots: ["/data/flowship"] });
+  });
+
+  it("browser-saves 豁免不外溢：同前缀的兄弟目录拒；里面指向 meta.json / 别的任务存档的符号链接按 realpath 也拒", async () => {
+    await rejected(["/data/flowship/tasks/t1/browser-saves-old/20261205-173000-page.png"], "blacklist", /数据目录/);
+    for (const linkPath of ["/data/flowship/tasks/t1/browser-saves/to-meta.png", "/data/flowship/tasks/t1/browser-saves/to-other.png"]) {
+      const v = await check([linkPath]);
+      expect(v.ok, linkPath).toBe(false);
+    }
   });
 
   it("不在白名单：拒绝文案说明规则并告诉怎么办", async () => {
@@ -243,7 +267,7 @@ describe("resolveUploadEnv：白名单根目录的来源", () => {
   });
   const opts = { tmpdir: "/var/folders/xx/T", homedir: "/Users/me", platform: "darwin" };
 
-  it("工作目录 / 仓库 / worktree 容器 / 任务 uploads+workspace / 临时目录 / 下载目录", async () => {
+  it("工作目录 / 仓库 / worktree 容器 / 任务 uploads+workspace+browser-saves / 临时目录 / 下载目录", async () => {
     const e = await resolveUploadEnv("t1", { ...opts, source: source() });
     expect(e.allowedRoots).toEqual(
       expect.arrayContaining([
@@ -253,13 +277,21 @@ describe("resolveUploadEnv：白名单根目录的来源", () => {
         "/wt/t1",
         "/data/tasks/t1/uploads",
         "/data/tasks/t1/workspace",
+        "/data/tasks/t1/browser-saves",
         "/var/folders/xx/T",
         "/tmp",
         "/Users/me/Downloads",
       ]),
     );
     expect(e.dataRoots).toEqual(["/data"]);
-    expect(e.allowedUnderData).toEqual(["/data/tasks/t1/uploads", "/data/tasks/t1/workspace"]);
+    expect(e.allowedUnderData).toEqual(["/data/tasks/t1/uploads", "/data/tasks/t1/workspace", "/data/tasks/t1/browser-saves"]);
+  });
+
+  it("server 侧豁免的 browser-saves 目录与主进程 saveDirFor 的落点是同一个位置（两边各写一份字面量，钉住不漂）", async () => {
+    const userData = "/ud";
+    const e = await resolveUploadEnv("t1", { ...opts, source: source({ taskDataDir: (id) => path.join(userData, "data", "tasks", id) }) });
+    expect(e.allowedUnderData).toContain(saveDirFor(userData, "t1"));
+    expect(e.allowedRoots).toContain(saveDirFor(userData, "t1"));
   });
 
   it("不用 task.workCwd 这种可能很宽的公共父目录", async () => {
@@ -267,9 +299,16 @@ describe("resolveUploadEnv：白名单根目录的来源", () => {
     expect(e.allowedRoots).not.toContain("/repos");
   });
 
-  it("任务不存在 / 读取失败：退回 uploads + workspace + 临时目录 + 下载目录，不抛", async () => {
+  it("任务不存在 / 读取失败：退回 uploads + workspace + browser-saves + 临时目录 + 下载目录，不抛", async () => {
     const none = await resolveUploadEnv("tX", { ...opts, source: source({ getTask: async () => null }) });
-    expect(none.allowedRoots).toEqual(["/data/tasks/tX/uploads", "/data/tasks/tX/workspace", "/var/folders/xx/T", "/tmp", "/Users/me/Downloads"]);
+    expect(none.allowedRoots).toEqual([
+      "/data/tasks/tX/uploads",
+      "/data/tasks/tX/workspace",
+      "/data/tasks/tX/browser-saves",
+      "/var/folders/xx/T",
+      "/tmp",
+      "/Users/me/Downloads",
+    ]);
     const boom = await resolveUploadEnv("tX", {
       ...opts,
       source: source({

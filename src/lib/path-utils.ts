@@ -209,6 +209,9 @@ export const parsePathSegments = (s: string): ParsedPathSegments | null => {
   return { path: m[1], segments };
 };
 
+const MAX_RELATIVE_PATH_LIKE_LENGTH = 200;
+const MAX_ABSOLUTE_PATH_LIKE_LENGTH = 400;
+
 /**
  * 判断 inline code 内容像不像「文件路径」
  *
@@ -217,7 +220,9 @@ export const parsePathSegments = (s: string): ParsedPathSegments | null => {
  *   - 路径部分不能含反引号 / 引号（这些通常是表达式不是路径）
  *   - **空格**：相对路径仍拒绝（`a b/c.ts` / 表达式更常见）；**绝对路径放行**
  *     （mac `~/Library/Application Support/...` 常态、产物里常出现）
- *   - 长度合理（< 200、避免误判超长字符串）
+ *   - 长度合理（相对路径 ≤ 200、绝对路径 ≤ 400，避免误判超长字符串）：绝对路径更宽是因为任务数据目录里的产物
+ *     （`…/Application Support/fe-ai-flow/data/tasks/<taskId>/browser-saves/<时间戳>-<名字>.png`）光前缀就一百多字符，
+ *     名字稍长就破 200，聊天里 AI 给出的保存路径就不再是可点链接了（评审 r54 P2-2）
  *   - 末尾的行号后缀（含 `:20-88, 189-210` 这种逗号 + 空格多段）**不影响**识别——
  *     先剥掉再判断、空格校验只作用于剥完后的路径部分（否则多段行号引用整条丢失链接）
  *
@@ -225,12 +230,13 @@ export const parsePathSegments = (s: string): ParsedPathSegments | null => {
  * 用户切「原文」视图能看到原始 path、复制粘贴也是 plain string、下游兼容。
  */
 export const looksLikePath = (s: string): boolean => {
-  if (!s || s.length > 200) return false;
+  if (!s || s.length > MAX_ABSOLUTE_PATH_LIKE_LENGTH) return false;
   const { path } = parsePathWithLine(s);
   if (/"|'|`/.test(path)) return false;
   // Windows 反斜杠路径（`D:\a\b.java` / `src\foo.ts`）归一化后按同一套规则判
   const normalized = normalizeSeparators(path);
   if (!normalized.includes("/")) return false;
+  if (s.length > MAX_RELATIVE_PATH_LIKE_LENGTH && !isAbsolutePathLike(normalized)) return false;
   // 相对路径含空格多半不是干净路径；绝对路径（含 Application Support）允许空格
   if (/\s/.test(path) && !isAbsolutePathLike(normalized)) return false;
   const lastSeg = normalized.slice(normalized.lastIndexOf("/") + 1);

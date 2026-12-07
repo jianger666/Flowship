@@ -12,6 +12,9 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { clipByCodePoints } from "@/lib/clip-text";
+import { summarizePickBlocks } from "@/lib/pick-blocks";
+
 import { Agent, resolveProviderIdForCreate } from "./agent-backend";
 
 import {
@@ -55,15 +58,12 @@ export const sanitizeGeneratedChatTitle = (raw: string): string | null => {
   t = t.replace(/[。.!！?？]+$/u, "").trim();
   if (!t) return null;
   if (TITLE_INSTRUCTION_ECHO.test(t)) return null;
-  if (t.length > TITLE_MAX_CHARS) t = t.slice(0, TITLE_MAX_CHARS);
+  t = clipByCodePoints(t, TITLE_MAX_CHARS); // 按码点截：UTF-16 的 slice 会把 emoji 劈成孤立代理项
   return t;
 };
 
 const buildTitlePrompt = (firstMessage: string): string => {
-  const clipped =
-    firstMessage.length > FIRST_MESSAGE_MAX_CHARS
-      ? firstMessage.slice(0, FIRST_MESSAGE_MAX_CHARS)
-      : firstMessage;
+  const clipped = clipByCodePoints(firstMessage, FIRST_MESSAGE_MAX_CHARS);
   // 指令在前、用户原文在后：自定义模型更不容易把末行说明复读成标题
   return (
     `请为下面这条用户消息生成一个不超过 12 个字的中文标题。只输出标题本身，不要解释、不要复述本段说明、不要引号、不要标点结尾。\n\n` +
@@ -122,7 +122,9 @@ const runGenerateChatTitle = async (
   const task = await getTask(taskId);
   if (!task || task.titleAutoPending !== true) return;
 
-  const text = firstMessage.trim();
+  // 页面元素块（内置浏览器点选的结果，几百到几千字给 AI 看的样板）先收成 `［页面元素：名称］` 标签：
+  // 不然前 500 字全是块、用户自己的话（排在块后面）被截掉，标题就是照着样板起的，与用户想说的无关
+  const text = summarizePickBlocks(firstMessage).trim();
   if (!text) return;
 
   let outcome: PromptOutcome;

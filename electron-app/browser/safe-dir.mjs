@@ -39,10 +39,13 @@ const assertRealDir = (fs, p, label, { isRoot }) => {
  * 确保 `dir` 存在且安全（见文件头）；返回规范化后的绝对路径。不安全时抛 Error（中文，不含完整路径）。
  * @param {string} dir 目标目录
  * R6-37：`create: false` 用于「读 / 导出已有目录」——任何一级不存在就把 ENOENT 原样抛出（不创建），其余校验（符号链接 / 属主 / 0700 / 前缀）不变。
- * @param {{ fs?: typeof nodeFs, root?: string, label?: string, create?: boolean }} [opts]  root 缺省取 dir 的父目录（即 `tasks/<taskId>`）；label 只用于错误文案；create 缺省 true
+ * `createRoot: false`（评审 r54）：root（任务目录）本身不存在时也把 ENOENT 抛出、**不替它 `mkdir -p`**，root 之下的各级照常创建。
+ * browser_save 用它：「任务目录必须已存在」靠调用方先 `lstat` 一次是有竞态的——任务恰好在 `lstat` 与这里之间被删，
+ * 缺省的 `mkdir -p` 会把一个没有 meta 的空壳任务目录重建出来。
+ * @param {{ fs?: typeof nodeFs, root?: string, label?: string, create?: boolean, createRoot?: boolean }} [opts]  root 缺省取 dir 的父目录（即 `tasks/<taskId>`）；label 只用于错误文案；create / createRoot 缺省 true
  * @returns {string}
  */
-export const ensureSafeDir = (dir, { fs = nodeFs, root, label = "目录", create = true } = {}) => {
+export const ensureSafeDir = (dir, { fs = nodeFs, root, label = "目录", create = true, createRoot = true } = {}) => {
   if (typeof dir !== "string" || dir === "") throw new Error(`${label} 路径为空`);
   const resolved = nodePath.resolve(dir);
   const rootR = nodePath.resolve(root ?? nodePath.dirname(resolved));
@@ -51,7 +54,7 @@ export const ensureSafeDir = (dir, { fs = nodeFs, root, label = "目录", create
   try {
     fs.lstatSync(rootR);
   } catch (err) {
-    if (err?.code !== "ENOENT" || !create) throw err;
+    if (err?.code !== "ENOENT" || !create || !createRoot) throw err;
     fs.mkdirSync(rootR, { recursive: true, mode: 0o700 });
   }
   assertRealDir(fs, rootR, "任务目录", { isRoot: true });

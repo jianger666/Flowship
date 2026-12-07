@@ -26,10 +26,18 @@
  *
  * 撞上**别人**发起的 stop（注入回 phase=stopping）：app 来源的条目按 stop 的清队语义处理——不放回、落「未送达」卡；
  * 群来源（group_owner）照常放回，stop 结束后送达。注入没来得及回 stopping、编排结束时才发现别人刚点过停止
- * （世代号变了 / 正处在 stop·删除的收尾窗口，比如插话刚因用户停止而作废、HTTP 仍回 200）同样处理——
+ * （世代号变了 / 正处在 stop·删除·归档的收尾窗口，比如插话刚因用户停止而作废、HTTP 仍回 200）同样处理——
  * 暂存区里的 app 来源条目躲过了那次 stop 的清队，原样放回会在停止之后被重放成一次意外的新 run。
- * 这类「别人的停止」另有两道前置复查：等 drain 锁的轮询结束、刚拿到暂存时（任务已在停止 / 删除 / 归档收尾 → 原样放回、不往下走），
- * 以及我们自己要调 stop 之前（别人已经停过了 → 不再自己调 stop，免得与那次合并后把「别人的停止」当成自己的吞掉、再把这条发出去）。
+ * 归档（finalizing）按停止算（评审 r56 P3-1；此前按「重开」那样原样放回）：它的清队 `clearTalkQueue(taskId)`（task-runner）不带 onlySources——**整队清、群来源也在内**，
+ * 而且是**静默**的、不落卡；从占住 finalizing 到 revokeTaskOps / 清队之间还隔着一次真正的 await（取消定时 `cancelSchedulesWithNotice`，要写盘；
+ * 关浏览器会话 `closeBrowserSession` 是同步 void，不算），这段窗口比看上去长——窗口内放回的 app 条目不是随后被那次清队静默清掉（既没发出也没提示），
+ * 就是清队已经跑完、残留到取消归档之后被重放。所以这里替它落那张「未送达」卡（卡上写「已停止」对归档不算贴切，但至少让用户知道有几条没发出去）。
+ * 群来源条目照放回（stop 本来就不清它们，这里与别人的停止同口径）；它们在归档里同样会被整队静默清掉，那是归档清队本身的既有行为，这里不替它们落卡（评审 r57 P3-1）。
+ * finalizing 只有归档（要清隔离工作区的任务）会占——`beginChatLifecycle(…, "finalizing")` 全仓只有 task-runner 一处；
+ * 重开（reopening）既不 revoke 也不清队，放回的条目留在队里照常等下一轮。
+ * 这类「别人的停止」另有两道前置复查：等 drain 锁的轮询结束、刚拿到暂存时（停止 / 删除 → 原样放回、不往下走，让它们自己的清队去处理并落它们的卡；
+ * 归档 → 如上落卡；重开 → 原样放回），以及我们自己要调 stop 之前（别人已经停过了 / 在删除 / 在归档 → 不再自己调 stop，免得与那次合并后
+ * 把「别人的停止」当成自己的吞掉、再把这条发出去；任务在重开收尾 → 同样不自己调 stop，但那不是停止：原样放回、回 409，不落「已停止」卡）。
  * 反过来，我们自己调的 stop（含它抛错）不算别人的停止：它之后（无论成败）世代号重取，抛错时条目全部放回。
  */
 
@@ -122,6 +130,13 @@ const defaultDeps: TalkSendNowDeps = {
   noteSteerCancelled: (taskId, item) => noticeTalkQueueSendNowDropped(taskId, [item]),
   getOpGen: (id) => getTaskOpGeneration(id),
 };
+
+/**
+ * 「别人的停止」类的收尾相位：停止 / 删除 / 归档（评审 r56 P3-1）。重开（reopening）不在此列——它既不 revoke 也不清队。
+ * 归档的清队静默、不落卡，所以由这里（而不是等它的清队）替暂存区里躲过清队的 app 条目落「未送达」卡。
+ */
+const isStopLikePhase = (phase: ChatLifecyclePhase | null): boolean =>
+  phase === "stopping" || phase === "deleting" || phase === "finalizing";
 
 const goneResponse = (): Response =>
   errorResponse("这条消息已经送出或被移除", 409, { code: TALK_QUEUE_GONE_CODE });
@@ -239,10 +254,21 @@ export const sendQueuedTalkMessageNow = async (
   const { item, rest } = begun;
   // 开头那次 lifecycle 检查在上面等 drain 锁的轮询（最久 3 秒）之前：期间别人可能刚点了停止 / 删除 / 归档。
   // begin 若恰好夹在那次 stop 的 revoke 与清队之间，刚救进暂存区的 app 来源条目就躲过了它的清队（暂存区不在 queues 里）。
-  // 所以成功拿到之后再复查一次：不往下注入，原样放回、让对方的清队去处理（app 来源的由它清 + 落「已停止，N 条未送达」卡，群来源它本就保留）。
-  // 此刻放回是安全的：lifecycle 非空时入队被同一道闸挡着，暂存区里的一定是它之前就排着的条目
+  // 所以成功拿到之后再复查一次：不往下注入。停止 / 删除：原样放回、让对方的清队去处理（app 来源的由它清 + 落「已停止，N 条未送达」卡，群来源它本就保留）；
+  // 归档：它的清队整队静默清（不分来源、不落卡），放回去的 app 条目要么被它静默清掉、要么清队已跑完而残留——所以这里替它落「未送达」卡；群来源照放回
+  // （与别人的停止同口径；它们随归档整队清掉是归档自己的既有行为，不替它们落卡，评审 r56 P3-1 / r57 P3-1）；
+  // 重开：原样放回。此刻放回是安全的：lifecycle 非空时入队被同一道闸挡着，暂存区里的一定是它之前就排着的条目
   const lifeAfterBegin = deps.getLifecycle(taskId);
   if (lifeAfterBegin !== null) {
+    if (lifeAfterBegin === "finalizing") {
+      const dropped = [item, ...rest].filter((e) => isStopClearedTalkSource(e.source));
+      endTalkQueueSendNow(taskId, {
+        putBack: isStopClearedTalkSource(item.source) ? undefined : item,
+        rest: rest.filter((e) => !isStopClearedTalkSource(e.source)),
+      });
+      if (dropped.length > 0) await noticeDroppedBestEffort(taskId, dropped);
+      return lifecycleBlockedResponse(lifeAfterBegin);
+    }
     endTalkQueueSendNow(taskId, { putBack: item, rest });
     return lifecycleBlockedResponse(lifeAfterBegin);
   }
@@ -290,12 +316,19 @@ export const sendQueuedTalkMessageNow = async (
       const fresh = await deps.getTask(taskId);
       if (!fresh) return errorResponse("not_found", 404);
       // 调 stop 之前先看一眼：从暂存到现在（注入 + 读任务，可能几百毫秒）别人若已经点了停止（世代号变了）或任务正处在
-      // 停止 / 删除 / 归档的收尾，就不再自己调 stop——stop 会与那次合并，随后我们把世代号重取成新值，
-      // 「别人点了停止」就被吞掉，紧接着的再注入还会在停止之后把这条当新消息发出去。按「撞上别人的停止」处理（下面同一个分支）
+      // 停止 / 删除的收尾，就不再自己调 stop——stop 会与那次合并，随后我们把世代号重取成新值，
+      // 「别人点了停止」就被吞掉，紧接着的再注入还会在停止之后把这条当新消息发出去。按「撞上别人的停止」处理（下面同一个分支）。
+      // 归档（finalizing）按停止算（评审 r56 P3-1）：它的清队是静默的、不落卡，而占住 finalizing 到 revokeTaskOps / 清队之间隔着一次取消定时的写盘 await——
+      // 放回去的 app 条目要么被它静默清掉、要么清队已跑完而残留到取消归档之后被重放，所以与别人的停止同判：不自己调 stop、app 条目不放回、落卡。
+      // 重开（reopening）不是停止（评审 r46 P3-1）：同样不自己调 stop（会与那次收尾撞车），但不丢条目、不落「已停止」卡——重开不 revoke 也不清队，
+      // 原样放回、留在队里（与开头那次 lifecycle 检查同口径）
       const lifeBeforeStop = deps.getLifecycle(taskId);
-      if (lifeBeforeStop !== null || getOpGen(taskId) !== opGen) {
+      const stoppedByOthers = isStopLikePhase(lifeBeforeStop) || getOpGen(taskId) !== opGen;
+      if (stoppedByOthers) {
         res = lifecycleBlockedResponse(lifeBeforeStop ?? "stopping");
         conflict = "stopping";
+      } else if (lifeBeforeStop !== null) {
+        res = lifecycleBlockedResponse(lifeBeforeStop);
       } else {
         try {
           await deps.stop(fresh);
@@ -330,10 +363,10 @@ export const sendQueuedTalkMessageNow = async (
     // 暂存区里 app 来源的条目（本是为躲「我们自己」那次 stop 救出来的）也就躲掉了别人的这次 stop，原样放回的话，
     // 会在停止之后被 drain 重放成一次意外的新 run。按停止语义处理：app 来源的不放回、落「未送达」卡；群来源的照放回。
     // 最容易撞上的窗口：插话分支里 steer 因用户停止而作废（注入仍回 200、气泡已落盘），这里紧接着就跑。
-    // 判据：世代号变了（stop / DELETE 的第一步 revokeTaskOps），或此刻正处在 stop / 删除的收尾窗口（那次 stop 的清队还没跑到 / 刚跑完）
+    // 判据：世代号变了（stop / DELETE / 归档的第一步 revokeTaskOps），或此刻正处在 stop / 删除 / 归档的收尾窗口（那次清队还没跑到 / 刚跑完；
+    // 归档占住 finalizing 到 revoke 之间还有一次取消定时的写盘 await，只比世代号会漏掉这一段，见头注释）
     const phase = deps.getLifecycle(taskId);
-    const stoppedMeanwhile =
-      getOpGen(taskId) !== opGen || phase === "stopping" || phase === "deleting";
+    const stoppedMeanwhile = getOpGen(taskId) !== opGen || isStopLikePhase(phase);
     const droppedByStop: TalkQueueStoredItem[] = [];
     if (stoppedMeanwhile) {
       if (putBack && isStopClearedTalkSource(putBack.source)) {

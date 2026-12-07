@@ -31,7 +31,10 @@ import { EmptyHint } from "@/components/ui/empty-hint";
 import { Tooltip } from "@/components/ui/tooltip";
 import { LoadingState } from "@/components/ui/loading-state";
 import { summarize } from "@/components/tasks/event-stream/utils";
+import { PickChipList } from "@/components/pick-chip";
 import { useDialog } from "@/hooks/use-dialog";
+import { usePickAwareDraft } from "@/hooks/use-pick-aware-draft";
+import { summarizePickBlocks } from "@/lib/pick-blocks";
 import {
   QUEUE_ARRIVAL_RETRY_MS,
   queueEditDraftToSave,
@@ -126,7 +129,9 @@ export const QueueBanner = ({
   const [sendingNow, setSendingNow] = useState<ReadonlySet<string>>(new Set());
   // 行内编辑态：id → 草稿文本（null = 不在编辑）
   const [editingId, setEditingId] = useState<string | null>(null);
+  // 草稿是**原文**（页面元素块 + 用户的话）；编辑框里块拆成卡片、textarea 只放用户的话，保存时拼回原文
   const [editDraft, setEditDraft] = useState("");
+  const pick = usePickAwareDraft(editDraft, setEditDraft);
   const [savingEdit, setSavingEdit] = useState(false);
   // 点「编辑」后取完整正文飞行中的 id（loadEditText 是异步的；期间该行按钮 disabled）
   const [loadingEditId, setLoadingEditId] = useState<string | null>(null);
@@ -303,7 +308,7 @@ export const QueueBanner = ({
    * 保存时这条已经送出（gone）→ 退出编辑并说一声：用户的改动没有生效，别让他以为发出去的是改后的。
    */
   const handleSaveEdit = (row: QueueRow) => {
-    const text = queueEditDraftToSave(editDraft, row.allowEmptyEdit === true);
+    const text = queueEditDraftToSave(pick.finalText, row.allowEmptyEdit === true);
     if (text === null) return;
     // 正在编辑的行恰好被暂存（为另一条的「立即发送」让位）：服务端会按「已不在队里」拒，
     // 但这条并没有送出——不能走下面 gone 的「已经送出」提示。留在编辑态，等窗口结束再存。
@@ -397,9 +402,17 @@ export const QueueBanner = ({
                         {row.prefix}
                       </div>
                     ) : null}
+                    <PickChipList
+                      blocks={pick.blocks}
+                      onRemove={savingEdit ? undefined : pick.removeBlock}
+                      side="bottom"
+                      chipClassName="bg-background"
+                      className="mb-1"
+                    />
                     <textarea
-                      value={editDraft}
-                      onChange={(e) => setEditDraft(e.target.value)}
+                      ref={pick.textareaRef}
+                      value={pick.words}
+                      onChange={(e) => pick.onWordsChange(e.target.value)}
                       rows={2}
                       autoFocus
                       disabled={savingEdit}
@@ -455,7 +468,9 @@ export const QueueBanner = ({
                         {row.prefix}
                       </div>
                     ) : null}
-                    <Tooltip content={row.text}>
+                    {/* 页面元素块（内置浏览器点选的结果，十几行样板）收成一个 ［页面元素：xxx］ 标签；
+                        编辑框（handleStartEdit）装的仍是 row.text 原文，块在编辑行里拆成卡片（usePickAwareDraft） */}
+                    <Tooltip content={summarizePickBlocks(row.text)}>
                       <span
                         className={
                           row.prefix
@@ -463,7 +478,7 @@ export const QueueBanner = ({
                             : "block truncate text-xs"
                         }
                       >
-                        {summarize(row.text) || "（纯附件消息）"}
+                        {summarize(summarizePickBlocks(row.text)) || "（纯附件消息）"}
                       </span>
                     </Tooltip>
                   </div>

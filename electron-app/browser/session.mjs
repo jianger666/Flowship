@@ -165,6 +165,8 @@ export class BrowserSession {
     });
     /** 契约 §15.1：增强包 E2 各模块的会话级私有状态（key = 模块名）。模块自己负责清理（会话销毁时 `destroy()` 会调用各项的 `dispose?.()`） */
     this.ext = new Map();
+    /** AI 经手而被唤醒的标签 `[{ tabId, host }]`（见 {@link getTab} / {@link takeRevived}）：manager 的 dispatch 取走并附在结果里，让 AI 知道页面的临时状态已重置 */
+    this.revivedNotes = [];
   }
 
   /** 控制权（idle / ai / user）。所有赋值点都经这个 setter，变化时通知 {@link onControllerChange} 的监听者（监听者出错只记日志） */
@@ -226,8 +228,14 @@ export class BrowserSession {
     return this.tabs.find((t) => t.id === this.activeTabId) ?? null;
   }
 
-  /** 取 tab：缺省 = 激活 tab；找不到抛 TAB_NOT_FOUND */
-  getTab(tabId) {
+  /**
+   * 取 tab：缺省 = 激活 tab；找不到抛 TAB_NOT_FOUND。
+   * 取用 = 使用：默认会 `touch`（闲置回收从此刻重新计时），tab 若已被闲置回收则顺手开始唤醒（预热；op 自己的 `ensureCdp` 会等它）。
+   * - `touch: false`：只是找一下、不算使用（关标签页——不能为了关它先把它复活）；
+   * - `announce: false`：用户自己的操作（在面板里点开标签页）——唤醒了也不登记给 AI（登记了 AI 会在不相干的下一条结果里收到莫名其妙的提示）。
+   * 所有调用方要么是 AI 的 op、要么是用户的显式操作，没有后台轮询走这里（所以不会因为 UI 刷新而让闲置时间永远清零）。
+   */
+  getTab(tabId, { touch = true, announce = true } = {}) {
     const id = tabId === undefined || tabId === null || tabId === "" ? this.activeTabId : String(tabId);
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab) {
@@ -236,11 +244,123 @@ export class BrowserSession {
         tabId ? `没有标签页 ${tabId}（当前：${this.tabs.map((t) => t.id).join("、") || "无"}）` : "当前没有标签页",
       );
     }
+    if (touch) this.#touchAndWake(tab, announce);
     return tab;
+  }
+
+  /** 标记使用；已被回收的开始唤醒（fire-and-forget，失败由后续命令自己报错），并按需登记给 AI */
+  #touchAndWake(tab, announce) {
+    tab.touch?.();
+    if (tab.discarded !== true || typeof tab.wake !== "function") return;
+    if (announce && !this.revivedNotes.some((n) => n.tabId === tab.id)) {
+      this.revivedNotes.push({ tabId: tab.id, host: hostLabel(tab.url) });
+    }
+    void tab.wake().catch(() => {});
+  }
+
+  /** 取走（并清空）这段时间里「AI 经手而被唤醒」的标签 `[{ tabId, host }]`；没有则空数组 */
+  takeRevived() {
+    if (this.revivedNotes.length === 0) return [];
+    const notes = this.revivedNotes;
+    this.revivedNotes = [];
+    return notes;
   }
 
   listTabs() {
     return this.tabs.map((t) => t.info(t.id === this.activeTabId));
+  }
+
+  // ───────────────────────── 闲置回收（Memory Saver，策略见 tab-lifecycle.mjs） ─────────────────────────
+
+  /**
+   * 会话级的回收豁免（对本会话所有标签都成立）。拿不准一律当「不能收」。
+   * - busy：有 AI 动作在飞；ask：AI 正在等用户回答；prompt：有等待用户处理的认证 / 证书 / 权限 / 审批提示。
+   */
+  #sessionDiscardBlockers() {
+    const b = [];
+    if (this.activeOps > 0) b.push("busy");
+    if (this.ask) b.push("ask");
+    try {
+      if (this.prompts.size() > 0) b.push("prompt");
+    } catch {
+      b.push("prompt");
+    }
+    return b;
+  }
+
+  /**
+   * 针对某个标签的会话级豁免：
+   * - 弹窗关系（`window.opener` 保留的那种，tab.popup）：弹窗与它的来源页共用渲染进程，收一个会连带另一个；
+   * - 元素拾取进行中的那个标签；
+   * - 各模块（录制 / 性能追踪…）在会话私有状态上声明的 `blocksDiscard(tab)`（返回非空串 = 这个标签有进行中的测量，不能收）。
+   */
+  #tabDiscardBlockers(tab) {
+    const b = [];
+    if (tab.popup === true) b.push("popup");
+    if (this.tabs.some((t) => t !== tab && t.popup === true && t.opener === tab.id)) b.push("has-popup");
+    if (this.pick && this.pick.tabId === tab.id) b.push("pick");
+    for (const v of this.ext.values()) {
+      try {
+        const r = v?.blocksDiscard?.(tab);
+        if (r) b.push(String(r));
+      } catch {
+        b.push("ext-error");
+      }
+    }
+    return b;
+  }
+
+  /** 这个标签此刻是不是正显示给用户（面板挂着、且是激活标签）；前台标签永不回收 */
+  #isVisible(tab) {
+    return this.attached && tab.id === this.activeTabId;
+  }
+
+  /**
+   * 回收调度用的快照，每个标签一项（字段见 tab-lifecycle.mjs 的 planDiscards；`discard()` 返回 `{ ok, reason? }`、不抛）。
+   * blockers 汇总标签自己的、会话级的、针对该标签的三类豁免；没有 `discardBlockers` 的 tab（测试里的假 tab）一律当「不能收」。
+   */
+  lifecycleSnapshot() {
+    if (this.destroyed) return [];
+    const sessionBlockers = this.#sessionDiscardBlockers();
+    return this.tabs.map((tab) => {
+      // 快照时刻的「最近使用」戳：调度器按它做的决定，探测时拿它核对（同一轮里排在后面的标签，快照之后才被用过也能当场认出来）
+      const stamp = tab.lastUsedAt;
+      return {
+        key: `${this.taskId}:${tab.id}`,
+        taskId: this.taskId,
+        tabId: tab.id,
+        url: tab.url,
+        discarded: tab.discarded === true,
+        visible: this.#isVisible(tab),
+        lastUsedAt: stamp,
+        pid: typeof tab.osPid === "function" ? tab.osPid() : 0,
+        blockers: [
+          ...(typeof tab.discardBlockers === "function" ? tab.discardBlockers() : ["unsupported"]),
+          ...sessionBlockers,
+          ...this.#tabDiscardBlockers(tab),
+        ],
+        discard: () => this.#discardTab(tab, stamp),
+      };
+    });
+  }
+
+  /**
+   * 回收一个标签：探测（异步）→ 同步复核会话级条件 → 动手（同步）。探测期间 AI / 用户用了它，或会话进入忙碌 / 它变成前台，都放弃。
+   * 复核与动手之间没有 await，所以不会在「复核通过」之后又被用上。
+   * @param {object} tab
+   * @param {number} [expectStamp] 快照时刻的 lastUsedAt（见 {@link lifecycleSnapshot}）；已经变了 = 快照之后被用过，探测直接放弃
+   */
+  async #discardTab(tab, expectStamp) {
+    if (typeof tab.probeForDiscard !== "function" || typeof tab.discardNow !== "function") return { ok: false, reason: "unsupported" };
+    const probe = await tab.probeForDiscard(expectStamp);
+    if (!probe.ok) return probe;
+    if (this.destroyed || !this.tabs.includes(tab)) return { ok: false, reason: "gone" };
+    if (this.#isVisible(tab)) return { ok: false, reason: "visible" };
+    const why = [...this.#sessionDiscardBlockers(), ...this.#tabDiscardBlockers(tab)];
+    if (why.length > 0) return { ok: false, reason: why[0] };
+    const r = tab.discardNow(probe);
+    if (r.ok) this.#changed();
+    return r;
   }
 
   #changed() {
@@ -602,6 +722,10 @@ export class BrowserSession {
   #activate(tab) {
     const prev = this.activeTab;
     this.activeTabId = tab.id;
+    // 切前台 = 使用：新前台标签重新计时、被回收的要复活（马上要显示给用户）；刚离开前台的标签从此刻开始算闲置（用户刚还在看它）
+    tab.touch?.();
+    if (prev && prev !== tab) prev.touch?.();
+    if (tab.discarded === true && typeof tab.wake === "function") void tab.wake().catch(() => {});
     if (this.pick && this.pick.tabId !== tab.id) this.#endPick();
     if (!this.attached) return;
     const win = this.host.getMainWindow();
@@ -610,8 +734,9 @@ export class BrowserSession {
     tab.moveToMain(win, this.bounds, !this.covered);
   }
 
-  selectTab(tabId) {
-    const tab = this.getTab(tabId);
+  /** byUser：用户在面板里点开标签页（唤醒了也不登记给 AI，见 {@link getTab}）；AI 的 switch 不传 */
+  selectTab(tabId, { byUser = false } = {}) {
+    const tab = this.getTab(tabId, { announce: !byUser });
     if (tab.id !== this.activeTabId) {
       this.#activate(tab);
       this.#changed();
@@ -621,7 +746,8 @@ export class BrowserSession {
 
   /** 关 tab：关光后自动补一个空白页，保证会话始终有激活 tab */
   async closeTab(tabId) {
-    const tab = this.getTab(tabId);
+    // 关标签不算使用：已被回收的标签不能为了关它先复活一遍
+    const tab = this.getTab(tabId, { touch: false });
     const url = tab.url;
     await this.#removeTab(tab, { destroy: true, url, summary: `关闭了标签页${url ? `：${hostLabel(url)}` : ""}` });
   }
@@ -680,7 +806,12 @@ export class BrowserSession {
     }
     this.attached = true;
     const tab = this.activeTab;
-    if (tab) tab.moveToMain(win, bounds, !this.covered);
+    if (tab) {
+      // 面板挂上 = 激活标签要显示给用户：重新计时，被回收的立刻复活
+      tab.touch?.();
+      if (tab.discarded === true && typeof tab.wake === "function") void tab.wake().catch(() => {});
+      tab.moveToMain(win, bounds, !this.covered);
+    }
     this.#changed();
   }
 
@@ -697,6 +828,8 @@ export class BrowserSession {
     this.covered = false;
     this.coverSeq += 1; // 作废在途的 setCovered(true)（见 setCovered 的序号令牌）
     for (const t of this.tabs) t.moveToParking(this.host.getParkingWindow());
+    // 离开视口的这一刻开始算闲置：用户刚还在看着它，闲置不能从上一次 AI 取用的时间算起
+    this.activeTab?.touch?.();
     this.#changed();
   }
 
@@ -802,7 +935,11 @@ export class BrowserSession {
    * 对话框（契约 §14.1）：动作进行中该 tab 弹出 JS 对话框 → 与动作竞速，对话框先到就让动作带 `dialog` 字段提前结束；
    * tab 上本来就有未处理的对话框 → 不执行动作，直接带 `dialog` + `notExecuted` 返回（opts.allowPendingDialog / raceDialog:false 可关）。
    *
-   * @param {{ op: string, tabId?: string, needsTab?: boolean, signal?: AbortSignal, allowPendingDialog?: boolean, raceDialog?: boolean }} opts
+   * 坐标类动作（`opts.coordinates`：mouse / 不带 ref 的 touch）：标签刚被回收后由这次 / 之前未经 AI 确认的操作唤醒时拒绝执行——
+   * 页面是重新加载的，AI 手里的坐标来自回收之前的画面（ref 类动作在重载后统一 REF_STALE，坐标没有这层保护，只能在这里拦）。
+   * 拒绝不吞「已唤醒」登记：AI 用一次成功的 screenshot / snapshot 取走它（结果里带 `revived`）之后，再按新画面的坐标重试即可。
+   *
+   * @param {{ op: string, tabId?: string, needsTab?: boolean, signal?: AbortSignal, allowPendingDialog?: boolean, raceDialog?: boolean, coordinates?: boolean }} opts
    * @param {(ctx: object) => Promise<any>} fn
    */
   runAction(opts, fn) {
@@ -813,6 +950,12 @@ export class BrowserSession {
       this.#assertAiAllowed();
       const needsTab = opts.needsTab !== false;
       const tab = needsTab ? this.getTab(opts.tabId) : null;
+      if (opts.coordinates === true && tab && this.revivedNotes.some((n) => n.tabId === tab.id)) {
+        throw new BrowserError(
+          "BAD_ARGS",
+          `标签页 ${tab.id} 刚从闲置回收中恢复（页面已重新加载），之前看到的坐标可能已经对不上：请先 browser_screenshot（或 browser_snapshot）确认现在的画面，再按新位置重试`,
+        );
+      }
       if (opts.signal?.aborted) throw opts.signal.reason;
       // 页面上已经有个没处理的对话框时，渲染进程被它阻塞，任何 CDP 派发都会挂住：不执行动作，直接把对话框交还给调用方
       // （server 的 renderAction 据此提示「先用 browser_dialog 处理」）。notExecuted 让文案能说清「这次动作没做」。

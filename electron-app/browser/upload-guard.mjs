@@ -175,7 +175,7 @@ export const checkUploadShape = (p, { platform = process.platform } = {}) => {
  * @param {string} p 路径（原样与 realpath 后的各调一次）
  * @param {{ dataRoots?: string[], allowedUnderData?: string[] }} [opts]
  *   dataRoots：Flowship 数据目录（userData / FLOWSHIP_DATA_DIR）；
- *   allowedUnderData：数据目录内的豁免子目录（本任务自己的 uploads / workspace，那是产品给 AI 存附件 / 产物的地方），
+ *   allowedUnderData：数据目录内的豁免子目录（本任务自己的 uploads / workspace / browser-saves，那是产品给 AI 存附件 / 产物 / 保存页面的地方），
  *   只豁免「数据目录」这一条规则，凭据类规则仍然生效。
  * @returns {{ rule: "dir" | "file" | "data", message: string } | null}
  */
@@ -268,7 +268,7 @@ const sameSizeAndMtime = (before, now) => {
  *
  * 已知限制：FUSE / SMB / 部分网络盘的 `ino` 可能每次 stat 都不同（动态分配），这类盘上会被误拒（报「文件标识变化」）——
  * 这是 fail-closed 的取舍，没有可靠办法在不放宽 TOCTOU 防护的前提下区分「ino 不稳」与「真被换了」；遇到时让 AI 重试
- * 或把文件复制到本机磁盘再上传（server 侧白名单本来就只放工作目录 / 临时目录 / 下载目录，通常在本机盘）。
+ * 或把文件复制到本机磁盘再上传（server 侧白名单本来就只放工作目录 / 任务数据目录里的 uploads / workspace / browser-saves / 临时目录 / 下载目录，通常在本机盘）。
  *
  * 局限（写在这里免得被当成「彻底解决」）：Chromium 拿到路径后是**稍后**才真正读文件内容的，
  * 本函数只能把「校验 → 使用」之间的窗口缩到一次 CDP 往返；彻底消除要把校验过的文件先复制到私有临时目录再上传。

@@ -6,6 +6,12 @@
  */
 
 import { cleanGroupQuestionText } from "@/lib/group-qa";
+import {
+  copyableUserText,
+  splitPickBlocks,
+  summarizePickBlocks,
+  type SplitPickBlocks,
+} from "@/lib/pick-blocks";
 import type { TaskEvent } from "@/lib/types";
 
 // ---------- user_reply 的展示文本 / 来源 ----------
@@ -27,8 +33,11 @@ export const isScheduleUserReply = (ev: { meta?: Record<string, unknown> | null 
  * - 飞书群里属主自己的消息：剥掉喂给 agent 的内部前缀（`[群消息·来自 X]` 等）；
  * - 其余原文。
  * 只改展示：重发 / 编辑仍用原 `text`（前缀是给 agent 的上下文，原样重发语义才对）。
+ *
+ * 页面元素块（内置浏览器点选的结果，见 lib/pick-blocks）还在这一层里；各处按需要的形态取：
+ * 气泡要把块画成卡片 → {@link userReplyBody}；一两行的地方（粘顶轮次头 / 大纲）→ {@link userReplyDisplayText}。
  */
-export const userReplyDisplayText = (ev: UserReplyLike): string => {
+const userReplyShownText = (ev: UserReplyLike): string => {
   const text = typeof ev.text === "string" ? ev.text : "";
   if (isScheduleUserReply(ev)) {
     const body = typeof ev.meta?.scheduleMessage === "string" ? ev.meta.scheduleMessage.trim() : "";
@@ -37,6 +46,20 @@ export const userReplyDisplayText = (ev: UserReplyLike): string => {
   if (ev.meta?.source === "feishu_group") return cleanGroupQuestionText(text) || text;
   return text;
 };
+
+/**
+ * user_reply 的**单行 / 短文本**展示（粘顶轮次头 / 大纲轨道 / 搜索摘要）：
+ * 页面元素块换成一个 `［页面元素：xxx］` 标签，不把十几行「摘自网页」样板带进只有一两行空间的地方。
+ */
+export const userReplyDisplayText = (ev: UserReplyLike): string =>
+  summarizePickBlocks(userReplyShownText(ev));
+
+/**
+ * user_reply 的**气泡**展示：正文（去掉页面元素块之后、折叠判定也只算它）+ 块列表（气泡里画成一张张只读卡片、点开看原文）。
+ * 与 {@link userReplyDisplayText} 同源（同一份定时 / 飞书群去噪判定），只是不把块摊成文字。
+ */
+export const userReplyBody = (ev: UserReplyLike): SplitPickBlocks =>
+  splitPickBlocks(userReplyShownText(ev));
 
 /**
  * 这条 user_reply 的正文要不要按 markdown 渲染：只有**飞书群里机器人发来的**才要。
@@ -81,6 +104,13 @@ export const extractDroppedTexts = (
 /** 放回输入框的文本：多条用空行隔开、顺序不变 */
 export const joinDroppedTexts = (texts: readonly string[]): string =>
   texts.join("\n\n");
+
+/**
+ * 「未送达」卡「复制」按钮复制的文本：只给用户自己的话，页面元素块（给 AI 看的样板）不带——
+ * 复制出去粘到哪都是一大堆。放回输入框走 {@link joinDroppedTexts} 的原文（composer 的 restore 会把块认回卡片）。
+ */
+export const joinDroppedTextsForCopy = (texts: readonly string[]): string =>
+  joinDroppedTexts(texts.map(copyableUserText));
 
 /** 把放回的内容前置到现有草稿前（同「引用追问」「编辑回退失败放回」的口径）：不覆盖用户正在写的东西 */
 export const prependRestoredToDraft = (prev: string, restored: string): string =>

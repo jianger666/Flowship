@@ -12,6 +12,7 @@
  * 数据 schema 看 src/lib/types.ts
  */
 
+import { BROWSER_TAB_SAVER_DEFAULT, normalizeBrowserKeepAlive, normalizeBrowserTabSaver } from "./browser-tab-saver";
 import { DEFAULT_MEEGLE_PROJECT, JUMP_IDES, USER_ROLES, CURSOR_PROVIDER_ID } from "./types";
 import type {
   ActionLayoutPref,
@@ -102,6 +103,9 @@ export const DEFAULT_SETTINGS: FeAiFlowSettings = {
   browserNetworkBodyRead: true,
   browserAdvancedTools: true,
   browserMaxTabs: 20,
+  // 内置浏览器：闲置标签页回收默认「标准」；保活站点默认空
+  browserTabSaver: BROWSER_TAB_SAVER_DEFAULT,
+  browserTabSaverKeepAlive: [],
   // 电脑操作：总开关与「锁屏时也能用」都默认关（只认显式 true）；开机密码不在 settings 里、只进系统钥匙串
   computerUse: false,
   computerUseLockedAccess: false,
@@ -137,6 +141,7 @@ const cloneDefaultSettings = (): FeAiFlowSettings => ({
   },
   disabledSkills: [...(DEFAULT_SETTINGS.disabledSkills ?? [])],
   disabledRules: [...(DEFAULT_SETTINGS.disabledRules ?? [])],
+  browserTabSaverKeepAlive: [...(DEFAULT_SETTINGS.browserTabSaverKeepAlive ?? [])],
   starredModels: { ...(DEFAULT_SETTINGS.starredModels ?? {}) },
   meegleProject: DEFAULT_SETTINGS.meegleProject
     ? { ...DEFAULT_SETTINGS.meegleProject }
@@ -324,6 +329,9 @@ export const normalizeSettings = (
       parsed.browserMaxTabs <= 60
         ? parsed.browserMaxTabs
         : 20,
+    // 闲置标签页回收：档位只认枚举（缺省 / 坏值 → 标准）、保活站点规整（与 server 的 parseBrowserSettings 同一份实现）
+    browserTabSaver: normalizeBrowserTabSaver(parsed.browserTabSaver),
+    browserTabSaverKeepAlive: normalizeBrowserKeepAlive(parsed.browserTabSaverKeepAlive),
     // 电脑操作两个开关：只认显式 true（缺省 / 坏值 → 关）
     computerUse: parsed.computerUse === true,
     computerUseLockedAccess: parsed.computerUseLockedAccess === true,

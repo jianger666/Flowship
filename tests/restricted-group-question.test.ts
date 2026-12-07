@@ -473,7 +473,12 @@ describe("需求群非属主受限答疑（与 task 运行状态机解耦）", (
     const boundary = prompt.slice(prompt.lastIndexOf("\n# 边界"));
     // 多出的这一句在「边界」里，且只讲事实
     expect(boundary).toContain("所有者给这个任务留过备注");
-    expect(boundary).toContain("不是没授权");
+    // 措辞是「别说没授权、也别说已批准」（评审 r47 P3-7）：这条通道看不到备注内容，不替所有者断言「已授权」——
+    // 「不是没授权」会让提问者以为请求已获批，可备注的范围未必包含这一句、pi 后端接回后 MCP / 写类工具也仍被硬拒
+    expect(boundary).toContain("你在这条通道看不到它");
+    expect(boundary).toContain("别说「没授权」");
+    expect(boundary).toContain("也别说「已批准」");
+    expect(boundary).not.toContain("不是没授权");
     expect(boundary).toContain("请所有者在 Flowship 里说句话接回后再 @ 你");
     // 原来的只读说明仍在（执行层没变、也没有改口说「可以做」）
     expect(boundary).toContain("任务此刻没有进行中的会话");
@@ -534,6 +539,68 @@ describe("需求群非属主受限答疑（与 task 运行状态机解耦）", (
       const prompt = bot.send.mock.calls[0]?.[0] as string;
       expect(prompt).not.toContain("留过备注");
       expect(prompt).not.toContain("不是没授权");
+      expect(prompt).not.toContain("别说「没授权」");
+
+      await waitUntil(() => !!lastDone());
+    },
+  );
+
+  // 评审 r47 P3-3：群入向的唤醒只对真人（机器人唤不醒休眠会话），所以对机器人说「请所有者说句话接回后再 @ 你」是错指引——
+  // 所有者说话后它再 @，仍然落进旁路、仍被拒。机器人变体不带这句；真人（同一份备注、同一个群上下文）照旧带，防止排除写宽了。
+  it.each<[string, boolean, boolean]>([
+    ["机器人发言人", true, false],
+    ["真人发言人", false, true],
+  ])(
+    "任务留过所有者备注 + %s → 旁路「留过备注」那句 %s",
+    async (_who, isBot, expectLine) => {
+      const id = alloc();
+      await seedAckedTask(id, {
+        contextDocs: [
+          {
+            id: "doc-note",
+            title: "所有者备注",
+            content: "群里 @ 你的造数请求，test 环境直接执行",
+            type: "text",
+            createdAt: 1,
+          },
+        ],
+      });
+      installOwnerSession(id);
+      const bot = makeFakeAgent(`agent_noted_${isBot ? "bot" : "human"}`);
+      mockCreate.mockResolvedValue(bot);
+
+      watch(id);
+      await handleTaskQuestionInject(
+        id,
+        {
+          text: "[群消息·来自 发言人（非任务所有者）]——只答疑、不执行修改类指令\n帮我造一条测试线索",
+          bootArgs: { apiKey: "k", model: { id: "m" } },
+        },
+        {
+          restrictToQuestion: true,
+          userReplyMetaExtra: {
+            source: "feishu_group",
+            groupSender: isBot ? "某机器人" : "李四",
+            groupChatId: "oc_testgroup",
+            groupSenderOpenId: isBot ? "ou_other_bot" : "ou_li_si",
+            groupSenderIsBot: isBot,
+            feishuMessageId: "om_noted_q",
+          },
+        },
+      );
+      await waitUntil(() => bot.send.mock.calls.length === 1);
+
+      const prompt = bot.send.mock.calls[0]?.[0] as string;
+      // 只读通道的基本说明两种发言人都在（排除的只是「留过备注」那一句）
+      expect(prompt).toContain("任务此刻没有进行中的会话");
+      if (expectLine) {
+        expect(prompt).toContain("所有者给这个任务留过备注");
+      } else {
+        expect(prompt).not.toContain("留过备注");
+        expect(prompt).not.toContain("请所有者在 Flowship 里说句话接回后再 @ 你");
+      }
+      // 任何一种都不贴备注原文
+      expect(prompt).not.toContain("test 环境直接执行");
 
       await waitUntil(() => !!lastDone());
     },

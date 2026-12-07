@@ -40,6 +40,7 @@ import { normalizeModifiers } from "./ops/input.mjs";
 import { normalizeScreenshotArgs } from "./screenshot-kit.mjs";
 import { normalizeScrollArgs } from "./scroll-kit.mjs";
 import { BROWSER_PARTITION, BrowserTab, PARKING_BOUNDS } from "./tab.mjs";
+import { createTabLifecycleScheduler, normalizeKeepAlive, normalizeTabSaverMode, TAB_SAVER_DEFAULT } from "./tab-lifecycle.mjs";
 import { checkUrl, normalizeAiUrl, resolveUserInput } from "./url-policy.mjs";
 import { registerUserFeatures } from "./user-features.mjs";
 
@@ -473,7 +474,20 @@ export const createBrowserManager = (deps) => {
     trustLoopbackCerts: true,
     networkBodyRead: true,
     maxTabs: 20,
+    // 闲置标签回收（见 tab-lifecycle.mjs）：档位缺省 balanced（出厂默认开）、「始终保持活动」站点缺省空；server 推 config 时覆盖
+    tabSaver: TAB_SAVER_DEFAULT,
+    tabSaverKeepAlive: [],
   };
+  /**
+   * 闲置标签页回收（Memory Saver）：定时扫全局所有会话的标签，按档位回收「闲置的后台标签」的渲染进程（下次被用到时自动 reload 复活）。
+   * 设置现读 config（server 经 config 消息推送）；定时器在连上 server 通道后才启动（见 attachServerChannel），单测直接驱动 dispatch 时不会有后台定时器。
+   */
+  const lifecycle = createTabLifecycleScheduler({
+    getMode: () => config.tabSaver,
+    getKeepAlive: () => config.tabSaverKeepAlive,
+    listSnapshots: () => [...sessions.values()].flatMap((s) => s.lifecycleSnapshot()),
+    log,
+  });
   /** 状态贡献者（契约 §15.1）：模块 `host.addStateContributor((session) => ({ netRules: ... }))`，getState 时浅合并 */
   const stateContributors = [];
   /** `browser:ext` 通道的处理器表（契约 §15.1）：name → async (session, ...args) => result。名字白名单，没登记的一律拒绝 */
@@ -1360,13 +1374,21 @@ export const createBrowserManager = (deps) => {
       }
     }
     const result = await dispatchOp(op, rawArgs, ctx);
+    const sess = validTaskId(ctx?.taskId) ? sessions.get(ctx.taskId) : undefined;
+    const isObjectResult = result !== null && typeof result === "object" && !Array.isArray(result);
+    let out = result;
+    // 闲置回收：这次 op 里 AI 经手而被唤醒的标签 `[{ tabId, host }]`——server 的 run() 据此告诉 AI「那个标签已自动重新加载、页面里的临时状态已重置」。
+    // 只对对象结果取走（非对象结果没处挂，留给下一条）；op 抛错时不取，登记会留到下一条成功的结果里
+    if (isObjectResult && sess && !sess.destroyed) {
+      const revived = sess.takeRevived?.() ?? [];
+      if (revived.length > 0) out = { ...out, revived };
+    }
     // 契约 §15.1：会话里有等待用户处理的提示（HTTP 认证 / 证书 / 权限 / evaluate 授权）时，每个 op 的结果都带上 `pendingPrompts`
     // （只有 id / kind / host / tabId，不含 detail 与任何回答内容）——server 的 run() 据此给 AI 写一句「已请用户处理」，AI 不会傻等 / 重试
-    const sess = validTaskId(ctx?.taskId) ? sessions.get(ctx.taskId) : undefined;
-    if (sess && !sess.destroyed && sess.prompts.size() > 0 && result && typeof result === "object" && !Array.isArray(result)) {
-      return { ...result, pendingPrompts: sess.prompts.hints() };
+    if (isObjectResult && sess && !sess.destroyed && sess.prompts.size() > 0) {
+      out = { ...out, pendingPrompts: sess.prompts.hints() };
     }
-    return result;
+    return out;
   };
 
   const dispatchOp = async (op, rawArgs, { taskId, signal } = {}) => {
@@ -1484,6 +1506,9 @@ export const createBrowserManager = (deps) => {
     // R6-42：只在 true→false 时断连（false→true / 值不变 / 没带这个键都不动）；放在赋值之后——断连后的重连一定按新开关走「询问」
     if (trustLoopbackWas && config.trustLoopbackCerts === false) dropCertAllowedConnections("关闭「信任本机证书」");
     if (Number.isInteger(cfg?.maxTabs) && cfg.maxTabs >= 5 && cfg.maxTabs <= 60) config.maxTabs = cfg.maxTabs;
+    // 闲置标签回收：档位只认枚举（坏值 → 默认档，不会因为一条畸形消息悄悄关掉 / 改成别的）；保活站点清单主进程再规整一遍（不信任上游）
+    if (typeof cfg?.tabSaver === "string") config.tabSaver = normalizeTabSaverMode(cfg.tabSaver);
+    if (Array.isArray(cfg?.tabSaverKeepAlive)) config.tabSaverKeepAlive = normalizeKeepAlive(cfg.tabSaverKeepAlive);
     if (typeof cfg?.recordInputValues === "boolean" && cfg.recordInputValues !== config.recordInputValues) {
       config.recordInputValues = cfg.recordInputValues;
       for (const s of sessions.values()) {
@@ -1708,7 +1733,8 @@ export const createBrowserManager = (deps) => {
     handleOrSend("browser:selectTab", (taskId, tabId) => {
       const s = existing(taskId);
       if (!s || typeof tabId !== "string") return;
-      s.selectTab(tabId);
+      // 用户在面板里点开标签页：被闲置回收的会被唤醒，但不登记给 AI（byUser）
+      s.selectTab(tabId, { byUser: true });
     });
     handleOrSend("browser:closeTab", async (taskId, tabId) => {
       const s = existing(taskId);
@@ -1881,6 +1907,8 @@ export const createBrowserManager = (deps) => {
       log,
     });
     channel = created;
+    // 闲置标签回收的定时器：连上 server 通道（= 桌面壳正常运行）后才启动；start 幂等，重连不会重复起
+    lifecycle.start();
     // 电脑操作的事件（解锁 / 重新锁屏 / 用户接管…）经这条通道推给 server
     desktop?.setEventSink?.((name, taskId, data) => created.sendEvent(name, taskId, data));
   };
@@ -1888,6 +1916,7 @@ export const createBrowserManager = (deps) => {
   const destroy = () => {
     if (destroyed) return;
     destroyed = true;
+    lifecycle.stop();
     for (const t of stateTimers.values()) clearTimeout(t);
     stateTimers.clear();
     for (const id of [...sessions.keys()]) {
@@ -1941,5 +1970,7 @@ export const createBrowserManager = (deps) => {
     getConfig: () => ({ ...config }),
     onConfig,
     onCancel,
+    /** 立刻跑一轮闲置回收检查（单测 / e2e 用；生产里由定时器驱动） */
+    lifecycleTick: () => lifecycle.tick(),
   };
 };

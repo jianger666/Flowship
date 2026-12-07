@@ -22,6 +22,8 @@ import {
   describeDroppedAttachments,
   type DroppedNoticeItem,
 } from "@/lib/dropped-queue-notice";
+import { clipByCodePoints } from "@/lib/clip-text";
+import { summarizePickBlocks } from "@/lib/pick-blocks";
 import { redactSecretsInText } from "@/lib/server/event-secret-redact";
 import {
   listGroupQuestionQueueView,
@@ -144,7 +146,12 @@ const previewFromBody = (rawBody: unknown): string => {
     typeof (rawBody as { text?: unknown })?.text === "string"
       ? ((rawBody as { text: string }).text ?? "")
       : "";
-  const compact = text.replace(/\s+/g, " ").trim().slice(0, 120);
+  // 页面元素块（内置浏览器点选的结果，十几行给 AI 看的样板）先收成一个 `［页面元素：名称］` 标签，再压成一行截 120 字：
+  // 顺序反过来的话块被劈成半截、换行也没了，前端（queue-banner 的 summarizePickBlocks）就认不出来，排队条里会露出样板。
+  // 用户对这段样板没有感知，他只是标记了网页上的一个区域。
+  // 截 120 按码点（评审 r55 / r56 小项）：UTF-16 的 slice 会把落在边界上的 emoji 劈成孤立代理项
+  const flat = summarizePickBlocks(text).replace(/\s+/g, " ").trim();
+  const compact = clipByCodePoints(flat, 120);
   if (compact) return compact;
   const imgs = (rawBody as { images?: unknown[] })?.images;
   const atts = (rawBody as { attachments?: unknown[] })?.attachments;
@@ -300,7 +307,7 @@ const discardWithInfo = async (
     // 没有可放进卡片的文本（纯图片 / 纯文件 / 外部回执）：单行摘要，与以前一致。
     // 摘要取自**脱敏后的全文**再截 80 字（item.preview 入队时已截到 120 字，凭据横跨那个点就只剩半截前缀）
     const body = oneLine(redactSecretsInText(bodyTextOf(item)));
-    const snippet = (body || item.preview).slice(0, 80);
+    const snippet = clipByCodePoints(body || item.preview, 80);
     notice = { text: snippet ? `${header}（${snippet}）` : header };
   }
   await writeEventAndPublish(taskId, {

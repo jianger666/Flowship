@@ -200,7 +200,9 @@ describe("op 接线：normalizeOpArgs('save') 与 handler", () => {
   });
 
   const makeEnv = (sendImpl?: (m: string) => unknown) => {
-    const downloadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "c5-pdf-"));
+    // userData 是临时目录；save 落在 <userData>/data/tasks/<taskId>/browser-saves，任务目录要先在（真实情况里建任务时就有了）
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "c5-pdf-"));
+    fs.mkdirSync(path.join(userDataDir, "data", "tasks", "task"), { recursive: true });
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const tab = {
       id: "t1",
@@ -221,12 +223,12 @@ describe("op 接线：normalizeOpArgs('save') 与 handler", () => {
       getConfig: () => ({}),
       abortable: (p: Promise<unknown>) => p,
       scheduleState: vi.fn(),
-      app: { getPath: () => downloadsDir },
+      app: { getPath: () => userDataDir },
       now: () => new Date(2026, 10, 9, 9, 0, 0),
       actions: {},
       log: () => {},
     });
-    return { handlers, tab, sent, cleanup: () => fs.rmSync(downloadsDir, { recursive: true, force: true }) };
+    return { handlers, tab, sent, cleanup: () => fs.rmSync(userDataDir, { recursive: true, force: true }) };
   };
   const cleanups: Array<() => void> = [];
   afterEach(() => {

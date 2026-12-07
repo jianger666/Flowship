@@ -475,10 +475,10 @@ describe("接线契约（源码）", () => {
     expect(src).not.toMatch(/=> attach\.removeImage\(/);
     // 读原图期间不让增删图
     expect(src).toMatch(/disabled: submitting \|\| loadingOriginals/);
-    // 发送：编辑框里最终这组（可空数组）
-    expect(src).toMatch(/onSubmit\(trimmed, attach\.toUploadPayload\(\) \?\? \[\]\)/);
-    // 允许只有图
-    expect(src).toMatch(/trimmed\.length > 0 \|\| imageCount > 0/);
+    // 发送：编辑框里最终这组（可空数组）；正文是「页面元素块原文 + 文字 trim 后」的最终文本（见 tests/pick-chip-wiring）
+    expect(src).toMatch(/onSubmit\(pick\.finalText, attach\.toUploadPayload\(\) \?\? \[\]\)/);
+    // 允许只有图（也允许只有页面元素卡片）
+    expect(src).toMatch(/pick\.hasContent \|\| imageCount > 0/);
     // 文本框粘贴图 + 容器拖拽 + 隐藏 file input
     expect(src).toMatch(/onPaste=\{attach\.onPaste\}/);
     expect(src).toMatch(/onDrop=\{attach\.onDrop\}/);

@@ -563,6 +563,14 @@ export interface FeAiFlowSettings {
   /** 内置浏览器（契约 §15 C6）：单个任务同时打开的标签页上限，5–60，缺省 20 */
   browserMaxTabs?: number;
   /**
+   * 内置浏览器：闲置标签页回收（类似 Chrome 的「内存节省程序」）。`off` 不回收；`balanced`（**缺省**）后台标签闲置 15 分钟回收；`aggressive` 闲置 5 分钟回收。
+   * 回收 = 结束该标签的渲染进程释放内存，下次被用到时自动重新加载（页面里没保存的状态会丢，滚动位置会尽量恢复）。
+   * 前台标签、播放声音、有填了一半的表单、AI 正在操作 / 等你回答的标签永远不回收。坏值 / 缺省 → balanced。
+   */
+  browserTabSaver?: "off" | "balanced" | "aggressive";
+  /** 内置浏览器：「始终保持活动」的站点（主机名 / host:port，含子域，如 `mail.example.com`、`localhost:3000`）——命中的标签永不回收。缺省空 */
+  browserTabSaverKeepAlive?: string[];
+  /**
    * 电脑操作总开关：让 AI 通过 Flowship 操作这台电脑上的任何应用（截图 / 点击 / 键入…）。
    * **默认关；只认显式 true**。关 = AI 的电脑操作一律被拒（ACCESS_DISABLED，契约见 electron-app/desktop/types.mjs）。
    * 设置页「电脑操作」卡；仅桌面端有意义。

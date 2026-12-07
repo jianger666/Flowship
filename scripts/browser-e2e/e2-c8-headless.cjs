@@ -78,6 +78,8 @@ const main = async () => {
     return null;
   };
   const mk = (T) => {
+    // 真实运行里任务目录（<数据目录>/tasks/<taskId>）建任务时就有了；browser_save 落在它下面的 browser-saves、要求它已存在，所以先建好
+    fs.mkdirSync(path.join(TMP, "data", "tasks", T), { recursive: true });
     const call = (op, args = {}) => manager.dispatch(op, args, { taskId: T });
     const tryCall = async (op, args) => {
       try {
@@ -114,7 +116,7 @@ const main = async () => {
   check("a-evaluate", "无主窗口：evaluate（开关开）", evr.ok && evr.value?.value === 2, evr.message);
   const pdf = await A.tryCall("save", { kind: "pdf" });
   const pdfPath = pdf.ok ? (pdf.value?.path ?? pdf.value?.filePath ?? "") : "";
-  check("a-save-pdf", "无主窗口：save pdf 可用且是 PDF", pdf.ok && pdfPath && fs.existsSync(pdfPath) && fs.readFileSync(pdfPath).subarray(0, 4).toString() === "%PDF", pdf.ok ? pdfPath : pdf.message);
+  check("a-save-pdf", "无主窗口：save pdf 可用且是 PDF，落在本任务的 browser-saves", pdf.ok && pdfPath && fs.existsSync(pdfPath) && fs.readFileSync(pdfPath).subarray(0, 4).toString() === "%PDF" && path.dirname(pdfPath) === path.join(TMP, "data", "tasks", "c8-a", "browser-saves"), pdf.ok ? pdfPath : pdf.message);
   const t2 = await A.tryCall("tabs", { action: "new", url: `${base}/` });
   const lst = await A.tryCall("tabs", { action: "list" });
   check("a-tabs", "无主窗口：tabs new / list", t2.ok && lst.ok && lst.value.tabs.length === 2, lst.message);

@@ -62,8 +62,8 @@ const jsxItems: CopyItem[] = jsxScan
   .map((h): CopyItem => ({ source: `${h.rel}:${h.line}#jsx-hint`, hint: h.text! }));
 
 describe("设置行文案数据：一句话 hint + 有限的 detail", () => {
-  it("扫到了数据（别让扫描空转）：浏览器卡 9 项、飞书块 3 项、字面量若干", () => {
-    expect(browserItems).toHaveLength(9);
+  it("扫到了数据（别让扫描空转）：浏览器卡 11 项、飞书块 3 项、字面量若干", () => {
+    expect(browserItems).toHaveLength(11);
     expect(feishuItems).toHaveLength(3);
     expect(browserItems.some((i) => i.source === "browser.evaluate" && (i.detail ?? "").length > 0)).toBe(true);
     expect(feishuItems.some((i) => i.source === "feishu.nonOwnerGuard" && (i.hint ?? "").length > 0)).toBe(true);

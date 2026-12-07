@@ -199,6 +199,18 @@ describe("属主本人的群消息 × task 待送达队列", () => {
     expect(preview).toHaveLength(120);
   });
 
+  it("预览按码点截 120：第 120 个字符落在 emoji 中间时不劈成孤立代理项（评审 r56 P3-2）", async () => {
+    const handleTaskQuestionInject = vi.fn(async () => queuedRes());
+    __setGroupRouteDepsForTest(baseDeps({ handleTaskQuestionInject }) as never);
+
+    await routeGroupInboundMessage(groupMsg({ content: `${"字".repeat(119)}😀😀😀` }), ctx);
+
+    const preview = (
+      injectOptsOf(handleTaskQuestionInject).queueIfBusy as { preview: string }
+    ).preview;
+    expect(preview).toBe(`${"字".repeat(119)}😀`);
+  });
+
   it("排队已满（注入回 409）→ 走原失败路径：回群错误文案、摘登记、不当 queued", async () => {
     const handleTaskQuestionInject = vi.fn(async () =>
       jsonRes({ error: "排队已满（最多 10 条），等当前这轮跑完再发" }, 409),

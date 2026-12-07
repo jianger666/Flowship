@@ -52,6 +52,8 @@ export const SETTING_FIELD_LABELS = {
   browserNetworkBodyRead: "允许 AI 读取网络响应内容",
   browserAdvancedTools: "高级调试工具",
   browserMaxTabs: "标签页数量上限",
+  browserTabSaver: "闲置标签页回收",
+  browserTabSaverKeepAlive: "始终保持活动的站点",
   computerUse: "电脑操作",
   computerUseLockedAccess: "锁屏时也能用",
   companyEnv: "环境配置",

@@ -23,6 +23,8 @@ import {
   vi,
 } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks, splitPickBlocks } from "@/lib/pick-blocks";
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
 import type { Task, TaskEvent } from "@/lib/types";
 
@@ -215,5 +217,37 @@ describe("error 清队提示：凭据在截断前脱敏（正文摘要 + meta.dr
       "cq_benign",
     ]);
     expect(notice.text).toContain("请帮我看下这个 PR");
+  }, 20_000);
+});
+
+describe("error 清队提示 × 页面元素块（评审 r53 P2-A / P3-7）", () => {
+  it("块 + 很长的话：meta.droppedTexts 里块整块保留、认得回卡片，只截用户的话；摘要行是标签、不摆样板", async () => {
+    await startFailableRun();
+    const block = composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      // 字段都顶着上限（HTML 1500 字 + 300 字文本 + 长路径）：单块就超过 meta 的 2000 字上限，整段硬截一定会截没末行标记
+      outerHTML: `<button class="primary">${"x".repeat(1600)}</button>`,
+      text: "字".repeat(400),
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: `src/${"deep/".repeat(60)}detail.tsx`, line: 42, component: "OrderCard" },
+    });
+    expect(Array.from(block).length).toBeGreaterThan(2000);
+    enqueueText("cq_pick_long", joinPickBlocks([block], "话".repeat(2500)));
+    enqueueText("cq_pick_only", joinPickBlocks([block], ""));
+
+    failStream!();
+    const notice = await waitDroppedNotice();
+
+    const [long, only] = notice.meta?.droppedTexts ?? [];
+    const r = splitPickBlocks(long!);
+    expect(r.blocks).toEqual([block]);
+    expect(r.text).toBe(`${"话".repeat(2000)}…`);
+    expect(splitPickBlocks(only!)).toEqual({ text: "", blocks: [block] });
+    for (const leak of ["摘自网页", "detail.tsx", "网页内容到此结束"]) expect(notice.text).not.toContain(leak);
+    expect(notice.text).toContain("- ［页面元素：修改 Billing 国家］ ");
   }, 20_000);
 });

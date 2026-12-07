@@ -6,7 +6,8 @@
  *   node scripts/browser-e2e/run.mjs scripts/browser-e2e/v2-smoke.cjs --timeout 120
  *
  * 通过 createBrowserManager(...).dispatch 直接驱动（等价于 server 经 ipc 通道发 req）。
- * 临时 userData、临时 downloads（save 落盘到这里，不碰用户真实下载目录）、窗口 show:false、本地 http fixture（随机端口，仅 127.0.0.1）；
+ * 临时 userData（save 落到 <userData>/data/tasks/<taskId>/browser-saves，不碰用户真实数据目录）、临时 downloads（只用来断言 save 不再写进系统下载目录）、
+ * 窗口 show:false、本地 http fixture（随机端口，仅 127.0.0.1）；
  * 不碰 Flowship / FlowshipTest 与 8676/8776/8876。
  */
 const { app, BrowserWindow, WebContentsView, session, ipcMain, nativeImage } = require("electron");
@@ -112,6 +113,9 @@ const main = async () => {
   });
 
   const T = "v2-smoke-task";
+  // 真实运行里任务目录（<数据目录>/tasks/<taskId>）建任务时就有了；browser_save 要求它已存在、不替已删除的任务重建，所以这里先建好
+  const SAVE_DIR = path.join(TMP, "userData", "data", "tasks", T, "browser-saves");
+  fs.mkdirSync(path.dirname(SAVE_DIR), { recursive: true });
   const call = (op, args = {}) => manager.dispatch(op, args, { taskId: T });
   const tryCall = async (op, args) => {
     try {
@@ -283,7 +287,7 @@ const main = async () => {
   // ── save：pdf / screenshot / html ──
   const sess = manager.getSession(T);
   const checkFile = (id, name, r, kind, magic) => {
-    const inDir = r && typeof r.path === "string" && path.dirname(r.path) === path.join(DOWNLOADS, "Flowship-browser");
+    const inDir = r && typeof r.path === "string" && path.dirname(r.path) === SAVE_DIR;
     let size = 0;
     let head = Buffer.alloc(0);
     try {
@@ -295,7 +299,7 @@ const main = async () => {
     check(id, name, !!inDir && r.kind === kind && size > 0 && size === r.bytes && magic(head), { path: r?.path && path.basename(r.path), bytes: r?.bytes, size });
   };
   const savedPdf = await tryCall("save", { kind: "pdf" });
-  if (savedPdf.ok) checkFile("save-pdf", "save pdf：文件落在 downloads/Flowship-browser、大小 > 0、以 %PDF 开头", savedPdf.value, "pdf", (h) => h.toString("latin1").startsWith("%PDF"));
+  if (savedPdf.ok) checkFile("save-pdf", "save pdf：文件落在本任务 browser-saves、大小 > 0、以 %PDF 开头", savedPdf.value, "pdf", (h) => h.toString("latin1").startsWith("%PDF"));
   else check("save-pdf", "save pdf", false, savedPdf);
   const savedPng = await tryCall("save", { kind: "screenshot", fullPage: true });
   if (savedPng.ok) checkFile("save-png", "save screenshot（整页 png）：文件存在、大小 > 0、PNG 魔数", savedPng.value, "screenshot", (h) => h[0] === 0x89 && h.toString("latin1", 1, 4) === "PNG");
@@ -304,12 +308,18 @@ const main = async () => {
   if (savedHtml.ok) {
     checkFile("save-html", "save html：文件存在、大小 > 0", savedHtml.value, "html", () => true);
     const content = fs.readFileSync(savedHtml.value.path, "utf8");
-    check("save-html-content", "html 含 doctype 与正文，且 nameHint 被清洗（不能穿出目录）", /^<!DOCTYPE html>/i.test(content) && content.includes("文章标题") && !path.basename(savedHtml.value.path).includes("/") && path.dirname(savedHtml.value.path) === path.join(DOWNLOADS, "Flowship-browser") && /etc_pass wd/.test(path.basename(savedHtml.value.path)), path.basename(savedHtml.value.path));
+    check("save-html-content", "html 含 doctype 与正文，且 nameHint 被清洗（不能穿出目录）", /^<!DOCTYPE html>/i.test(content) && content.includes("文章标题") && !path.basename(savedHtml.value.path).includes("/") && path.dirname(savedHtml.value.path) === SAVE_DIR && /etc_pass wd/.test(path.basename(savedHtml.value.path)), path.basename(savedHtml.value.path));
   } else {
     check("save-html", "save html", false, savedHtml);
   }
-  const names = fs.existsSync(path.join(DOWNLOADS, "Flowship-browser")) ? fs.readdirSync(path.join(DOWNLOADS, "Flowship-browser")) : [];
+  const names = fs.existsSync(SAVE_DIR) ? fs.readdirSync(SAVE_DIR) : [];
   check("save-filenames", "文件名形如 YYYYMMDD-HHmmss-<名>.<扩展名>", names.length >= 3 && names.every((n) => /^\d{8}-\d{6}-.+\.(pdf|png|html)$/.test(n)), names);
+  check("save-not-in-downloads", "save 不再写进系统下载目录（临时 downloads 里一个文件都没有）", fs.readdirSync(DOWNLOADS).length === 0, fs.readdirSync(DOWNLOADS));
+  if (process.platform !== "win32") check("save-dir-mode", "browser-saves 目录权限 0700", (fs.statSync(SAVE_DIR).mode & 0o777) === 0o700, (fs.statSync(SAVE_DIR).mode & 0o777).toString(8));
+  if (process.platform !== "win32") {
+    const fileModes = names.map((n) => (fs.statSync(path.join(SAVE_DIR, n)).mode & 0o777).toString(8));
+    check("save-file-mode", "browser-saves 里 pdf / png / html 文件权限都是 0600", names.length >= 3 && fileModes.every((m) => m === "600"), fileModes);
+  }
   const savedAgain = await tryCall("save", { kind: "html", nameHint: "same" });
   const savedAgain2 = await tryCall("save", { kind: "html", nameHint: "same" });
   check("save-no-overwrite", "同一秒同名保存不覆盖（加序号）", savedAgain.ok && savedAgain2.ok && savedAgain.value.path !== savedAgain2.value.path && fs.existsSync(savedAgain.value.path) && fs.existsSync(savedAgain2.value.path), { a: savedAgain.value?.path && path.basename(savedAgain.value.path), b: savedAgain2.value?.path && path.basename(savedAgain2.value.path) });

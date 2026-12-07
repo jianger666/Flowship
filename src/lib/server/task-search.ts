@@ -9,6 +9,7 @@
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 
+import { summarizePickBlocks } from "@/lib/pick-blocks";
 import { listTasks } from "@/lib/server/task-fs";
 import { getEventsLogPath } from "@/lib/server/task-fs-core";
 import type { TaskMode } from "@/lib/types";
@@ -109,10 +110,14 @@ export const findFirstContentMatch = async (
       const ev = parsed as { kind?: unknown; text?: unknown };
       if (typeof ev.kind !== "string" || !CONTENT_KINDS.has(ev.kind)) continue;
       if (typeof ev.text !== "string" || !ev.text) continue;
-      if (includesIgnoreCase(ev.text, query)) {
+      // 用户消息按「用户看到的样子」检索：页面元素块（内置浏览器点选的结果，十几行给 AI 看的样板）先收成
+      // `［页面元素：名称］` 标签。否则搜「网页 / 选择器」会命中每一条带元素的消息，
+      // 搜用户自己写的话时摘要（命中词前 40 字）也会带出块的末尾样板——用户对那段样板没有感知
+      const shown = ev.kind === "user_reply" ? summarizePickBlocks(ev.text) : ev.text;
+      if (includesIgnoreCase(shown, query)) {
         rl.close();
         stream.destroy();
-        return buildSnippet(ev.text, query);
+        return buildSnippet(shown, query);
       }
     }
     return null;

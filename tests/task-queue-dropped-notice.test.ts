@@ -218,6 +218,24 @@ describe("drain 丢弃：事件带完整原文，卡片读得到", () => {
     expect(ev!.text).toContain("会话已断开");
   });
 
+  it("单行摘要按码点截 80：第 80 个字符落在 emoji 中间时不劈成孤立代理项（评审 r57 遗留）", async () => {
+    const taskId = freshId();
+    await mkTask(taskId);
+    // 群托办回执没有「用户的话」→ 走单行摘要分支，摘要取自 bodyTextOf 的全文
+    enqueueTalkMessage(taskId, {
+      source: "group_reply",
+      rawBody: { text: `${"回".repeat(79)}😀😀😀` },
+      options: {},
+    });
+
+    await __tickTalkQueueDrainForTest(taskId);
+
+    const [ev] = await dropInfosOf(taskId);
+    expect(ev).toBeTruthy();
+    expect(ev!.meta?.droppedTexts).toBeUndefined();
+    expect(ev!.text).toContain(`（${"回".repeat(79)}😀）`);
+  });
+
   it("凭据横跨 80 字摘要截断点：先脱敏再截断，前缀不落盘（正文摘要 + meta 都干净）", async () => {
     const taskId = freshId();
     await mkTask(taskId);

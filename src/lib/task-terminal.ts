@@ -18,6 +18,7 @@ import {
   clearLastWork,
   getLastWorkId,
   saveDraft,
+  saveDraftPicks,
 } from "@/lib/view-memory";
 
 type TaskTerminalStore = {
@@ -310,6 +311,9 @@ export const commitTaskDeleted = (taskId: string): void => {
   // 正文草稿同理（文字虽小、删了也不该留僵尸 key）
   saveDraft("reply", taskId, "");
   saveDraft("talk", taskId, "");
+  // 输入框里挂着的「页面元素」卡片（内置浏览器点选的结果）同理
+  saveDraftPicks("reply", taskId, []);
+  saveDraftPicks("talk", taskId, []);
   // 上次的工作台记忆若正好是这个任务 → 退回看板，避免下次切回来闪一下已删空态
   if (getLastWorkId() === taskId) clearLastWork();
   // 同步通知：与 remember 同临界区语义（单线程事件循环）

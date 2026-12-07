@@ -460,7 +460,7 @@ describe("R2-02 ②：磁盘文件名 / realpath / 下载文件名 / 保存路�
   });
 
   it("browser_save：保存路径（文件名带页面标题）内联包裹", async () => {
-    withBrowser({ save: () => ({ tabId: "t1", kind: "pdf", path: `/Users/me/Downloads/Flowship-browser/${INJECT}.pdf`, bytes: 100 }) });
+    withBrowser({ save: () => ({ tabId: "t1", kind: "pdf", path: `/Users/me/Library/Application Support/fe-ai-flow/data/tasks/t1/browser-saves/${INJECT}.pdf`, bytes: 100 }) });
     const text = textOf(await call("browser_save", { kind: "pdf" }));
     expect(text).toContain(PWN);
     expect(outsideUntrusted(text)).not.toContain(PWN);

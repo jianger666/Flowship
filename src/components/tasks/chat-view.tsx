@@ -28,6 +28,7 @@ import { useChatBrowserPane } from "@/components/browser/use-chat-browser-pane";
 import { ChatProviderModelPicker } from "@/components/tasks/chat-provider-model-picker";
 import { BranchSwitcher } from "@/components/tasks/branch-switcher";
 import { TaskChangesPanel } from "@/components/tasks/task-changes-panel";
+import { TaskFolderIconButton } from "@/components/tasks/task-utility-actions";
 import {
   ChatWorkdirPicker,
   type ChatWorkdirPickerHandle,
@@ -846,6 +847,9 @@ export const ChatView = ({
               「发送前要选的上下文」，页面级入口该在页面头部。xs 尺寸 = 标题栏一行的高度，
               入口异步出现 / 消失时标题栏不跳。换工作目录就整个重挂，免得带着上一个目录的范围 / 基线 */}
           <div className="flex shrink-0 items-center gap-2">
+            {/* 对话文件夹（AI 存的浏览器截图 / PDF、上传的附件都在里面）：对话页没有任务页那排「任务文件夹」按钮，
+                用户在聊天里只看到路径、要有地方点开它（评审 r54 P2-1） */}
+            <TaskFolderIconButton task={task} />
             {/* 内置浏览器入口（仅桌面端渲染） */}
             <BrowserToggleButton taskId={task.id} open={browserPane.open} onToggle={browserPane.toggle} />
             <TaskChangesPanel key={`${task.id}:${task.workCwd ?? ""}`} task={task} size="xs" />

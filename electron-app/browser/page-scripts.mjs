@@ -510,6 +510,108 @@ function flowshipPageMain(initialRecordValues, bindingName, isSecretInfo, readSe
     // 不监听 focusin（R2-05）：活动日志没有 focus 类（主进程 RECORDER_KIND 里没有，ingest 直接丢），而页面循环 el.focus() 会让它
     // 产生一串 trusted 事件，白白耗掉页内 20/s 与主进程 #onBinding 两层令牌桶，把真实用户事件挤掉。
 
+    // ── 「用户在输入框里敲过东西」追踪（闲置标签回收的脏表单探针用，见 tab-lifecycle.mjs；不外发、不进活动日志）──
+    // 为什么不能只比 value 与 defaultValue：React 等框架的受控输入框每次提交都会把 defaultValue 同步成当前值（react-dom 19 的
+    // updateInput → setDefaultValue），探针永远看到「没改过」，回收后整页重载、敲了一半的内容无声丢失（评审 r51 P1）。
+    // 改成与 Chrome 的「表单交互」判据同构：记下用户（isTrusted）在可编辑控件上产生过 input 的元素；AI 动作窗口（state.ai）里的 input 也算
+    // （日期类控件 / 清空走原生 setter 再派发合成事件，isTrusted 为假）。回收前问 unsaved()：这些元素现在还有内容 = 有草稿。
+    // 不要求「最近有按下类输入」（那是录制器防伪造用的）：IME 候选、粘贴、右键菜单都没有 keydown，漏记 = 丢草稿，多记只是少回收一个标签。
+    // 看不透的一律当有草稿：shadow DOM 里的控件只能看到宿主、追踪的元素超过上限、读值抛错。
+    // 隐藏 textarea 型编辑器（Monaco / CodeMirror 5 / Ace）：内容在它们自己的模型里，输入框每次输入后立刻被清空——一次「插入类」input 之后
+    // 值仍是空，就记为「吞内容的编辑器」，只要它还挂在页面上就当有草稿。
+    var EDITED_MAX = 200;
+    var edited = [];
+    var swallowed = [];
+    var editedOverflow = false;
+    function trackable(el) {
+      // 只追踪能输入文字的控件：勾选 / 单选 / 下拉 / 文件由探针自己的 checked / selected / files 判据覆盖（框架不同步它们的默认值）；range / color 永远有值
+      try {
+        var tg = String(el.tagName || "").toLowerCase();
+        if (tg === "select") return false;
+        if (tg === "input") {
+          var ty = String(el.type || "").toLowerCase();
+          return !(ty === "hidden" || ty === "button" || ty === "submit" || ty === "reset" || ty === "image" || ty === "checkbox" || ty === "radio" || ty === "file" || ty === "range" || ty === "color");
+        }
+        return true;
+      } catch {
+        return true;
+      }
+    }
+    function stillAttached(n) {
+      try {
+        return n.isConnected === true;
+      } catch {
+        return true;
+      }
+    }
+    function pruneEdited() {
+      edited = edited.filter(stillAttached);
+      swallowed = swallowed.filter(stillAttached);
+    }
+    function noteEdited(e) {
+      try {
+        if (!trusted(e) && state.ai !== true) return;
+        var el = eventTarget(e);
+        if (!el || !trackable(el)) return;
+        if (edited.indexOf(el) < 0) {
+          if (edited.length >= EDITED_MAX) pruneEdited();
+          if (edited.length >= EDITED_MAX) {
+            editedOverflow = true;
+            return;
+          }
+          edited.push(el);
+        }
+        var tg = String(el.tagName || "").toLowerCase();
+        if ((tg === "textarea" || tg === "input") && String(e.inputType || "").indexOf("insert") === 0 && typeof setTimeout === "function") {
+          setTimeout(function () {
+            try {
+              if (!stillAttached(el) || swallowed.indexOf(el) >= 0) return;
+              if (String(el.value == null ? "" : el.value) !== "") return;
+              // type=number 里敲了非法字符：value 也是空，但字还在框里——不是被编辑器吞走，unsaved() 会按 validity.badInput 实时判
+              if (el.validity && el.validity.badInput === true) return;
+              if (swallowed.length >= EDITED_MAX) {
+                pruneEdited();
+                if (swallowed.length >= EDITED_MAX) {
+                  editedOverflow = true;
+                  return;
+                }
+              }
+              swallowed.push(el);
+            } catch {}
+          }, 0);
+        }
+      } catch {}
+    }
+    listen("input", noteEdited);
+    function unsaved() {
+      try {
+        if (editedOverflow) return true;
+        var i;
+        for (i = 0; i < swallowed.length; i++) if (stillAttached(swallowed[i])) return true;
+        for (i = 0; i < edited.length; i++) {
+          var el = edited[i];
+          if (!stillAttached(el)) continue;
+          var tg = String(el.tagName || "").toLowerCase();
+          var text = null;
+          try {
+            if (tg === "input" || tg === "textarea") {
+              text = String(el.value == null ? "" : el.value);
+              // type=number 里敲了非法字符：value 读出来是空串，但输入框里确实有字
+              if (text === "" && el.validity && el.validity.badInput === true) text = "?";
+            } else if (el.isContentEditable === true) {
+              text = String(el.textContent || "").trim();
+            }
+          } catch {
+            return true;
+          }
+          if (text === null || text !== "") return true;
+        }
+        return false;
+      } catch {
+        return true;
+      }
+    }
+
     var lastScrollAt = 0;
     function onScroll(e) {
       if (!trusted(e)) return;
@@ -724,6 +826,8 @@ function flowshipPageMain(initialRecordValues, bindingName, isSecretInfo, readSe
           if (cfg && typeof cfg.recordValues === "boolean") state.recordValues = cfg.recordValues;
         } catch {}
       },
+      // 用户在输入框里敲过、现在还有内容吗（闲置标签回收的探针问的，见上面「用户在输入框里敲过东西」追踪）
+      unsaved: unsaved,
       overlay: overlay,
     };
   } catch {

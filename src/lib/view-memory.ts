@@ -109,6 +109,34 @@ export const saveDraft = (scope: DraftScope, taskId: string, text: string) => {
   else ssRemove(draftKey(scope, taskId));
 };
 
+// ---------- 输入条「页面元素」卡片（拾取结果、切页/切任务不丢） ----------
+//
+// 拾取结果在输入框里是一张张卡片、不是正文（见 lib/pick-blocks），所以不进上面的正文草稿；
+// 每张是一段几千字符以内的纯文本，和正文草稿同档：sessionStorage、同 scope + task 隔离、重启 app 即忘。
+// 存成一个 JSON 数组；读到脏数据（被改坏 / 旧版本）一律当没有，不抛。
+
+const draftPicksKey = (scope: DraftScope, taskId: string) =>
+  `flowship:draft-picks:${scope}:${taskId}`;
+
+/** 读指定 scope + task 挂着的页面元素卡片原文；没有 / 脏数据返回空数组 */
+export const loadDraftPicks = (scope: DraftScope, taskId: string): string[] => {
+  const raw = ss()?.getItem(draftPicksKey(scope, taskId));
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+  } catch {
+    return [];
+  }
+};
+
+/** 保存页面元素卡片；空数组 = 删除该位（发送后 / 全部移除后清） */
+export const saveDraftPicks = (scope: DraftScope, taskId: string, blocks: readonly string[]) => {
+  if (blocks.length > 0) ssSet(draftPicksKey(scope, taskId), JSON.stringify(blocks));
+  else ssRemove(draftPicksKey(scope, taskId));
+};
+
 // ---------- 输入条附件快照（图 + 路径、切页/切任务不丢） ----------
 //
 // 为什么不用 sessionStorage：图附件是 File / base64 dataUrl（单图 10MB、上限 6 张），

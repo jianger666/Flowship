@@ -109,8 +109,12 @@ describe("归档反馈 × 真 sonner：同一任务第二次归档", () => {
     const first = await archiveOnce(taskId);
     expect(first.whileLoading?.type).toBe("loading");
     expect(first.whileLoading?.action).toBeUndefined();
+    // loading 阶段带说明（willCleanup: true），结果阶段必须把它清掉——靠 archive-feedback 显式给 `description: undefined`，
+    // 否则库按 key 合并会把「正在停止 agent、清理…」留在已完成的结果上（评审 r46 P3-6：之前只钉了 action）
+    expect(first.whileLoading?.description).toBeTruthy();
     expect(first.afterResult?.type).toBe("success");
     expect(first.afterResult?.action).toBeDefined();
+    expect(first.afterResult?.description).toBeUndefined();
 
     // 第一条自己消失了（库的历史里还留着它的字段），用户撤销后又归档了同一个任务
     toast.dismiss(archiveToastId(taskId));
@@ -118,7 +122,9 @@ describe("归档反馈 × 真 sonner：同一任务第二次归档", () => {
     const second = await archiveOnce(taskId);
     expect(second.whileLoading?.type).toBe("loading");
     expect(second.whileLoading?.action).toBeUndefined();
+    expect(second.whileLoading?.description).toBeTruthy();
     expect(second.afterResult?.type).toBe("success");
     expect(second.afterResult?.action).toBeDefined();
+    expect(second.afterResult?.description).toBeUndefined();
   });
 });

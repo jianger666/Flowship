@@ -10,6 +10,7 @@
  */
 
 import { isHiddenFromEventStream } from "./event-stream-hidden";
+import { splitPickBlocks } from "./pick-blocks";
 import type { ActionRecord, TaskEvent } from "./types";
 
 /**
@@ -19,9 +20,13 @@ import type { ActionRecord, TaskEvent } from "./types";
 const isNonOwnerGroupTurn = (ev: TaskEvent): boolean =>
   ev.meta?.groupNonOwnerTurn === true;
 
-/** 相邻重复不入列（连着发两条一样的、↑ 不该按两下才动） */
+/**
+ * 相邻重复不入列（连着发两条一样的、↑ 不该按两下才动）。
+ * 页面元素块（内置浏览器点选的结果，十几行「摘自网页」样板）不进历史：↑ 召回的是「你说过的话」，
+ * 把样板整段倒进输入框，用户那句话又被淹没了。块和图片一样属于附件，↑ 不带；只发了卡片没写字的那条跳过。
+ */
 const pushIfNotRepeat = (out: string[], text: string): void => {
-  const t = text.trim();
+  const t = splitPickBlocks(text).text.trim();
   if (!t) return;
   if (out.length > 0 && out[out.length - 1] === t) return;
   out.push(t);

@@ -243,6 +243,16 @@ describe("P9·录制状态机", () => {
     expect(fs.readdirSync(dir).some((n) => n.endsWith(".tmp"))).toBe(false);
   });
 
+  it("录制进行中：该标签带 recording 豁免（闲置回收不能收），stop 后解除（真模块的 blocksDiscard，评审 r51 P2-5）", async () => {
+    const e = await mk();
+    const blockers = (): string[] => (e.session.lifecycleSnapshot() as Array<{ tabId: string; blockers: string[] }>).find((s) => s.tabId === "t1")!.blockers;
+    expect(blockers()).not.toContain("recording");
+    await e.call({ action: "start" });
+    expect(blockers()).toContain("recording");
+    await e.call({ action: "stop" });
+    expect(blockers()).not.toContain("recording");
+  });
+
   it("同会话同时只有一个录制：第二次 start BAD_ARGS；stop 后可再开", async () => {
     const e = await mk();
     await e.call({ action: "start" });

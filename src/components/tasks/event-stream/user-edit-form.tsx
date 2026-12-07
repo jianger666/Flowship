@@ -15,17 +15,23 @@
  * 正文草稿与「是否在编辑」由父组件走 useRowViewState，三者行为一致。
  * 挂回时要不要重读原图由 {@link shouldLoadOriginalImages} 定：快照有图 / 用户亲手全删了都不读；
  * 快照没了又没有「全删」标记（比如被全局 LRU 挤掉）就读回原图——绝不静默地带着 0 张图发出去（评审 R18-03）。
+ *
+ * 页面元素（内置浏览器点选的结果）：原消息里那十几行样板不摊进 textarea，画成上方的可移除卡片，
+ * textarea 里只有用户自己的话；发送时块按原文拼回去（见 hooks/use-pick-aware-draft）。
+ * 父组件持有的草稿仍是**原文**（块 + 文字），这里只管怎么显示与怎么拆合。
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ImagePlus, Loader2, Send } from "lucide-react";
 import { toast } from "sonner";
 
+import { PickChipList } from "@/components/pick-chip";
 import { Button } from "@/components/ui/button";
 import { ImageThumb } from "@/components/ui/image-preview";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useImageAttach } from "@/hooks/use-image-attach";
+import { usePickAwareDraft } from "@/hooks/use-pick-aware-draft";
 import { useRowViewState } from "@/hooks/use-row-view-state";
 import { useSubmitShortcut } from "@/hooks/use-settings";
 import { uploadPayloadsToPending } from "@/lib/optimistic-submit";
@@ -47,6 +53,7 @@ export interface UserEditFormProps {
   taskId: string;
   /** 被编辑的原消息：原图从它的 meta.images 回读 */
   ev: TaskEvent;
+  /** 草稿**原文**（页面元素块 + 用户的话）：块在表单里拆成卡片、textarea 只放用户的话，写回去的仍是原文 */
   draft: string;
   onDraftChange: (next: string) => void;
   /** 只有「点编辑按钮进入」才聚焦；虚拟列表卸载后重挂恢复编辑态不能抢焦点 */
@@ -135,16 +142,17 @@ export const UserEditForm = ({
     if (emptiesAll) setClearedMark(USER_EDIT_IMAGES_CLEARED);
   };
 
-  const trimmed = draft.trim();
+  // 页面元素块拆成卡片、textarea 只放用户的话；finalText = 块原文 + 文字（trim 后），与输入框发送同一拼法
+  const pick = usePickAwareDraft(draft, onDraftChange);
   const imageCount = attach.images.length;
-  // 允许「只有图、没有字」：输入框本来就能发纯图消息
+  // 允许「只有图 / 只有卡片、没有字」：输入框本来就能发纯图、纯卡片的消息
   const canSubmit =
-    !submitting && !loadingOriginals && (trimmed.length > 0 || imageCount > 0);
+    !submitting && !loadingOriginals && (pick.hasContent || imageCount > 0);
   const atLimit = imageCount >= attach.maxImages;
 
   const submit = () => {
     if (!canSubmit) return;
-    onSubmit(trimmed, attach.toUploadPayload() ?? []);
+    onSubmit(pick.finalText, attach.toUploadPayload() ?? []);
   };
 
   const previewGroup = attach.images.map((im) => ({
@@ -162,6 +170,13 @@ export const UserEditForm = ({
       onDragLeave={attach.onDragLeave}
       onDrop={attach.onDrop}
     >
+      <PickChipList
+        blocks={pick.blocks}
+        onRemove={submitting ? undefined : pick.removeBlock}
+        side="bottom"
+        chipClassName="bg-background"
+        className="px-1.5 pb-1 pt-0.5"
+      />
       {(imageCount > 0 || loadingOriginals) && (
         <div className="flex flex-wrap items-center gap-2 px-1.5 pb-1 pt-0.5">
           {attach.images.map((img, i) => (
@@ -184,8 +199,9 @@ export const UserEditForm = ({
         </div>
       )}
       <Textarea
-        value={draft}
-        onChange={(e) => onDraftChange(e.target.value)}
+        ref={pick.textareaRef}
+        value={pick.words}
+        onChange={(e) => pick.onWordsChange(e.target.value)}
         onPaste={attach.onPaste}
         autoFocus={autoFocus}
         disabled={submitting}

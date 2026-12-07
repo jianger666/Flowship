@@ -37,6 +37,8 @@ import {
   watchBrowserSettings,
 } from "@/lib/server/browser/settings";
 import { settingsFilePath, writeSettingsFileAtomic } from "@/lib/server/settings-fs";
+
+import { TAB_SAVER_DEFAULT } from "../electron-app/browser/tab-lifecycle.mjs";
 import { readSource } from "./helpers/source-text";
 
 afterAll(async () => {
@@ -64,6 +66,9 @@ describe("默认值与解析", () => {
       networkBodyRead: true,
       advancedTools: true,
       maxTabs: 20,
+      // 闲置标签回收：内存优化、不是权限；出厂开「平衡」档，保活站点清单为空
+      tabSaver: "balanced",
+      tabSaverKeepAlive: [],
       // 电脑操作（desktop.v1）：两个都是放开型，默认关（不在「浏览器全开」之列）
       desktopEnabled: false,
       desktopLockedAccess: false,
@@ -189,7 +194,7 @@ describe("默认值与解析", () => {
     expect(isFieldEqual("browserEvaluateEnabled", { ...DEFAULT_SETTINGS, browserEvaluateEnabled: false }, DEFAULT_SETTINGS)).toBe(false);
   });
 
-  it("toBrowserConfig 映射成协议里的 config 载荷（出厂默认下五个浏览器开关都是 true、电脑操作两项是 false）", () => {
+  it("toBrowserConfig 映射成协议里的 config 载荷（出厂默认下五个浏览器开关都是 true、电脑操作两项是 false、标签回收是 balanced）", () => {
     expect(toBrowserConfig()).toEqual({
       evaluateEnabled: true,
       recordInputValues: true,
@@ -198,6 +203,8 @@ describe("默认值与解析", () => {
       trustLoopbackCerts: true,
       networkBodyRead: true,
       maxTabs: 20,
+      tabSaver: "balanced",
+      tabSaverKeepAlive: [],
       desktopEnabled: false,
       desktopLockedAccess: false,
     });
@@ -209,6 +216,8 @@ describe("默认值与解析", () => {
       trustLoopbackCerts: true,
       networkBodyRead: true,
       maxTabs: 20,
+      tabSaver: "balanced",
+      tabSaverKeepAlive: [],
       desktopEnabled: false,
       desktopLockedAccess: false,
     });
@@ -350,12 +359,15 @@ describe("冷启动读盘失败：5 个放开型开关按「关」（审代码 r
   const warns = (): string => vi.mocked(console.warn).mock.calls.flat().map(String).join("\n");
   const FIVE = ["evaluateEnabled", "recordInputValues", "storageAccess", "pagePermissions", "advancedTools"] as const;
 
-  it("保守值：只有那 5 项是关，其余（收紧型两项 / 标签上限 / 电脑操作）与出厂默认一致", () => {
+  it("保守值：那 5 项开关是关、标签回收档位是 off（有损操作，读不到设置时不做），其余（收紧型两项 / 标签上限 / 保活清单 / 电脑操作）与出厂默认一致", () => {
     for (const k of FIVE) expect(BROWSER_SETTINGS_FAIL_CLOSED[k], k).toBe(false);
+    expect(BROWSER_SETTINGS_FAIL_CLOSED.tabSaver).toBe("off");
+    expect(BROWSER_SETTINGS_DEFAULTS.tabSaver).not.toBe("off"); // 出厂是开的：保守值才有意义
     const rest = (Object.keys(BROWSER_SETTINGS_DEFAULTS) as (keyof typeof BROWSER_SETTINGS_DEFAULTS)[]).filter(
-      (k) => !(FIVE as readonly string[]).includes(k),
+      (k) => !(FIVE as readonly string[]).includes(k) && k !== "tabSaver",
     );
-    for (const k of rest) expect(BROWSER_SETTINGS_FAIL_CLOSED[k], k).toBe(BROWSER_SETTINGS_DEFAULTS[k]);
+    expect(rest.length).toBeGreaterThan(0);
+    for (const k of rest) expect(BROWSER_SETTINGS_FAIL_CLOSED[k], k).toEqual(BROWSER_SETTINGS_DEFAULTS[k]);
   });
 
   it("本进程还没读成功过 + config.json 坏了：落成保守值、通知订阅者（bridge 会把它推给主进程）、warn 一行且不带路径；之后读到设置就恢复", async () => {
@@ -458,5 +470,141 @@ describe("三份默认值清单的动态对账（审代码 r31 P2-6：此前只�
   it("保守值（读失败）里关掉的恰好是迁移那 5 项——两处口径不会各改各的", () => {
     const closed = entries.filter(([, serverKey]) => BROWSER_SETTINGS_FAIL_CLOSED[serverKey] === false).map(([clientKey]) => clientKey);
     expect(new Set(closed)).toEqual(new Set(BROWSER_DEFAULTS_ON_FLAGS));
+  });
+});
+
+describe("闲置标签页回收（browserTabSaver / browserTabSaverKeepAlive）：server 设置缓存", () => {
+  const patch = (p: Record<string, unknown>) =>
+    PATCH(
+      new Request("http://localhost/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ patch: p }),
+      }),
+    );
+  const warns = (): string => vi.mocked(console.warn).mock.calls.flat().map(String).join("\n");
+
+  it("出厂默认四处一致：渲染端 DEFAULT_SETTINGS = normalizeSettings({}) = server 默认 = parse({}) = 主进程出厂（标准档 + 空清单）", () => {
+    expect(BROWSER_SETTINGS_DEFAULTS.tabSaver).toBe("balanced");
+    expect(BROWSER_SETTINGS_DEFAULTS.tabSaverKeepAlive).toEqual([]);
+    expect(DEFAULT_SETTINGS.browserTabSaver).toBe(BROWSER_SETTINGS_DEFAULTS.tabSaver);
+    expect(normalizeSettings({} as never).browserTabSaver).toBe(BROWSER_SETTINGS_DEFAULTS.tabSaver);
+    expect(parseBrowserSettings({}).tabSaver).toBe(BROWSER_SETTINGS_DEFAULTS.tabSaver);
+    expect(TAB_SAVER_DEFAULT).toBe(BROWSER_SETTINGS_DEFAULTS.tabSaver); // 主进程 manager 还没收到 server 的 config 时用的就是它
+    expect(DEFAULT_SETTINGS.browserTabSaverKeepAlive).toEqual(BROWSER_SETTINGS_DEFAULTS.tabSaverKeepAlive);
+    expect(normalizeSettings({} as never).browserTabSaverKeepAlive).toEqual(BROWSER_SETTINGS_DEFAULTS.tabSaverKeepAlive);
+    expect(parseBrowserSettings({}).tabSaverKeepAlive).toEqual(BROWSER_SETTINGS_DEFAULTS.tabSaverKeepAlive);
+  });
+
+  it("解析：三个合法档位照收（含 off）；脏值回 balanced——不会因为一个坏值把回收悄悄关掉；清单规整（去协议 / 小写 / 去重 / 丢非法项）", () => {
+    for (const m of ["off", "balanced", "aggressive"] as const) expect(parseBrowserSettings({ browserTabSaver: m }).tabSaver).toBe(m);
+    for (const dirty of ["turbo", "OFF", "", 0, 1, null, true, {}, [], ["off"]]) {
+      expect(parseBrowserSettings({ browserTabSaver: dirty }).tabSaver, JSON.stringify(dirty)).toBe("balanced");
+    }
+    expect(parseBrowserSettings({ browserTabSaverKeepAlive: ["https://Mail.Example.com/x", "bad host", "mail.example.com", "localhost:3000", 7] }).tabSaverKeepAlive).toEqual([
+      "mail.example.com",
+      "localhost:3000",
+    ]);
+    for (const dirty of [undefined, null, 5, {}, true]) {
+      expect(parseBrowserSettings({ browserTabSaverKeepAlive: dirty }).tabSaverKeepAlive, JSON.stringify(dirty)).toEqual([]);
+    }
+    // 两个键互相独立；也不影响别的浏览器设置
+    expect(parseBrowserSettings({ browserTabSaver: "off" })).toEqual({ ...BROWSER_SETTINGS_DEFAULTS, tabSaver: "off" });
+    expect(parseBrowserSettings({ browserTabSaverKeepAlive: ["a.test"] })).toEqual({ ...BROWSER_SETTINGS_DEFAULTS, tabSaverKeepAlive: ["a.test"] });
+  });
+
+  it("toBrowserConfig：档位与清单带进载荷（清单是副本）；出厂默认下是 balanced + 空清单", () => {
+    expect(toBrowserConfig()).toMatchObject({ tabSaver: "balanced", tabSaverKeepAlive: [] });
+    const s = { ...BROWSER_SETTINGS_DEFAULTS, tabSaver: "aggressive" as const, tabSaverKeepAlive: ["a.test"] };
+    const cfg = toBrowserConfig(s);
+    expect(cfg).toMatchObject({ tabSaver: "aggressive", tabSaverKeepAlive: ["a.test"] });
+    expect(cfg.tabSaverKeepAlive).not.toBe(s.tabSaverKeepAlive);
+  });
+
+  it("写盘后缓存即时刷新并通知；保活清单按内容比——内容相同的新数组不重复通知，内容 / 顺序变了才通知", async () => {
+    const changes: unknown[] = [];
+    onBrowserSettingsChange((s) => changes.push(s));
+    expect(getBrowserSettingsSync()).toMatchObject({ tabSaver: "balanced", tabSaverKeepAlive: [] });
+
+    await writeSettingsFileAtomic({ apiKey: "k", browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["a.test"] } as never);
+    expect(getBrowserSettingsSync()).toMatchObject({ tabSaver: "aggressive", tabSaverKeepAlive: ["a.test"] });
+    expect(changes).toHaveLength(1);
+
+    // 改了别的字段、浏览器设置没变：每次解析出来的都是新数组，但不能因此被当成「变了」
+    await writeSettingsFileAtomic({ apiKey: "k2", browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["a.test"] } as never);
+    await writeSettingsFileAtomic({ apiKey: "k3", browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["A.TEST", "a.test"] } as never); // 规整后相同
+    expect(changes).toHaveLength(1);
+
+    await writeSettingsFileAtomic({ apiKey: "k3", browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["a.test", "b.test"] } as never);
+    expect(changes).toHaveLength(2);
+    await writeSettingsFileAtomic({ apiKey: "k3", browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["b.test", "a.test"] } as never); // 只换顺序：保守按「变了」推一次，无害
+    expect(changes).toHaveLength(3);
+    await writeSettingsFileAtomic({ apiKey: "k3", browserTabSaver: "off", browserTabSaverKeepAlive: ["b.test", "a.test"] } as never);
+    expect(changes).toHaveLength(4);
+    expect(getBrowserSettingsSync()).toMatchObject({ tabSaver: "off", tabSaverKeepAlive: ["b.test", "a.test"] });
+    // 清单清空也要推（用户删光了站点）
+    await writeSettingsFileAtomic({ apiKey: "k3", browserTabSaver: "off", browserTabSaverKeepAlive: [] } as never);
+    expect(changes).toHaveLength(5);
+    expect(getBrowserSettingsSync().tabSaverKeepAlive).toEqual([]);
+  });
+
+  it("PATCH 字段级保存：两个键放行并落盘，缓存随之刷新、通知订阅者（bridge 据此把 config 推给主进程）", async () => {
+    await fs.writeFile(settingsFilePath(), JSON.stringify({ apiKey: "k" }), "utf-8");
+    const changes: unknown[] = [];
+    onBrowserSettingsChange((s) => changes.push(s));
+
+    expect((await patch({ browserTabSaver: "aggressive" })).status).toBe(200);
+    expect(getBrowserSettingsSync().tabSaver).toBe("aggressive");
+    expect(changes).toHaveLength(1);
+
+    expect((await patch({ browserTabSaverKeepAlive: ["localhost:3000", ".example.com"] })).status).toBe(200);
+    expect(getBrowserSettingsSync()).toMatchObject({ tabSaver: "aggressive", tabSaverKeepAlive: ["localhost:3000", ".example.com"] });
+    expect(changes).toHaveLength(2);
+
+    const disk = JSON.parse(await fs.readFile(settingsFilePath(), "utf-8")) as Record<string, unknown>;
+    expect(disk.browserTabSaver).toBe("aggressive");
+    expect(disk.browserTabSaverKeepAlive).toEqual(["localhost:3000", ".example.com"]);
+    expect(disk.apiKey).toBe("k"); // 别的字段没被带走
+
+    // 值没变的写盘不重复通知；关回 off 才通知
+    expect((await patch({ browserTabSaver: "aggressive" })).status).toBe(200);
+    expect(changes).toHaveLength(2);
+    expect((await patch({ browserTabSaver: "off" })).status).toBe(200);
+    expect(getBrowserSettingsSync().tabSaver).toBe("off");
+    expect(changes).toHaveLength(3);
+  });
+
+  it("盘上存着脏值（手改 config.json / 旧版本留下的）：缓存里按规整后的值走，不抛、不把回收悄悄关掉", async () => {
+    await fs.writeFile(settingsFilePath(), JSON.stringify({ browserTabSaver: "turbo", browserTabSaverKeepAlive: ["ok.test", { x: 1 }, "bad host"] }), "utf-8");
+    await expect(refreshBrowserSettings()).resolves.toMatchObject({ tabSaver: "balanced", tabSaverKeepAlive: ["ok.test"] });
+  });
+
+  it("冷启动读盘失败：档位按 off（回收是有损操作，读不到设置时不做）、保活清单保持出厂空；之后读到设置就按设置来", async () => {
+    await fs.writeFile(settingsFilePath(), "{ not json", "utf-8"); // beforeEach 已 reset() = 冷启动
+    const after = await refreshBrowserSettings();
+    expect(after.tabSaver).toBe("off");
+    expect(after.tabSaverKeepAlive).toEqual([]);
+    expect(toBrowserConfig().tabSaver).toBe("off"); // bridge 推给主进程的就是这个
+    expect(warns()).toContain("设置读不出来");
+
+    await fs.writeFile(settingsFilePath(), JSON.stringify({ browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["a.test"] }), "utf-8");
+    expect(await refreshBrowserSettings()).toMatchObject({ tabSaver: "aggressive", tabSaverKeepAlive: ["a.test"] });
+  });
+
+  it("读成功过一次之后再坏：保持已知的档位与清单（不退回 off、也不退回出厂 balanced）", async () => {
+    await fs.writeFile(settingsFilePath(), JSON.stringify({ browserTabSaver: "aggressive", browserTabSaverKeepAlive: ["a.test"] }), "utf-8");
+    const known = await refreshBrowserSettings();
+    expect(known).toMatchObject({ tabSaver: "aggressive", tabSaverKeepAlive: ["a.test"] });
+    await fs.writeFile(settingsFilePath(), "{ not json", "utf-8");
+    expect(await refreshBrowserSettings()).toEqual(known);
+  });
+
+  it("文件确实不存在（全新安装）：出厂 balanced，不算读失败", async () => {
+    expect(await refreshBrowserSettings()).toMatchObject({ tabSaver: "balanced", tabSaverKeepAlive: [] });
+    expect(warns()).not.toContain("设置读不出来");
+  });
+
+  it("这两个键不在「由关改成开」的迁移表里：迁移只动那 5 个放开型开关，不会替用户改回收档位", () => {
+    for (const k of ["browserTabSaver", "browserTabSaverKeepAlive"]) expect(BROWSER_DEFAULTS_ON_FLAGS as readonly string[], k).not.toContain(k);
   });
 });

@@ -11,6 +11,7 @@ import {
   restoreOptimisticDraft,
   type PendingUploadImage,
 } from "./optimistic-submit";
+import { MAX_PICKS, splitPickBlocks } from "./pick-blocks";
 import type { RichInputPayload } from "./rich-input-payload";
 
 /** 文本：输入框空 → 原文；原文空 → 新内容；两边一样 → 不重复；否则 原文 + 换行 + 新内容 */
@@ -51,6 +52,12 @@ export interface MergedRestoreSinks {
   replaceImages: (images: PendingUploadImage[]) => void;
   maxPaths: number;
   maxImages: number;
+  /**
+   * 页面元素卡片（内置浏览器点选的结果）。两个都给才生效：发送时它们被拼进了 `p.text`（见 lib/pick-blocks），
+   * 恢复时要拆回卡片，而不是把整块原文摊进输入框。不给 = 这个输入条没有卡片能力，文本原样放回（旧行为）。
+   */
+  currentPicks?: () => readonly string[];
+  replacePicks?: (blocks: string[]) => void;
 }
 
 /**
@@ -63,9 +70,20 @@ export interface MergedRestoreSinks {
 export const restoreDraftMerged = (
   p: RichInputPayload,
   sinks: MergedRestoreSinks,
-): void =>
+): void => {
+  // 页面元素卡片：发送时被拼进了 p.text 最前面，恢复时认回成卡片（与「发送期间新点的」合并、恢复项在前）；
+  // 剩下的才是要放回输入框的正文。没传卡片 sinks 的输入条原样放回整段文本。
+  let payload = p;
+  const { currentPicks, replacePicks } = sinks;
+  if (currentPicks && replacePicks) {
+    const { text, blocks } = splitPickBlocks(p.text);
+    if (blocks.length > 0) {
+      replacePicks(mergeRestoredList(blocks, currentPicks(), (b) => b, MAX_PICKS));
+      payload = { ...p, text };
+    }
+  }
   restoreOptimisticDraft(
-    p,
+    payload,
     (t) => sinks.setValue((cur) => mergeRestoredText(t, cur)),
     (paths) =>
       sinks.replacePaths(
@@ -76,3 +94,4 @@ export const restoreDraftMerged = (
         mergeRestoredList(imgs, sinks.currentImages(), (i) => i.data, sinks.maxImages),
       ),
   );
+};

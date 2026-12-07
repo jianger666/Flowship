@@ -653,3 +653,38 @@ describe("P6·coverage_start / coverage_stop", () => {
     await rej(e.call({ action: "coverage_stop" }), "BAD_ARGS");
   });
 });
+
+// ───────────────────────── 闲置标签回收的豁免 ─────────────────────────
+
+describe("P6·闲置标签回收的豁免（真模块的 blocksDiscard，评审 r51 P2-5：此前只有接线测试里的假状态）", () => {
+  const blockers = (e: Env): string[] => (e.session.lifecycleSnapshot() as Array<{ tabId: string; blockers: string[] }>).find((s) => s.tabId === "t1")!.blockers;
+
+  it("trace 进行中：该标签带 tracing 豁免；stop_trace 后解除", async () => {
+    const e = await mk();
+    e.tab.scriptTrace(traceJson(mkEvents()));
+    expect(blockers(e)).not.toContain("tracing");
+    await e.call({ action: "start_trace" });
+    expect(blockers(e)).toContain("tracing");
+    await e.call({ action: "stop_trace" });
+    expect(blockers(e)).not.toContain("tracing");
+  });
+
+  it("coverage 进行中：带 coverage 豁免；coverage_stop 后解除", async () => {
+    const e = await mk();
+    e.tab.handlers["Profiler.takePreciseCoverage"] = () => ({ result: [] });
+    await e.call({ action: "coverage_start", css: false });
+    expect(blockers(e)).toContain("coverage");
+    await e.call({ action: "coverage_stop" });
+    expect(blockers(e)).not.toContain("coverage");
+  });
+
+  it("豁免只挂在做测量的那个标签上：另一个标签不受影响", async () => {
+    const e = await mk();
+    await e.session.openTab({});
+    e.tab.scriptTrace(traceJson(mkEvents()));
+    await e.call({ action: "start_trace", tabId: "t1" });
+    const snaps = e.session.lifecycleSnapshot() as Array<{ tabId: string; blockers: string[] }>;
+    expect(snaps.find((s) => s.tabId === "t1")!.blockers).toContain("tracing");
+    expect(snaps.find((s) => s.tabId === "t2")!.blockers).not.toContain("tracing");
+  });
+});

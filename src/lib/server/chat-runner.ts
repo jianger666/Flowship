@@ -56,7 +56,12 @@ import {
 } from "./task-fs";
 import { getEventsLogPath, readEventsTail } from "./task-fs-core";
 import { redactSecretsInText } from "./event-secret-redact";
-import { describeDroppedAttachments } from "@/lib/dropped-queue-notice";
+import {
+  DROPPED_META_TEXT_MAX,
+  DROPPED_NOTICE_LIST_MAX,
+  DROPPED_NOTICE_SNIPPET_MAX,
+  describeDroppedAttachments,
+} from "@/lib/dropped-queue-notice";
 import {
   formatChatHistorySection,
   HISTORY_INJECT_SCAN_EVENTS,
@@ -69,6 +74,7 @@ import {
   POLICY_BLOCK_AGENT_META_KEY,
 } from "@/lib/policy-block";
 import { isScheduleBoilerplateText } from "@/lib/chat-stream-display";
+import { summarizePickBlocks, truncateKeepingPickBlocks } from "@/lib/pick-blocks";
 import { parseScheduleClientItemId } from "@/lib/schedule";
 import { maybeGenerateChatTitle } from "./chat-title";
 import {
@@ -3092,13 +3098,6 @@ type DroppedQueueItems = {
   items: Array<{ itemId: string; text: string; attachments?: string }>;
 };
 
-/** 提示文本里每条消息的摘要上限（字符） */
-const DROPPED_NOTICE_SNIPPET_MAX = 80;
-/** 提示文本里最多列几条 */
-const DROPPED_NOTICE_LIST_MAX = 5;
-/** meta.droppedTexts 里单条完整文本的上限（字符）——只存文本，附件 / 图片绝不放进来 */
-const DROPPED_META_TEXT_MAX = 2000;
-
 const truncateChars = (s: string, max: number): string => {
   const chars = Array.from(s);
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : s;
@@ -3190,7 +3189,7 @@ const noticeQueuedItemsDropped = async (
     if (listed.length > 0) {
       const lines = listed.map(
         (it) =>
-          `- ${truncateChars(it.text.replace(/\s+/g, " ").trim(), DROPPED_NOTICE_SNIPPET_MAX)}`,
+          `- ${truncateChars(summarizePickBlocks(it.text).replace(/\s+/g, " ").trim(), DROPPED_NOTICE_SNIPPET_MAX)}`,
       );
       text += `：\n${lines.join("\n")}`;
       if (dropped.count > listed.length) text += `\n…等 ${dropped.count} 条`;
@@ -3203,8 +3202,9 @@ const noticeQueuedItemsDropped = async (
         ? {
             meta: {
               droppedItemIds: dropped.items.map((it) => it.itemId),
+              // 页面元素块整块保留、只截用户的话（整段硬截会截没块的末行标记，卡片里样板外露；评审 r53 P2-A）
               droppedTexts: dropped.items.map((it) =>
-                truncateChars(it.text, DROPPED_META_TEXT_MAX),
+                truncateKeepingPickBlocks(it.text, DROPPED_META_TEXT_MAX),
               ),
             },
           }
@@ -4434,8 +4434,10 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
               reason: "persist_failed",
               currentItemId: msg.itemId,
             });
-            const preview = msg.displayText.slice(0, 50);
             try {
+              // 页面元素块（给 AI 看的样板）先收成标签再截：用户对那段样板没有感知，别在失败提示里露出来；
+              // 放在 try 里：这是 best-effort 的告警，算预览出任何岔子都不能让 catch 里的收尾（return）被跳过。按码点截，不劈开 emoji
+              const preview = Array.from(summarizePickBlocks(msg.displayText)).slice(0, 50).join("");
               // eslint-disable-next-line no-restricted-syntax -- 落盘失败警告（best-effort 吞错）
               await writeEventAndPublish(taskId, {
                 kind: "info",

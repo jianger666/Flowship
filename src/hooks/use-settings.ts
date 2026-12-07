@@ -24,6 +24,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { normalizeBrowserTabSaver } from "@/lib/browser-tab-saver";
 import {
   DEFAULT_SETTINGS,
   getLastSettingsRejectReason,
@@ -160,6 +161,7 @@ export interface UseSettingsResult {
  * - stringEmpty：缺省视同 ""
  * - boolFalse / boolTrue：缺省视同 false / true
  * - stringSet：字符串集合（排序后比，顺序无关）
+ * - tabSaver：闲置标签回收档位（缺省 / 坏值视同出厂默认 balanced，不能走 stringEmpty——缺省会被当成 ""、与已保存的 "balanced" 误判不等）
  * - ignore：非设置页编辑字段（如 starredModels），恒视为相等（dirty 由调用方硬编码 false）
  */
 type FieldEqKind =
@@ -167,6 +169,7 @@ type FieldEqKind =
   | "boolFalse"
   | "boolTrue"
   | "numberOr20"
+  | "tabSaver"
   | "repos"
   | "stringSet"
   | "mcpServers"
@@ -203,6 +206,8 @@ const FIELD_EQ_KIND = {
   browserNetworkBodyRead: "boolTrue",
   browserAdvancedTools: "boolTrue",
   browserMaxTabs: "numberOr20",
+  browserTabSaver: "tabSaver",
+  browserTabSaverKeepAlive: "stringSet",
   computerUse: "boolFalse",
   computerUseLockedAccess: "boolFalse",
   repos: "repos",
@@ -241,6 +246,8 @@ export const isFieldEqual = (
       return (a[key] ?? true) === (b[key] ?? true);
     case "numberOr20":
       return ((a[key] as number | undefined) ?? 20) === ((b[key] as number | undefined) ?? 20);
+    case "tabSaver":
+      return normalizeBrowserTabSaver(a[key]) === normalizeBrowserTabSaver(b[key]);
     case "repos": {
       // CR-09：完整比较 RepoConfig 全部持久字段（稳定序列化、undefined 归一空串）
       if (a.repos.length !== b.repos.length) return false;
@@ -477,6 +484,8 @@ export const useSettings = (): UseSettingsResult => {
       browserNetworkBodyRead: !isFieldEqual("browserNetworkBodyRead", settings, savedSettings),
       browserAdvancedTools: !isFieldEqual("browserAdvancedTools", settings, savedSettings),
       browserMaxTabs: !isFieldEqual("browserMaxTabs", settings, savedSettings),
+      browserTabSaver: !isFieldEqual("browserTabSaver", settings, savedSettings),
+      browserTabSaverKeepAlive: !isFieldEqual("browserTabSaverKeepAlive", settings, savedSettings),
       computerUse: !isFieldEqual("computerUse", settings, savedSettings),
       computerUseLockedAccess: !isFieldEqual(
         "computerUseLockedAccess",
@@ -521,7 +530,7 @@ export const useSettings = (): UseSettingsResult => {
   // 不弹 success toast：编辑即存高频、刷屏没意义、仅失败时提示
   // S13-03：保存失败后的自动重试器（惰性建一次；字段级退避重试、新保存作废旧重试、卸载时补跑）
   const retrierRef = useRef<SaveRetrier | null>(null);
-  // S-5 / R20-10：保存被服务端 4xx 拒绝 / 重试放弃之后，boolean 开关与单选类字段（provider / defaultModel / jumpIde / linkOpenMode / userRole / submitShortcut / browserMaxTabs / meegleProject）
+  // S-5 / R20-10：保存被服务端 4xx 拒绝 / 重试放弃之后，boolean 开关与单选类字段（provider / defaultModel / jumpIde / linkOpenMode / userRole / submitShortcut / browserMaxTabs / browserTabSaver / meegleProject）
   // 的草稿回滚成最近一次已保存的值（判定见 settings-draft-rollback）。
   // 只读 ref（settingsRef / savedSettingsRef）+ 稳定的 setSettings，所以惰性创建一次的重试器闭包里调它也拿得到最新值。
   // 返回回滚的类别（null = 没回滚；toast 据此补「开关已恢复为保存前的状态」/「已恢复为保存前的值」）。

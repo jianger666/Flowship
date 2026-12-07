@@ -186,6 +186,9 @@ export const createServerChannel = ({
               if (typeof msg[k] === "boolean") cfg[k] = msg[k];
             }
             if (Number.isInteger(msg.maxTabs) && msg.maxTabs >= 5 && msg.maxTabs <= 60) cfg.maxTabs = msg.maxTabs;
+            // 闲置标签回收：档位 / 保活站点清单这里只做粗过滤（类型 + 条数上限），枚举校验与清单规整在主进程 onConfig 里做（不信任上游）
+            if (typeof msg.tabSaver === "string") cfg.tabSaver = msg.tabSaver;
+            if (Array.isArray(msg.tabSaverKeepAlive)) cfg.tabSaverKeepAlive = msg.tabSaverKeepAlive.filter((x) => typeof x === "string").slice(0, 200);
             onConfig?.(cfg);
           }
           return;

@@ -80,6 +80,12 @@ export interface ConversationComposerProps {
   onPickPaths?: (mode: "file" | "folder") => void;
   picking?: false | "file" | "folder";
   /**
+   * 页面元素卡片（内置浏览器点选的结果；每项是块原文，输入框上方画成一张 chip、不进正文）。
+   * 只挂卡片不写字也能发送。
+   */
+  picks?: string[];
+  onRemovePick?: (block: string) => void;
+  /**
    * 粘贴超长纯文本 → 转路径附件（父组件调 paste-text API + addAbsPath）。
    * 不传 = 超长文本仍正常插入编辑器；失败应返 false 让编辑器把原文插回。
    */
@@ -132,6 +138,8 @@ export const ConversationComposer = ({
   onRemovePath,
   onPickPaths,
   picking = false,
+  picks,
+  onRemovePick,
   onPasteLongText,
   topRow,
   leading,
@@ -159,8 +167,12 @@ export const ConversationComposer = ({
 
   const images = attach?.images ?? [];
   const pathList = paths ?? [];
+  const pickList = picks ?? [];
   const hasContent =
-    value.trim().length > 0 || images.length > 0 || pathList.length > 0;
+    value.trim().length > 0 ||
+    images.length > 0 ||
+    pathList.length > 0 ||
+    pickList.length > 0;
 
   // 提交在途时按 Enter：被拦下（防双发）不能静默——给一点轻反馈（Q6-10）：发送键旁短暂写「正在发送…」，
   // 与发送键的转圈 / tooltip「发送中」同口径（D7-03）；提交一落地（submitting 变 false）提示立刻消失
@@ -266,6 +278,8 @@ export const ConversationComposer = ({
       onRemovePath={onRemovePath}
       onPickPaths={onPickPaths}
       picking={picking}
+      picks={picks}
+      onRemovePick={onRemovePick}
       onPasteLongText={onPasteLongText}
       ariaLabel={ariaLabel}
       boxHeight={boxHeight}

@@ -632,29 +632,188 @@ describe("编排期间别人点了停止：暂存区里 app 来源的条目躲�
     expect(cards[0]!.text).toContain("1 条排队消息未送达");
   });
 
-  it("等 drain 锁的轮询期间别人进了停止（开头那次 lifecycle 检查早过了）：拿到暂存后复查 → 不注入、不 stop，原样放回、回「正在停止」，让那次 stop 的清队去处理", async () => {
+  // 评审 r46 P3-1：预检的口径要和 finally / 开头那次检查一致——只有「别人点了停止（stopping / deleting / 归档 / 世代号变了）」才丢 app 条目、落卡；
+  // 重开的收尾（reopening）不是停止：不自己调 stop，条目原样放回（重开既不 revoke 也不清队，放回的条目留在队里照常等下一轮）。
+  it("打断重发路径：调 stop 之前任务进了重开（reopening）收尾（不是停止）→ 不自己调 stop、不再注入；目标条与其余 app 条目原样放回、不落「已停止」卡，回 409（不带 stopping 标）", async () => {
     const write = vi.spyOn(taskStream, "writeEventAndPublish").mockResolvedValue(null as never);
     const taskId = freshTaskId();
     enq(taskId, "其余排队");
+    const target = enq(taskId, "我要立即发的", "app", "c-s7-reopening");
+    let phase: "reopening" | null = null;
+    const inject = vi.fn<InjectFn>(async () => {
+      phase = "reopening"; // 注入回 busy 的同时，任务进了重开的收尾（世代号没动）
+      return BUSY();
+    });
+    const { deps, stop } = mkDeps(inject, { getLifecycle: () => phase });
+
+    const res = await sendQueuedTalkMessageNow(taskId, target.itemId, deps);
+
+    expect(stop).not.toHaveBeenCalled();
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { phase?: string };
+    expect(body.phase).toBeUndefined();
+    expect(previews(taskId)).toEqual(["我要立即发的", "其余排队"]);
+    expect(droppedCards(write)).toHaveLength(0);
+    // 暂存已释放、drain 锁放开
+    expect(beginTalkQueueSendNow(taskId, target.itemId).ok).toBe(true);
+  });
+
+  // 评审 r56 P3-1：归档（finalizing）按停止算——它的清队（task-runner clearTalkQueue，整队清、群来源也在内）是静默的、不落卡，而占住 finalizing 到 revokeTaskOps 之间
+  // 还隔着一次取消定时的写盘 await：窗口内放回的 app 条目要么被它静默清掉、要么清队已跑完而残留到取消归档之后被重放。
+  // 所以不论世代号抬没抬高（还没 revoke / 已经 revoke）都一样：不自己调 stop、不再注入；app 条目不放回、落一张卡；
+  // 409 不带 stopping 标（lifecycleBlockedResponse 只给 stopping 打标）。这张卡是用户唯一能看到「有几条没发出去」的地方。
+  it.each([
+    ["还没 revoke，世代号没变", false],
+    ["已经 revoke，世代号已抬高", true],
+  ] as const)(
+    "打断重发路径：调 stop 之前任务在归档收尾（finalizing，%s）→ 按「别人的停止」处理：不自己调 stop、不再注入；app 条目不放回、落一张卡；409 不带 stopping 标",
+    async (_label, revoked) => {
+      const write = vi.spyOn(taskStream, "writeEventAndPublish").mockResolvedValue(null as never);
+      const taskId = freshTaskId();
+      enq(taskId, "其余排队");
+      const target = enq(taskId, "我要立即发的", "app", `c-s7-arch-${revoked ? "revoked" : "plain"}`);
+      let gen = 3;
+      let phase: "finalizing" | null = null;
+      const inject = vi.fn<InjectFn>(async () => {
+        phase = "finalizing"; // 注入回 busy 的同时归档占住了 finalizing……
+        if (revoked) gen += 1; // ……（可能已经走完第一步 revokeTaskOps）
+        return BUSY();
+      });
+      const { deps, stop } = mkDeps(inject, { getLifecycle: () => phase, getOpGen: () => gen });
+
+      const res = await sendQueuedTalkMessageNow(taskId, target.itemId, deps);
+
+      expect(stop).not.toHaveBeenCalled();
+      expect(inject).toHaveBeenCalledTimes(1);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { phase?: string }).phase).toBeUndefined();
+      expect(previews(taskId)).toEqual([]);
+      const cards = droppedCards(write);
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.text).toContain("2 条排队消息未送达");
+    },
+  );
+
+  it("编排收尾时发现任务正处在归档（finalizing）收尾窗口（世代号还没抬高也一样）：群来源的目标条照放回，app 来源的其余条目不放回、落卡（评审 r56 P3-1）", async () => {
+    const write = vi.spyOn(taskStream, "writeEventAndPublish").mockResolvedValue(null as never);
+    const taskId = freshTaskId();
+    enq(taskId, "其余 app 消息");
+    const target = enq(taskId, "群里说的", "group_owner");
+    let phase: "finalizing" | null = null;
+    const inject = vi.fn<InjectFn>(async () => {
+      phase = "finalizing"; // 归档刚占住 finalizing、取消定时的写盘还在进行，revokeTaskOps 与清队都还没跑到
+      return jsonRes(500, { error: "起会话失败" });
+    });
+    const { deps } = mkDeps(inject, { getLifecycle: () => phase });
+
+    const res = await sendQueuedTalkMessageNow(taskId, target.itemId, deps);
+
+    expect(res.status).toBe(500);
+    expect(previews(taskId)).toEqual(["群里说的"]);
+    const cards = droppedCards(write);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.text).toContain("1 条排队消息未送达");
+  });
+
+
+  it("打断重发路径：调 stop 之前任务在被删除（lifecycle=deleting）→ 与别人点了停止同口径：不自己调 stop，app 来源的目标条与其余条目不放回、落一张卡", async () => {
+    const write = vi.spyOn(taskStream, "writeEventAndPublish").mockResolvedValue(null as never);
+    const taskId = freshTaskId();
+    enq(taskId, "其余排队");
+    const target = enq(taskId, "我要立即发的", "app", "c-s7-del");
+    let phase: "deleting" | null = null;
+    const inject = vi.fn<InjectFn>(async () => {
+      phase = "deleting";
+      return BUSY();
+    });
+    const { deps, stop } = mkDeps(inject, { getLifecycle: () => phase });
+
+    const res = await sendQueuedTalkMessageNow(taskId, target.itemId, deps);
+
+    expect(stop).not.toHaveBeenCalled();
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(409);
+    expect(previews(taskId)).toEqual([]);
+    const cards = droppedCards(write);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.text).toContain("2 条排队消息未送达");
+  });
+
+  it("等 drain 锁的轮询期间别人进了停止（开头那次 lifecycle 检查早过了）：拿到暂存后复查 → 不注入、不 stop，原样放回、回「正在停止」，让那次 stop 的清队去处理", async () => {
+    const write = vi.spyOn(taskStream, "writeEventAndPublish").mockResolvedValue(null as never);
+    const taskId = freshTaskId();
+    const other = enq(taskId, "别的 drain 正在送的");
+    enq(taskId, "其余排队");
     const target = enq(taskId, "我要立即发的", "app", "c-s8");
-    let checks = 0;
+    // 另一个 drain / 立即发送占着 drain 锁（取出 other 即占锁）：我们的 begin 先回 drain_busy，真的走一遍轮询
+    // （评审 r46 P3-5：之前靠 getLifecycle 的调用次数模拟，没走 drain_busy，用例名与实际不符）
+    const held = beginTalkQueueSendNow(taskId, other.itemId);
+    if (!held.ok) throw new Error("应取出");
+    let phase: "stopping" | null = null;
+    let sleeps = 0;
     const inject = vi.fn<InjectFn>(async () => OK());
     const { deps, stop } = mkDeps(inject, {
-      // 第 1 次（函数开头）还空闲，之后（拿到暂存后的复查）已经在停止
-      getLifecycle: () => (++checks === 1 ? null : "stopping"),
+      getLifecycle: () => phase,
+      // 轮询的第一次等待里：占锁方放开锁、同时别人点了停止（开头那次 lifecycle 检查早已通过）
+      sleep: async () => {
+        sleeps += 1;
+        endTalkQueueSendNow(taskId, { putBack: held.item, rest: held.rest });
+        phase = "stopping";
+      },
     });
 
     const res = await sendQueuedTalkMessageNow(taskId, target.itemId, deps);
 
+    expect(sleeps).toBe(1);
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ code: "task_busy", phase: "stopping" });
     expect(inject).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
     // 原样放回（目标条在队首）：它们由那次 stop 的清队去清、落它自己的「已停止，N 条未送达」卡；这里不替它落
-    expect(previews(taskId)).toEqual(["我要立即发的", "其余排队"]);
+    expect(previews(taskId)).toEqual(["我要立即发的", "别的 drain 正在送的", "其余排队"]);
     expect(droppedCards(write)).toHaveLength(0);
     // 暂存已释放、drain 锁放开
     expect(beginTalkQueueSendNow(taskId, target.itemId).ok).toBe(true);
+  });
+
+  it("等 drain 锁的轮询期间别人进了归档（finalizing；开头那次 lifecycle 检查早过了）：拿到暂存后复查 → 不注入、不 stop；app 条目不放回、落一张卡，群来源照放回（评审 r56 P3-1）", async () => {
+    const write = vi.spyOn(taskStream, "writeEventAndPublish").mockResolvedValue(null as never);
+    const taskId = freshTaskId();
+    const other = enq(taskId, "别的 drain 正在送的");
+    enq(taskId, "其余排队");
+    const grp = enq(taskId, "群里排着的", "group_owner");
+    const target = enq(taskId, "我要立即发的", "app", "c-s8-arch");
+    const held = beginTalkQueueSendNow(taskId, other.itemId);
+    if (!held.ok) throw new Error("应取出");
+    let phase: "finalizing" | null = null;
+    let sleeps = 0;
+    const inject = vi.fn<InjectFn>(async () => OK());
+    const { deps, stop } = mkDeps(inject, {
+      getLifecycle: () => phase,
+      // 轮询的第一次等待里：占锁方放开锁、同时别人点了归档（开头那次 lifecycle 检查早已通过）
+      sleep: async () => {
+        sleeps += 1;
+        endTalkQueueSendNow(taskId, { putBack: held.item, rest: held.rest });
+        phase = "finalizing";
+      },
+    });
+
+    const res = await sendQueuedTalkMessageNow(taskId, target.itemId, deps);
+
+    expect(sleeps).toBe(1);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { phase?: string }).phase).toBeUndefined();
+    expect(inject).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    // 归档的清队静默、不落卡：放回去的 app 条目要么被它静默清掉、要么残留——所以这里替它落卡；群来源照放回
+    expect(previews(taskId)).toEqual(["群里排着的"]);
+    const cards = droppedCards(write);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.text).toContain("3 条排队消息未送达");
+    // 目标条已作废（不在队里了）；暂存已释放、drain 锁放开（能对留下的群来源条目再点）
+    expect(beginTalkQueueSendNow(taskId, target.itemId)).toMatchObject({ ok: false, reason: "gone" });
+    expect(beginTalkQueueSendNow(taskId, grp.itemId).ok).toBe(true);
   });
 
   it("「未送达」卡落盘抛错（兜底）：不把已经确定的结果变成抛错——请求照常回 200、队列已按停止语义处理，只留一条告警", async () => {

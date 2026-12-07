@@ -14,6 +14,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
+import { summarizePickBlocks } from "@/lib/pick-blocks";
 import { getPendingAsk } from "@/lib/server/chat-pending";
 import { dataRoot } from "@/lib/server/data-root";
 import { redactSecretsInText } from "@/lib/server/event-secret-redact";
@@ -25,6 +26,7 @@ import {
   writeEventAndPublish,
   type TaskStreamEvent,
 } from "@/lib/server/task-stream";
+import { sliceHeadSafe } from "@/lib/text-slice";
 import type { Task, TaskEvent } from "@/lib/types";
 import { fileUrlToLocalPath, isUncLikePath, nonLocalPathReason } from "@/lib/unc-path";
 
@@ -938,7 +940,8 @@ const describeCardFailure = (err: unknown): string => {
           : "";
   const oneLine = raw.replace(/\s+/g, " ").trim();
   if (!oneLine) return "原因未知";
-  return oneLine.length > 160 ? `${oneLine.slice(0, 159)}…` : oneLine;
+  // 终点落在 emoji / ZWJ 序列 / 国旗中间时往前退到上一个字符边界（评审 r58）：UTF-16 的 slice 会留下孤立代理项，发到事件流 / 转给别的服务时渲染成「�」
+  return oneLine.length > 160 ? `${sliceHeadSafe(oneLine, 159)}…` : oneLine;
 };
 
 /** 权限引导链接最长带多少字：超过就不带（见 cardFailureHint） */
@@ -1132,7 +1135,9 @@ const handleUserReply = async (
   // 决策 #1：飞书侧消息不嵌回显（飞书本来就有这条、回显只会让消息翻倍）
   if (!fromFeishu) {
     const lines: string[] = [];
-    if (text.trim()) lines.push(text.trim());
+    // 回显给人看的：页面元素块（内置浏览器点选的结果，十几行给 AI 看的样板）收成 `［页面元素：名称］` 标签，
+    // 与 app 里的粘顶轮次头同口径——用户对那段样板没有感知。lastUserMessage（重试重放用）仍是原文
+    if (text.trim()) lines.push(summarizePickBlocks(text).trim());
     // 本机路径附件：列文本 +「仅本机可读」（矩阵 4.5、飞书侧不假装可点）
     lines.push(...parseEchoAttachments(event.meta));
     if (lines.length > 0) {

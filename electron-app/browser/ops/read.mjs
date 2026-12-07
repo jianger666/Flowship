@@ -4,6 +4,8 @@
  *
  * 四个都是**感知类**：不走 runAction（不受 USER_CONTROL 限制、不上输入锁、不抢控制权）——用户接管期间 AI 仍能「看」。
  * save 虽然写盘，但只读页面、不改页面，所以同样属于感知类（契约 §14.1），它自己往活动日志记一条 AI 条目（§14.5-3）。
+ * save 的落点是**本任务自己的数据目录**（`<userData>/data/tasks/<taskId>/browser-saves`，随任务一起删；2026-12-05 起，
+ * 此前写到系统下载目录的 Flowship-browser 子目录——AI 的截图 / PDF 堆在用户的「下载」里，和任务脱钩、也没人清理）。
  *
  * 页面内容读取走**隔离世界**（见 page-read.mjs 顶部说明）；network_detail 的 body 由独立开关 config.networkBodyRead 管（A7 拆分，原先借用 evaluate 总闸）。
  */
@@ -27,6 +29,7 @@ import {
 } from "../page-read.mjs";
 import { collectInspectExtras, INSPECT_EXTRA_INCLUDES } from "../inspect-extra.mjs";
 import { redactHtmlInputValues } from "../picker.mjs";
+import { ensureSafeDir } from "../safe-dir.mjs";
 import { isSecretInfo } from "../secret-field.mjs";
 import { BrowserError } from "../server-channel.mjs";
 
@@ -36,14 +39,23 @@ export const SAVE_KINDS = Object.freeze(["pdf", "screenshot", "html"]);
 const SAVE_EXT = Object.freeze({ pdf: "pdf", screenshot: "png", html: "html" });
 /** html 落盘上限（契约：≤ 20MB，超了 BAD_ARGS） */
 export const SAVE_HTML_MAX_BYTES = 20 * 1024 * 1024;
-/** 落盘子目录：和浏览器的普通下载（直接放下载目录）分开，用户一眼能认出哪些是 AI 存的 */
-export const SAVE_SUBDIR = "Flowship-browser";
+/**
+ * 保存目录名：`<userData>/data/tasks/<taskId>/browser-saves`，和 browser-traces / browser-har / browser-state / browser-recordings 同一排，
+ * 随任务一起删。页面自己触发的下载（browser_downloads 那条线）仍走系统下载目录，两者不混。
+ */
+export const SAVE_DIR_NAME = "browser-saves";
+const TASK_ID_RE = /^[a-zA-Z0-9_-]{1,200}$/;
 /**
  * 文件名「主体」的 UTF-8 **字节**上限（R1-22）。旧版按码点（80 个）截：80 个汉字 = 240 字节，再加 16 字节时间前缀与扩展名就超过
  * APFS / ext4 单个文件名 255 字节的上限，写盘抛 ENAMETOOLONG。
- * 预算：时间前缀 `YYYYMMDD-HHmmss-` 16 + 主体 ≤120 + 去重后缀 `-99` 3 + `.html` 5 = 144 字节，距 255 留足余量。
+ * 预算：时间前缀 `YYYYMMDD-HHmmss-` 16 + 主体 ≤60 + 去重后缀 `-99` 3 + `.html` 5 = 84 字节，距 255 留足余量。
+ *
+ * 为什么是 60（评审 r54 P2-2，原先 120）：落点搬进任务数据目录之后，整条路径变长了——mac 上用户名 11 个字符时前缀就有
+ * `…/fe-ai-flow/data/tasks/<22 位 taskId>/browser-saves/` ≈ 106 字符，再加时间前缀 16、扩展名 4，主体到 120 时整条路径 ≈ 246；
+ * 聊天里的路径要靠 `looksLikePath` 识别成可点链接，Windows 的 MAX_PATH 也只有 260。60 字节 = 60 个 ASCII 字符 / 20 个汉字，
+ * 够认出是哪一页（不够的话 AI 可以用 name_hint 自己起名）；`looksLikePath` 对绝对路径同时放宽到 400（src/lib/path-utils.ts）。
  */
-export const SAVE_NAME_MAX_BYTES = 120;
+export const SAVE_NAME_MAX_BYTES = 60;
 /** 单个文件名（含时间前缀、扩展名、去重后缀）的字节上限：macOS APFS / Linux ext4 / Windows NTFS（255 UTF-16 单元，字节更严）都过得去 */
 export const FILE_NAME_MAX_BYTES = 255;
 /** 读页面用的隔离世界名：与录制器的世界（flowship）分开，互不污染 */
@@ -77,7 +89,7 @@ export const truncateUtf8 = (s, maxBytes) => {
 
 /**
  * 文件名清洗（契约 §14.1）：只留字母 / 数字（含中文）与 `._- ` 空格，其余换成 `_`；
- * 不许以 `.` 开头（隐藏文件 / `..`）；主体 ≤120 **字节**（UTF-8，按字素簇截，不劈代理对 / 组合字符，见 {@link truncateUtf8}）；
+ * 不许以 `.` 开头（隐藏文件 / `..`）；主体 ≤60 **字节**（UTF-8，按字素簇截，不劈代理对 / 组合字符，见 {@link truncateUtf8}）；
  * 清洗后为空回落 `page`。
  * 路径分隔符、控制字符、NUL、引号冒号这类在任何平台上都危险的字符统统落在「其余」里。
  */
@@ -115,16 +127,24 @@ export const pickBaseName = ({ nameHint, title, url }) => {
 };
 
 /**
- * 落盘路径：`<downloads>/Flowship-browser/<stamp>-<base>.<ext>`。**路径完全由主进程拼，AI 只能影响经过清洗的 base**。
+ * 本任务的保存目录；taskId 不是安全字符 / userData 缺失 → null（绝不拼路径）。
+ * 与 server 的 `dataRoot()/tasks/<taskId>`（桌面端 FLOWSHIP_DATA_DIR = `<userData>/data`）同一位置，口径同 perf.mjs 的 `perfDirFor` / har.mjs 的 `harDirFor`。
+ */
+export const saveDirFor = (userData, taskId) => {
+  if (typeof userData !== "string" || userData === "" || !TASK_ID_RE.test(String(taskId ?? ""))) return null;
+  return nodePath.join(userData, "data", "tasks", String(taskId), SAVE_DIR_NAME);
+};
+
+/**
+ * 落盘路径：`<dir>/<stamp>-<base>.<ext>`（dir = 本任务的保存目录，见 {@link saveDirFor}）。**路径完全由主进程拼，AI 只能影响经过清洗的 base**。
  * 返回 { dir, file }；拼完再断言文件确实在 dir 里（防御清洗逻辑被改坏）。
  */
-export const buildSavePath = ({ downloadsDir, stamp, base, ext, index = 0 }) => {
-  const dir = nodePath.join(downloadsDir, SAVE_SUBDIR);
+export const buildSavePath = ({ dir, stamp, base, ext, index = 0 }) => {
   const suffix = index > 0 ? `-${index}` : "";
   const name = `${stamp}-${base}${suffix}.${ext}`;
   const file = nodePath.join(dir, name);
   if (nodePath.dirname(file) !== dir) throw new BrowserError("INTERNAL", "保存路径计算异常，已中止");
-  // 兜底（R1-22）：base 经 sanitizeFileName 后恒 ≤120 字节，到不了这里；防清洗逻辑被改坏后又退化成 ENAMETOOLONG
+  // 兜底（R1-22）：base 经 sanitizeFileName 后恒 ≤60 字节，到不了这里；防清洗逻辑被改坏后又退化成 ENAMETOOLONG
   if (Buffer.byteLength(name, "utf8") > FILE_NAME_MAX_BYTES) throw new BrowserError("INTERNAL", "保存的文件名过长，已中止");
   return { dir, file };
 };
@@ -145,22 +165,59 @@ const SAVE_ERRNO_TEXT = Object.freeze({
 
 const saveFailure = (err) => {
   const code = typeof err?.code === "string" && /^[A-Z0-9_]{2,20}$/.test(err.code) ? err.code : "";
-  return new BrowserError("INTERNAL", `保存文件失败：${SAVE_ERRNO_TEXT[code] ?? "写入出错"}${code ? `（${code}）` : ""}。请检查系统下载目录是否可写`);
+  return new BrowserError("INTERNAL", `保存文件失败：${SAVE_ERRNO_TEXT[code] ?? "写入出错"}${code ? `（${code}）` : ""}。请检查磁盘空间和目录权限`);
+};
+
+const TASK_GONE_TEXT = "找不到本任务的数据目录（任务可能已被删除），没有保存";
+
+/**
+ * 廉价的存在性预检：本任务的数据目录（`<userData>/data/tasks/<taskId>`）必须已经存在，返回保存目录路径（`browser-saves`，不创建）。
+ * 只做一次 `lstat`，不校验权限 / 属主（那是 {@link ensureSaveDir} 的事）。
+ * 用途：`save` 在**生成内容之前**先调一次——任务已被删时马上报错，不必等最长 60 秒的 PDF 生成完才发现没处可存（评审 r54）。
+ * 不存在 = 任务已删 / taskId 对不上：不替它重建一个没有 meta 的空壳目录（删任务时晚到的保存会把它「复活」）。
+ * 失败抛 `BrowserError("INTERNAL")`，文案不含路径。
+ */
+export const assertTaskRootExists = ({ fs = nodeFs, userData, taskId }) => {
+  const dir = saveDirFor(userData, taskId);
+  if (!dir) throw new BrowserError("INTERNAL", "无法确定本任务的保存位置，没有保存");
+  try {
+    fs.lstatSync(nodePath.dirname(dir));
+  } catch (err) {
+    if (err?.code === "ENOENT") throw new BrowserError("INTERNAL", TASK_GONE_TEXT);
+    throw saveFailure(err);
+  }
+  return dir;
 };
 
 /**
- * 用 wx 写，已存在（同一秒同名）就加序号重试，绝不覆盖已有文件。返回最终路径。
+ * 确认（必要时创建）本任务的保存目录，返回绝对路径。
+ *  - **任务目录必须已经存在**（{@link assertTaskRootExists}）：不存在 = 任务已被删 / taskId 对不上，不替它重建一个没有 meta 的空壳目录；
+ *    预检与建目录之间任务又被删的竞态同样不重建（`ensureSafeDir` 传 `createRoot: false`，ENOENT 照原样抛上来再翻成同一句话）；
+ *  - 之后逐级过 {@link ensureSafeDir}（符号链接 / 属主 / 0700）：agent 有 shell 时能把 browser-saves 换成指向别处的符号链接，
+ *    不校验的话保存会把文件写进链接目标。
+ * 失败抛 `BrowserError("INTERNAL")`，文案只含原因（与 errno 码），**不含完整路径**（R1-22 同口径）。
+ */
+export const ensureSaveDir = ({ fs = nodeFs, userData, taskId }) => {
+  const dir = assertTaskRootExists({ fs, userData, taskId });
+  const taskRoot = nodePath.dirname(dir);
+  try {
+    return ensureSafeDir(dir, { fs, root: taskRoot, label: SAVE_DIR_NAME, createRoot: false });
+  } catch (err) {
+    // 预检之后任务目录没了（任务恰好被删）：根目录的 lstat、或在它下面 mkdir 都会是 ENOENT——同一句话，且没有重建任何东西
+    if (err?.code === "ENOENT") throw new BrowserError("INTERNAL", TASK_GONE_TEXT);
+    // fs 抛的带 errno 码（message 里有完整路径，只取码）；ensureSafeDir 自己抛的是中文 Error、只带目录名不带路径（safe-dir.mjs 头注释）
+    if (typeof err?.code === "string") throw saveFailure(err);
+    throw new BrowserError("INTERNAL", `保存文件失败：${String(err?.message ?? "").slice(0, 120) || "保存目录不安全，拒绝使用"}`);
+  }
+};
+
+/**
+ * 在 dir（{@link ensureSaveDir} 返回的保存目录）里用 wx 写，已存在（同一秒同名）就加序号重试，绝不覆盖已有文件。返回最终路径。
  * 写盘失败抛 `BrowserError("INTERNAL", …)`，文案只含原因与 errno 码，**不含完整路径**（R1-22）。
  */
-export const writeFileUnique = ({ fs = nodeFs, downloadsDir, stamp, base, ext, data }) => {
-  const { dir } = buildSavePath({ downloadsDir, stamp, base, ext });
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-  } catch (err) {
-    throw saveFailure(err);
-  }
+export const writeFileUnique = ({ fs = nodeFs, dir, stamp, base, ext, data }) => {
   for (let i = 0; i < 100; i++) {
-    const { file } = buildSavePath({ downloadsDir, stamp, base, ext, index: i });
+    const { file } = buildSavePath({ dir, stamp, base, ext, index: i });
     try {
       // 0600（仅属主可读写；Windows 忽略）：页面快照 / PDF / 截图可能含登录后的内容，E2 写盘红线统一要求（冒烟套件发现原先是默认 0644）
       fs.writeFileSync(file, data, { flag: "wx", mode: 0o600 });
@@ -379,6 +436,14 @@ export const createHandlers = (deps) => {
   const fs = deps.fs ?? nodeFs;
   const callOnNode = deps.actions?.callOnNode;
   const now = deps.now ?? (() => new Date());
+  /** 取不到就给空串（saveDirFor 会判 null、报「无法确定保存位置」），不让 getPath 的异常原样冒出去 */
+  const userDataDir = () => {
+    try {
+      return deps.app?.getPath?.("userData") ?? "";
+    } catch {
+      return "";
+    }
+  };
 
   const read = async (taskId, a, signal) => {
     const tab = requireSession(taskId).getTab(a.tabId);
@@ -492,6 +557,8 @@ export const createHandlers = (deps) => {
   const save = async (taskId, a, signal) => {
     const session = requireSession(taskId);
     const tab = session.getTab(a.tabId);
+    // 先确认任务目录还在：任务已删就立刻报错，不要等 PDF 生成（最长 60 秒）完才发现没处可存。真正建目录仍放在生成之后
+    assertTaskRootExists({ fs, userData: userDataDir(), taskId });
     await abortable(tab.ensureCdp(), signal);
     let data;
     if (a.kind === "pdf") {
@@ -509,9 +576,12 @@ export const createHandlers = (deps) => {
     if (!data || data.length === 0) throw new BrowserError("INTERNAL", "生成的文件是空的，未保存");
 
     const base = pickBaseName({ nameHint: a.nameHint, title: tab.title, url: tab.url });
+    // 落点：本任务自己的数据目录（`<userData>/data/tasks/<taskId>/browser-saves`），不写系统下载目录。
+    // 放在生成内容之后：生成失败 / 超限不会留下空目录
+    const dir = ensureSaveDir({ fs, userData: userDataDir(), taskId });
     const file = writeFileUnique({
       fs,
-      downloadsDir: deps.app.getPath("downloads"),
+      dir,
       stamp: formatStamp(now()),
       base,
       ext: SAVE_EXT[a.kind],

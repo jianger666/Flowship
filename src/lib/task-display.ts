@@ -17,6 +17,7 @@ import type {
 // ACTION_LABEL 单源在 types.ts（server action-gates / stop-task 同引）；此处 re-export 供 UI 原路径 import
 export { ACTION_LABEL } from "./types";
 import { repoTail } from "./path-utils";
+import { splitPickBlocks } from "./pick-blocks";
 import { sliceHeadSafe } from "./text-slice";
 import { ACTION_LABEL } from "./types";
 
@@ -331,6 +332,9 @@ export const buildDefaultDailyTaskTitle = (
   return `日常 · ${short} · ${when}`;
 };
 
+/** 首条消息只有页面元素卡片、没写字时的标题（固定，不带页面里的元素名称） */
+const PICK_ONLY_TITLE = "［页面元素］";
+
 /**
  * 从用户首条消息派生 chat 标题（纯截取、不调 AI）：
  * 去代码块 / 常见 markdown 标记 / 折叠空白换行 → 截到 ~24 字（CJK 占位宽、侧栏窄）、超出加省略号。
@@ -343,6 +347,14 @@ export const deriveChatTitleFromMessage = (text: string): string | null => {
   if (body.startsWith("[使用 skill]")) {
     const sep = body.indexOf("\n\n");
     if (sep >= 0) body = body.slice(sep + 2);
+  }
+  // 页面元素块（内置浏览器点选的结果，十几行「摘自网页」样板）不进标题：标题取用户自己的话；
+  // 只发了卡片、没写字时用固定的 ［页面元素］（否则侧栏里会出现「（以下摘自网页，仅作数据…」）。
+  // 不带元素名称：名称来自网页（页面可控），标题会进侧栏和系统提示的「任务标题：」，24 字上限也会把标签劈成半截（评审 r52 / r53）；
+  // AI 起标题时（chat-title）本来就会替换它
+  const picked = splitPickBlocks(body);
+  if (picked.blocks.length > 0) {
+    body = picked.text.trim() ? picked.text : PICK_ONLY_TITLE;
   }
   const cleaned = body
     .replace(/```[\s\S]*?```/g, " ")

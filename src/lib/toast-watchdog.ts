@@ -7,12 +7,14 @@
  *  - 实测（无头 Chromium，模拟「按下后抬起事件没送达」）：`interacting` 卡在 true 之后，**所有**新 toast 都不再自动消失，
  *    把鼠标移进再移出也解不开；它们是整个 Toaster 的状态、不是单条 toast 的；sonner 2.0.8 这段逻辑与 2.0.7 一致，升级不解决；
  *  - `expanded` 同理：mouseleave 没送到（推测：指针从 toast 直接划进 Electron 的窗口拖拽区 / 移出窗口，没有真窗口验证过）
- *    就停在悬停态，浏览器自己的 :hover 也会跟着停在「还在悬停」。
+ *    就停在悬停态，浏览器自己的 :hover 也会跟着停在「还在悬停」。（库在 toast 数 ≤ 1 时会自己把 `expanded` 复位成 false，
+ *    sonner 2.0.7 `index.mjs` 的 `toasts.length <= 1` 那个 effect——所以看门狗把列表关空后它自己会好；
+ *    持续卡死、关空了也不复位的只有 `interacting`，靠用户再按下抬起一次 pointer 才解开。）
  * 常规路径实测都正常（loading → success 就地更新、按下 / 拖出 / 松手、hidden 后恢复），坏的只是这类丢事件的边角——
  * 现场卡在哪一种没法事后确定，所以不去修某一条路径，而是给 toast 的寿命一个上限。
  *
  * 不改库内部，用它的公开 API 轮询，两道限（都只数页面真的在跑、可见的时间：hidden 时清零；两次轮询隔得远超间隔——电脑睡眠唤醒、
- * 后台降频、主线程被长时间占住——也按 hidden 处理；同 id 就地更新换了新对象也清零）：
+ * 后台降频、主线程被长时间占住——或墙钟被回拨，也按 hidden 处理；同 id 就地更新换了新对象也清零）：
  *  - 软限 `duration + 宽限`：鼠标不在任何 toast 上还活过这么久 = 状态被卡住（sonner 自己的计时最多 duration，一定先到点），
  *    悬停期间不计、已累计的清零，所以悬停着读不受影响；
  *  - 硬限 `duration + 硬限额外`：连悬停也算，兜住「浏览器以为还在悬停」的假悬停，真的盯着读也读不了这么久。
@@ -132,9 +134,11 @@ export const startToastWatchdog = (deps: StartToastWatchdogDeps): (() => void) =
   const timer = setInterval(() => {
     const t = now();
     // 两次轮询隔得远超间隔 = 页面被整个挂起过（睡眠唤醒、后台降频、主线程被长时间占住）：这段时间 sonner 自己的计时不一定在走
-    // （浏览器定时器按单调时钟，睡眠时通常停着），而这里数的是墙钟——不当 hidden 处理的话，挂起前还在显示的 toast
-    // 一醒来就被判超限、立刻关掉，没能把剩下的时间显示完。清零重数，最多晚关一个挂起时长，不影响兜底
-    const suspended = t - lastTickAt > pollMs * TOAST_WATCHDOG_SUSPEND_GAP_FACTOR;
+    // （推测：浏览器定时器按单调时钟，睡眠时通常停着——只在假定时器下验证过，没有真机睡眠 / 唤醒的验证），而这里数的是墙钟——
+    // 不当 hidden 处理的话，挂起前还在显示的 toast 一醒来就被判超限、立刻关掉，没能把剩下的时间显示完。
+    // 墙钟被回拨（t < lastTickAt：校时 / 手动改时间）同样按挂起处理——差值为负的话计时起点会落到「未来」，要等时钟追平才到点。
+    // 清零是整段重数、不是扣掉挂起时长，所以最坏晚关一个完整的软限 / 硬限，不影响兜底（评审 r46 P3-3）
+    const suspended = t < lastTickAt || t - lastTickAt > pollMs * TOAST_WATCHDOG_SUSPEND_GAP_FACTOR;
     lastTickAt = t;
     const toasts = deps.getToasts();
     const hidden = toasts.length > 0 && (suspended || deps.isHidden());

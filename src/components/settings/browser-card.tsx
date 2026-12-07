@@ -21,13 +21,24 @@ import { toast } from "sonner";
 import { clearResultToast, runClearBrowsingData } from "@/components/browser/clear-data-flow";
 import { Button } from "@/components/ui/button";
 import { IntInput } from "@/components/ui/int-input";
+import { Picker } from "@/components/ui/picker";
 import { SettingRow } from "@/components/ui/setting-row";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { useDialog } from "@/hooks/use-dialog";
 import {
   BROWSER_SETTING_COPY as COPY,
   type BrowserSettingCopy,
 } from "@/lib/browser-settings-copy";
+import {
+  BROWSER_KEEP_ALIVE_MAX_ITEMS,
+  BROWSER_TAB_SAVER_LABEL,
+  BROWSER_TAB_SAVER_MODES,
+  formatBrowserKeepAlive,
+  normalizeBrowserTabSaver,
+  parseBrowserKeepAlive,
+  type BrowserTabSaverMode,
+} from "@/lib/browser-tab-saver";
 
 /** 文案条目 → SettingRow 的 label / hint / detail（detail 缺省就不出 ⓘ） */
 const rowCopy = (c: BrowserSettingCopy) => ({
@@ -35,6 +46,53 @@ const rowCopy = (c: BrowserSettingCopy) => ({
   hint: c.hint,
   detail: c.detail,
 });
+
+/**
+ * 「始终保持活动」的站点清单：多行文本，**失焦才规整并提交**（编辑中不往上抛，同 IntInput 的做法——否则每敲一个字就存一次盘、
+ * 还会把还没敲完的半截主机名当成清单项）。认不出的项 toast 提示后丢掉，输入框回填规整后的结果（用户能看见实际生效的清单）。
+ * 比较外部值用「规整文本」而不是数组引用：父级缺省时每次渲染都会传一个新的 `[]`，按引用比会把正在敲的内容反复冲掉。
+ */
+const KeepAliveField = ({
+  value,
+  onCommit,
+}: {
+  value: readonly string[];
+  onCommit: (next: string[]) => void;
+}) => {
+  const external = formatBrowserKeepAlive(value);
+  const [text, setText] = useState(external);
+  const [seen, setSeen] = useState(external);
+  if (seen !== external) {
+    setSeen(external);
+    setText(external);
+  }
+
+  const handleBlur = () => {
+    const { list, rejected, truncated } = parseBrowserKeepAlive(text);
+    // 两种提示可能同时出现（有认不出的项、合法项也超了上限）：合成一条，别只报其中一种
+    const notes: string[] = [];
+    if (rejected.length > 0) {
+      const shown = rejected.slice(0, 3).join("、");
+      const idnHint = rejected.some((r) => /[^ -~]/.test(r)) ? "（中文域名请写成 xn-- 开头的形式）" : "";
+      notes.push(`没认出这些站点，已忽略：${shown}${rejected.length > 3 ? " 等" : ""}${idnHint}`);
+    }
+    if (truncated) notes.push(`最多 ${BROWSER_KEEP_ALIVE_MAX_ITEMS} 个站点，多出的已忽略`);
+    if (notes.length > 0) toast.warning(notes.join("；"), { id: "browser-keep-alive-rejected" });
+    const next = formatBrowserKeepAlive(list);
+    setText(next);
+    if (next !== external) onCommit(list);
+  };
+
+  return (
+    <Textarea
+      value={text}
+      placeholder="例如：mail.example.com"
+      aria-label={COPY.keepAlive.label}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={handleBlur}
+    />
+  );
+};
 
 interface BrowserSectionProps {
   /** 允许 AI 在页面里执行 JS（browser_evaluate）。默认开 */
@@ -61,6 +119,12 @@ interface BrowserSectionProps {
   /** 单个任务同时打开的标签页上限（5–60，缺省 20） */
   maxTabs: number;
   onMaxTabsChange: (next: number) => void;
+  /** 闲置标签页回收档位（off / balanced / aggressive，缺省 balanced） */
+  tabSaver: BrowserTabSaverMode;
+  onTabSaverChange: (next: BrowserTabSaverMode) => void;
+  /** 「始终保持活动」的站点（规整后的清单）：命中的标签永不回收 */
+  tabSaverKeepAlive: readonly string[];
+  onTabSaverKeepAliveChange: (next: string[]) => void;
 }
 
 export const BrowserSection = ({
@@ -80,6 +144,10 @@ export const BrowserSection = ({
   onAdvancedToolsChange,
   maxTabs,
   onMaxTabsChange,
+  tabSaver,
+  onTabSaverChange,
+  tabSaverKeepAlive,
+  onTabSaverKeepAliveChange,
 }: BrowserSectionProps) => {
   // window.__browser 只在客户端挂载后才能读（SSR / 水合阶段当不可用，避免水合不一致）
   const [desktop, setDesktop] = useState(false);
@@ -170,6 +238,25 @@ export const BrowserSection = ({
             onCommit={onMaxTabsChange}
           />
         }
+      />
+      <SettingRow
+        {...rowCopy(COPY.tabSaver)}
+        control={
+          <Picker
+            className="w-52"
+            value={tabSaver}
+            onChange={(v) => onTabSaverChange(normalizeBrowserTabSaver(v))}
+            options={BROWSER_TAB_SAVER_MODES.map((id) => ({
+              value: id,
+              label: BROWSER_TAB_SAVER_LABEL[id],
+            }))}
+          />
+        }
+      />
+      <SettingRow
+        {...rowCopy(COPY.keepAlive)}
+        stacked
+        control={<KeepAliveField value={tabSaverKeepAlive} onCommit={onTabSaverKeepAliveChange} />}
       />
       {/* ④ 破坏性操作放最后 */}
       <SettingRow

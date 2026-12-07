@@ -215,6 +215,30 @@ describe("set_owner_note 工具", () => {
     expect(d).not.toContain("一次性的要求别写");
   });
 
+  // 评审 r47 P2：收回授权不能比「记下」更靠模型自觉。写入没落盘 = 「没记上」，方向是安全的；收回没落盘 = 授权还在，方向是放宽的——
+  // agent 口头答「已取消」而没调工具，备注原样留着、休眠会话继续被接回来。所以「口头答应必须落到工具调用」这条硬要求要同时覆盖「记下」与「收回」。
+  it("描述：说了「已取消 / 已收回」同样必须先真的调用本工具（口头答应收回 = 没收回，授权照旧生效）", () => {
+    const d = def.description;
+    // 硬要求那一句同时点名两种口头承诺，且是同一句（不是两处各写一半）
+    const sentence = d.split("\n").find((line) => line.startsWith("你对所有者说了"));
+    expect(sentence).toBeDefined();
+    expect(sentence).toContain("「记下了」");
+    expect(sentence).toContain("「已取消 / 已收回」");
+    expect(sentence).toContain("必须先真的调用本工具");
+    // 说明收回没做成的后果（授权仍有效），模型才知道这件事为什么不能只口头答应
+    expect(sentence).toContain("授权照旧生效");
+  });
+
+  // 评审 r47 P3-2：删掉「一次性的要求别写」之后，只剩「明说仅这次」一个出口——「今天先帮小王弄」这类没带「仅这次」的话会被记成长期授权，
+  // 落盘后还会放宽休眠会话的唤醒。补的是「看得出只针对某一次 / 限时限次」的口径，不是把高门槛请回来（上一个用例钉着旧说法不许出现）。
+  it("描述：明说「仅这次」、或明显只针对某次请求 / 限时限次的话不记（授权默认长期有效不变）", () => {
+    const d = def.description;
+    expect(d).toContain("仅这次");
+    expect(d).toContain("只针对某次请求 / 限时限次");
+    expect(d).toContain("今天先帮小王弄");
+    expect(d).toContain("默认长期有效");
+  });
+
   it("描述里的「所有者群消息抬头」与 server 实际拼的抬头对得上：所有者无后缀、非属主带「非任务所有者」", async () => {
     const { buildNonOwnerGroupHeader } = await import("@/lib/group-non-owner-prompt");
     // 非属主抬头必含「非任务所有者」——说明里就是靠这几个字区分的

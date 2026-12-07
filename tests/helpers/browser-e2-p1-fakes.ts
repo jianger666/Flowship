@@ -29,6 +29,8 @@ export class FakeTab {
   sessionHooks = new Set<(sid: string | null) => unknown>();
   /** 与真 tab 同名同义：与域启用并行发的「早钩子」（R23-3，权限闸把页内查询桩注册在这里） */
   earlySessionHooks = new Set<(sid: string | null) => unknown>();
+  /** 与真 tab 同名同义：调试会话代数（每次真的新 attach +1）。权限闸登记「新文档脚本」编号时记下它；测试里 `debuggerEpoch += 1` 模拟 debugger 重新 attach（评审 r57 P3-4） */
+  debuggerEpoch = 0;
   /** 真 tab 的 `ensureCdp()`（调试连接自愈）；默认没有，要测「核对时 CDP 没就绪 → 触发自愈」的用例自己挂 */
   ensureCdp?: () => Promise<void>;
   cdpListeners = new Set<(method: string, params: Record<string, unknown>, sid: string | null) => void>();

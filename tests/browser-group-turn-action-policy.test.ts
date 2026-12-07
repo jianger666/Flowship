@@ -59,7 +59,10 @@ const SAFE_WHOLE: Record<string, string> = {
   browser_fill_form: "页面操作，同 browser_type",
   browser_read: "页面正文：页面内容，同 snapshot",
   browser_inspect: "元素盒模型 / 样式 / 属性：页面内容，同 snapshot",
-  browser_save: "把当前页存成文件（PDF / 截图 / HTML），路径由系统决定、不能指定，写进下载目录子目录",
+  browser_save:
+    "把当前页存成文件（PDF / 截图 / HTML），路径由系统决定、不能指定，写进本任务自己的数据目录（browser-saves 子目录，不进系统下载目录）。" +
+    "有意不单独拦：存下的文件在任务目录里，群答疑旁路（read / grep / glob 钳制在 cwd + 本任务目录，见 pi-coding-tools 的 clampBypassBasePath）也读得到——" +
+    "与同目录的 events.jsonl / uploads / workspace / browser-state 同口径，Cursor 路径的 read 本来就没有路径约束（restricted-question.ts 头注释的「残余」）；见 BROWSER-AUTOMATION §24.4",
   browser_upload: "只能传任务目录 / 临时目录 / 下载目录里的文件（凭据类一律拒）；同权轮里 agent 的 shell 本来就能发出去——有意放行，见 GROUP_OPEN_TURN_DENIED_RULES 头注释",
   browser_emulate: "模拟设备 / 环境，只改当前标签页的渲染条件，不返回所有者的数据",
 };

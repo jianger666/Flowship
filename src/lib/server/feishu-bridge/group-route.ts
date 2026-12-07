@@ -41,6 +41,7 @@
  */
 
 import { isBuiltinAdvanceAction } from "@/lib/action-layout";
+import { clipByCodePoints } from "@/lib/clip-text";
 import { ACTION_LABEL_EN, ACTION_LABEL_SHORT } from "@/lib/task-display";
 import { ACTION_LABEL, ACTION_TYPES, type ActionType, type Task } from "@/lib/types";
 import type {
@@ -226,7 +227,7 @@ export interface GroupRouteDeps {
   advanceTask: typeof advanceTask;
   /** 「限制群里非宿主成员」现在是开的吗（现读设置、不缓存；读不到取默认=开）。单测可替换 */
   isGroupNonOwnerGuardEnabled: typeof isGroupNonOwnerGuardEnabled;
-  /** 开关已关 + 非属主真人撞上休眠会话时，把落盘会话接回来（只 resume，失败返回 false 落回旁路）。见 task-runner 同名函数 */
+  /** （开关已关，或任务写了所有者备注）+ 非属主真人撞上休眠会话时，把落盘会话接回来（只 resume，失败返回 false 落回旁路）。见 task-runner 同名函数 */
   wakeTaskSessionForGroup: typeof wakeTaskSessionForGroup;
   rememberGroupReply: typeof rememberGroupReply;
   /** 预热群成员名单（发送人命名用；永不抛错，调用方另加硬超时） */
@@ -1331,8 +1332,8 @@ const injectGroupMessage = async (args: {
 
   // 非属主 + task 型普通消息 + **活会话在场** → 并入属主的同一个会话（逐条，不合批）：不再起只读旁路 agent。
   // 状态机级拦点（不 ack / 不 askSkip / 不唤醒 / 不新起 agent）由注入链的 groupNonOwner 保证，提示词约束与系统工具
-  // 硬拒由设置里的开关决定（见 group-non-owner-prompt）。没有活会话 → 开关已关时先试着接回休眠会话（见准入闸之后的唤醒段），
-  // 接不回 / 开关开着 → 仍走原只读旁路（降级通道，硬约束）。
+  // 硬拒由设置里的开关决定（见 group-non-owner-prompt）。没有活会话 → 开关已关、或任务写了所有者备注时先试着接回休眠会话（见准入闸之后的唤醒段），
+  // 接不回 / 开关开着且没备注 → 仍走原只读旁路（降级通道，硬约束）。
   // 答 pendingAsk / 关联回执喂会话各有自己的门，不算在内。回群不预登记：由出向从这条消息写下的 user_reply 事件
   // 现建登记（group-outbound 的 non-owner turn，按事件顺序对号入座、没有覆盖 / 错投窗口）。
   let sameSessionNonOwner =
@@ -1910,7 +1911,7 @@ const injectGroupMessage = async (args: {
                         ? { senderKey: requester.openId, clientItemId: messageId }
                         : {}),
                       preview:
-                        args.text.replace(/\s+/g, " ").trim().slice(0, 120) ||
+                        clipByCodePoints(args.text.replace(/\s+/g, " ").trim(), 120) ||
                         "(附图/附件)",
                     },
                   }
@@ -2072,7 +2073,7 @@ export const pumpGroupQuestionQueue = async (taskId: string): Promise<void> => {
               askerName: head.requester.name,
               questionMessageId: head.messageId,
               // 问答卡里别留无头轮：带上原问截断（review 六轮-5）
-              answer: `原问“${cleanGroupQuestionText(head.text).slice(0, 80)}”回放失败：${errText}`,
+              answer: `原问“${clipByCodePoints(cleanGroupQuestionText(head.text), 80)}”回放失败：${errText}`,
               ok: false,
             }),
             `pump-fail-${Date.now().toString(36)}`,

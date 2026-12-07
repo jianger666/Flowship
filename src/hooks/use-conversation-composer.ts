@@ -33,7 +33,7 @@ import { useShellPlatform } from "@/hooks/use-shell-platform";
 import { findPendingAskEvent } from "@/lib/ask-pending";
 import { createSubmitLatch, startLatchedSubmit } from "@/lib/composer-actions";
 import { createComposerApi, type ComposerApi } from "@/lib/composer-api";
-import { registerComposerInsert } from "@/lib/composer-insert-bridge";
+import { registerComposerInsert, registerComposerPick } from "@/lib/composer-insert-bridge";
 import {
   shouldAutoFocusComposer,
   shouldRefocusComposerAfterSend,
@@ -89,6 +89,8 @@ export interface UseConversationComposerReturn {
     | "onRemovePath"
     | "onPickPaths"
     | "picking"
+    | "picks"
+    | "onRemovePick"
     | "onPasteLongText"
     | "onSubmit"
     | "placeholder"
@@ -126,11 +128,13 @@ export const useConversationComposer = (
   } = options;
   const taskId = task.id;
 
-  // 输入态整套（草稿 + skill + 图 + 路径附件 + 聚焦句柄）走公共 hook；
-  // 不传 disabled：发送飞行中编辑器 / 附件动作都保持可用（V5-01），只有发送键被 submitting 锁
+  // 输入态整套（草稿 + skill + 图 + 路径附件 + 页面元素卡片 + 聚焦句柄）走公共 hook；
+  // 不传 disabled：发送飞行中编辑器 / 附件动作都保持可用（V5-01），只有发送键被 submitting 锁。
+  // enablePicks：内置浏览器点选的元素在这里是输入框上方的卡片、不摊进正文（见 lib/pick-blocks）
   const rich = useRichInput({
     taskId,
     draft: { scope: COMPOSER_DRAFT_SCOPE[kind], id: taskId },
+    enablePicks: true,
   });
   // 一律走 ref 读「此刻」的值：失败恢复发生在 POST 返回之后，闭包里的是发送那一刻（已秒清）的陈旧值——
   // 合并要读最新的（R5-01：飞行中又贴的图 / 拖的文件不能被快照覆盖）
@@ -144,6 +148,8 @@ export const useConversationComposer = (
   pathsRef.current = rich.pathAttach.paths;
   const imagesRef = useRef(rich.attach.images);
   imagesRef.current = rich.attach.images;
+  const picksRef = useRef(rich.pickAttach.picks);
+  picksRef.current = rich.pickAttach.picks;
 
   // 命令式入口：只创建一次，内部读 ref 拿最新输入态
   const [api] = useState<ComposerApi>(() =>
@@ -155,6 +161,9 @@ export const useConversationComposer = (
       getImages: () => imagesRef.current,
       replaceImages: (imgs) => richRef.current.attach.replaceAll(imgs),
       maxImages: richRef.current.attach.maxImages,
+      getPicks: () => picksRef.current,
+      replacePicks: (blocks) => richRef.current.pickAttach.replaceAll(blocks),
+      addPick: (block) => richRef.current.pickAttach.addPick(block),
     })),
   );
   useEffect(() => {
@@ -170,6 +179,13 @@ export const useConversationComposer = (
   useEffect(() => {
     if (!visible) return;
     return registerComposerInsert(taskId, (text) => api.append(text));
+  }, [taskId, api, visible]);
+
+  // 内置浏览器「点选元素」的投递：结果变成输入框上方的一张卡片、不进草稿正文（见 lib/pick-blocks）。
+  // 同样只在输入条画出来时注册——只读终态要让投递方得到「找不到输入框」的真实回答
+  useEffect(() => {
+    if (!visible) return;
+    return registerComposerPick(taskId, (block) => api.addPick(block));
   }, [taskId, api, visible]);
 
   // 切任务不重挂时把新任务的草稿 / 附件快照装回来
@@ -260,6 +276,9 @@ export const useConversationComposer = (
               replaceImages: (imgs) => richRef.current.attach.replaceAll(imgs),
               maxPaths: MAX_PATHS,
               maxImages: richRef.current.attach.maxImages,
+              // 页面元素卡片发送时被拼进了 snap.text：恢复时认回成卡片（与飞行中新点的合并）
+              currentPicks: () => picksRef.current,
+              replacePicks: (blocks) => richRef.current.pickAttach.replaceAll(blocks),
             }),
           send: () => channelRef.current.send(snap),
           isFailure: (accepted) => accepted === false,

@@ -51,6 +51,7 @@ import { isIncognitoPartition } from "./incognito.mjs";
 import { isGestureInput, isSafePopupPrefs, POPUP_WEB_PREFERENCES } from "./popup-policy.mjs";
 import { BrowserError } from "./server-channel.mjs";
 import { checkUrl, isSafeFaviconUrl } from "./url-policy.mjs";
+import { INPUT_TRACKER_QUERY_SOURCE, isReloadableUrl, PAGE_STATE_PROBE_SOURCE, parseInputTrackerRows, parsePageStateProbe } from "./tab-lifecycle.mjs";
 
 // 停车场里的默认视口：AI 在用户没打开面板时看到的页面尺寸
 export const PARKING_BOUNDS = Object.freeze({ x: 0, y: 0, width: 1280, height: 800 });
@@ -190,6 +191,15 @@ export const safeOriginPath = (url) => {
   }
 };
 
+/** 只取主机（含端口），写日志用：路径 / 查询里常带 token；解析不了写「（未知）」 */
+const hostOnly = (url) => {
+  try {
+    return new URL(String(url)).host || "（未知）";
+  } catch {
+    return "（未知）";
+  }
+};
+
 /** RemoteObject → 一段给人 / AI 看的文字（console 实参格式化用） */
 const remoteObjectText = (o) => {
   if (!o || typeof o !== "object") return "";
@@ -240,6 +250,16 @@ const BINDING_REFILL_PER_SEC = 20;
 const BINDING_MAX_BUCKETS = 32;
 const BINDING_TOTAL_CAPACITY = 200;
 const BINDING_TOTAL_REFILL_PER_SEC = 100;
+
+// ── 回收 / 唤醒（Memory Saver，策略与实测依据见 tab-lifecycle.mjs）──
+/** 回收前探测页面状态（填了一半的表单 / 滚动位置）的超时：页面卡住、被调试器暂停时探不出来 = 不回收 */
+const DISCARD_PROBE_TIMEOUT_MS = 2500;
+/** 杀渲染进程后等 `render-process-gone` 的看门狗：到点进程还活着 = 杀失败，撤销「已回收」标记 */
+const DISCARD_WATCH_MS = 2000;
+/** 唤醒时等页面加载结束的上限：reload 迟迟不结束（POST 结果页的重新提交确认等）→ 改走 loadURL 兜底；兜底也不结束就放行，由后续命令自己报错 */
+const WAKE_LOAD_TIMEOUT_MS = 10_000;
+/** 滚动位置恢复：内容还没长到目标高度（SPA 晚渲染）时，等这么久再试一次 */
+const WAKE_SCROLL_RETRY_MS = 500;
 
 export class BrowserTab {
   /** 挂起对话框的内部元数据：{ sessionId, timer }（pendingDialog 为 null 时为 null） */
@@ -329,6 +349,24 @@ export class BrowserTab {
   #healFlight = null;
   /** 最近一次通知渲染端的缩放百分比（整数）；只有它变了才推状态（拖面板时不必每帧推） */
   #notifiedFitPct = 100;
+  /** 杀渲染进程到 `render-process-gone` 到达之间的「落定」Promise（及其 resolve）：唤醒要等它——否则迟到的那一次 gone 会被当成刚复活的进程又没了 */
+  #discardGone = null;
+  #resolveDiscardGone = null;
+  /**
+   * 渲染进程已被我们主动回收（见 {@link discardNow}）：URL / 标题 / 历史都还在，只是没有渲染进程。
+   * 下一次被使用（`ensureCdp` / `send` / 用户切到它）时由 {@link wake} 用 reload 复活。与 `crashed`（意外崩溃）是两回事：不通知 AI「页面进程崩溃」。
+   */
+  #discarded = false;
+  /** 杀渲染进程的命令已发、`render-process-gone` 还没到：这一次 `render-process-gone` 不是崩溃 */
+  #discarding = false;
+  /** 看门狗定时器句柄（见 DISCARD_WATCH_MS） */
+  #discardWatch = null;
+  /** 唤醒单飞：在飞的那一次 Promise<boolean>，没有则 null；并发的 ensureCdp / send / 用户切换共用同一次 */
+  #waking = null;
+  /** 唤醒进行中：`did-finish-load` 不再写「页面加载完成」的活动日志（静默唤醒不该给 AI 一条莫名其妙的记录） */
+  #reviving = false;
+  /** 回收时探到的滚动位置 { x, y }：唤醒加载完成后恢复（reload 本身不会恢复，实测） */
+  #savedScroll = null;
 
   /**
    * @param {{
@@ -358,6 +396,12 @@ export class BrowserTab {
 
     this.destroyed = false;
     this.crashed = false;
+    /** 最近一次「被使用」的时间（创建 / AI 取用 / 切到前台 / 离开前台，见 {@link touch}）；回收看的闲置时长从它算起 */
+    this.lastUsedAt = this.now();
+    /** 主文档请求的方法（GET / POST…，`Network.requestWillBeSent` 里更新）：非 GET 的结果页 reload 会重新提交 / 卡在确认，唤醒时改走 loadURL */
+    this.mainDocMethod = "GET";
+    /** 页面里有没有媒体在播（`media-started-playing` / `media-paused`）；静音的纯画面视频 `isCurrentlyAudible()` 为假，靠它兜底 */
+    this.mediaPlaying = false;
     /** 最后一次提交的导航 URL（tab 被页面销毁后 url getter 返回空串，日志用它） */
     this.lastUrl = "";
     /** 录制器 binding 令牌桶：key（会话:执行上下文）→ { tokens, at } */
@@ -406,7 +450,16 @@ export class BrowserTab {
     /** `${sessionId|main}:${frameId}` → 隔离世界 contextId */
     this.isoContexts = new Map();
     this.mainFrameId = null;
+    /** 页内脚本在各会话里注册的新文档脚本编号（`main` / 子会话 id → identifier）；debugger 重新 attach 时整张清空（见 `debuggerEpoch`） */
     this.scriptIds = new Map();
+    /**
+     * 调试会话代数：每次**真的新 attach**（`isAttached()` 为假）+1，首次 attach 后为 1。CDP 的脚本编号（`Page.addScriptToEvaluateOnNewDocument` 返回的 identifier）
+     * 只在**同一个调试会话**内有意义。真 Electron 42.4 / Chromium 148 **实测**（评审 r58 P3-3；方法与数字见 docs/BROWSER-AUTOMATION.md §22.7）：debugger detach → 重新 attach 之后，
+     * 旧会话里注册的新文档脚本不再执行，新会话的编号重新从 "1" 数；拿旧会话的 "1" 去 `remove` 会 resolve（不报错）并误摘新会话里同为 "1" 的脚本，而我们的 `.catch` 还会静默这类失败（评审 r57 P3-4）。
+     * tab 自己的 `scriptIds` 在新 attach 时直接清空；别的模块（权限闸的查询桩 / 通知桩）登记编号时一并记下这个代数，摘旧前比对，代数变了就不摘。
+     * 渲染进程崩溃重载而 debugger 没掉线的那类不换代：实测会话与注册都还在（重载后脚本照常执行、编号接着数），编号照旧有效。
+     */
+    this.debuggerEpoch = 0;
     /** `${sessionId}:${requestId}` → 网络条目（等响应补全） */
     this.inflight = new Map();
     this.cdpListeners = new Set();
@@ -756,6 +809,311 @@ export class BrowserTab {
     }
   }
 
+  // ───────────────────────── 回收 / 唤醒（Memory Saver） ─────────────────────────
+
+  /** 标记「刚被使用」：回收看的闲置时长从这一刻重新算 */
+  touch(at) {
+    this.lastUsedAt = Number.isFinite(at) ? at : this.now();
+  }
+
+  /** 渲染进程是否已被回收（只读；`info().discarded` 来自它） */
+  get discarded() {
+    return this.#discarded;
+  }
+
+  /** 渲染进程的 OS 进程号；拿不到（没有渲染进程 / wc 已销毁 / 没这个 API）= 0。回收前据此排除「与别的标签共用进程」 */
+  osPid() {
+    try {
+      return this.#wcGone() ? 0 : (this.wc.getOSProcessId?.() ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  #audible() {
+    try {
+      return this.wc.isCurrentlyAudible?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 这个标签自己现在有没有不能回收的理由（空数组 = 可以）。只含标签自己能判断的；会话级的（前台 / 有操作在飞 / 弹窗关系 / 待处理提示…）由 session 补。
+   * 拿不准一律当「不能收」：回收会丢页面里的临时状态，漏收只是多占点内存。
+   */
+  discardBlockers() {
+    if (this.#wcGone()) return ["gone"];
+    const b = [];
+    if (this.#discarded) b.push("discarded");
+    if (this.#discarding) b.push("discarding");
+    if (this.#waking) b.push("waking");
+    if (this.crashed) b.push("crashed");
+    if (!this.cdpReady) b.push("cdp-not-ready");
+    if (this.popup) b.push("popup");
+    if (this.pendingDialog) b.push("dialog");
+    if (this.debugPause) b.push("debugger-paused");
+    if (this.lastLoadError) b.push("load-failed");
+    if (this.isLoading()) b.push("loading");
+    if (this.mediaPlaying || this.#audible()) b.push("media");
+    if (!isReloadableUrl(this.url)) b.push("url");
+    // POST 等非 GET 的结果页：渲染进程一没，结果内容就拿不回来了（唤醒只能用 GET 重新加载同一地址，换成另一份内容；reload 则会重新提交表单）。
+    // 与「拿不准一律不收」一致：直接豁免，不给它「收了再换内容」的机会（评审 r51 P2-3）
+    if (this.mainDocMethod !== "GET") b.push("non-get");
+    return b;
+  }
+
+  /**
+   * 回收的第一步（异步、不改任何状态）：复核标签自己的豁免条件，再进页面探一下有没有填了一半的表单、顺便取滚动位置。
+   * 两道探针（见 tab-lifecycle.mjs）：① 主世界里扫 DOM（值 ≠ 默认值 / 勾选 / 下拉 / 文件 / 可编辑区有字）；② 每个 frame 的隔离世界里问页内追踪器
+   * （用户真正敲过的输入框现在还有没有内容——React 等受控输入框同步了 defaultValue，只有它看得见）。任何一道说「有」就不收。
+   * 探测期间标签若被用过（`lastUsedAt` 变了）→ 放弃，下一轮再说；探测失败（页面卡住 / 被调试器暂停 / 脚本抛错 / 追踪器没装上 / 有 frame 没回应）一律放弃。
+   * @param {number} [expectStamp] 调用方做决定时看到的 `lastUsedAt`（调度器的快照时刻）：此刻它已经变了 = 快照之后被用过 → 直接 touched，不白探测；
+   *   不传 = 取探测开始这一刻的值
+   * @returns {Promise<{ ok: true, stamp: number, scroll: { x: number, y: number } } | { ok: false, reason: string }>}
+   */
+  async probeForDiscard(expectStamp) {
+    const blockers = this.discardBlockers();
+    if (blockers.length > 0) return { ok: false, reason: blockers[0] };
+    const stamp = Number.isFinite(expectStamp) ? expectStamp : this.lastUsedAt;
+    if (this.lastUsedAt !== stamp) return { ok: false, reason: "touched" };
+    let raw;
+    try {
+      raw = await this.send(
+        "Runtime.evaluate",
+        { expression: PAGE_STATE_PROBE_SOURCE, returnByValue: true, silent: true, includeCommandLineAPI: false },
+        null,
+        DISCARD_PROBE_TIMEOUT_MS,
+      );
+    } catch {
+      return { ok: false, reason: "probe-failed" };
+    }
+    const state = parsePageStateProbe(raw);
+    if (!state) return { ok: false, reason: "probe-failed" };
+    if (state.dirty) return { ok: false, reason: "dirty-form" };
+    const tracked = await this.#probeInputTrackers();
+    if (!tracked) return { ok: false, reason: "probe-failed" };
+    if (tracked.dirty) return { ok: false, reason: "dirty-form" };
+    if (this.lastUsedAt !== stamp) return { ok: false, reason: "touched" };
+    return { ok: true, stamp, scroll: { x: state.x, y: state.y } };
+  }
+
+  /**
+   * 第二道探针：问每个 frame 隔离世界里的页内追踪器（{@link INPUT_TRACKER_QUERY_SOURCE}）。拿不准返回 null：CDP 没就绪 / 主 frame 没有隔离世界 /
+   * 有 frame 没回应 / 追踪器没装上（{@link parseInputTrackerRows}）。发出去的 frame 数与 `evalInFrames` 在同一个同步段里取，二者对得上。
+   */
+  async #probeInputTrackers() {
+    try {
+      if (!this.cdpReady || !this.isoContexts.has(`main:${this.mainFrameId}`)) return null;
+      const expected = this.isoContexts.size;
+      const rows = await this.evalInFrames(INPUT_TRACKER_QUERY_SOURCE, { timeoutMs: DISCARD_PROBE_TIMEOUT_MS });
+      return parseInputTrackerRows(rows, expected);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 回收的第二步（同步）：再复核一遍 → 打标记 → 强杀渲染进程。session 在 probe 之后、本方法之前同步复核会话级条件，
+   * 二者之间没有 await，所以「复核 → 动手」是原子的。杀进程后 `render-process-gone` 立刻到（实测 ≈8ms），
+   * wireWebContents 里的分支按「回收」处理、不当崩溃。debugger 保持 attached：唤醒后走与崩溃自愈同一条路（`ensureCdp` 重新初始化会话）。
+   * @param {{ ok: boolean, stamp?: number, scroll?: { x: number, y: number } }} probe {@link probeForDiscard} 的结果
+   * @returns {{ ok: true } | { ok: false, reason: string }}
+   */
+  discardNow(probe) {
+    const blockers = this.discardBlockers();
+    if (blockers.length > 0) return { ok: false, reason: blockers[0] };
+    if (!probe?.ok || this.lastUsedAt !== probe.stamp) return { ok: false, reason: "touched" };
+    if (typeof this.wc.forcefullyCrashRenderer !== "function") return { ok: false, reason: "unsupported" };
+    this.#discarded = true;
+    this.#discarding = true;
+    this.#savedScroll = probe.scroll ?? null;
+    this.cdpReady = false;
+    this.#discardGone = new Promise((resolve) => {
+      this.#resolveDiscardGone = resolve;
+    });
+    try {
+      this.wc.forcefullyCrashRenderer();
+    } catch (err) {
+      this.#discarded = false;
+      this.#discarding = false;
+      this.#savedScroll = null;
+      this.cdpReady = true;
+      this.#settleDiscardGone();
+      this.log(`[browser:${this.id}] 回收渲染进程失败：${err?.message || err}`);
+      return { ok: false, reason: "kill-failed" };
+    }
+    this.#discardWatch = this.setTimeoutFn(() => {
+      this.#discardWatch = null;
+      if (!this.#discarding || this.destroyed) return;
+      this.#discarding = false;
+      let alive = false;
+      try {
+        alive = !this.#wcGone() && this.wc.isCrashed?.() !== true && (this.wc.getOSProcessId?.() ?? 0) > 0;
+      } catch {
+        alive = false;
+      }
+      if (alive) {
+        // 杀没杀掉：撤销标记，页面其实还活着
+        this.#discarded = false;
+        this.#savedScroll = null;
+        this.cdpReady = true;
+        this.log(`[browser:${this.id}] 回收没有生效（渲染进程仍在），已撤销标记`);
+      }
+      this.#settleDiscardGone();
+    }, DISCARD_WATCH_MS);
+    return { ok: true };
+  }
+
+  #settleDiscardGone() {
+    const resolve = this.#resolveDiscardGone;
+    this.#resolveDiscardGone = null;
+    this.#discardGone = null;
+    resolve?.();
+  }
+
+  /**
+   * 复活被回收的标签：reload（实测不新增历史记录）→ 等加载结束 → 恢复滚动位置 → 重建 CDP 会话（与崩溃重载后的自愈同一条路，见 {@link #healCdpAfterWake}）。
+   * 单飞：并发的调用方共用同一次——`ensureCdp` / `send` 先等它，所以它们醒来时 CDP 已经就绪、不会再自愈第二遍。
+   * 没被回收返回 false；成功 / 超时放行返回 true；tab 已销毁返回 false。
+   * @returns {Promise<boolean>}
+   */
+  wake() {
+    if (this.#waking) return this.#waking;
+    if (!this.#discarded) return Promise.resolve(false);
+    const flight = this.#doWake().finally(() => {
+      if (this.#waking === flight) this.#waking = null;
+    });
+    this.#waking = flight;
+    return flight;
+  }
+
+  async #awaitAwake() {
+    if (this.#waking) await this.#waking;
+    else if (this.#discarded) await this.wake();
+  }
+
+  async #doWake() {
+    // 同步前缀：先清 #discarded 再做别的——ensureCdp / send 里的守卫看的是它，不清会在唤醒途中反过来再唤醒自己
+    this.#discarded = false;
+    this.#reviving = true;
+    const scroll = this.#savedScroll;
+    this.#savedScroll = null;
+    try {
+      // 杀进程的 render-process-gone 可能还在路上（回收后立刻被用）：等它落定，免得被当成刚复活的进程又没了
+      if (this.#discardGone) await this.#discardGone;
+      if (this.#wcGone()) return false;
+      const url = this.url;
+      // 只写主机名：URL 的路径 / 查询里常带 token，而这条日志每次唤醒都写（评审 r51 P3）
+      this.log(`[browser:${this.id}] 唤醒已回收的标签页 ${hostOnly(url)}`);
+      let how = await this.#loadAndSettle(() => {
+        // POST 等非 GET 的结果页：reload 会重新提交 / 卡在确认（实测加载永远不结束），直接用 GET 重新加载同一地址。
+        // 正常走不到这里——非 GET 页是回收的豁免（discardBlockers 的 non-get）；只在「回收之后主文档方法又变了」这类极端时兜底
+        if (this.mainDocMethod === "GET") this.wc.reload();
+        else void this.wc.loadURL(url).catch(() => {});
+      });
+      if (how === "timeout" && !this.#wcGone()) {
+        this.log(`[browser:${this.id}] 唤醒的 reload 超时，改用 loadURL 兜底`);
+        try {
+          this.wc.stop();
+        } catch {
+          /* 忽略 */
+        }
+        how = await this.#loadAndSettle(() => void this.wc.loadURL(url).catch(() => {}));
+      }
+      if (this.#wcGone()) return false;
+      if (scroll && (scroll.x > 0 || scroll.y > 0)) await this.#restoreScroll(scroll);
+      await this.#healCdpAfterWake();
+      return true;
+    } catch (err) {
+      this.log(`[browser:${this.id}] 唤醒失败：${err?.message || err}`);
+      return false;
+    } finally {
+      this.#reviving = false;
+      this.touch();
+      if (!this.destroyed) this.hooks.onChange();
+    }
+  }
+
+  /**
+   * 唤醒的收尾：把 CDP 会话重建好（`cdpReady` 回到真），与崩溃重载后的自愈是同一条路（{@link #healCdpIfNeeded}）。
+   * 不能留给「下一个 AI 操作的 ensureCdp」：用户在面板里点开的唤醒没有 AI 操作跟着来，`cdpReady` 会一直为假——
+   * 这个标签带着 `cdp-not-ready` 豁免、从此再也回收不了（真 Electron e2e 实测：用户点开过的标签，再闲置多久都不会被第二次回收），
+   * 页内录制脚本 / 输入锁等也要等到下一个 AI 操作才补上。失败只记日志、不让唤醒失败：页面已经回来了，下一个 AI 操作的 ensureCdp 会再试。
+   */
+  async #healCdpAfterWake() {
+    try {
+      await this.#healCdpIfNeeded(false);
+    } catch (err) {
+      this.log(`[browser:${this.id}] 唤醒后重建 CDP 会话失败（下一个操作会再试）：${err?.message || err}`);
+    }
+  }
+
+  /**
+   * 先挂监听、再发起加载（`start()`），等这次加载结束：`"stop"`（did-stop-loading 且没有新的加载在进行）/ `"gone"`（wc 销毁 / 渲染进程又没了）/ `"timeout"`。
+   */
+  #loadAndSettle(start) {
+    return new Promise((resolve) => {
+      const wc = this.wc;
+      let done = false;
+      let timer = null;
+      const onStop = () => {
+        let loading = false;
+        try {
+          loading = wc.isLoading();
+        } catch {
+          loading = false;
+        }
+        if (!loading) finish("stop");
+      };
+      const onGone = () => finish("gone");
+      // tab 自己被销毁（destroy()）同步通知，不靠 wc 的 `destroyed` 事件（它要等 wc.close() 真正完成才来）
+      const offDestroyHook = this.addDestroyHook(onGone);
+      const finish = (how) => {
+        if (done) return;
+        done = true;
+        if (timer !== null) this.clearTimeoutFn(timer);
+        offDestroyHook();
+        try {
+          wc.removeListener("did-stop-loading", onStop);
+          wc.removeListener("destroyed", onGone);
+          wc.removeListener("render-process-gone", onGone);
+        } catch {
+          /* wc 已销毁 */
+        }
+        resolve(how);
+      };
+      wc.on("did-stop-loading", onStop);
+      wc.on("destroyed", onGone);
+      wc.on("render-process-gone", onGone);
+      timer = this.setTimeoutFn(() => finish("timeout"), WAKE_LOAD_TIMEOUT_MS);
+      try {
+        start();
+      } catch (err) {
+        this.log(`[browser:${this.id}] 发起加载失败：${err?.message || err}`);
+        finish("gone");
+      }
+    });
+  }
+
+  /** 加载结束后把滚动位置放回去（reload 本身不恢复，实测）。内容还没长到目标高度（SPA 晚渲染）就等一会儿再试一次；全程尽力而为，失败不影响唤醒 */
+  async #restoreScroll({ x, y }) {
+    const run = () =>
+      this.wc.executeJavaScript(
+        `(() => { window.scrollTo(${x}, ${y}); return [window.scrollY, document.documentElement ? document.documentElement.scrollHeight : 0, window.innerHeight]; })()`,
+      );
+    try {
+      const r = await run();
+      const [cur, height, inner] = Array.isArray(r) ? r : [];
+      if (Number.isFinite(cur) && Math.abs(cur - y) > 2 && height - inner < y) {
+        await new Promise((res) => this.setTimeoutFn(res, WAKE_SCROLL_RETRY_MS));
+        if (!this.#wcGone()) await run();
+      }
+    } catch {
+      /* 页面不让执行 / 已被导航走：恢复滚动只是尽力而为 */
+    }
+  }
+
   info(isActive) {
     let nav = null;
     let zoom = 100;
@@ -796,6 +1154,8 @@ export class BrowserTab {
       // loading 也照常变回 false——渲染侧光看 url / loading 分不出「打开了」还是「打不开」（地址栏记忆据此不记失败的地址）。
       // 下一次主 frame 跨文档导航开始时清掉（did-start-navigation）。
       ...(this.lastLoadError ? { loadFailed: true } : {}),
+      // 渲染进程已被闲置回收（只在为真时带）：标签条据此显示月亮徽章；下次被使用时自动 reload 复活（唤醒开始后变回缺省，由 loading 转圈接手）
+      ...(this.#discarded ? { discarded: true } : {}),
     };
   }
 
@@ -919,18 +1279,54 @@ export class BrowserTab {
     });
     wc.on("did-finish-load", () => {
       this.crashed = false;
-      this.hooks.onLoaded({ url: this.url, title: this.title });
+      // 静默唤醒（见 wake）不写「页面加载完成」：那不是 AI / 用户做了什么，给 AI 的活动日志里多一条会误导
+      if (!this.#reviving) this.hooks.onLoaded({ url: this.url, title: this.title });
       this.hooks.onNeedLockSync();
       changed();
     });
+    // 媒体播放状态（回收的豁免依据）：导航走 / 渲染进程没了时 Chromium 都会先发 media-paused（真 Electron 42 实测），所以标记会自己清掉
+    wc.on("media-started-playing", () => {
+      this.mediaPlaying = true;
+    });
+    wc.on("media-paused", () => {
+      this.mediaPlaying = false;
+    });
     wc.on("render-process-gone", (_e, details) => {
+      this.mediaPlaying = false;
+      if (this.#discarding) {
+        // 我们自己回收的（discardNow 杀的），不是崩溃：不标 crashed、不通知 onCrashed（AI / 用户不该看到「页面进程崩溃」）
+        this.#discarding = false;
+        if (this.#discardWatch !== null) {
+          this.clearTimeoutFn(this.#discardWatch);
+          this.#discardWatch = null;
+        }
+        this.cdpReady = false;
+        this.#dropInflight();
+        this.log(`[browser:${this.id}] 渲染进程已回收（闲置）`);
+        // 复用 "crash" 这个原因：订阅者（调试器暂停态清理等）对「渲染进程没了」只需要这一种处理
+        this.#fireContextLost("crash");
+        this.#settleDiscardGone();
+        changed();
+        return;
+      }
       this.crashed = true;
       this.cdpReady = false;
+      this.#dropInflight();
       this.log(`[browser:${this.id}] 页面进程退出 reason=${details?.reason}`);
       this.#fireContextLost("crash");
       this.hooks.onCrashed();
       changed();
     });
+  }
+
+  /**
+   * 渲染进程没了（被我们回收 / 崩溃）：它在途的请求再也收不到完成事件。留在 `inflight` 里的条目会让该标签的 `wait_for networkIdle`
+   * 永远等不到空闲（数的就是这张表的大小，见 {@link inflightRequestCount}；评审 r51 P2-2），所以连同暂存的「被规则处理」标记一起清掉——
+   * 请求随进程作废，没有可记录的结果（不往环形缓冲里补条目）。
+   */
+  #dropInflight() {
+    this.inflight.clear();
+    this.pendingRuled.clear();
   }
 
   #noteBlocked(url, reason, source) {
@@ -949,6 +1345,13 @@ export class BrowserTab {
    */
   send(method, params = {}, sessionId = null, timeoutMs = CDP_TIMEOUT_MS, opts = {}) {
     if (this.#wcGone()) return Promise.reject(new BrowserError("TAB_NOT_FOUND", "标签页已关闭"));
+    // 已被回收（没有渲染进程）：命令发出去只会挂到超时。先唤醒、重建 CDP 会话再发。
+    // 只拦「尚未开始唤醒」的状态：唤醒途中（`#waking`）的 send 直通——与崩溃重载期间一致，自愈（ensureCdp）里的内部命令也要能发出去，不能反过来等唤醒
+    if (this.#discarded) {
+      return this.wake()
+        .then(() => this.ensureCdp())
+        .then(() => this.send(method, params, sessionId, timeoutMs, opts));
+    }
     if (method === "Page.captureScreenshot") {
       const job = opts?.transparentBackground === true ? () => this.#sendTransparent(method, params, sessionId, timeoutMs) : () => this.#sendNow(method, params, sessionId, timeoutMs);
       return this.#captureExclusive(job, opts?.signal);
@@ -1269,6 +1672,10 @@ export class BrowserTab {
       // （`render-process-gone` 只置 `cdpReady = false`，`isAttached()` 仍为真）会话还在、覆盖也还在（同一实测），欠账必须留着，下一条截图开头才能还原。
       // 同步清、紧跟在 attach 之后（中间没有 await）：别的调用在这两步之间插不进来；清完之后才发生的「设 / 还原失败」会照常重新记欠。
       this.#bgDirty.clear();
+      // 同理：旧会话里注册的新文档脚本随旧会话消失、旧编号作废（真 Electron 42 实测，见 `debuggerEpoch`）——换代、清空 tab 自己的编号表。同样同步、中间没有 await；
+      // 排在清欠账之后只是为了让「attach 之后紧跟清欠账」这条源码契约（tests/browser-emulation-fit.test.ts）原样成立。
+      this.debuggerEpoch += 1;
+      this.scriptIds.clear();
     }
     if (!this.dbgBound) {
       this.dbgBound = true;
@@ -1319,6 +1726,12 @@ export class BrowserTab {
    */
   async #ensureCdp(inQueue) {
     if (this.#wcGone()) throw new BrowserError("TAB_NOT_FOUND", "标签页已关闭");
+    // 被回收的标签：先把渲染进程复活（reload、等加载结束、重建 CDP 会话——这三步都在唤醒那一次里做完，见 wake）。
+    // 队列内的调用方（模拟应用里的自愈）不会碰到回收态：回收要求 CDP 就绪且没有在飞的任务，唤醒也由队列外的 ensureCdp 先做
+    if (!inQueue && (this.#discarded || this.#waking)) {
+      await this.#awaitAwake();
+      if (this.#wcGone()) throw new BrowserError("TAB_NOT_FOUND", "标签页已关闭");
+    }
     try {
       await this.ready;
     } catch (err) {
@@ -1327,6 +1740,15 @@ export class BrowserTab {
       await this.#recoverInit(err);
     }
     if (this.#wcGone()) throw new BrowserError("TAB_NOT_FOUND", "标签页已关闭");
+    await this.#healCdpIfNeeded(inQueue);
+  }
+
+  /**
+   * CDP 没就绪（渲染进程崩溃 / 回收后复活 / debugger 掉线）就自愈，就绪了什么也不做。从 {@link #ensureCdp} 拆出来，是为了唤醒的收尾（{@link #doWake}）也能直接用：
+   * 它自己就是 `#waking` 那一次，走 `ensureCdp` 开头的「等唤醒」会等到自己（死锁）。调用方保证 tab 此刻没被销毁（销毁了 → 里面的 CDP 命令会报错，由调用方的 catch 处理）。
+   * @param {boolean} inQueue 同 {@link #ensureCdp}
+   */
+  async #healCdpIfNeeded(inQueue) {
     if (!this.cdpReady || !this.wc.debugger.isAttached()) {
       if (inQueue) {
         // 队列内（模拟应用里的自愈）：自己做一次、重放不排队；不等队列外的那一次（它的重放要排进此刻被我们占着的队列）
@@ -1462,8 +1884,23 @@ export class BrowserTab {
     const source = buildPageScript({ recordValues: this.recordValues });
     const s = (method, params) => this.send(method, params ?? {}, sessionId);
     await s("Runtime.addBinding", { name: RECORDER_BINDING, executionContextName: PAGE_WORLD_NAME });
+    // 同一会话重复安装（崩溃自愈 / 回收后唤醒 / 初始化重试）：debugger 没掉线时上一轮注册的新文档脚本还在（会话状态随它保留，见 `#attachDebugger` 的注释），
+    // 不先摘掉就每重装一次多叠一份、无上限累积（评审 r55 待验证项）。叠了不出错，也不会让新文档「按旧配置起」：页内脚本自带幂等保护，
+    // 重复执行时各自按烧进去的 recordValues 重新 `configure`，后执行（= 后注册）的赢（真 Electron 42 实测：同一会话连续注册 12 个脚本，新文档里按注册顺序 1..12 执行，跨过 9 → 10 也不是字典序）；真实代价是每个新文档多跑 N 遍脚本，
+    // 外加 `setRecordValues` 只摘得掉 `scriptIds` 里记着的最新一份、旧份永远留着（评审 r56 订正了这里原先「旧份会让新文档按旧配置起」的说法）。
+    // 两次安装并发（自愈队列内外各一次）仍可能各读到同一个旧编号、各注册一份而叠出一份，同样只是多一份幂等脚本，不处理。
+    // CDP 没有「列出已注册新文档脚本」的接口，但能间接观测（让每份脚本往页面里写个标记，看新文档里跑了几份）——真 Electron 42 实测：渲染进程崩溃重载而 debugger 没掉线时注册保留，
+    // debugger detach → 重新 attach 后注册消失（见 docs/BROWSER-AUTOMATION.md §22.7）。
+    // permission-gate 的 `installQueryStub` / `installNotifOnSession` 同样摘旧的（带 `debuggerEpoch` 比对）。debugger 重新 attach 过的话编号表已在 `#attachDebugger` 里清空，
+    // 这里不会拿旧会话的编号去摘（评审 r57 P3-4）；摘除命令本身失败（会话 / 页面正在销毁等）忽略即可
+    const scriptKey = sessionId ?? "main";
+    const stale = this.scriptIds.get(scriptKey);
+    if (stale) {
+      this.scriptIds.delete(scriptKey);
+      await s("Page.removeScriptToEvaluateOnNewDocument", { identifier: stale }).catch(() => {});
+    }
     const added = await s("Page.addScriptToEvaluateOnNewDocument", { source, worldName: PAGE_WORLD_NAME });
-    if (added?.identifier) this.scriptIds.set(sessionId ?? "main", added.identifier);
+    if (added?.identifier) this.scriptIds.set(scriptKey, added.identifier);
     // 已存在的 frame：新文档脚本只对「之后创建的文档」生效，所以对现有 frame 也手动装一遍（脚本自带幂等保护）
     const tree = (await s("Page.getFrameTree"))?.frameTree;
     const frames = [];
@@ -1836,6 +2273,11 @@ export class BrowserTab {
       const req = p.request ?? {};
       const url = String(req.url ?? "");
       if (/^(data|blob):/i.test(url)) return;
+      // 主文档的请求方法（被回收后的唤醒据此选 reload 还是 loadURL）：主会话的 Document 请求；mainFrameId 还没同步时宁可多记
+      // （iframe 的 POST 顶多让唤醒多走一次 loadURL，无害）。重定向 POST → 303 → GET 时新一跳的 method 会把它改回 GET
+      if (sessionId == null && p.type === "Document" && (this.mainFrameId == null || p.frameId === this.mainFrameId)) {
+        this.mainDocMethod = String(req.method ?? "GET").toUpperCase();
+      }
       // 重定向：requestWillBeSent 带 redirectResponse，先把上一跳收尾（沿用同一 requestId）
       const prev = this.inflight.get(key);
       if (prev && p.redirectResponse) {
@@ -2382,6 +2824,11 @@ export class BrowserTab {
   }
 
   async #evalInIsolated(expression, { all = false } = {}) {
+    // 被回收（没有渲染进程）/ CDP 没就绪时直接不做：`isoContexts` 里留的是旧上下文（被杀的渲染进程发不出 executionContextsCleared），
+    // 发过去只会各等满 3 秒——更糟的是 `send` 看到已回收会先把标签唤醒。会话里任何一次 AI 动作（`#lockAll` 对每个标签亮 / 灭覆盖层）
+    // 都会走到这里，不拦就会把本会话所有已回收标签顺手 reload 一遍，回收形同虚设（评审 r51 P2-1）。
+    // 唤醒后的重新亮起由下一次动作自己的 overlayShowAction 负责；覆盖层状态本来就随渲染进程一起没了。
+    if (this.#discarded || this.#wcGone() || !this.cdpReady) return;
     const entries = all
       ? [...this.isoContexts.entries()]
       : [[`main:${this.mainFrameId}`, this.isoContexts.get(`main:${this.mainFrameId}`)]].filter(([, v]) => v !== undefined);
@@ -3059,6 +3506,11 @@ export class BrowserTab {
   #teardown({ closeWc }) {
     this.destroyed = true;
     this.cdpReady = false;
+    if (this.#discardWatch !== null) {
+      this.clearTimeoutFn(this.#discardWatch);
+      this.#discardWatch = null;
+    }
+    this.#settleDiscardGone();
     if (this.#heldShowRetry) {
       this.clearTimeoutFn(this.#heldShowRetry.handle);
       this.#heldShowRetry = null;

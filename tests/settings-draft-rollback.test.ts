@@ -57,7 +57,7 @@ describe("rollbackBooleanDraft：boolean 开关", () => {
 });
 
 describe("rollbackChoiceDraft（R20-10）：单选 / 步进类字段被拒后回滚成已保存值", () => {
-  it("评审点名的 7 个字段 + 同类的 meegleProject：草稿与已保存不等 → 回滚成已保存值", () => {
+  it("评审点名的 7 个字段 + 同类的 meegleProject / browserTabSaver：草稿与已保存不等 → 回滚成已保存值", () => {
     const cases: Array<[string, unknown, unknown]> = [
       ["provider", "openai", "cursor"],
       ["jumpIde", "vscode", "cursor"],
@@ -65,6 +65,7 @@ describe("rollbackChoiceDraft（R20-10）：单选 / 步进类字段被拒后回
       ["userRole", "be", "fe"],
       ["submitShortcut", "enter", "mod-enter"],
       ["browserMaxTabs", 30, 20],
+      ["browserTabSaver", "aggressive", "balanced"],
       ["defaultModel", { id: "m-new" }, { id: "m-old" }],
       ["meegleProject", { key: "b", name: "B", simpleName: "b" }, { key: "a", name: "A", simpleName: "a" }],
     ];
@@ -95,7 +96,7 @@ describe("rollbackChoiceDraft（R20-10）：单选 / 步进类字段被拒后回
 
   it("已保存值取不到：缺省合法的 userRole 回滚成 undefined（草稿里的角色被清掉）；其余单选字段没有可信目标，不回滚", () => {
     expect(rollbackChoiceDraft("userRole", "be", undefined)).toEqual({ rollback: true, value: undefined });
-    for (const key of ["provider", "defaultModel", "jumpIde", "linkOpenMode", "submitShortcut", "browserMaxTabs", "meegleProject"]) {
+    for (const key of ["provider", "defaultModel", "jumpIde", "linkOpenMode", "submitShortcut", "browserMaxTabs", "browserTabSaver", "meegleProject"]) {
       expect(rollbackChoiceDraft(key, "x", undefined), key).toEqual({ rollback: false });
     }
     // 两边都没有：没东西可回
@@ -200,6 +201,7 @@ const NOT_ROLLED_BACK: Record<string, string> = {
   apiKey: "文本框：回滚会吃掉用户刚输入的内容",
   gitToken: "文本框",
   branchTemplate: "文本框",
+  browserTabSaverKeepAlive: "文本框里整块编辑的站点清单：回滚会吃掉用户刚输入的内容（同 branchTemplate）",
   repos: "整块编辑的仓库列表：整值回滚可能盖掉并发的别的仓库的修改，卡片里有各自的本地状态",
   customProviders: "整块编辑的自定义提供方列表",
   mcpServers: "整块编辑的 JSON 配置",

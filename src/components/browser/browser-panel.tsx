@@ -39,6 +39,7 @@ import {
   MessageSquarePlus,
   Minimize2,
   MousePointerClick,
+  Moon,
   MoreHorizontal,
   Plus,
   RotateCcw,
@@ -66,7 +67,8 @@ import { EmptyHint } from "@/components/ui/empty-hint";
 import { Input } from "@/components/ui/input";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useDialog } from "@/hooks/use-dialog";
-import { insertIntoComposer } from "@/lib/composer-insert-bridge";
+import { addPickToComposer } from "@/lib/composer-insert-bridge";
+import { MAX_PICKS } from "@/lib/pick-blocks";
 import { findBookmarkByUrl } from "@/lib/browser-bookmarks";
 import type { AddressSuggestion } from "@/lib/browser-history";
 import type {
@@ -151,10 +153,15 @@ interface BrowserPanelProps {
   coverTarget?: string;
 }
 
-/** 拾取结果 → 输入框：文本走 composer-insert-bridge，截图走「粘贴图片」的现成通道 */
+/**
+ * 拾取结果 → 输入框：文本变成输入框上方的一张「页面元素」卡片（经 composer-insert-bridge 的 addPickToComposer），
+ * **不进输入框正文**——用户只想选中后描述一句，不该被十几行样板淹掉（见 lib/pick-blocks）；
+ * 截图走「粘贴图片」的现成通道。
+ */
 const deliverPickedElement = (taskId: string, picked: PickedElement) => {
   const text = composePickedText(picked);
-  if (!insertIntoComposer(taskId, text)) {
+  const added = addPickToComposer(taskId, text);
+  if (added === null) {
     // 当前没有可用的输入框（比如输入框被禁用 / 页面没挂它）：别丢，放剪贴板
     void navigator.clipboard
       ?.writeText(text)
@@ -162,11 +169,20 @@ const deliverPickedElement = (taskId: string, picked: PickedElement) => {
       .catch(() => toast.error("找不到当前任务的输入框，复制也失败了"));
     return;
   }
+  if (added === "full") {
+    toast.warning(`最多同时引用 ${MAX_PICKS} 个页面元素，先发送或移除几个再选`);
+    return;
+  }
+  if (added === "duplicate") {
+    // 同一个元素同一个状态再选一次：卡片已经在了，也别再附一张一样的截图
+    toast.info("这个页面元素已经引用过了");
+    return;
+  }
   if (picked.screenshot && !pasteImageIntoComposer(picked.screenshot)) {
     toast.warning("页面元素已引用，但截图没能附到输入框");
     return;
   }
-  toast.success("已把页面元素引用到输入框");
+  toast.success("已引用页面元素，接着描述你的想法即可");
 };
 
 const IconButton = ({
@@ -246,6 +262,7 @@ const TabStrip = memo(function TabStrip({ taskId, tabs }: { taskId: string; tabs
             content={tabTooltipText(
               clipOneLine(tab.title, TOOLTIP_TEXT_MAX) || clipOneLine(tab.url, TOOLTIP_TEXT_MAX),
               tab.incognito,
+              tab.discarded,
             )}
             side="top"
           >
@@ -263,6 +280,13 @@ const TabStrip = memo(function TabStrip({ taskId, tabs }: { taskId: string; tabs
                 <>
                   <VenetianMask aria-hidden="true" data-incognito-badge="" className="size-3.5 shrink-0 text-primary" />
                   <span className="sr-only">无痕标签页：</span>
+                </>
+              ) : null}
+              {/* 已回收徽章：月亮（休眠）。不用整块淡显（UI 约定禁中间透明度，对比度会掉）；也不是按钮，说明走本 tab 的 Tooltip，读屏靠 sr-only 文案 */}
+              {tab.discarded ? (
+                <>
+                  <Moon aria-hidden="true" data-discarded-badge="" className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="sr-only">已回收的标签页：</span>
                 </>
               ) : null}
               <span className="min-w-0 truncate">{tabDisplayTitle(tab)}</span>

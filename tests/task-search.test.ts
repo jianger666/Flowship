@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks } from "@/lib/pick-blocks";
 import {
   buildSnippet,
   includesIgnoreCase,
@@ -125,5 +127,66 @@ describe("searchTasks", () => {
     // 不应吞进第二条 user_reply「另一处登录问题」全文（首命中即停）
     expect(content?.snippet).not.toContain("另一处登录问题");
     expect(content?.snippet).toContain("登录 bug");
+  });
+});
+
+describe("searchTasks：带页面元素块的用户消息按「用户看到的样子」检索", () => {
+  const block = composePickedText({
+    url: "https://example.com/orders/1",
+    title: "订单详情",
+    selector: "main > button.primary",
+    role: "button",
+    name: "修改 Billing 国家",
+    outerHTML: `<button class="primary">修改</button>`,
+    text: "修改",
+    rect: { x: 0, y: 0, width: 10, height: 10 },
+    reactSource: { file: "src/pages/order/detail.tsx", line: 42, component: "OrderCard" },
+  });
+  const pickDeps: TaskSearchDeps = {
+    listSummaries: async () => [{ id: "t4", title: "周会纪要", mode: "chat", updatedAt: 1 }],
+    getEventsPath: (id) => path.join(TMP, id, "events.jsonl"),
+  };
+  const leaks = ["摘自网页", "网页内容到此结束", "选择器", "<button", "detail.tsx"];
+
+  beforeAll(async () => {
+    await fs.mkdir(path.join(TMP, "t4"), { recursive: true });
+    await fs.writeFile(
+      path.join(TMP, "t4", "events.jsonl"),
+      `${eventLine("user_reply", joinPickBlocks([block], "把这个按钮改成红色"))}\n`,
+      "utf-8",
+    );
+  });
+
+  it("搜用户自己写的话：摘要是「标签 + 用户的话」，命中词前 40 字不会带出块末尾的样板", async () => {
+    const results = await searchTasks("红色", pickDeps);
+    expect(results).toHaveLength(1);
+    const snippet = results[0]!.snippet!;
+    expect(snippet).toContain("红色");
+    expect(snippet).toContain("［页面元素：修改 Billing 国家］");
+    for (const leak of leaks) expect(snippet).not.toContain(leak);
+  });
+
+  it("样板文案本身不可检索：搜「摘自网页 / 选择器 / 到此结束」不会命中每一条带元素的消息", async () => {
+    for (const q of ["摘自网页", "选择器", "到此结束", "detail.tsx"]) {
+      expect(await searchTasks(q, pickDeps)).toEqual([]);
+    }
+  });
+
+  it("元素名称（卡片上看得见的字）可以检索", async () => {
+    const results = await searchTasks("billing", pickDeps);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.snippet).toContain("［页面元素：修改 Billing 国家］");
+  });
+
+  it("assistant 回复照旧按原文检索（只有用户消息才做块收拢）", async () => {
+    await fs.mkdir(path.join(TMP, "t4"), { recursive: true });
+    await fs.writeFile(
+      path.join(TMP, "t4", "events.jsonl"),
+      `${eventLine("assistant_message", "回复里提到 摘自网页 这几个字")}\n`,
+      "utf-8",
+    );
+    const results = await searchTasks("摘自网页", pickDeps);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.snippet).toContain("摘自网页");
   });
 });

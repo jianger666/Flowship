@@ -10,7 +10,7 @@
 
 import { parseImageDataUrl } from "./pick-compose";
 
-/** 找到要接收图片的输入框编辑器：优先当前焦点所在的（insertIntoComposer 刚把焦点给了它），否则取第一个可见的 */
+/** 找到要接收图片的输入框编辑器：优先当前焦点所在的（addPickToComposer 刚把焦点给了它），否则取第一个可见的 */
 export const findComposerEditor = (doc: Document): HTMLElement | null => {
   const active = doc.activeElement;
   if (

@@ -7,7 +7,7 @@
  *
  * 剪贴板用**内存假剪贴板**注入 createBrowserManager（不碰开发机真实的系统剪贴板），但走的是真实的 manager / dispatch / session / ops 接线；
  * PDF 走真 Chromium 的 Page.printToPDF，按 PDF 里的 /MediaBox 与页对象数断言（不依赖页眉文字是否可抽取）。
- * 临时 userData / 下载目录，窗口 show:false，本地 http fixture；不碰 Flowship / FlowshipTest 与 8676/8776/8876。
+ * 临时 userData / 下载目录（PDF 存到 <userData>/data/tasks/<taskId>/browser-saves），窗口 show:false，本地 http fixture；不碰 Flowship / FlowshipTest 与 8676/8776/8876。
  */
 const { app, BrowserWindow, WebContentsView, session, ipcMain, nativeImage } = require("electron");
 const http = require("node:http");
@@ -85,6 +85,8 @@ const main = async () => {
   });
 
   const T = "c4c5-task";
+  // 真实运行里任务目录（<数据目录>/tasks/<taskId>）建任务时就有了；browser_save 落在它下面的 browser-saves、要求它已存在，所以先建好
+  fs.mkdirSync(path.join(TMP, "data", "tasks", T), { recursive: true });
   const call = (op, args = {}) => manager.dispatch(op, args, { taskId: T });
   const tryCall = async (op, args) => {
     try {

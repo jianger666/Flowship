@@ -6,6 +6,8 @@
  * 输入区挂载时（hooks/use-conversation-composer）按 taskId 注册一个接收函数，面板调 insertIntoComposer 投递即可。
  */
 
+import type { PickAddResult } from "./pick-blocks";
+
 type Handler = (text: string) => void;
 
 const handlers = new Map<string, Handler>();
@@ -27,6 +29,34 @@ export const insertIntoComposer = (taskId: string, text: string): boolean => {
   if (!handler) return false;
   handler(text);
   return true;
+};
+
+// ---------- 页面元素卡片（内置浏览器点选的结果） ----------
+//
+// 点选结果是一整块文本（见 lib/pick-blocks），不能像「引用到对话」的片段那样接进草稿正文——会把用户想说的话淹掉。
+// 它走独立的一条投递：输入区按 taskId 注册接收函数，投进去变成输入框上方的一张卡片。
+// 接收函数同步返回结果（加成功 / 重复 / 已满），调用方据此给用户提示。
+
+type PickHandler = (block: string) => PickAddResult;
+
+const pickHandlers = new Map<string, PickHandler>();
+
+/** 注册某个任务输入框的页面元素接收函数；语义同 {@link registerComposerInsert}（重复注册以后者为准、注销只清自己那份） */
+export const registerComposerPick = (taskId: string, handler: PickHandler): (() => void) => {
+  pickHandlers.set(taskId, handler);
+  return () => {
+    if (pickHandlers.get(taskId) === handler) pickHandlers.delete(taskId);
+  };
+};
+
+/**
+ * 把一块页面元素原文投成输入框里的卡片。
+ * 返回 `null` = 当前没有可用的输入框（调用方给用户提示 / 退回剪贴板）；否则是加卡片的结果。
+ */
+export const addPickToComposer = (taskId: string, block: string): PickAddResult | null => {
+  const handler = pickHandlers.get(taskId);
+  if (!handler) return null;
+  return handler(block);
 };
 
 /**

@@ -20,6 +20,8 @@ type Listener = (e: any) => void;
 const makeEnv = (opts: { recordValues?: boolean } = {}) => {
   const listeners: Record<string, Listener[]> = {};
   const sent: any[] = [];
+  // 假定时器：只排队、不自动跑（页内只有输入追踪器用 setTimeout，测试用 flushTimers 手动触发）
+  const timers: Array<() => void> = [];
   let clock = 1_000_000;
   const win: any = {
     scrollX: 0,
@@ -43,6 +45,7 @@ const makeEnv = (opts: { recordValues?: boolean } = {}) => {
       },
     },
     Date: { now: () => clock },
+    setTimeout: (fn: () => void) => timers.push(fn),
     [RECORDER_BINDING]: (payload: string) => void sent.push(JSON.parse(payload)),
   };
   sandbox.globalThis = sandbox;
@@ -94,6 +97,9 @@ const makeEnv = (opts: { recordValues?: boolean } = {}) => {
     fire,
     el,
     advance: (ms: number) => void (clock += ms),
+    flushTimers: () => {
+      for (const fn of timers.splice(0)) fn();
+    },
     target: (node: any) => ({ target: node, composedPath: () => [node] }),
   };
 };
@@ -706,5 +712,174 @@ describe("R3-01 / R3-04 录制器：click / dblclick / contextmenu / input 要�
     env.fire("click", { noDown: true, ...env.target(b) });
     env.fire("input", { noDown: true, ...env.target(textbox(env)) });
     expect(env.sent).toEqual([]);
+  });
+});
+
+describe("页内输入追踪器：用户敲过的输入框现在还有没有内容（闲置标签回收的第二道探针，评审 r51 P1）", () => {
+  const api = (env: ReturnType<typeof makeEnv>) => env.sandbox.__flowship as { unsaved: () => boolean; setAI: (on: boolean) => void };
+  const field = (env: ReturnType<typeof makeEnv>, extra: Record<string, unknown> = {}, type = "text") =>
+    env.el("input", { type }, { isConnected: true, value: "", ...extra });
+  /** 真人在 node 里敲了字：先有值、再来 input 事件（insertText），然后过一个 setTimeout(0) */
+  const typed = (env: ReturnType<typeof makeEnv>, node: any, value: string, over: Record<string, unknown> = {}) => {
+    node.value = value;
+    env.fire("input", { inputType: "insertText", ...over, ...env.target(node) });
+    env.flushTimers();
+  };
+
+  it("全新页面：没有任何输入 → false；__flowship 暴露 unsaved", () => {
+    const env = makeEnv();
+    expect(typeof api(env).unsaved).toBe("function");
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("用户敲了字 → true；清空后 → false（只看现在还有没有内容，不是敲没敲过）", () => {
+    const env = makeEnv();
+    const node = field(env);
+    typed(env, node, "写了一半的评论");
+    expect(api(env).unsaved()).toBe(true);
+    node.value = "";
+    expect(api(env).unsaved()).toBe(false);
+    node.value = "又写了";
+    expect(api(env).unsaved()).toBe(true);
+  });
+
+  it("受控输入框的关键：值被框架同步成了默认值（value === defaultValue）也认——追踪的是 input 事件，不比默认值", () => {
+    const env = makeEnv();
+    const node = field(env, { defaultValue: "" });
+    typed(env, node, "abc");
+    node.defaultValue = "abc"; // React 的 updateInput → setDefaultValue
+    expect(node.value).toBe(node.defaultValue);
+    expect(api(env).unsaved()).toBe(true);
+  });
+
+  it("没敲过的输入框（页面自己填的初始值 / 脚本改的 value）不算", () => {
+    const env = makeEnv();
+    field(env, { value: "页面预填的" });
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("页面脚本造的 input 事件（isTrusted=false）不记；AI 动作窗口（setAI）里的合成 input 记（日期框 / 清空走原生 setter）", () => {
+    const env = makeEnv();
+    const fake = field(env);
+    typed(env, fake, "脚本塞的", { isTrusted: false });
+    expect(api(env).unsaved()).toBe(false);
+    api(env).setAI(true);
+    const ai = field(env);
+    typed(env, ai, "2026-12-05", { isTrusted: false });
+    api(env).setAI(false);
+    expect(api(env).unsaved()).toBe(true);
+    ai.value = "";
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("只追踪能输入文字的控件：勾选 / 单选 / 下拉 / 文件 / 隐藏域 / range / color 的 input 事件不记（它们有各自的判据，或永远有值）", () => {
+    const env = makeEnv();
+    for (const type of ["checkbox", "radio", "file", "hidden", "range", "color", "button", "submit", "reset", "image"]) {
+      typed(env, field(env, {}, type), "on");
+    }
+    typed(env, env.el("select", {}, { isConnected: true, value: "b" }), "b");
+    expect(api(env).unsaved()).toBe(false);
+    // 对照：文本类（含 email / search / number / date…）都记
+    for (const type of ["text", "email", "search", "tel", "url", "password", "number", "date"]) {
+      const n = field(env, {}, type);
+      typed(env, n, "x");
+      expect(api(env).unsaved(), type).toBe(true);
+      n.value = "";
+    }
+  });
+
+  it("type=number 里敲了非法字符：value 读出来是空串，但框里确实有字（validity.badInput）→ 仍算有内容", () => {
+    const env = makeEnv();
+    const n = field(env, { validity: { badInput: true } }, "number");
+    typed(env, n, "");
+    expect(api(env).unsaved()).toBe(true);
+    n.validity.badInput = false;
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("textarea / contenteditable：同样看现在的内容；contenteditable 只有空白不算", () => {
+    const env = makeEnv();
+    const ta = env.el("textarea", {}, { isConnected: true, value: "" });
+    typed(env, ta, "多行草稿");
+    expect(api(env).unsaved()).toBe(true);
+    ta.value = "";
+    const ce = env.el("div", { contenteditable: "" }, { isConnected: true, isContentEditable: true, textContent: "" });
+    ce.textContent = "富文本草稿";
+    env.fire("input", { inputType: "insertText", ...env.target(ce) });
+    env.flushTimers();
+    expect(api(env).unsaved()).toBe(true);
+    ce.textContent = "  \n ";
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("吞内容的隐藏 textarea 编辑器（Monaco / CodeMirror 5 / Ace）：敲一个字后输入框立刻被清空 → 记为「吞内容」，只要还挂在页面上就算有草稿；摘掉后不算", () => {
+    const env = makeEnv();
+    const sink = env.el("textarea", {}, { isConnected: true, value: "" });
+    env.fire("input", { inputType: "insertText", ...env.target(sink) }); // 值一直是空（编辑器自己拿走了）
+    env.flushTimers();
+    expect(api(env).unsaved()).toBe(true);
+    sink.isConnected = false;
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("删除类 input（deleteContentBackward 等）后值为空是正常清空，不当作吞内容", () => {
+    const env = makeEnv();
+    const n = field(env);
+    typed(env, n, "ab");
+    n.value = "";
+    env.fire("input", { inputType: "deleteContentBackward", ...env.target(n) });
+    env.flushTimers();
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("已经从页面摘掉的元素不算（整页重绘 / 路由切换后残留的引用）", () => {
+    const env = makeEnv();
+    const n = field(env);
+    typed(env, n, "abc");
+    expect(api(env).unsaved()).toBe(true);
+    n.isConnected = false;
+    expect(api(env).unsaved()).toBe(false);
+  });
+
+  it("追踪的元素超过上限（200）→ 看不透，一律当有草稿；先摘掉的元素会被清理出去、腾出名额（没有溢出）", () => {
+    const env = makeEnv();
+    const nodes = Array.from({ length: 200 }, () => field(env));
+    for (const n of nodes) {
+      typed(env, n, "x");
+      n.value = "";
+    }
+    expect(api(env).unsaved()).toBe(false);
+    for (const n of nodes) n.isConnected = false; // 全部摘掉
+    const fresh = field(env);
+    typed(env, fresh, "y");
+    fresh.value = "";
+    expect(api(env).unsaved()).toBe(false); // 清理腾出了名额，没有溢出
+
+    const full = makeEnv();
+    const attached = Array.from({ length: 201 }, () => field(full));
+    for (const n of attached) {
+      typed(full, n, "x");
+      n.value = "";
+    }
+    expect(api(full).unsaved()).toBe(true); // 第 201 个挤不进去：看不透
+  });
+
+  it("读值时抛错（页面把 value 改成会抛的 getter）→ 当有草稿，不抛出去", () => {
+    const env = makeEnv();
+    const n = field(env);
+    typed(env, n, "abc");
+    Object.defineProperty(n, "value", {
+      get() {
+        throw new Error("坏了");
+      },
+    });
+    expect(api(env).unsaved()).toBe(true);
+  });
+
+  it("不外发、不占令牌：追踪器不往活动日志里写任何东西", () => {
+    const env = makeEnv();
+    const n = field(env);
+    typed(env, n, "abc");
+    expect(env.sent.filter((e) => e.type !== "input")).toEqual([]);
   });
 });

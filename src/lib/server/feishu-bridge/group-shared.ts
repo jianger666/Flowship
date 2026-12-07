@@ -38,6 +38,7 @@
  * 一条事件都没有），别把它当保活的主手段。
  */
 
+import { clipByCodePoints } from "@/lib/clip-text";
 import { redactSecretsInText } from "@/lib/server/event-secret-redact";
 import { isSilentGroupReply, judgeGroupReply } from "./group-silent-reply";
 import type { ParsedInboundContent } from "./router";
@@ -148,7 +149,7 @@ export const listGroupQuestionQueueView = (
     id: e.messageId,
     senderName: e.requester.name,
     senderIsBot: !!e.requesterIsBot,
-    preview: e.text.replace(/\s+/g, " ").trim().slice(0, 120),
+    preview: clipByCodePoints(e.text.replace(/\s+/g, " ").trim(), 120), // 按码点截：飞书消息里 emoji 常见，UTF-16 的 slice 会把它劈成孤立代理项
     createdAt: e.enqueuedAt,
   }));
 /**

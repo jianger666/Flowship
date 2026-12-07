@@ -102,6 +102,8 @@ const KNOWN_SETTINGS_KEYS = [
   "browserNetworkBodyRead",
   "browserAdvancedTools",
   "browserMaxTabs",
+  "browserTabSaver",
+  "browserTabSaverKeepAlive",
   "computerUse",
   "computerUseLockedAccess",
 ] as const satisfies readonly (keyof FeAiFlowSettings)[];

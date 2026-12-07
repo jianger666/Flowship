@@ -3236,6 +3236,50 @@ describe("review 五轮：回放抛错回执", () => {
   });
 });
 
+describe("review 五轮：回放抛错的问答汇总", () => {
+  it("「原问」预览按码点截 80：第 80 个字符落在 emoji 中间时不劈成孤立代理项（评审 r57 遗留）", async () => {
+    __setGroupRouteDepsForTest(
+      baseDeps({
+        sendTextToChat: vi.fn(async () => ({ chat_id: CHAT, message_id: "om_r" })),
+        getTask: async () => {
+          throw new Error("db-gone");
+        },
+      }) as never,
+    );
+    const shared = await import("@/lib/server/feishu-bridge/group-shared");
+    const { pumpGroupQuestionQueue: pump } = await import("@/lib/server/feishu-bridge/group-route");
+    const { readEvents, writeMeta } = await import("@/lib/server/task-fs-core");
+    // 汇总事件要落盘就得有任务（appendEvent 在没有 meta 的任务上直接返回 null）；数据目录在本文件顶部已隔离到临时目录
+    await writeMeta({
+      id: "task-pf-emoji",
+      title: "t",
+      mode: "task",
+      runStatus: "idle",
+      repoStatus: "developing",
+      repoPaths: [],
+      actions: [],
+      currentActionId: null,
+      mrs: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as never);
+    const text = `${"问".repeat(79)}😀😀😀`;
+    shared.enqueueGroupQuestion("task-pf-emoji", {
+      messageId: "om_pf_emoji",
+      chatId: CHAT,
+      text,
+      parsed: { text, images: [], attachments: [] } as never,
+      requester: { openId: "ou_li", name: "李四" },
+      boot: { apiKey: "k", model: { id: "m" } },
+    });
+    await pump("task-pf-emoji");
+    const evs = await readEvents("task-pf-emoji");
+    const summary = evs.find((e) => e.text.includes("回放失败"));
+    expect(summary, `事件：${JSON.stringify(evs.map((e) => e.text))}`).toBeTruthy();
+    expect(summary!.text).toContain(`原问“${"问".repeat(79)}😀”回放失败`);
+  });
+});
+
 describe("review 六轮：回放抛错回执对机器人静默", () => {
   it("pumpfail 回执：发起人是机器人 → 整条静默（和 groupReplyMention 同口径）", async () => {
     const sendTextToChat = vi.fn(async () => ({

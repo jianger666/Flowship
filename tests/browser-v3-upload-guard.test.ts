@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { EXTRA_OPS } from "../electron-app/browser/ops/index.mjs";
 import { OPS, createHandlers, describeUpload, normalize, taskDataAllowDirs } from "../electron-app/browser/ops/env.mjs";
+import { saveDirFor } from "../electron-app/browser/ops/read.mjs";
 import { OP_HELPERS } from "../electron-app/browser/index.mjs";
 import { createDownloadRegistry } from "../electron-app/browser/downloads.mjs";
 import {
@@ -83,6 +84,9 @@ describe("validateUploadFiles", () => {
     "/Users/me/.ssh/id_rsa": { size: 3 },
     "/etc/hosts": { size: 3 },
     "/data/flowship/tasks/t1/uploads/p.png": { size: 7 },
+    "/data/flowship/tasks/t1/browser-saves/20261205-173000-page.png": { size: 7 },
+    "/data/flowship/tasks/t1/browser-saves-old/20261205-173000-page.png": { size: 7 },
+    "/data/flowship/tasks/t2/browser-saves/20261205-173000-page.png": { size: 7 },
     "/data/flowship/tasks/t1/meta.json": { size: 7 },
   };
   const links = { "/work/proj/innocent.txt": "/Users/me/.ssh/id_rsa", "/work/proj/hosts.txt": "/etc/hosts" };
@@ -174,6 +178,30 @@ describe("validateUploadFiles", () => {
     const allowedUnderData = ["/data/flowship/tasks/t1/uploads"];
     await expect(validateUploadFiles(["/data/flowship/tasks/t1/uploads/p.png"], { ...base, dataRoots, allowedUnderData })).resolves.toHaveLength(1);
     await expect(validateUploadFiles(["/data/flowship/tasks/t1/meta.json"], { ...base, dataRoots, allowedUnderData })).rejects.toThrow(/数据目录/);
+  });
+
+  it("数据目录：本任务 browser-saves（browser_save 的落点）豁免，别的任务的仍拒", async () => {
+    const dataRoots = ["/data/flowship"];
+    const allowedUnderData = ["/data/flowship/tasks/t1/uploads", "/data/flowship/tasks/t1/browser-saves"];
+    const mine = "/data/flowship/tasks/t1/browser-saves/20261205-173000-page.png";
+    const theirs = "/data/flowship/tasks/t2/browser-saves/20261205-173000-page.png";
+    await expect(validateUploadFiles([mine], { ...base, dataRoots })).rejects.toThrow(/数据目录/);
+    await expect(validateUploadFiles([mine], { ...base, dataRoots, allowedUnderData })).resolves.toHaveLength(1);
+    await expect(validateUploadFiles([theirs], { ...base, dataRoots, allowedUnderData })).rejects.toThrow(/数据目录/);
+  });
+
+  it("browser-saves 豁免不外溢：同前缀的兄弟目录仍拒；里面被放了指向本任务 meta.json / 别的任务存档的符号链接也拒（按 realpath 再判一次）", async () => {
+    const dataRoots = ["/data/flowship"];
+    const allowedUnderData = ["/data/flowship/tasks/t1/uploads", "/data/flowship/tasks/t1/browser-saves"];
+    const sibling = "/data/flowship/tasks/t1/browser-saves-old/20261205-173000-page.png";
+    await expect(validateUploadFiles([sibling], { ...base, dataRoots, allowedUnderData })).rejects.toThrow(/数据目录/);
+    const f = makeFs(files, {
+      "/data/flowship/tasks/t1/browser-saves/to-meta.png": "/data/flowship/tasks/t1/meta.json",
+      "/data/flowship/tasks/t1/browser-saves/to-other.png": "/data/flowship/tasks/t2/browser-saves/20261205-173000-page.png",
+    });
+    for (const linkPath of ["/data/flowship/tasks/t1/browser-saves/to-meta.png", "/data/flowship/tasks/t1/browser-saves/to-other.png"]) {
+      await expect(validateUploadFiles([linkPath], { fs: f, platform: "darwin", dataRoots, allowedUnderData }), linkPath).rejects.toThrow(/符号链接|数据目录/);
+    }
   });
 });
 
@@ -337,9 +365,29 @@ describe("upload handler：setFileInputFiles 之前必须复检（R1-27）", () 
 });
 
 describe("taskDataAllowDirs", () => {
-  it("安全 taskId → <userData>/data/tasks/<id>/{uploads,workspace}", () => {
-    expect(taskDataAllowDirs("/ud", "task_1")).toEqual(["/ud/data/tasks/task_1/uploads", "/ud/data/tasks/task_1/workspace"]);
+  it("安全 taskId → <userData>/data/tasks/<id>/{uploads,workspace,browser-saves}", () => {
+    expect(taskDataAllowDirs("/ud", "task_1")).toEqual([
+      "/ud/data/tasks/task_1/uploads",
+      "/ud/data/tasks/task_1/workspace",
+      "/ud/data/tasks/task_1/browser-saves", // browser_save 的落点：存下的截图 / PDF 要能再上传
+    ]);
     expect(taskDataAllowDirs("/ud", "t-2", ["/custom"])).toContain("/custom/tasks/t-2/uploads");
+    expect(taskDataAllowDirs("/ud", "t-2", ["/custom"])).toContain("/custom/tasks/t-2/browser-saves");
+  });
+  it("browser-saves 豁免只对本任务：另一个任务的存档目录不在列表里；同任务的 trace / HAR / 登录态 / 录屏目录也不在", () => {
+    const dirs = taskDataAllowDirs("/ud", "t1");
+    expect(dirs).not.toContain("/ud/data/tasks/t2/browser-saves");
+    for (const internal of ["browser-traces", "browser-har", "browser-state", "browser-recordings", "browser-exports"]) {
+      expect(dirs).not.toContain(`/ud/data/tasks/t1/${internal}`);
+    }
+  });
+  it("browser_save 的落点（read.mjs 的 saveDirFor）一定在豁免目录里——两处各写一份 browser-saves 字面量，这里钉住它们不会漂开", () => {
+    for (const [userData, taskId] of [
+      ["/ud", "task_1"],
+      ["/Users/me/Library/Application Support/fe-ai-flow", "t_1795052010814_mpc0id"],
+    ] as const) {
+      expect(taskDataAllowDirs(userData, taskId)).toContain(saveDirFor(userData, taskId));
+    }
   });
   it("不安全的 taskId（路径穿越）→ 不豁免任何目录", () => {
     expect(taskDataAllowDirs("/ud", "../other")).toEqual([]);

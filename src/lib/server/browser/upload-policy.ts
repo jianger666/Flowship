@@ -13,10 +13,11 @@
  * - 任务工作目录：`getTaskMeta(taskId)` → `getTaskWorkRepoPaths(task)`（隔离任务 = worktree 子目录，否则原仓）
  *   + `task.repoPaths`（原仓）+ `getTaskWorktreesDir(taskId)`（多仓 worktree 的容器）。
  *   刻意**不**用 `task.workCwd`：多仓非隔离时它是仓库的「公共父目录」，可能宽到 `~/Documents`。
- * - 任务附件目录：`<数据目录>/tasks/<taskId>/uploads`（用户粘贴 / 拖进来的图片与超长文本）与 `…/workspace`（agent 的产出兜底落点）。
- *   这两个目录**在 Flowship 数据目录内**，所以数据目录黑名单对它们做「只限本任务」的豁免。
+ * - 任务附件目录：`<数据目录>/tasks/<taskId>/uploads`（用户粘贴 / 拖进来的图片与超长文本）、`…/workspace`（agent 的产出兜底落点）
+ *   与 `…/browser-saves`（browser_save 存下的截图 / PDF / HTML，2026-12-05 起落在这里）。
+ *   这三个目录**在 Flowship 数据目录内**，所以数据目录黑名单对它们做「只限本任务」的豁免。
  * - 系统临时目录（`os.tmpdir()`，POSIX 另加 `/tmp`）。
- * - 系统下载目录（`~/Downloads`，含 browser_save 写入的 `Flowship-browser` 子目录）。
+ * - 系统下载目录（`~/Downloads`：页面自己触发的下载落在这里；老版本 browser_save 写的 `Flowship-browser` 子目录也在其中）。
  * 缺口：没有「用户在设置里额外授权的目录」这种概念，所以不存在；用户想传别处的文件，需要先复制进上面任一目录。
  *
  * # 比较方式
@@ -305,7 +306,7 @@ export const checkUploadPaths = async (
     if (!roots.some((r) => isInsideDir(real, r, caseSensitive))) {
       return fail(
         "outside",
-        `该路径不在任务允许的目录内（${untrustedName(clip(real, 120))}）。请先把文件复制到任务工作目录或系统临时目录再上传${copyHint({ ...env, allowedRoots: rootsAlso })}。允许的位置：任务工作目录 / worktree、任务的 uploads 与 workspace 目录、系统临时目录、系统下载目录`,
+        `该路径不在任务允许的目录内（${untrustedName(clip(real, 120))}）。请先把文件复制到任务工作目录或系统临时目录再上传${copyHint({ ...env, allowedRoots: rootsAlso })}。允许的位置：任务工作目录 / worktree、任务的 uploads / workspace / browser-saves 目录、系统临时目录、系统下载目录`,
       );
     }
     files.push({ path: real, name, size: st.size });
@@ -362,8 +363,10 @@ export const resolveUploadEnv = async (
     }
     const uploads = path.join(source.taskDataDir(taskId), "uploads");
     const workspace = source.workspaceDir(taskId);
-    allowed.push(uploads, workspace);
-    allowedUnderData.push(uploads, workspace);
+    // browser_save 的落点（主进程 ops/read.mjs 的 SAVE_DIR_NAME）：AI 存的截图 / PDF 要能再拿去上传
+    const saves = path.join(source.taskDataDir(taskId), "browser-saves");
+    allowed.push(uploads, workspace, saves);
+    allowedUnderData.push(uploads, workspace, saves);
     dataRoots.push(source.dataRoot());
   } catch {
     // taskId 非法 / 任务读不到：只剩临时目录 + 下载目录，不因此整个拒绝服务

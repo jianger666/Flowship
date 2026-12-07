@@ -14,12 +14,23 @@
  * 只依赖 settings-fs（轻量，instrumentation 里本来就在动态加载它），不要在这里引会话 / SDK 模块。
  */
 
+import {
+  BROWSER_TAB_SAVER_DEFAULT,
+  normalizeBrowserKeepAlive,
+  normalizeBrowserTabSaver,
+  type BrowserTabSaverMode,
+} from "../../browser-tab-saver";
 import { onSettingsWritten, readSettingsFile, settingsReadReasonKind } from "../settings-fs";
 import type { BrowserConfig } from "./types";
+
+// 闲置标签页回收的档位 / 保活清单规整放在渲染端也要用的纯函数模块里；bridge.ts 只依赖本文件，所以在这里转出
+export { normalizeBrowserKeepAlive, normalizeBrowserTabSaver };
 
 /** config.json 里的键名（FeAiFlowSettings 同名字段） */
 export const BROWSER_EVALUATE_SETTING_KEY = "browserEvaluateEnabled";
 export const BROWSER_RECORD_INPUT_SETTING_KEY = "browserRecordInputValues";
+export const BROWSER_TAB_SAVER_SETTING_KEY = "browserTabSaver";
+export const BROWSER_TAB_SAVER_KEEP_ALIVE_SETTING_KEY = "browserTabSaverKeepAlive";
 
 /**
  * 增强包 E2（契约 §15）新增的 6 项（2026-11-27 起全部缺省开、只认显式 false 才关）：
@@ -48,6 +59,13 @@ export interface BrowserSettings {
   networkBodyRead: boolean;
   advancedTools: boolean;
   maxTabs: number;
+  /**
+   * 闲置标签页回收档位（off / balanced / aggressive）。这是内存优化、不是权限：缺省 / 坏值 = balanced（出厂默认开）；
+   * 但读盘失败且本进程没读成功过时按 off（见 BROWSER_SETTINGS_FAIL_CLOSED：回收会丢页面里没保存的状态，读不到设置时不做有损操作）。
+   */
+  tabSaver: BrowserTabSaverMode;
+  /** 「始终保持活动」的站点（规整后的主机名 / host:port 清单）：命中的标签永不回收；缺省空 */
+  tabSaverKeepAlive: readonly string[];
   /** 电脑操作总开关 */
   desktopEnabled: boolean;
   /** 电脑操作：锁屏时也能用（自动解锁 + 遮罩 + 重新锁屏） */
@@ -63,6 +81,8 @@ export const BROWSER_SETTINGS_DEFAULTS: Readonly<BrowserSettings> = {
   networkBodyRead: true,
   advancedTools: true,
   maxTabs: BROWSER_MAX_TABS_DEFAULT,
+  tabSaver: BROWSER_TAB_SAVER_DEFAULT,
+  tabSaverKeepAlive: [],
   desktopEnabled: false,
   desktopLockedAccess: false,
 };
@@ -72,6 +92,7 @@ export const BROWSER_SETTINGS_DEFAULTS: Readonly<BrowserSettings> = {
  * 其余仍用出厂默认。为什么：出厂全开之后，「读不到 config.json」不能再悄悄等于「用户没关过」——
  * 用户可能正是把其中几项关了、文件却暂时读不出来（坏 JSON / 杀软占句柄）；这时按全开就把他关掉的能力放回去了。
  * 电脑操作两项本来就是 fail-closed（只认显式 true），这里让两类开关在「读盘失败」这条路径上方向一致。
+ * 闲置标签回收也按「关」：它是有损操作（回收后重新加载会丢页面里没保存的状态），读不到设置时可能用户正好关过它，宁可不回收。
  * 只有文件确实不存在（`missing`，全新安装）才用出厂全开。
  */
 export const BROWSER_SETTINGS_FAIL_CLOSED: Readonly<BrowserSettings> = {
@@ -81,6 +102,7 @@ export const BROWSER_SETTINGS_FAIL_CLOSED: Readonly<BrowserSettings> = {
   storageAccess: false,
   pagePermissions: false,
   advancedTools: false,
+  tabSaver: "off",
 };
 
 export const normalizeBrowserMaxTabs = (v: unknown): number =>
@@ -100,6 +122,8 @@ export const parseBrowserSettings = (
   networkBodyRead: raw?.browserNetworkBodyRead !== false,
   advancedTools: raw?.browserAdvancedTools !== false,
   maxTabs: normalizeBrowserMaxTabs(raw?.browserMaxTabs),
+  tabSaver: normalizeBrowserTabSaver(raw?.[BROWSER_TAB_SAVER_SETTING_KEY]),
+  tabSaverKeepAlive: normalizeBrowserKeepAlive(raw?.[BROWSER_TAB_SAVER_KEEP_ALIVE_SETTING_KEY]),
   desktopEnabled: raw?.[DESKTOP_ENABLED_SETTING_KEY] === true,
   desktopLockedAccess: raw?.[DESKTOP_LOCKED_ACCESS_SETTING_KEY] === true,
 });
@@ -122,8 +146,12 @@ const holder = (): Holder => {
   return g[CACHE_KEY]!;
 };
 
+/** 逐项比较：数组（保活清单）按内容比，其余按值——否则每次重新解析出的新数组都被当成「变了」 */
+const sameValue = (a: unknown, b: unknown): boolean =>
+  Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => x === b[i]) : a === b;
+
 const same = (a: BrowserSettings, b: BrowserSettings): boolean =>
-  (Object.keys(BROWSER_SETTINGS_DEFAULTS) as (keyof BrowserSettings)[]).every((k) => a[k] === b[k]);
+  (Object.keys(BROWSER_SETTINGS_DEFAULTS) as (keyof BrowserSettings)[]).every((k) => sameValue(a[k], b[k]));
 
 const apply = (next: BrowserSettings): void => {
   const h = holder();
@@ -209,6 +237,8 @@ export const toBrowserConfig = (s: BrowserSettings = getBrowserSettingsSync()): 
   trustLoopbackCerts: s.trustLoopbackCerts,
   networkBodyRead: s.networkBodyRead,
   maxTabs: s.maxTabs,
+  tabSaver: s.tabSaver,
+  tabSaverKeepAlive: [...s.tabSaverKeepAlive],
   desktopEnabled: s.desktopEnabled === true,
   desktopLockedAccess: s.desktopLockedAccess === true,
 });

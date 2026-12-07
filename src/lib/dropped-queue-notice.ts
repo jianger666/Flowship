@@ -9,18 +9,24 @@
  * 与 chat-runner.noticeQueuedItemsDropped 同口径（摘要 80 字 / 最多列 5 条 / meta 单条 ≤ 2000 字、
  * `droppedItemIds` 与 `droppedTexts` 下标一一对应）。纯图片 / 文件的排队条（没有文字）与带附件的条用 `droppedAttachments`
  * 文字占位列在卡里（Q6-04：以前这类条被丢后卡里只有一行、看不出丢了什么）。chat 那份写在 chat-runner 里、本模块是 task 侧
- * （task-talk-queue）用的同款，改一边请同步另一边。
+ * （task-talk-queue）用的同款，改一边请同步另一边——三个上限常量已共用（chat-runner 直接 import 下面这三个，评审 r55：此前两边各写一份、没有测试钉相等），构造逻辑仍是两份。
  *
  * 脱敏**不在这里**：调用方必须在截断之前、对完整文本先过 redactSecretsInText——
  * 落盘前全局那道脱敏按「完整的精确值」匹配，先截断再脱敏的话凭据一旦横跨截断点就只剩半截前缀，
  * 精确匹配命不中、前缀原样写进 events.jsonl。
+ *
+ * 页面元素块（内置浏览器点选的结果，见 lib/pick-blocks）：摘要行里收成 `［页面元素：名称］` 标签（不摆「摘自网页」样板）；
+ * `droppedTexts` 截断时块整块保留、只截用户的话（{@link truncateKeepingPickBlocks}）——整段硬截会把块的末行标记截没，
+ * 卡片就认不出它，样板外露（评审 r53 P2-A）。
  */
+
+import { summarizePickBlocks, truncateKeepingPickBlocks } from "./pick-blocks";
 
 /** 提示正文里每条消息的摘要上限（字符） */
 export const DROPPED_NOTICE_SNIPPET_MAX = 80;
 /** 提示正文里最多列几条 */
 export const DROPPED_NOTICE_LIST_MAX = 5;
-/** meta.droppedTexts 里单条完整文本的上限（字符）——只存文本，附件 / 图片绝不放进来 */
+/** meta.droppedTexts 里单条完整文本的上限（字符）——只存文本，附件 / 图片绝不放进来；页面元素块不计入（整块保留，只截用户的话） */
 export const DROPPED_META_TEXT_MAX = 2000;
 
 /**
@@ -84,7 +90,7 @@ export const buildDroppedQueueNotice = (args: {
   const listed = items.slice(0, DROPPED_NOTICE_LIST_MAX);
   const lines = listed.map((it) => {
     const snippet = truncateChars(
-      it.text.replace(/\s+/g, " ").trim(),
+      summarizePickBlocks(it.text).replace(/\s+/g, " ").trim(),
       DROPPED_NOTICE_SNIPPET_MAX,
     );
     const att = attachmentOf(it);
@@ -111,7 +117,7 @@ export const buildDroppedQueueNotice = (args: {
     text,
     meta: {
       droppedItemIds: textItems.map((it) => it.itemId),
-      droppedTexts: textItems.map((it) => truncateChars(it.text, DROPPED_META_TEXT_MAX)),
+      droppedTexts: textItems.map((it) => truncateKeepingPickBlocks(it.text, DROPPED_META_TEXT_MAX)),
       ...(attachmentNotes.length > 0 ? { droppedAttachments: attachmentNotes } : {}),
     },
   };

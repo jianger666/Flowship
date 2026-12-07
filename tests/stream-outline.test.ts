@@ -34,6 +34,8 @@ import {
   visibleOutline,
   type OutlineItem,
 } from "@/lib/stream-outline";
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks } from "@/lib/pick-blocks";
 import type { TaskEvent } from "@/lib/types";
 
 let n = 0;
@@ -84,6 +86,28 @@ describe("toOutlineItem：哪些事件进时间线", () => {
     expect(it1?.text).toBe("帮我看下这个");
   });
 
+  it("带页面元素块的提问：预览是「［页面元素：名称］ 用户的话」，选择器 / 源码路径 / HTML 样板不进时间线（服务端大纲与实时窗口共用这一份）", () => {
+    const block = composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      outerHTML: "<button>修改</button>",
+      text: "修改",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: "/Users/me/worktrees/crm-web/src/pages/track/index.tsx", line: 7, component: "TrackPage" },
+    });
+    const withText = toOutlineItem(ev("user_reply", joinPickBlocks([block], "这里为什么不对")));
+    expect(withText?.text).toBe("［页面元素：修改 Billing 国家］ 这里为什么不对");
+    // 只发了卡片、没写字：不是「（空消息）」，也不是样板的前 120 个字
+    const only = toOutlineItem(ev("user_reply", joinPickBlocks([block], "")));
+    expect(only?.text).toBe("［页面元素：修改 Billing 国家］");
+    for (const leak of ["摘自网页", "选择器", "/Users/me", "<button"]) {
+      expect(withText?.text).not.toContain(leak);
+    }
+  });
+
   it("预览：折叠空白 / 换行、不超过上限、超长加省略号", () => {
     const multi = toOutlineItem(ev("user_reply", "第一行\n\n   第二行\t第三行"));
     expect(multi?.text).toBe("第一行 第二行 第三行");
@@ -108,6 +132,11 @@ describe("toOutlineItem：哪些事件进时间线", () => {
     expect(performance.now() - t0).toBeLessThan(200);
     expect(got.startsWith("开头")).toBe(true);
     expect(Array.from(got).length).toBeLessThanOrEqual(OUTLINE_PREVIEW_MAX + 1);
+    // 服务端大纲对每条 user_reply 都走一遍展示文本（含认页面元素块）：没有块的几十万字消息不该因此变慢
+    const t1 = performance.now();
+    const item = toOutlineItem(ev("user_reply", huge));
+    expect(performance.now() - t1).toBeLessThan(200);
+    expect(item?.text.startsWith("开头")).toBe(true);
   });
 
   it("空消息：有图 → [图片]、有附件 → [附件]、都没有 → （空消息）", () => {

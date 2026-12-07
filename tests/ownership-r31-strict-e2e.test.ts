@@ -20,6 +20,8 @@ import {
   vi,
 } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks } from "@/lib/pick-blocks";
 import type { TaskMetaV06 } from "@/lib/server/task-fs-core";
 import type { Task } from "@/lib/types";
 
@@ -278,6 +280,52 @@ describe("R31 / R30-3：flushChatQueue 先落盘再 send", () => {
           e.text.includes("消息保存失败、未发送"),
       ),
     ).toBe(true);
+  });
+
+  it("注入 EIO、消息带页面元素块：告警里是 ［页面元素：名称］ 标签 + 用户的话，不露出「摘自网页」样板；预览按码点截 50 字（评审 r53 P2-B / P3-8）", async () => {
+    const pending = makePendingSend();
+    mockResume.mockResolvedValue({
+      agentId: AGENT_ID,
+      close: vi.fn(),
+      send: pending.send,
+    });
+    await writeMeta(makeMeta(TASK_ID, AGENT_ID));
+    const task = asTask(makeMeta(TASK_ID, AGENT_ID));
+    expect(await resumeChatSession(task, BOOT)).not.toBeNull();
+
+    const block = composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      outerHTML: "<button>改</button>",
+      text: "改",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: "src/pages/order/detail.tsx", line: 42, component: "OrderCard" },
+    });
+    const displayText = joinPickBlocks([block], "😀".repeat(80));
+    expect(
+      enqueueChatMessage(TASK_ID, { agentText: displayText, displayText, enqueuedAt: Date.now() }),
+    ).toMatchObject({ ok: true });
+
+    await withAppendEio(async () => {
+      await flushChatQueue(TASK_ID);
+    });
+    expect(pending.send).not.toHaveBeenCalled();
+
+    const disk = await readEvents(TASK_ID);
+    const warn = disk.find((e) => e.kind === "info" && String(e.text).includes("消息保存失败、未发送"));
+    expect(warn).toBeTruthy();
+    const text = String((warn as { text: string }).text);
+    // 标签在、样板 / 选择器 / 源码路径都不在；预览 = 标签 + 换行 + 表情，整体 50 个码点，不劈开 emoji
+    expect(text).toContain("消息保存失败、未发送：［页面元素：修改 Billing 国家］");
+    for (const leak of ["摘自网页", "main > button.primary", "detail.tsx", "网页内容到此结束"]) {
+      expect(text).not.toContain(leak);
+    }
+    const preview = text.slice("消息保存失败、未发送：".length);
+    expect(Array.from(preview)).toHaveLength(50);
+    expect(preview).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/); // 没有落单的代理项
   });
 
   it("正常路径：先落盘 user_reply + checkpoint，再 send；checkpoint 绑 reply id", async () => {

@@ -34,7 +34,7 @@ export const createHandlers = (deps) => {
   const I = A.v1Internals;
 
   const runTouch = (session, a, signal) =>
-    session.runAction({ op: "touch", tabId: a.tabId, signal }, (ctx) =>
+    session.runAction({ op: "touch", tabId: a.tabId, signal, coordinates: !a.ref }, (ctx) =>
       I.aiScope(ctx.tab, async () => {
         const tab = ctx.tab;
         await tab.ensureCdp();

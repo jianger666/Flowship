@@ -70,6 +70,7 @@ const makeApi = (): ComposerApi => ({
   quote: vi.fn(),
   restore: vi.fn(),
   append: vi.fn(),
+  addPick: vi.fn(() => "added" as const),
   restoreEdit: vi.fn(),
   clearIfDraftEquals: vi.fn(),
 });

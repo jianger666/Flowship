@@ -4,6 +4,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { composePickedText } from "@/components/browser/pick-compose";
+import { joinPickBlocks } from "@/lib/pick-blocks";
+
 type TaskStub = {
   id: string;
   title: string;
@@ -413,6 +416,42 @@ describe("turn 状态机", () => {
     };
     expect(start2?.echoText).toBeUndefined();
     expect(start2?.echoImageKeys).toBeUndefined();
+  });
+
+  it("echo：带页面元素块的消息只回显 ［页面元素：名称］ 摘要（样板不进飞书卡片）；重试按钮仍带原文", async () => {
+    const taskId = "t_echo_pick";
+    const block = composePickedText({
+      url: "https://example.com/orders/1",
+      title: "订单详情",
+      selector: "main > button.primary",
+      role: "button",
+      name: "修改 Billing 国家",
+      outerHTML: `<button class="primary">修改</button>`,
+      text: "修改",
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      reactSource: { file: "src/pages/order/detail.tsx", line: 42, component: "OrderCard" },
+    });
+    const full = joinPickBlocks([block], "这里为什么不对");
+    publishTaskStreamEvent(taskId, makeEvent("user_reply", full));
+    await flush();
+    publishTaskStreamEvent(taskId, makeEvent("thinking", "先想想"));
+    await flush();
+    const card = cardFactory.cards[0]!;
+    const startArg = card.start.mock.calls[0]?.[0] as { echoText?: string };
+    // 用户对那段给 AI 看的样板没有感知：飞书里回显的是「标签 + 他自己的话」
+    expect(startArg.echoText).toBe("［页面元素：修改 Billing 国家］\n这里为什么不对");
+    for (const leak of ["摘自网页", "网页内容到此结束", "选择器", "<button", "detail.tsx"]) {
+      expect(startArg.echoText).not.toContain(leak);
+    }
+
+    // 重试重放用的是原文（发给 AI 的字节不能变）：错误收尾时按钮带的是完整的块 + 用户的话
+    publishTaskStreamEvent(taskId, {
+      kind: "done",
+      ok: false,
+      task: { id: taskId, title: "测对话", mode: "chat" } as never,
+    });
+    await flush();
+    expect(card.appendRetryButton).toHaveBeenCalledWith(full);
   });
 
   it("thinking/tool 进过程区、delta 进正文、done finalize", async () => {
@@ -967,6 +1006,17 @@ describe("turn 状态机", () => {
     const info = infoTexts()[0]!;
     expect(info).toContain("第一行 第二行 第三行");
     expect(info).not.toMatch(/[\n\t]/);
+  });
+
+  it("失败原因超长被截成一行摘要时，截断点落在 emoji 中间也不留孤立代理项（评审 r58）", async () => {
+    // 158 个 ASCII + 😀…：旧的 slice(0, 159) 正好把第一个 emoji（2 个 UTF-16 单元）劈成孤立高代理项
+    await runTurnWithHealth({
+      taskId: "t_failvis_emoji",
+      health: { finalizeOk: false, lastError: new Error(`${"a".repeat(158)}${"😀".repeat(20)}`) },
+    });
+    const info = infoTexts()[0]!;
+    expect(info).toContain(`${"a".repeat(158)}…`);
+    expect(new RegExp("[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]").test(info)).toBe(false);
   });
 
   it("失败原因是几十 KB 的 execFile 错误（message 带整卡 --data）时，info 只带一行摘要：≤ 400 字、不含整卡正文", async () => {

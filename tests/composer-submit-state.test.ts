@@ -23,8 +23,10 @@ import {
   hasNonEmptySelection,
   shouldAutoFocusComposer,
 } from "@/lib/composer-refocus";
+import { composePickedText } from "@/components/browser/pick-compose";
+import type { PickedElement } from "@/lib/browser-bridge-types";
 import { runOptimisticSubmit, type PendingUploadImage } from "@/lib/optimistic-submit";
-import type { RichInputPayload } from "@/lib/rich-input-payload";
+import { buildRichInputPayload, type RichInputPayload } from "@/lib/rich-input-payload";
 import { restoreDraftMerged } from "@/lib/talk-draft-merge";
 
 const source = (rel: string) =>
@@ -238,6 +240,132 @@ describe("restoreDraftMerged（R5-01）：chat 失败恢复不覆盖飞行中新
     c.state.text = "同一句";
     c.restore(snap);
     expect(c.state.text).toBe("同一句");
+  });
+});
+
+describe("restoreDraftMerged × 页面元素卡片：失败恢复把块认回成卡片，不摊进输入框", () => {
+  const pickedEl = (name: string): PickedElement => ({
+    url: "https://example.com/orders/1",
+    title: "订单详情",
+    selector: "main > button.primary",
+    role: "button",
+    name,
+    outerHTML: "<button>修改</button>",
+    text: "修改",
+    rect: { x: 0, y: 0, width: 10, height: 10 },
+    reactSource: null,
+  });
+  const blockOf = (name: string): string => composePickedText(pickedEl(name));
+
+  /** 带卡片能力的输入条：与 useConversationComposer.handleSubmit 同样的 buildRichInputPayload → runOptimisticSubmit 接线 */
+  const makeComposer = (init: { text: string; picks: string[] }) => {
+    const state = { text: init.text, picks: [...init.picks] };
+    const payload = (): RichInputPayload =>
+      buildRichInputPayload({
+        value: state.text,
+        images: [],
+        paths: [],
+        picks: state.picks,
+        skillRefs: [],
+      }).payload;
+    const reset = () => {
+      state.text = "";
+      state.picks = [];
+    };
+    const restore = (p: RichInputPayload) =>
+      restoreDraftMerged(p, {
+        setValue: (updater) => {
+          state.text = updater(state.text);
+        },
+        currentPaths: () => [],
+        currentImages: () => [],
+        replacePaths: () => {},
+        replaceImages: () => {},
+        maxPaths: 3,
+        maxImages: 3,
+        currentPicks: () => state.picks,
+        replacePicks: (blocks) => {
+          state.picks = blocks;
+        },
+      });
+    return { state, payload, reset, restore };
+  };
+
+  it("发送文本 = 卡片原文在前、用户的话在后（与原先摊在输入框时逐字节相同）", () => {
+    const a = blockOf("A");
+    const c = makeComposer({ text: "  这里为什么不对  ", picks: [a] });
+    expect(c.payload().text).toBe(`${a}\n\n这里为什么不对`);
+  });
+
+  it("失败：卡片回到卡片、正文回到正文；飞行中新点的卡片 / 新敲的话合并在后，一个都不丢", async () => {
+    const a = blockOf("A");
+    const b = blockOf("B");
+    const c = makeComposer({ text: "第一句", picks: [a] });
+    const snap = c.payload();
+    let fail!: (e: Error) => void;
+    const done = runOptimisticSubmit({
+      payload: snap,
+      reset: c.reset,
+      restore: c.restore,
+      send: () =>
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        }),
+    });
+    expect(c.state).toEqual({ text: "", picks: [] });
+    // POST 飞行期间：又点了一个元素、又敲了一句
+    c.state.picks = [b];
+    c.state.text = "第二句";
+    fail(new Error("网络断了"));
+    expect((await done).ok).toBe(false);
+    expect(c.state.picks).toEqual([a, b]);
+    expect(c.state.text).toBe("第一句\n第二句");
+    expect(c.state.text).not.toContain("引用页面元素");
+  });
+
+  it("只发了卡片（没写字）失败：卡片回来、正文保持空", async () => {
+    const a = blockOf("A");
+    const c = makeComposer({ text: "", picks: [a] });
+    const out = await runOptimisticSubmit({
+      payload: c.payload(),
+      reset: c.reset,
+      restore: c.restore,
+      send: async () => {
+        throw new Error("boom");
+      },
+    });
+    expect(out.ok).toBe(false);
+    expect(c.state).toEqual({ text: "", picks: [a] });
+  });
+
+  it("飞行中又点了同一个元素：按原文去重，不出现两张一样的卡片", () => {
+    const a = blockOf("A");
+    const c = makeComposer({ text: "话", picks: [a] });
+    const snap = c.payload();
+    c.reset();
+    c.state.picks = [a];
+    c.restore(snap);
+    expect(c.state.picks).toEqual([a]);
+  });
+
+  it("不传卡片 sinks 的输入条（没有卡片能力）：整段文本原样放回，行为与旧版一致", () => {
+    const a = blockOf("A");
+    let text = "";
+    restoreDraftMerged(
+      { text: `${a}\n\n话` },
+      {
+        setValue: (u) => {
+          text = u(text);
+        },
+        currentPaths: () => [],
+        currentImages: () => [],
+        replacePaths: () => {},
+        replaceImages: () => {},
+        maxPaths: 3,
+        maxImages: 3,
+      },
+    );
+    expect(text).toBe(`${a}\n\n话`);
   });
 });
 

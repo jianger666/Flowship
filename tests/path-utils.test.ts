@@ -336,6 +336,27 @@ describe("looksLikePath", () => {
     ).toBe(true);
   });
 
+  it("长度：相对路径 ≤200；绝对路径放宽到 ≤400（任务数据目录里的产物光前缀就一百多字符，评审 r54 P2-2）", () => {
+    const seg = "a".repeat(100); // 旧版文件名主体上限 120 字节：这么长的名字落盘后整条路径会超过 200
+    const relOk = `${"d/".repeat(98)}x.ts`; // 98*2 + 4 = 200
+    expect(relOk).toHaveLength(200);
+    expect(looksLikePath(relOk)).toBe(true);
+    expect(looksLikePath(`d/${relOk}`)).toBe(false); // 相对路径 202 字符：仍拒绝（防误判超长字符串）
+    // 真实的 browser_save 路径：mac 用户名较长时超过 200，也要是可点链接
+    const longSaved =
+      `/Users/some-long-user-name/Library/Application Support/fe-ai-flow/data/tasks/t_1795052010814_mpc0id/browser-saves/20261205-173000-${seg}.png`;
+    expect(longSaved.length).toBeGreaterThan(200);
+    expect(looksLikePath(longSaved)).toBe(true);
+    expect(looksLikePath(`C:\\Users\\some-long-user-name\\AppData\\Roaming\\fe-ai-flow\\data\\tasks\\t_1795052010814_mpc0id\\browser-saves\\20261205-173000-${seg}.png`)).toBe(true);
+    // 绝对路径也有上限：400 字符放行、401 拒绝
+    const abs400 = `/${"d/".repeat(197)}xx.ts`;
+    const abs401 = `/${"d/".repeat(197)}xxx.ts`;
+    expect(abs400).toHaveLength(400);
+    expect(abs401).toHaveLength(401);
+    expect(looksLikePath(abs400)).toBe(true);
+    expect(looksLikePath(abs401)).toBe(false);
+  });
+
   it("Windows 路径命中：盘符绝对 / 反斜杠相对 / 带行号", () => {
     expect(
       looksLikePath("D:\\IdeaProjects\\cp-scheduling\\src\\Api.java"),
