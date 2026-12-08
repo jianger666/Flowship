@@ -453,6 +453,10 @@ const validTaskId = (taskId) => typeof taskId === "string" && taskId !== "" && t
  *   systemPreferences?: any,
  *   // 电脑操作（desktop.v1，electron-app/desktop/manager.mjs 的实例）：与内置浏览器共用同一条 server 通道；缺省 = 不提供这项能力
  *   desktop?: any,
+ *   // 下载保存位置选择器（main.js 用 dialog.showSaveDialogSync 实现，挂在主窗口上）：同步返回用户选的绝对路径，空串 / null = 用户取消。
+ *   // 必须是同步的——setSavePath 只能在 will-download 回调里调（真机实测：await 之后再调，下载会一直卡住；
+ *   // 而不设路径走 Electron 默认保存框时，框会挂在隐藏的停车场窗口上看不见）。缺省（单测 / e2e）= 不弹窗、直接存系统下载目录
+ *   pickDownloadSavePath?: (info: { defaultPath: string, fileName: string }) => string | null | undefined,
  * }} deps
  */
 export const createBrowserManager = (deps) => {
@@ -607,7 +611,7 @@ export const createBrowserManager = (deps) => {
     );
   };
 
-  // ── partition：权限默认拒绝、下载落系统下载目录（只设一次） ──
+  // ── partition：权限默认拒绝、下载守卫（只设一次） ──
 
   const findTabByWebContents = (wc) => {
     for (const s of sessions.values()) {
@@ -715,6 +719,13 @@ export const createBrowserManager = (deps) => {
       const text = th.suppressed > 0 ? `${reason}（此前 ${BLOCK_REPORT_INTERVAL_MS / 1000} 秒内另有 ${th.suppressed} 次同类拦截未逐条记录）` : reason;
       log(`[browser] 下载被拦截：${text}`);
       report(fileName, "blocked", text);
+      // 同时进下载登记表（终态 blocked）：只写活动日志的话，用户点了下载没反应、AI 的 browser_downloads 也是空的——谁都不知道为什么。
+      // 进表之后 UI 弹层 / 提示条与 AI 工具都能看到原因；登记与上面的日志同一节流（同「会话|原因」5 秒一条），不会刷屏
+      try {
+        registry?.addBlocked({ fileName, url: safe(() => item.getURL(), ""), reason: text, tabId: owner?.tab.id });
+      } catch (err) {
+        log(`[browser] 下载拦截登记失败：${err?.message || err}`);
+      }
       if (owner) scheduleState(owner.session.taskId);
     };
 
@@ -727,6 +738,19 @@ export const createBrowserManager = (deps) => {
     }
     // 评审 R1-10：放行策略（用户手势 / 大小 / 并发 / 频率），见 download-policy.mjs
     const hasUserGesture = safe(() => item.hasUserGesture(), undefined);
+    // 点击之后才异步发起的下载（先请求接口 / fetch 整份文件再 a.click()，常超过 Chromium 手势约 5 秒的有效期）：hasUserGesture() 已是 false，
+    // 但这个 tab 里刚有过真实按下（用户点击 / AI 的 CDP 点击；页面脚本伪造不了）→ 按「每次按下换一个下载」放行。
+    // 无论 Chromium 报什么都要扣一次额度，同步下载占掉额度后，同一次点击留下的第二个延迟下载就没得放行（见 BrowserTab.takeDownloadInputGrant）
+    let inputGrant = !!owner && safe(() => owner.tab.takeDownloadInputGrant?.(), false) === true;
+    // 点击之后异步 window.open(下载URL) / 脚本里 a.target=_blank 点一下：新标签是 opener 的脚本开出来的，它自己没有任何输入，下载却是 opener 里那次点击的结果——
+    // 借 opener 的额度。只借「新标签从没加载过真正的页面」的（hasLoadedPage === false：它的初始导航本身就是这个附件，停在 about:blank），
+    // 否则用户点一下 A 页面、A 开出个别的站点，那个站点的脚本就能借走 A 的额度自动下载
+    if (!inputGrant && hasUserGesture === false && owner?.tab.opener && owner.tab.hasLoadedPage === false) {
+      const openerTab = owner.session.tabs?.find((t) => t.id === owner.tab.opener);
+      inputGrant = safe(() => openerTab?.takeDownloadInputGrant?.(), false) === true;
+    }
+    // 内置 PDF 查看器工具栏的「下载」不再有专用规则（评审 r63 P1：按「MIME 是 PDF 且 URL == tab 当前文档」放行会被「同 URL 第二次回 attachment」/ PDF 响应的 Refresh 头零点击绕过，
+    // 见 download-policy.mjs 的说明与真机 download-late.cjs 的 D5 / D6）：它的点击落在 PDF 扩展的子 frame 里，靠页内录制器的子会话 click 补记的额度放行（真机 P1）
     // R1-10 复审①：browser_navigate 直达附件 / target=_blank / window.open(下载URL) 引出的下载 hasUserGesture 恒为 false（真机实测），
     // 但它们是我们自己发起的导航；只在 Chromium 报「无手势」时才去问 tab，且命中即消费（一次性）
     const navVerdict =
@@ -737,6 +761,7 @@ export const createBrowserManager = (deps) => {
       hasUserGesture,
       browserInitiated: navVerdict === "hit",
       navExpired: navVerdict === "expired",
+      trustedInput: inputGrant,
       totalBytes: safe(() => item.getTotalBytes(), 0),
       activeCount: activeCountOf(key),
       recentCount: downloadWindow.count(key),
@@ -745,13 +770,58 @@ export const createBrowserManager = (deps) => {
       refuse(fileName, verdict.reason, verdict.code);
       return;
     }
+    if (inputGrant && hasUserGesture === false && navVerdict !== "hit") {
+      log("[browser] 下载放行：Chromium 报无手势（点击后等了一阵才发起），按最近一次真实点击的额度放行");
+    }
     try {
-      // 落点永远是固定的系统下载目录：文件名只取 basename 并清洗，路径不由页面决定
+      // 默认落点是系统下载目录（文件名只取 basename 并清洗，页面决定不了目录）；并发同名下载时前一个还没落文件，靠登记表避开在途路径
       const dir = deps.app.getPath("downloads");
-      // 并发同名下载：前一个还没在磁盘上落文件，要靠登记表避开它在途的路径
       target = uniqueDownloadPath(dir, fileName, (p) => fs.existsSync(p) || (registry?.hasPath(p) ?? false));
+    } catch (err) {
+      log(`[browser] 下载路径设置失败：${err?.message || err}`);
+      refuse(fileName, "无法确定保存位置", "no-path");
+      return;
+    }
+    // 用户拍板（2026-12-08）：放行的下载先选保存位置、确认后才真正开始下。选择器同步阻塞在 will-download 里（理由见 deps.pickDownloadSavePath）：
+    // 页面决定不了落点——建议路径仍是上面的默认路径，最终路径由用户在系统保存框里定（含改名 / 覆盖，系统框自己会问覆盖）。
+    if (typeof deps.pickDownloadSavePath === "function") {
+      let chosen;
+      try {
+        chosen = deps.pickDownloadSavePath({ defaultPath: target, fileName });
+      } catch (err) {
+        log(`[browser] 下载保存位置选择失败：${err?.message || err}`);
+        refuse(fileName, "无法确定保存位置", "no-path");
+        return;
+      }
+      if (typeof chosen !== "string" || chosen === "") {
+        // 用户在保存框里点了取消：不下载、不落盘。进登记表记一条 cancelled（不是 blocked——不是策略拦的，是用户自己取消的），活动日志也记一笔
+        safe(() => item.cancel(), undefined);
+        try {
+          const rec0 = registry?.addStarted({
+            fileName,
+            path: "",
+            url: safe(() => item.getURL(), ""),
+            totalBytes: safe(() => item.getTotalBytes(), 0),
+            tabId: owner?.tab.id,
+          });
+          if (rec0) registry?.finish(rec0.id, "cancelled");
+        } catch (err) {
+          log(`[browser] 下载取消登记失败：${err?.message || err}`);
+        }
+        report(fileName, "cancelled");
+        if (owner) scheduleState(owner.session.taskId);
+        return;
+      }
+      if (!path.isAbsolute(chosen)) {
+        refuse(fileName, "无法确定保存位置", "no-path");
+        return;
+      }
+      target = chosen;
+      fileName = path.basename(chosen) || fileName;
+    }
+    try {
       item.setSavePath(target);
-      fileName = path.basename(target);
+      fileName = path.basename(target) || fileName;
     } catch (err) {
       log(`[browser] 下载路径设置失败：${err?.message || err}`);
       refuse(fileName, "无法确定保存位置", "no-path");
@@ -827,7 +897,7 @@ export const createBrowserManager = (deps) => {
   };
 
   /**
-   * partition 级一次性配置：权限默认拒绝、设备权限拒绝、下载落系统下载目录。
+   * partition 级一次性配置：权限默认拒绝、设备权限拒绝、下载守卫（放行后由用户选保存位置，见 onWillDownload）。
    * 评审 R1-32：configuredPartitions 必须在**全部配置成功之后**才登记——此前先置位再配置，中途抛错会让后面的权限 / 下载处理永远没装上，
    * 而且再也不会重试（页面从此能拿到默认放行的权限）。will-download 监听单独记一个标志，重试时不重复挂。
    */

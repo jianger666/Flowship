@@ -15,6 +15,8 @@ import {
   approvalAwareTimeoutMs,
   approvalBridgeTimeoutMs,
   DEBUG_SCOPE_ACTION_BUDGET_MS,
+  DOWNLOAD_SAVE_DIALOG_WAIT_MS,
+  downloadSaveBridgeTimeoutMs,
   EVALUATE_APPROVAL_WAIT_MS,
   HEAP_SNAPSHOT_ACTION_BUDGET_MS,
   WAITING_SLACK_MS,
@@ -87,6 +89,43 @@ describe("R6-33·常量对账（防漂移）", () => {
     expect(approvalAwareTimeoutMs({ evaluateEnabled: true, actionBudgetMs: HEAP_SNAPSHOT_ACTION_BUDGET_MS })).toBeUndefined();
     expect(approvalAwareTimeoutMs({ evaluateEnabled: false })).toBe(approvalBridgeTimeoutMs());
     expect(approvalAwareTimeoutMs({ evaluateEnabled: false, actionBudgetMs: HEAP_SNAPSHOT_ACTION_BUDGET_MS })).toBe(approvalBridgeTimeoutMs(HEAP_SNAPSHOT_ACTION_BUDGET_MS));
+  });
+});
+
+describe("r65 P2·browser_click 可能触发下载保存框：桥接超时放宽到选位置等待 + slack", () => {
+  it("常量口径：选位置 5 分钟（比审批 120 秒宽，选目录比点审批慢）+ slack 15 秒，远长于 bridge 默认 60 秒", () => {
+    expect(DOWNLOAD_SAVE_DIALOG_WAIT_MS).toBe(300_000);
+    expect(downloadSaveBridgeTimeoutMs()).toBe(DOWNLOAD_SAVE_DIALOG_WAIT_MS + WAITING_SLACK_MS);
+    expect(downloadSaveBridgeTimeoutMs()).toBeGreaterThan(BROWSER_DEFAULT_REQUEST_TIMEOUT_MS);
+  });
+
+  it("click 的请求 timeoutMs = 315 秒（不管 evaluate 总闸开关：保存框与审批无关）", async () => {
+    const { timeouts } = withBrowser();
+    for (const on of [false, true]) {
+      gate(on);
+      await call("browser_click", { ref: "e1" });
+    }
+    expect(timeouts("click")).toEqual([downloadSaveBridgeTimeoutMs(), downloadSaveBridgeTimeoutMs()]);
+  });
+
+  it("r66 残余入口：直达文件 URL 的 navigate 取较大的（选位置 315 秒 > 原页面加载 100 秒）；带 submit_ref 的 fill_form 同样 315 秒、不带提交保持默认", async () => {
+    const { timeouts } = withBrowser();
+    await call("browser_navigate", { url: "https://a.test/f.bin" });
+    await call("browser_fill_form", { fields: [{ ref: "e1", value: "x" }], submit_ref: "e2" });
+    await call("browser_fill_form", { fields: [{ ref: "e1", value: "x" }] });
+    expect(timeouts("navigate")).toEqual([downloadSaveBridgeTimeoutMs()]);
+    expect(timeouts("fill_form")).toEqual([downloadSaveBridgeTimeoutMs(), undefined]);
+  });
+
+  it("行为：click 挂着等用户选位置，60 秒时 server 不会发 cancel；过了 315 秒才发", async () => {
+    vi.useFakeTimers();
+    withBrowser({ click: () => NEVER as never });
+    const pending = call("browser_click", { ref: "e1" });
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(fake!.other.filter((m) => m.kind === "cancel")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(fake!.other.filter((m) => m.kind === "cancel")).toHaveLength(1);
+    await pending;
   });
 });
 

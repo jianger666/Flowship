@@ -22,6 +22,7 @@ import {
   canZoomOut,
   describeDialogBar,
   describeDownloadMeta,
+  diffDownloadNotices,
   downloadPercent,
   emulationLabelOf,
   fileExtension,
@@ -186,18 +187,106 @@ describe("下载：「打开」白名单 / 进度 / 摘要（R1-23）", () => {
   });
 
   it("summarizeDownloads：没有 → total 0；进行中合并进度；总大小未知 → percent null", () => {
-    expect(summarizeDownloads([])).toEqual({ total: 0, active: 0, percent: null });
+    expect(summarizeDownloads([])).toEqual({ total: 0, active: 0, blocked: 0, latestBlocked: false, percent: null });
     expect(
       summarizeDownloads([
         dl({ id: 1, state: "progressing", receivedBytes: 50, totalBytes: 100 }),
         dl({ id: 2, state: "progressing", receivedBytes: 150, totalBytes: 300 }),
         dl({ id: 3 }),
       ]),
-    ).toEqual({ total: 3, active: 2, percent: 50 });
+    ).toEqual({ total: 3, active: 2, blocked: 0, latestBlocked: false, percent: 50 });
     expect(summarizeDownloads([dl({ state: "progressing", receivedBytes: 10, totalBytes: 0 })])).toEqual({
       total: 1,
       active: 1,
+      blocked: 0,
+      latestBlocked: false,
       percent: null,
+    });
+  });
+});
+
+// 用户反馈「Flowship 里无法下载文件」：被下载策略拦下的下载此前只写进操作记录，用户点了没反应、也不知道为什么。
+// 现在它以终态 blocked 进下载表（带原因），UI 弹层 / 工具栏图标 / toast 都能看到。
+describe("被拦截的下载（blocked）：纯逻辑", () => {
+  const REASON = "页面没有经过用户操作就自动发起了下载（已拦截；需要下载请再点一次页面上的下载按钮）";
+  const blocked = (over: Partial<DownloadInfo> = {}): DownloadInfo =>
+    dl({ id: 9, fileName: "x.bin", path: "", state: "blocked", receivedBytes: 0, totalBytes: 0, reason: REASON, ...over });
+
+  it("describeDownloadMeta：「已拦截 · 原因」；没有原因（老壳）只写「已拦截」", () => {
+    expect(describeDownloadMeta(blocked())).toBe(`已拦截 · ${REASON}`);
+    expect(describeDownloadMeta(blocked({ reason: undefined }))).toBe("已拦截");
+    expect(describeDownloadMeta(blocked({ reason: "" }))).toBe("已拦截");
+  });
+
+  it("被拦的没有落盘文件：不给「在文件夹中显示 / 打开」", () => {
+    expect(canRevealDownload(blocked())).toBe(false);
+    expect(canOpenDownload(blocked({ fileName: "report.pdf" }))).toBe(false);
+  });
+
+  it("readDownloads 原样保留 blocked 条目的 reason", () => {
+    expect(readDownloads([blocked()])).toEqual([blocked()]);
+  });
+
+  it("summarizeDownloads：blocked 计数、不算进行中；latestBlocked 看「最新开始」的那条（同刻取 id 大的）", () => {
+    const onlyBlocked = summarizeDownloads([blocked({ startedAt: 5 })]);
+    expect(onlyBlocked).toEqual({ total: 1, active: 0, blocked: 1, latestBlocked: true, percent: null });
+    // 拦截之后用户又成功下了一个：图标不再是警示色，但总数里仍说明有一个被拦
+    const recovered = summarizeDownloads([blocked({ id: 1, startedAt: 5 }), dl({ id: 2, startedAt: 6 })]);
+    expect(recovered).toMatchObject({ total: 2, blocked: 1, latestBlocked: false });
+    // 同一时刻开始的：id 大的算最新
+    expect(summarizeDownloads([dl({ id: 1, startedAt: 7 }), blocked({ id: 2, startedAt: 7 })]).latestBlocked).toBe(true);
+    expect(summarizeDownloads([blocked({ id: 1, startedAt: 7 }), dl({ id: 2, startedAt: 7 })]).latestBlocked).toBe(false);
+    // 有进行中的下载时 active 照常统计
+    expect(summarizeDownloads([blocked({ id: 1, startedAt: 1 }), dl({ id: 2, state: "progressing", receivedBytes: 50, totalBytes: 100, startedAt: 2 })])).toMatchObject({
+      total: 2,
+      active: 1,
+      blocked: 1,
+      latestBlocked: false,
+      percent: 50,
+    });
+  });
+
+  describe("diffDownloadNotices：这次推送相对上次，哪些变化值得弹一次提示", () => {
+    const list = [
+      dl({ id: 1, state: "completed" }), // 之前进行中，现在完成
+      dl({ id: 2, fileName: "bad.bin", state: "interrupted" }), // 之前进行中，现在中断
+      dl({ id: 3, state: "progressing" }), // 新出现、进行中：不提示
+      dl({ id: 4, state: "cancelled" }), // 新出现、被取消：不提示
+      blocked({ id: 5 }), // 新出现、被拦：提示（带原因）
+      dl({ id: 6, fileName: "tiny.txt" }), // 新出现、已完成（小文件来不及推进行中）：提示
+    ];
+    const prev = new Map<number, DownloadInfo["state"]>([
+      [1, "progressing"],
+      [2, "progressing"],
+    ]);
+
+    it("首次（prev=null：刚打开面板 / 换了任务）：只登记、不提示——历史下载不能一股脑弹出来", () => {
+      const r = diffDownloadNotices(null, list);
+      expect(r.notices).toEqual([]);
+      expect([...r.next.entries()]).toEqual(list.map((d) => [d.id, d.state]));
+    });
+
+    it("之后：完成 / 中断 / 新拦截 / 新完成各提示一次（按 id 升序）；进行中与被取消不提示", () => {
+      const r = diffDownloadNotices(prev, list);
+      expect(r.notices).toEqual([
+        { kind: "completed", id: 1, fileName: "report.pdf", path: "/tmp/report.pdf" },
+        { kind: "interrupted", id: 2, fileName: "bad.bin" },
+        { kind: "blocked", id: 5, fileName: "x.bin", reason: REASON },
+        { kind: "completed", id: 6, fileName: "tiny.txt", path: "/tmp/report.pdf" },
+      ]);
+    });
+
+    it("同一状态不重复提示（把上次的 next 存回再传同样的表）；被淘汰的 id 从 next 里消失", () => {
+      const first = diffDownloadNotices(prev, list);
+      expect(diffDownloadNotices(first.next, list).notices).toEqual([]);
+      const trimmed = diffDownloadNotices(first.next, list.slice(0, 2));
+      expect(trimmed.notices).toEqual([]);
+      expect([...trimmed.next.keys()]).toEqual([1, 2]);
+    });
+
+    it("没有原因的 blocked（老壳）：提示里不带 reason 字段", () => {
+      const r = diffDownloadNotices(new Map(), [blocked({ id: 2, reason: undefined })]);
+      expect(r.notices).toStrictEqual([{ kind: "blocked", id: 2, fileName: "x.bin" }]);
     });
   });
 });
@@ -294,6 +383,57 @@ describe("组件 SSR 渲染（无 window）", () => {
       }),
     );
     expect(busy).toContain("1 个进行中，50%");
+  });
+
+  describe("被拦截的下载（blocked）", () => {
+    const REASON = "页面没有经过用户操作就自动发起了下载（已拦截；需要下载请再点一次页面上的下载按钮）";
+    const blocked = (over: Partial<DownloadInfo> = {}): DownloadInfo =>
+      dl({ id: 9, fileName: "x.bin", path: "", state: "blocked", receivedBytes: 0, totalBytes: 0, reason: REASON, ...over });
+
+    it("下载列表：被拦的行 = 警示图标 + 警示色的「已拦截 · 原因」，没有「显示 / 打开」按钮、没有进度条；同表里完成的照常", () => {
+      const html = renderToStaticMarkup(
+        createElement(DownloadList, {
+          taskId: "t1",
+          downloads: [blocked({ id: 2, startedAt: 2 }), dl({ id: 1, fileName: "report.pdf", startedAt: 1 })],
+        }),
+      );
+      expect(html).toContain("x.bin");
+      expect(html).toContain(`已拦截 · ${REASON}`);
+      expect(html).toContain("text-[11px] text-warning"); // 状态小字用警示色（不是红色：它不是错误，是「再点一次」）
+      expect(html).not.toContain('aria-label="在文件夹中显示 x.bin"');
+      expect(html).not.toContain('aria-label="打开 x.bin"');
+      expect(html).not.toContain('role="progressbar"');
+      expect(html).toContain('aria-label="在文件夹中显示 report.pdf"');
+      expect(html.indexOf("x.bin")).toBeLessThan(html.indexOf("report.pdf")); // 最新在上
+    });
+
+    it("下载列表：只有被拦的行时，状态小字不是 text-destructive / text-muted-foreground", () => {
+      const html = renderToStaticMarkup(createElement(DownloadList, { taskId: "t1", downloads: [blocked()] }));
+      expect(html).not.toContain("text-[11px] text-muted-foreground");
+      expect(html).not.toContain("text-[11px] text-destructive");
+    });
+
+    it("下载按钮：只有被拦的（第一条下载就被拦，按钮也要冒出来）→ aria-label 写「其中 N 个被拦截」，图标警示色", () => {
+      const html = renderToStaticMarkup(createElement(BrowserDownloads, { taskId: "t1", downloads: [blocked()] }));
+      expect(html).toContain('aria-label="下载（1，其中 1 个被拦截）"');
+      expect(html).toContain("text-warning");
+    });
+
+    it("下载按钮：被拦之后又成功下了一个 → 图标恢复默认色，但 aria-label 仍说明有一个被拦；有进行中的下载时仍写进行中", () => {
+      const recovered = renderToStaticMarkup(
+        createElement(BrowserDownloads, { taskId: "t1", downloads: [blocked({ id: 2, startedAt: 1 }), dl({ id: 3, startedAt: 2 })] }),
+      );
+      expect(recovered).toContain('aria-label="下载（2，其中 1 个被拦截）"');
+      expect(recovered).not.toContain("text-warning");
+      const busy = renderToStaticMarkup(
+        createElement(BrowserDownloads, {
+          taskId: "t1",
+          downloads: [blocked({ id: 2, startedAt: 1 }), dl({ id: 3, state: "progressing", receivedBytes: 50, totalBytes: 100, startedAt: 2 })],
+        }),
+      );
+      expect(busy).toContain('aria-label="下载（1 个进行中，50%）"');
+      expect(busy).not.toContain("text-warning");
+    });
   });
 
   // R2-14 ⑤：总大小未知时以前画 animate-pulse 的「不确定」条（与「同屏只留一处主动效」冲突）；现在只在有确定百分比时画条
@@ -424,6 +564,15 @@ describe("面板接线与 UI 约定（源码契约）", () => {
     // 状态里的新字段一律按缺省处理
     expect(panel).toContain("readDownloads(state?.downloads)");
     expect(panel).toContain("state?.dialog");
+  });
+
+  it("下载提示接线：hook 在「没有下载就不渲染」的提前返回之前调用（第一条下载——含被拦的——出现时按钮才冒出来，提示不能等按钮）；面板传 ready={!!state}（状态到之前 downloads 恒空）", () => {
+    const src = read("src/components/browser/browser-downloads.tsx");
+    const hookAt = src.indexOf("useDownloadNotices(taskId, downloads, ready);");
+    const earlyReturnAt = src.indexOf("if (summary.total === 0) return null;");
+    expect(hookAt).toBeGreaterThan(-1);
+    expect(earlyReturnAt).toBeGreaterThan(hookAt);
+    expect(panel).toContain("<BrowserDownloads taskId={taskId} downloads={downloads} ready={!!state} />");
   });
 
   // R2-14 ④：旧正则偏弱——`title={expr}`（表达式写法）、`ring-/fill-/from-…` 等调色板前缀、`lime|teal|cyan|pink|rose|purple…` 色名、

@@ -162,7 +162,7 @@ export const createTouchTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
       name: "browser_touch",
       label: "浏览器·触屏手势",
       description:
-        "触屏手势 tap / long_press / swipe / pinch（双指缩放）：目标用 ref（元素中心）或视口坐标 x、y；移动端页面 / 手势交互用它，普通点击仍用 browser_click。动作期间自动开触屏模拟、结束恢复，不会输入文字。",
+        "触屏手势 tap / long_press / swipe / pinch（双指缩放）：目标用 ref（元素中心）或视口坐标 x、y；移动端页面 / 手势交互用它，普通点击仍用 browser_click。动作期间自动开触屏模拟、结束恢复，不会输入文字；tap 触发下载时同样会先弹保存框等用户选位置，超时先 browser_downloads list 确认、不要重复 tap。",
       parameters: TBObject({
         action: TBEnum([...TOUCH_TOOL_ACTIONS]),
         ref: TBOptional(REF_SCHEMA),

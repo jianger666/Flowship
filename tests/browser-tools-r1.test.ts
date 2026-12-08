@@ -384,7 +384,7 @@ describe("R1-33.3：browser_network include_body 的字符串 \"false\" / \"0\" 
 // ───────────── R1-34 ─────────────
 
 describe("R1-34：常驻浏览器工具的 description + schema 体量预算", () => {
-  it("体量预算：R1 的 26 个工具总量 ≤ 13700、E2 新增工具总量 ≤ 9800、单个工具 ≤ 1900（name + description + parameters 字符数）", () => {
+  it("体量预算：R1 的 26 个工具总量 ≤ 14000、E2 新增工具总量 ≤ 9800、单个工具 ≤ 1900（name + description + parameters 字符数）", () => {
     withBrowser();
     __resetBrowserSettingsForTest({ evaluateEnabled: true, advancedTools: true }); // 显式全开（高级调试组出厂也是开）；预算按「全部打开」守，也就是默认状态的预算
     const all = getBrowserTools({ taskId: TASK });
@@ -398,6 +398,10 @@ describe("R1-34：常驻浏览器工具的 description + schema 体量预算", (
     // - 第二十四轮重新实测（同口径：name + description + JSON.stringify(parameters)，evaluateEnabled 开）：26 个 R1 工具 13342（余量约 2.6%）、9 个 E2 工具 9669（余量约 1.3%——
     //   permissions 等的描述后来陆续加了说明，当初注释里的 9369 早已过时；再往 E2 工具里加描述很快会撞上限，撞到时先问「这句话值不值得每轮 prompt 都带」，别直接抬预算）、
     //   最大单个 browser_emulate 1848（余量 52 字符）。
+    // - 2026-12-08（评审 r65 P2 / r66 残余落地时）：下载改成「先选保存位置、确认后再下载」后，保存框同步等用户选位置会让触发下载的工具调用先超时，
+    //   7 个能触发下载的 R1 工具（click / navigate / fill_form / type / press_key / mouse / downloads）按评审要求各加一句「超时先查 browser_downloads、勿重复操作」
+    //   （不加 AI 会以为失败而重复点击、下出两份）。加句前先逐条压缩过文案（每句只留「弹保存框等选位置 + 超时先查 + 勿重复」三件事，省 152 字符），
+    //   实测 R1 总量 13834、最大单个仍是 browser_emulate 1848——提示句是每轮 prompt 的固定成本，所以只把预算放宽到 14000（余量约 1.2%），不按实测贴脸留。
     // - 描述仍是 ≤ 2 句（browser-tools.test.ts 守卫）；高级组（browser_network_rules / perf / sources / debug / record）受 browserAdvancedTools 开关控制，
     //   2026-11-25 起曾默认关，**2026-11-27 起默认开**（用户拍板：浏览器开关出厂全开）：开着每轮 prompt 多约 6.6k 字符（第二十四轮实测 6594，同口径）。
     //   这条预算按「全部打开」守——现在它就是默认状态的预算；关掉之后能省多少另有一条钉子（见下一条）。
@@ -407,7 +411,7 @@ describe("R1-34：常驻浏览器工具的 description + schema 体量预算", (
     const e2Total = e2.reduce((n, t) => n + sizeOf(t), 0);
     expect(r1.length).toBe(26);
     expect(e2.length).toBe(9);
-    expect(r1Total, `R1 26 个工具总体量 ${r1Total}`).toBeLessThanOrEqual(13700);
+    expect(r1Total, `R1 26 个工具总体量 ${r1Total}`).toBeLessThanOrEqual(14000);
     expect(e2Total, `E2 新增工具总体量 ${e2Total}`).toBeLessThanOrEqual(9800);
     for (const t of all) expect(sizeOf(t), `${t.name} 体量`).toBeLessThanOrEqual(1900);
   });

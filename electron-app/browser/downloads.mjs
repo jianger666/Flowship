@@ -7,20 +7,34 @@
  * 状态机：progressing → completed | cancelled | interrupted（终态不可再变，晚到的事件一律忽略）。
  * 为什么 updated 事件里的 `interrupted` 不算终态：Electron 的 item 在网络抖动时先发 updated(interrupted)，
  * 之后可能 resume 成 progressing；只有 `done` 事件才是真正的终态。
+ * 另有 `blocked`：被下载策略（download-policy.mjs）拦下、根本没开始的下载，直接以终态入表（`addBlocked`），带 `reason`（我们自己写的固定文案）。
+ * 此前拦截只进活动日志 / main.log——用户点了下载没反应、AI 的 `downloads` 也是空的，谁都不知道为什么；进了表，UI 弹层与 AI 工具都能看到原因。
  *
  * 安全：页面可控的只有 url / 建议文件名。这里的 url 一律去掉 query / hash / userinfo（可能带 token）；
  * 路径由调用方（index.mjs，固定下载目录 + uniqueDownloadPath）给出，登记表不接受页面传来的路径。
  */
 import { BrowserError } from "./server-channel.mjs";
 
-/** 登记表容量：超了丢最旧（优先丢已结束的） */
+/** 登记表容量：超了丢最旧（先丢 blocked，再丢已结束的真实下载，全在途时才丢在途的） */
 export const MAX_DOWNLOADS = 50;
-/** 状态推送里带多少条（最新在前） */
+/**
+ * 登记表里 blocked 记录的单独上限（评审 r63 P3-2）：被拦的下载只是「拦了什么、为什么」的说明，没有文件。
+ * 页面循环触发被拦下载（节流后每 5 秒一条）不能把更早的真实下载记录（AI 靠它找文件路径）挤出登记表——
+ * 所以 blocked 只留最新这么多条，且总量超限时它们先被丢。
+ */
+export const MAX_BLOCKED_DOWNLOADS = 10;
+/**
+ * 状态推送里真实下载（非 blocked）带多少条（最新在前）。
+ * blocked 不占这个额度、单独按 MAX_BLOCKED_DOWNLOADS 限条（见 recentForState，评审 r64 P3-1）：
+ * 否则页面循环触发被拦下载就能把真实下载的行挤出推送，弹层里只剩一排「已拦截」。
+ */
 export const STATE_DOWNLOADS = 10;
 /** 点击 → 下载真正开始之间的宽限：`wait` 带 sinceId 且暂时没有新下载时，最多再等这么久看有没有下载冒出来 */
 export const WAIT_START_GRACE_MS = 1500;
 
-const TERMINAL = new Set(["completed", "cancelled", "interrupted"]);
+/** `done` 事件能带来的终态（Electron 的 DownloadItem 状态）；`blocked` 只由 addBlocked 产生，不接受 finish 传入 */
+const FINISH_STATES = new Set(["completed", "cancelled", "interrupted"]);
+const TERMINAL = new Set([...FINISH_STATES, "blocked"]);
 
 /** 下载 URL 脱敏：去 query / hash / userinfo；data: 只留协议；解析失败时手工截掉 ? # 之后的部分 */
 export const sanitizeDownloadUrl = (url) => {
@@ -43,8 +57,8 @@ const finiteNum = (v, fallback = 0) => (typeof v === "number" && Number.isFinite
 /**
  * @typedef {{
  *   id: number, fileName: string, path: string, url: string,
- *   state: "progressing" | "completed" | "cancelled" | "interrupted",
- *   receivedBytes: number, totalBytes: number, startedAt: number, endedAt?: number, tabId?: string,
+ *   state: "progressing" | "completed" | "cancelled" | "interrupted" | "blocked",
+ *   receivedBytes: number, totalBytes: number, startedAt: number, endedAt?: number, tabId?: string, reason?: string,
  * }} DownloadRecord 与 src/lib/browser-bridge-types.ts 的 DownloadInfo 同形
  */
 
@@ -56,11 +70,12 @@ const finiteNum = (v, fallback = 0) => (typeof v === "number" && Number.isFinite
 const snapshot = (rec) => ({ ...rec });
 
 /**
- * @param {{ now?: () => number, max?: number, startGraceMs?: number }} [opts]
+ * @param {{ now?: () => number, max?: number, maxBlocked?: number, startGraceMs?: number }} [opts]
  */
 export const createDownloadRegistry = (opts = {}) => {
   const now = opts.now ?? Date.now;
   const max = opts.max ?? MAX_DOWNLOADS;
+  const maxBlocked = opts.maxBlocked ?? MAX_BLOCKED_DOWNLOADS;
   const startGraceMs = opts.startGraceMs ?? WAIT_START_GRACE_MS;
 
   /** @type {DownloadRecord[]} 按 id 升序 */
@@ -75,9 +90,19 @@ export const createDownloadRegistry = (opts = {}) => {
   };
 
   const evict = () => {
+    // ① blocked 单独封顶：只留最新 maxBlocked 条（见 MAX_BLOCKED_DOWNLOADS）
+    let blocked = items.reduce((n, it) => n + (it.state === "blocked" ? 1 : 0), 0);
+    while (blocked > maxBlocked) {
+      items.splice(
+        items.findIndex((it) => it.state === "blocked"),
+        1,
+      );
+      blocked -= 1;
+    }
+    // ② 总量封顶：先丢最旧的 blocked（没有文件，只是说明），再丢最旧的已结束项；全在途时才丢最旧的在途项（它之后的 update 会因找不到 id 被忽略）
     while (items.length > max) {
-      // 优先丢最旧的已结束项；全在途时才丢最旧的在途项（它之后的 update 会因找不到 id 被忽略）
-      const idx = items.findIndex((it) => TERMINAL.has(it.state));
+      let idx = items.findIndex((it) => it.state === "blocked");
+      if (idx < 0) idx = items.findIndex((it) => TERMINAL.has(it.state));
       items.splice(idx >= 0 ? idx : 0, 1);
     }
   };
@@ -105,6 +130,33 @@ export const createDownloadRegistry = (opts = {}) => {
     return snapshot(rec);
   };
 
+  /**
+   * 登记一个被策略拦下的下载（`refuse` 当下）：直接是终态 `blocked`，没有落盘路径、没有进度。
+   * reason 是 download-policy 的固定文案（可能带节流汇总后缀），不含页面可控内容；fileName / url 来自页面，与 addStarted 同样处理。
+   * @param {{ fileName?: string, url?: string, reason?: string, tabId?: string }} info
+   */
+  const addBlocked = (info = {}) => {
+    if (disposed) return null;
+    const t = now();
+    const rec = {
+      id: nextId++,
+      fileName: String(info.fileName ?? "download").slice(0, 200),
+      path: "",
+      url: sanitizeDownloadUrl(info.url),
+      state: "blocked",
+      receivedBytes: 0,
+      totalBytes: 0,
+      startedAt: t,
+      endedAt: t,
+      reason: String(info.reason ?? "").slice(0, 300),
+      ...(info.tabId ? { tabId: String(info.tabId) } : {}),
+    };
+    items.push(rec);
+    evict();
+    wake();
+    return snapshot(rec);
+  };
+
   const find = (id) => items.find((it) => it.id === id) ?? null;
 
   /** 进度更新（只对在途项有效）。返回更新后的副本；未知 id / 已终态返回 null */
@@ -121,7 +173,7 @@ export const createDownloadRegistry = (opts = {}) => {
   const finish = (id, state, patch = {}) => {
     const rec = find(id);
     if (!rec || TERMINAL.has(rec.state)) return null;
-    rec.state = TERMINAL.has(state) ? state : "interrupted";
+    rec.state = FINISH_STATES.has(state) ? state : "interrupted";
     if (patch.receivedBytes !== undefined) rec.receivedBytes = finiteNum(patch.receivedBytes, rec.receivedBytes);
     if (patch.totalBytes !== undefined) rec.totalBytes = finiteNum(patch.totalBytes, rec.totalBytes);
     // 成功完成：已收字节就是总字节（chunked 下载 totalBytes 开始时是 0）
@@ -137,6 +189,30 @@ export const createDownloadRegistry = (opts = {}) => {
       .slice(-Math.max(0, n))
       .reverse()
       .map(snapshot);
+
+  /**
+   * 状态推送用（评审 r64 P3-1）：真实下载与 blocked 分开限条再合并（最新在前）——真实下载最多 STATE_DOWNLOADS 条、
+   * blocked 最多 maxBlocked 条。不能直接用 recent(STATE_DOWNLOADS)：页面循环触发被拦下载时，推送里的 10 条会全是「已拦截」，
+   * 真实下载的行（连同它的完成提示）被挤出弹层；分开限条后 blocked 刷屏也动不了真实下载的位置（登记表全量 list 本就完整，不受这里影响）。
+   */
+  const recentForState = () => {
+    const picked = [];
+    let real = 0;
+    let blockedCount = 0;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.state === "blocked") {
+        if (blockedCount >= maxBlocked) continue;
+        blockedCount += 1;
+      } else {
+        if (real >= STATE_DOWNLOADS) continue;
+        real += 1;
+      }
+      picked.push(snapshot(it));
+      if (real >= STATE_DOWNLOADS && blockedCount >= maxBlocked) break;
+    }
+    return picked;
+  };
 
   /** 全部（最近 max 条），最新在前 */
   const list = () => recent(max);
@@ -229,10 +305,12 @@ export const createDownloadRegistry = (opts = {}) => {
 
   return {
     addStarted,
+    addBlocked,
     update,
     finish,
     list,
     recent,
+    recentForState,
     lastId,
     inflightCount,
     waitSettled,

@@ -3,6 +3,8 @@
  *  - R1-04 录制器 binding 令牌桶        - R1-06 favicon 白名单（主进程侧 + 纯函数）
  *  - R1-08 标签页上限 / 页面开标签限流    - R1-09 页面 window.close() / wc 被销毁
  *  - R1-10 下载放行策略（手势 / 大小 / 并发 / 频率 / cancel）
+ *  - 下载额度（2026-12-07，用户反馈「Flowship 里无法下载文件」）：点击 5 秒后才异步发起的下载 hasUserGesture 已是 false，
+ *    tab 按真实按下记额度、manager 的 will-download 用它放行（纯函数见 tests/browser-download-input-grant.test.ts，真机见 scripts/browser-e2e/download-late.cjs）
  *  - R1-13 setCovered 竞态              - R1-14 主窗口整页导航收回视图
  *  - R1-21 CDP 初始化一次性失败恢复      - R1-32 partition 配置失败可重试 / 设备权限默认拒绝
  * 真 Electron 里的对应行为见 scripts/browser-e2e/r1-lifecycle.cjs。
@@ -18,15 +20,19 @@ import {
   createBlockThrottle,
   createDownloadWindow,
   decideDownload,
+  DOWNLOAD_INPUT_GRACE_MS,
   DOWNLOAD_WINDOW_MS,
   exceedsSizeCap,
   MAX_ACTIVE_DOWNLOADS,
   MAX_DOWNLOAD_BYTES,
+  MAX_DOWNLOAD_INPUT_CREDITS,
   MAX_DOWNLOADS_PER_WINDOW,
   MAX_PAUSED_DOWNLOADS,
+  NO_GESTURE_REASON,
 } from "../electron-app/browser/download-policy.mjs";
 import { createBrowserManager } from "../electron-app/browser/index.mjs";
 import { FULLPAGE_SHOT_MAX_BYTES } from "../electron-app/browser/output-caps.mjs";
+import { RECORDER_BINDING } from "../electron-app/browser/page-scripts.mjs";
 import { BrowserError } from "../electron-app/browser/server-channel.mjs";
 import {
   BrowserSession,
@@ -1002,7 +1008,7 @@ describe("R1-13 BrowserSession.setCovered：截图 await 期间被超越", () =>
 
 // ───────────────────────── manager 夹具（假 electron） ─────────────────────────
 
-const makeManager = (opts: { sesExtra?: Record<string, unknown>; permissionThrowsOnce?: boolean } = {}) => {
+const makeManager = (opts: { sesExtra?: Record<string, unknown>; permissionThrowsOnce?: boolean; pickDownloadSavePath?: (info: { defaultPath: string; fileName: string }) => string | null | undefined } = {}) => {
   const views: Array<{ webContents: Record<string, unknown> }> = [];
   class FakeView {
     webContents: Record<string, unknown>;
@@ -1080,6 +1086,7 @@ const makeManager = (opts: { sesExtra?: Record<string, unknown>; permissionThrow
     isTrustedIpcSender: () => true,
     log: () => {},
     startPicker: () => ({ cancel() {} }),
+    ...(opts.pickDownloadSavePath ? { pickDownloadSavePath: opts.pickDownloadSavePath } : {}),
   } as never);
   return { manager, views, ses, mainWin, mainWc, handlers, windows };
 };
@@ -1192,14 +1199,15 @@ describe("R1-10 manager 的 will-download 处理", () => {
     return item as EventEmitter & { setSavePath: ReturnType<typeof vi.fn>; cancel: ReturnType<typeof vi.fn> } & Record<string, unknown>;
   };
 
-  const setup = async () => {
-    const h = makeManager();
+  const setup = async (mOpts: Parameters<typeof makeManager>[0] = {}) => {
+    const h = makeManager(mOpts);
     await h.manager.dispatch("tabs", { action: "new" }, { taskId: "T1" });
     const wc = h.views[0].webContents;
     const willDownload = h.ses.on.mock.calls.find((c) => c[0] === "will-download")![1] as (e: unknown, item: unknown, wc: unknown) => void;
     const fire = (item: unknown) => willDownload({ preventDefault: vi.fn() }, item, wc);
     const logs = () => h.manager.getSession("T1")!.activityLog.list().filter((e: { kind: string }) => e.kind === "download") as Array<{ summary: string }>;
-    return { ...h, fire, logs };
+    const downloads = () => h.manager.getSession("T1")!.downloads.list();
+    return { ...h, fire, logs, downloads };
   };
 
   it("无用户手势：cancel、不设保存路径（不弹原生另存为）、活动日志写「下载被拦截」", async () => {
@@ -1221,6 +1229,68 @@ describe("R1-10 manager 的 will-download 处理", () => {
     expect(String(item.setSavePath.mock.calls[0][0])).toMatch(/^\/tmp\/r1-dl-/);
     expect(logs().map((e) => e.summary).join("|")).toMatch(/开始下载/);
     manager.destroy();
+  });
+
+  it("有保存位置选择器：先让用户选位置，选定的路径（可改名 / 换目录）才 setSavePath、登记表记选定的路径", async () => {
+    const seen: Array<{ defaultPath: string; fileName: string }> = [];
+    const { fire, manager, downloads } = await setup({
+      pickDownloadSavePath: (info) => {
+        seen.push(info);
+        return "/tmp/chosen-dir/renamed.bin";
+      },
+    });
+    const item = makeItem({ gesture: true });
+    fire(item);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].defaultPath).toMatch(/^\/tmp\/r1-dl-/); // 建议路径仍是系统下载目录 + 页面文件名
+    expect(item.cancel).not.toHaveBeenCalled();
+    expect(item.setSavePath).toHaveBeenCalledTimes(1);
+    expect(item.setSavePath).toHaveBeenCalledWith("/tmp/chosen-dir/renamed.bin");
+    expect(downloads()[0]).toMatchObject({ path: "/tmp/chosen-dir/renamed.bin", fileName: "renamed.bin", state: "progressing" });
+    manager.destroy();
+  });
+
+  it("用户在保存框里取消：cancel、不 setSavePath、不落盘；登记表记 cancelled（不是 blocked）、活动日志记「下载已取消」", async () => {
+    const { fire, manager, downloads, logs } = await setup({ pickDownloadSavePath: () => "" });
+    const item = makeItem({ gesture: true });
+    fire(item);
+    expect(item.cancel).toHaveBeenCalledTimes(1);
+    expect(item.setSavePath).not.toHaveBeenCalled();
+    expect(downloads()).toHaveLength(1);
+    expect(downloads()[0]).toMatchObject({ state: "cancelled", path: "" });
+    expect(logs().map((e) => e.summary).join("|")).toMatch(/下载已取消/);
+    manager.destroy();
+  });
+
+  it("保存框被拦的下载不弹：无手势时选择器根本不被调用、照旧 cancel + blocked", async () => {
+    const pick = vi.fn(() => "/tmp/should-not-be-used.bin");
+    const { fire, manager } = await setup({ pickDownloadSavePath: pick });
+    const item = makeItem({ gesture: false });
+    fire(item);
+    expect(pick).not.toHaveBeenCalled();
+    expect(item.cancel).toHaveBeenCalledTimes(1);
+    expect(item.setSavePath).not.toHaveBeenCalled();
+    manager.destroy();
+  });
+
+  it("选择器抛错 / 返回相对路径：cancel 并按「无法确定保存位置」拦截，不把相对路径交给 setSavePath", async () => {
+    const boom = await setup({
+      pickDownloadSavePath: () => {
+        throw new Error("dialog boom");
+      },
+    });
+    const item1 = makeItem({ gesture: true });
+    boom.fire(item1);
+    expect(item1.cancel).toHaveBeenCalledTimes(1);
+    expect(item1.setSavePath).not.toHaveBeenCalled();
+    boom.manager.destroy();
+
+    const rel = await setup({ pickDownloadSavePath: () => "relative/name.bin" });
+    const item2 = makeItem({ gesture: true });
+    rel.fire(item2);
+    expect(item2.cancel).toHaveBeenCalledTimes(1);
+    expect(item2.setSavePath).not.toHaveBeenCalled();
+    rel.manager.destroy();
   });
 
   it("手势 API 不存在（老 Electron）：放行，不能因此误杀所有下载", async () => {
@@ -1289,6 +1359,363 @@ describe("R1-10 manager 的 will-download 处理", () => {
     fire(extra);
     expect(extra.cancel).toHaveBeenCalledTimes(1);
     manager.destroy();
+  });
+});
+
+// ───────────────────────── 下载额度：点击之后才异步发起的下载 ─────────────────────────
+// 用户反馈「Flowship 里无法下载文件」：站点常见写法是 点击 → fetch / 生成文件 → 再 a.click() / 表单提交 / window.open，
+// 点击 5 秒后才发起的下载 `item.hasUserGesture()` 已是 false，被 R1-10 的无手势闸静默拦掉。
+// 现在 tab 把「浏览器进程输入管线里的真实按下」记成下载额度，manager 的 will-download 拿它放行（纯函数 tests/browser-download-input-grant.test.ts）。
+
+describe("下载额度：BrowserTab 的输入记账（takeDownloadInputGrant / hasLoadedPage）", () => {
+  type H = ReturnType<typeof makeTab>;
+  const press = (h: H, ev: Record<string, unknown> = { type: "mouseDown" }) => h.wc.emit("input-event", {}, ev);
+  /** 页面侧录制器经 CDP binding 报上来的事件（sessionId 空 = 主会话；非空 = OOPIF 子会话） */
+  const record = (h: H, sessionId: string | undefined, type = "click") =>
+    h.wc.messageHandler(null, "Runtime.bindingCalled", { name: "__rec", executionContextId: 1, payload: JSON.stringify({ type, ts: 1 }) }, sessionId);
+  const take = (h: H) => h.tab.takeDownloadInputGrant();
+
+  it("鼠标按下 / 触摸开始 / Enter / 空格各换一个额度，用掉即无", async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    expect(take(h)).toBe(false); // 什么输入都没有
+    for (const ev of [{ type: "mouseDown" }, { type: "touchStart" }, { type: "keyDown", keyCode: "Enter" }, { type: "rawKeyDown", keyCode: " " }]) {
+      press(h, ev);
+      expect(take(h), JSON.stringify(ev)).toBe(true);
+      expect(take(h), `${JSON.stringify(ev)} 用掉之后`).toBe(false);
+    }
+  });
+
+  it("鼠标抬起 / 移动 / 滚轮 / 打字 / 方向键都不换额度（在表单里打字不能给页面攒下载额度）", async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    for (const ev of [{ type: "mouseUp" }, { type: "mouseMove" }, { type: "mouseWheel" }, { type: "keyUp", keyCode: "Enter" }, { type: "keyDown", keyCode: "a" }, { type: "rawKeyDown", keyCode: "ArrowDown" }, { type: "keyDown", keyCode: "Tab" }]) {
+      press(h, ev);
+    }
+    expect(take(h)).toBe(false);
+  });
+
+  it(`连点攒几个但封顶 ${MAX_DOWNLOAD_INPUT_CREDITS} 个（一次按下一个额度，页面不能靠一次点击换一堆下载）`, async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    for (let i = 0; i < 20; i++) press(h);
+    const got = Array.from({ length: MAX_DOWNLOAD_INPUT_CREDITS + 2 }, () => take(h));
+    expect(got.filter(Boolean)).toHaveLength(MAX_DOWNLOAD_INPUT_CREDITS);
+    expect(got.slice(0, MAX_DOWNLOAD_INPUT_CREDITS).every(Boolean)).toBe(true);
+  });
+
+  it(`窗口 ${DOWNLOAD_INPUT_GRACE_MS / 1000} 秒（tab 自己的时钟）：恰为窗口仍有效，多 1 毫秒就失效`, async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    press(h);
+    h.clock.t += DOWNLOAD_INPUT_GRACE_MS;
+    expect(take(h)).toBe(true);
+    press(h);
+    h.clock.t += DOWNLOAD_INPUT_GRACE_MS + 1;
+    expect(take(h)).toBe(false);
+  });
+
+  it("跨文档导航（did-navigate）清零额度；同文档导航（did-navigate-in-page：hash / pushState）不清", async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    press(h);
+    h.wc.emit("did-navigate-in-page", {}, "https://example.com/page#x", true);
+    expect(take(h)).toBe(true);
+    press(h);
+    press(h);
+    h.wc.emit("did-navigate", {}, "https://example.com/next", 200);
+    expect(take(h)).toBe(false);
+    press(h); // 导航之后新的点击照常计
+    expect(take(h)).toBe(true);
+  });
+
+  it("OOPIF：子会话（sessionId 非空）里录制器报的 click 补记一次额度；主会话的 click 不补（input-event 已记过，免得一次点击算两个）；别的事件类型不补", async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    record(h, ""); // 主会话（现有用例里空串 / undefined 都代表主会话）
+    record(h, undefined);
+    record(h, "child-1", "keydown");
+    record(h, "child-1", "contextmenu");
+    record(h, "child-1", "dblclick");
+    expect(take(h)).toBe(false);
+    record(h, "child-1");
+    expect(take(h)).toBe(true);
+    expect(take(h)).toBe(false);
+  });
+
+  it(`敌对 frame 狂发 click（录制器洪水）：额度仍封顶 ${MAX_DOWNLOAD_INPUT_CREDITS} 个`, async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    for (let i = 0; i < 200; i++) record(h, "child-evil");
+    const got = Array.from({ length: MAX_DOWNLOAD_INPUT_CREDITS + 2 }, () => take(h));
+    expect(got.filter(Boolean)).toHaveLength(MAX_DOWNLOAD_INPUT_CREDITS);
+  });
+
+  it("hasLoadedPage：新建标签（只有初始 about:blank 的提交）为 false；about:blank（含 #/?）的提交不算；提交真正的页面后为 true", async () => {
+    const h = makeTab();
+    await h.tab.ready;
+    expect(h.tab.hasLoadedPage).toBe(false);
+    h.wc.emit("did-navigate", {}, "about:blank", 200);
+    h.wc.emit("did-navigate", {}, "about:blank#x", 200);
+    h.wc.emit("did-navigate", {}, "about:blank?y=1", 200);
+    expect(h.tab.hasLoadedPage).toBe(false);
+    h.wc.emit("did-navigate", {}, "https://example.com/real", 200);
+    expect(h.tab.hasLoadedPage).toBe(true);
+  });
+});
+
+describe("下载额度：manager 的 will-download 接线", () => {
+  type FakeWcLike = { on: ReturnType<typeof vi.fn>; getURL: () => string; debugger: { on: ReturnType<typeof vi.fn> } };
+  let seq = 0;
+  const makeItem = (o: { gesture?: boolean; mime?: string; url?: string } = {}) => {
+    const item = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    const name = `r1-dl3-${process.pid}-${++seq}.bin`;
+    const url = o.url ?? `https://example.com/${name}`;
+    Object.assign(item, {
+      getFilename: () => name,
+      getTotalBytes: () => 100,
+      getReceivedBytes: () => 0,
+      getURL: () => url,
+      getURLChain: () => [url],
+      getMimeType: () => o.mime ?? "application/octet-stream",
+      hasUserGesture: () => o.gesture ?? false, // 本组用例测的都是「Chromium 已经说没手势」的路径
+      setSavePath: vi.fn(),
+      cancel: vi.fn(),
+    });
+    return item as EventEmitter & { setSavePath: ReturnType<typeof vi.fn>; cancel: ReturnType<typeof vi.fn> } & Record<string, unknown>;
+  };
+  const setup = async (tabCount = 1) => {
+    const h = makeManager();
+    for (let i = 0; i < tabCount; i++) await h.manager.dispatch("tabs", { action: "new" }, { taskId: "T1" });
+    const wcOf = (i: number) => h.views[i].webContents as unknown as FakeWcLike;
+    const willDownload = h.ses.on.mock.calls.find((c) => c[0] === "will-download")![1] as (e: unknown, item: unknown, wc: unknown) => void;
+    const fire = (item: unknown, tabIndex = 0) => willDownload({ preventDefault: vi.fn() }, item, wcOf(tabIndex));
+    /** 触发 tab 登记在 wc 上的事件处理函数 */
+    const emit = (tabIndex: number, event: string, ...args: unknown[]) => {
+      for (const c of wcOf(tabIndex).on.mock.calls) if (c[0] === event) (c[1] as (...a: unknown[]) => void)(...args);
+    };
+    const press = (tabIndex = 0, ev: Record<string, unknown> = { type: "mouseDown" }) => emit(tabIndex, "input-event", {}, ev);
+    /** 页内录制器经 CDP binding 报上来的事件（sessionId 非空 = OOPIF 子会话，如内置 PDF 查看器的扩展 frame；空 = 主会话） */
+    const recorded = (tabIndex: number, sessionId: string, type = "click") => {
+      const handler = wcOf(tabIndex).debugger.on.mock.calls.find((c) => c[0] === "message")?.[1] as ((e: unknown, m: string, p: unknown, s: string) => void) | undefined;
+      expect(handler).toBeTypeOf("function"); // tab 已把 CDP message 处理器挂上（否则下面的断言是空转）
+      handler!(null, "Runtime.bindingCalled", { name: RECORDER_BINDING, executionContextId: 1, payload: JSON.stringify({ type, ts: 1 }) }, sessionId); // manager 用的是真 page-scripts：binding 名不是单测桩里的 "__rec"
+    };
+    const tabs = () => h.manager.getSession("T1")!.tabs as unknown as Array<{ id: string; opener: string | null }>;
+    const listDownloads = async () =>
+      ((await h.manager.dispatch("downloads", { action: "list" }, { taskId: "T1" })) as { downloads: Array<{ state: string; reason?: string; fileName: string }> }).downloads;
+    return { ...h, fire, emit, press, recorded, wcOf, tabs, listDownloads };
+  };
+
+  it("点击之后才发起的下载（Chromium 已报无手势）：用真实按下的额度放行；一次点击只放行一个，再来的被拦；再点一次又能下", async () => {
+    const { fire, press, manager } = await setup();
+    press();
+    const first = makeItem();
+    fire(first);
+    expect(first.cancel).not.toHaveBeenCalled();
+    expect(first.setSavePath).toHaveBeenCalledTimes(1);
+    const second = makeItem();
+    fire(second);
+    expect(second.cancel).toHaveBeenCalledTimes(1);
+    expect(second.setSavePath).not.toHaveBeenCalled(); // 不设保存路径 = 不弹原生另存为
+    press();
+    const third = makeItem();
+    fire(third);
+    expect(third.cancel).not.toHaveBeenCalled();
+    manager.destroy();
+  });
+
+  it("没有任何真实输入（页面自己偷偷下载）：仍拦；抬起 / 移动 / 打字不换额度，Enter 换", async () => {
+    const { fire, press, manager } = await setup();
+    const auto = makeItem();
+    fire(auto);
+    expect(auto.cancel).toHaveBeenCalledTimes(1);
+    for (const ev of [{ type: "mouseUp" }, { type: "mouseMove" }, { type: "keyDown", keyCode: "a" }, { type: "keyDown", keyCode: "ArrowDown" }]) press(0, ev);
+    const typed = makeItem();
+    fire(typed);
+    expect(typed.cancel).toHaveBeenCalledTimes(1);
+    press(0, { type: "keyDown", keyCode: "Enter" });
+    const enter = makeItem();
+    fire(enter);
+    expect(enter.cancel).not.toHaveBeenCalled();
+    manager.destroy();
+  });
+
+  it("有手势的下载同样消耗这次点击的额度：同一次点击先同步下了一个，之后再冒出来的无手势下载被拦（不是白送第二个）", async () => {
+    const { fire, press, manager } = await setup();
+    press();
+    const sync = makeItem({ gesture: true });
+    fire(sync);
+    expect(sync.cancel).not.toHaveBeenCalled();
+    const late = makeItem();
+    fire(late);
+    expect(late.cancel).toHaveBeenCalledTimes(1);
+    manager.destroy();
+  });
+
+  it("跨文档导航清零额度：点链接跳到新页面后，新页面自己发起的下载被拦；同文档导航（hash / pushState）不清", async () => {
+    const { fire, press, emit, manager } = await setup();
+    press();
+    emit(0, "did-navigate-in-page", {}, "https://example.com/p#x", true);
+    const same = makeItem();
+    fire(same);
+    expect(same.cancel).not.toHaveBeenCalled();
+    press();
+    emit(0, "did-navigate", {}, "https://example.com/next", 200);
+    const next = makeItem();
+    fire(next);
+    expect(next.cancel).toHaveBeenCalledTimes(1);
+    manager.destroy();
+  });
+
+  it(`额度只管 ${DOWNLOAD_INPUT_GRACE_MS / 1000} 秒：恰为窗口放行，点击一分钟以上才开始的下载被拦（原因里写明要再点一次）`, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(60_000_000);
+    try {
+      const { fire, press, listDownloads, manager } = await setup();
+      press();
+      vi.setSystemTime(60_000_000 + DOWNLOAD_INPUT_GRACE_MS);
+      const edge = makeItem();
+      fire(edge);
+      expect(edge.cancel).not.toHaveBeenCalled();
+      press();
+      vi.setSystemTime(60_000_000 + 2 * DOWNLOAD_INPUT_GRACE_MS + 1);
+      const late = makeItem();
+      fire(late);
+      expect(late.cancel).toHaveBeenCalledTimes(1);
+      expect((await listDownloads()).find((d) => d.state === "blocked")?.reason).toContain("再点一次");
+      manager.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("借 opener 的额度：异步 window.open(下载URL) 开出的新标签（还没加载过页面）下载时扣 opener 的额度——额度只有一个；opener 没额度照拦；自己有额度先用自己的", async () => {
+    const { fire, press, tabs, manager } = await setup(2);
+    tabs()[1].opener = tabs()[0].id;
+    // ① 借到
+    press(0);
+    const borrowed = makeItem();
+    fire(borrowed, 1);
+    expect(borrowed.cancel).not.toHaveBeenCalled();
+    expect(borrowed.setSavePath).toHaveBeenCalledTimes(1);
+    // 额度被借走了：opener 自己再下的被拦
+    const opener = makeItem();
+    fire(opener, 0);
+    expect(opener.cancel).toHaveBeenCalledTimes(1);
+    // ② opener 没额度：新标签的下载照拦
+    const none = makeItem();
+    fire(none, 1);
+    expect(none.cancel).toHaveBeenCalledTimes(1);
+    // ③ 新标签自己点过（有自己的额度）：先扣自己的，opener 的还在
+    press(0);
+    press(1);
+    const own = makeItem();
+    fire(own, 1);
+    expect(own.cancel).not.toHaveBeenCalled();
+    const openerStill = makeItem();
+    fire(openerStill, 0);
+    expect(openerStill.cancel).not.toHaveBeenCalled();
+    manager.destroy();
+  });
+
+  it("借不到 opener 额度的情形：新标签已加载过真正的页面（点链接打开了别的站点，由它自己的脚本下载）/ opener 已不在会话里 / 根本没有 opener", async () => {
+    // 新标签已经提交过真正的页面：借不到，且没动 opener 的额度（opener 自己还能用）
+    {
+      const { fire, press, emit, tabs, manager } = await setup(2);
+      tabs()[1].opener = tabs()[0].id;
+      press(0);
+      emit(1, "did-navigate", {}, "https://evil.example/", 200);
+      const evil = makeItem();
+      fire(evil, 1);
+      expect(evil.cancel).toHaveBeenCalledTimes(1);
+      const own = makeItem();
+      fire(own, 0);
+      expect(own.cancel).not.toHaveBeenCalled();
+      manager.destroy();
+    }
+    // opener 已被关（tab id 不在会话里）：不抛错，照拦
+    {
+      const { fire, press, tabs, manager } = await setup(2);
+      tabs()[1].opener = "t-gone";
+      press(0);
+      const item = makeItem();
+      expect(() => fire(item, 1)).not.toThrow();
+      expect(item.cancel).toHaveBeenCalledTimes(1);
+      manager.destroy();
+    }
+    // 没有 opener（用户 / AI 自己开的标签）：别的标签的点击与它无关
+    {
+      const { fire, press, manager } = await setup(2);
+      press(0);
+      const item = makeItem();
+      fire(item, 1);
+      expect(item.cancel).toHaveBeenCalledTimes(1);
+      manager.destroy();
+    }
+  });
+
+  it("没有任何输入时，「当前文档本身」的 PDF 响应也照拦（评审 r63 P1）：同一个 URL 第二次回 application/pdf 附件 / PDF 主文档的 Refresh 头都是零点击自我下载，不能按 MIME + URL 放行；被拦的进登记表", async () => {
+    const { fire, wcOf, listDownloads, manager } = await setup();
+    const doc = "https://example.com/files/lesson.pdf";
+    wcOf(0).getURL = () => doc;
+    const selfSave = makeItem({ mime: "application/pdf", url: doc });
+    fire(selfSave);
+    expect(selfSave.cancel).toHaveBeenCalledTimes(1);
+    expect(selfSave.setSavePath).not.toHaveBeenCalled(); // 不设保存路径 = 不弹原生另存为，也不落盘
+    // 重定向链里含当前文档 / 带 hash 的当前文档，同样不放行
+    const viaRedirect = makeItem({ mime: "application/pdf", url: doc });
+    viaRedirect.getURLChain = () => ["https://example.com/redir", `${doc}#page=2`];
+    fire(viaRedirect);
+    expect(viaRedirect.cancel).toHaveBeenCalledTimes(1);
+    expect(viaRedirect.setSavePath).not.toHaveBeenCalled();
+    const blocked = (await listDownloads()).filter((d) => d.state === "blocked");
+    expect(blocked.length).toBeGreaterThanOrEqual(1); // 用户 / AI 看得到「拦了什么、为什么」（同类拦截 5 秒内只登记第一条）
+    expect(blocked[0].reason).toContain("再点一次");
+    manager.destroy();
+  });
+
+  it("PDF 查看器工具栏的「下载」靠子 frame（OOPIF）里的 click 补记的额度放行：一次点击一个下载；主会话里的录制器 click 不补记（主 frame 的真实点击已由 input-event 记过）", async () => {
+    const { fire, wcOf, recorded, manager } = await setup();
+    const doc = "https://example.com/files/lesson.pdf";
+    wcOf(0).getURL = () => doc;
+    recorded(0, ""); // 主会话的录制器 click：不补记，也不是页面脚本能拿来换下载的东西
+    const mainOnly = makeItem({ mime: "application/pdf", url: doc });
+    fire(mainOnly);
+    expect(mainOnly.cancel).toHaveBeenCalledTimes(1);
+    recorded(0, "pdf-extension-frame"); // 用户点 PDF 查看器工具栏的「下载」：点击落在扩展子 frame 里
+    const save = makeItem({ mime: "application/pdf", url: doc });
+    fire(save);
+    expect(save.cancel).not.toHaveBeenCalled();
+    expect(save.setSavePath).toHaveBeenCalledTimes(1);
+    const again = makeItem({ mime: "application/pdf", url: doc });
+    fire(again);
+    expect(again.cancel).toHaveBeenCalledTimes(1); // 一次点击一个
+    manager.destroy();
+  });
+
+  it("被拦的下载进下载登记表（state=blocked + 原因）：browser_downloads / 面板都能看到；节流窗口内同类拦截只登记第一条，到点再登记并带「另有 N 次」", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(70_000_000);
+    try {
+      const { fire, listDownloads, manager } = await setup();
+      const first = makeItem();
+      fire(first);
+      fire(makeItem());
+      fire(makeItem());
+      const rows = await listDownloads();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ state: "blocked", fileName: expect.stringMatching(/^r1-dl3-/), reason: NO_GESTURE_REASON });
+      vi.setSystemTime(70_000_000 + BLOCK_REPORT_INTERVAL_MS);
+      fire(makeItem());
+      const after = await listDownloads();
+      expect(after).toHaveLength(2);
+      expect(after.filter((d) => d.reason?.includes("另有 2 次"))).toHaveLength(1); // 新的一条带上被吞掉的次数（登记表按新到旧排，不依赖位置）
+      expect(after.filter((d) => d.reason === NO_GESTURE_REASON)).toHaveLength(1); // 第一条保持原样
+      manager.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

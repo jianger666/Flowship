@@ -130,6 +130,19 @@ describe("BrowserManager 创建与 registerIpc", () => {
     expect(deps).toMatch(/isTrustedIpcSender: \(e, channel\) => isTrustedIpcSender\(e, channel \?\? "browser:\*"\),/);
   });
 
+  it("下载保存框接线：main.js 把 pickDownloadSavePath 注入 createBrowserManager、用 dialog.showSaveDialogSync 挂主窗口（同步拿到用户选的路径才 setSavePath；缺了它放行的下载会静默直存）", () => {
+    const code = stripComments(mainSrc);
+    const at = code.indexOf("const browserManager = createBrowserManager(");
+    expect(at, "main.js 应有 createBrowserManager 调用").toBeGreaterThan(0);
+    const deps = braceBlock(code, at);
+    expect(deps).toContain("pickDownloadSavePath:");
+    expect(deps).toContain("dialog.showSaveDialogSync");
+    expect(deps).toMatch(/buttonLabel:\s*"下载"/);
+    // dialog 已从 electron 引入（否则一调用就 ReferenceError）
+    const electronImport = /import\s*\{([^}]*)\}\s*from\s*["']electron["']/.exec(code);
+    expect(electronImport?.[1] ?? "").toMatch(/\bdialog\b/);
+  });
+
   it("第二十一轮：系统层授权状态的接线——main.js 把 systemPreferences 注入 createBrowserManager，index.mjs 把它的 getMediaAccessStatus 接进 createPermissionGate（取不到 = \"unknown\"）", () => {
     // 先剥注释再匹配（R22-5：之前在原文上匹配，把 `systemPreferences,` 注释掉后注释里的字样仍然满足正则，这个断言不会变红）
     const code = stripComments(mainSrc);

@@ -144,6 +144,9 @@ export const describeDownloadMeta = (d: DownloadInfo): string => {
       return "已取消";
     case "interrupted":
       return "下载中断";
+    case "blocked":
+      // 原因是主进程写的固定文案（download-policy）：用户点了下载没反应时，靠它知道为什么、该怎么办
+      return d.reason ? `已拦截 · ${d.reason}` : "已拦截";
     default:
       return "";
   }
@@ -162,6 +165,10 @@ export interface DownloadsSummary {
   total: number;
   /** 进行中的条数 */
   active: number;
+  /** 被下载策略拦下的条数（总数里包含它们） */
+  blocked: number;
+  /** 最新开始（startedAt 最大，同刻取 id 大的）的那条是不是被拦的：工具栏图标据此变警示色，提醒用户点开看原因 */
+  latestBlocked: boolean;
   /** 进行中下载的合并进度（0–100）；全部总大小未知时 null */
   percent: number | null;
 }
@@ -177,7 +184,54 @@ export const summarizeDownloads = (downloads: readonly DownloadInfo[]): Download
       total += d.totalBytes;
     }
   }
-  return { total: downloads.length, active: active.length, percent: total > 0 ? Math.round((got / total) * 100) : null };
+  let latest: DownloadInfo | undefined;
+  for (const d of downloads) {
+    if (!latest || d.startedAt > latest.startedAt || (d.startedAt === latest.startedAt && d.id > latest.id)) latest = d;
+  }
+  return {
+    total: downloads.length,
+    active: active.length,
+    blocked: downloads.filter((d) => d.state === "blocked").length,
+    latestBlocked: latest?.state === "blocked",
+    percent: total > 0 ? Math.round((got / total) * 100) : null,
+  };
+};
+
+/** 下载状态变化里值得弹一次提示的事件 */
+export interface DownloadNotice {
+  kind: "blocked" | "completed" | "interrupted";
+  id: number;
+  fileName: string;
+  /** blocked 的拦截原因（主进程固定文案） */
+  reason?: string;
+  /** completed 的实际落盘路径（用户在保存框里选的位置）；老数据 / 缺省时没有 */
+  path?: string;
+}
+
+/**
+ * 下载表的这次推送相对上次有哪些值得提示的变化（拦截 / 完成 / 中断各一次）。`prev` 是调用方记着的「id → 上次看到的状态」：
+ *  - `prev === null`（首次，或换了任务）：只登记、不提示——面板刚打开时表里已有的历史下载不能一股脑弹出来；
+ *  - 之后：状态变成 blocked / completed / interrupted 且与上次不同才提示（第一次就看到已完成的小文件、blocked 也算「新」，因为它们的 id 不在 prev 里）；
+ *    进行中（progressing）与被用户取消（cancelled）不提示。
+ * 返回的 `next` 覆盖当前表里全部条目（被淘汰的 id 自然消失），调用方原样存回。
+ */
+export const diffDownloadNotices = (
+  prev: ReadonlyMap<number, DownloadInfo["state"]> | null,
+  downloads: readonly DownloadInfo[],
+): { notices: DownloadNotice[]; next: Map<number, DownloadInfo["state"]> } => {
+  const next = new Map<number, DownloadInfo["state"]>();
+  for (const d of downloads) next.set(d.id, d.state);
+  if (prev === null) return { notices: [], next };
+  const notices: DownloadNotice[] = [];
+  for (const d of [...downloads].sort((a, b) => a.id - b.id)) {
+    if (prev.get(d.id) === d.state) continue;
+    if (d.state === "blocked") {
+      notices.push({ kind: "blocked", id: d.id, fileName: d.fileName, ...(d.reason ? { reason: d.reason } : {}) });
+    } else if (d.state === "completed" || d.state === "interrupted") {
+      notices.push({ kind: d.state, id: d.id, fileName: d.fileName, ...(d.state === "completed" && d.path ? { path: d.path } : {}) });
+    }
+  }
+  return { notices, next };
 };
 
 // ───────────────────────── 对话框条 ─────────────────────────

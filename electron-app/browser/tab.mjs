@@ -47,6 +47,7 @@ import {
 import { collectClosedShadowText } from "./closed-shadow.mjs";
 import { compactStackFrames } from "./sourcemap.mjs";
 import { createStreamCollector, formatInitiator } from "./net-streams.mjs";
+import { createDownloadInputGrant, isDownloadActivationInput } from "./download-policy.mjs";
 import { isIncognitoPartition } from "./incognito.mjs";
 import { isGestureInput, isSafePopupPrefs, POPUP_WEB_PREFERENCES } from "./popup-policy.mjs";
 import { BrowserError } from "./server-channel.mjs";
@@ -282,6 +283,17 @@ export class BrowserTab {
    * 页面脚本也伪造不了——真实用户输入与 AI 的 CDP `Input.dispatch*` 都会经过这条管线，`dispatchEvent` / `el.click()` 不会。
    */
   #lastInputAt = 0;
+  /**
+   * 下载守卫用的「真实输入额度」（download-policy.createDownloadInputGrant）：与 #lastInputAt 同一条输入管线，但**独立计数、会被下载消费**——
+   * 弹窗放行只看「最近有没有输入」（不消费），下载按「每次真实按下最多换一个下载」放行：点击后页面先请求几秒再触发下载，
+   * 此时 hasUserGesture() 已过期（真机实测约 5 秒），靠它放行；跨文档导航清零。
+   */
+  #downloadGrant = createDownloadInputGrant({ now: () => this.now() });
+  /**
+   * 提交过的「真正的页面」数（did-navigate，about:blank 不算）。新建 tab 总会先有一次 about:blank 的提交（navCommitted 恒 ≥ 1），
+   * 所以判断「这个 tab 加载过页面没有」不能看 navCommitted；下载响应不提交导航，window.open(下载URL) 开出的新标签会一直停在 about:blank。
+   */
+  #pagesCommitted = 0;
   /** R3-06：`moveToParking(null)`（应用在退出、没有停车场窗口）把 `parentWindow` 置空后，`destroyed` 里的 hostGone 判断会恒为假；留个标记，别让「宿主已走」因置空而丢失 */
   #hostLeft = false;
   /**
@@ -1199,7 +1211,10 @@ export class BrowserTab {
     });
     // 浏览器进程输入管线里的按下类输入 = 真实手势（A2 弹窗放行的判据之一，见 #lastInputAt）。回调要极轻：mouseMove 等高频事件也会进来
     wc.on("input-event", (_e, inputEvent) => {
-      if (isGestureInput(inputEvent)) this.#lastInputAt = this.now();
+      if (!isGestureInput(inputEvent)) return;
+      this.#lastInputAt = this.now();
+      // 下载额度只认「激活」类输入（鼠标按下 / 触摸 / Enter / 空格），在表单里打字不给页面换额度
+      if (isDownloadActivationInput(inputEvent)) this.#downloadGrant.noteInput();
     });
 
     wc.on("did-start-navigation", (details) => {
@@ -1216,6 +1231,8 @@ export class BrowserTab {
       // 真实手势只对「当前文档」有效（与 Chrome 的 transient activation 一致）：跨文档导航后上一个页面里的点击不能再给新页面的 window.open 背书
       this.#lastGestureAt = 0;
       this.#lastInputAt = 0;
+      this.#downloadGrant.reset();
+      if (!/^about:blank(?:[?#]|$)/i.test(String(url ?? ""))) this.#pagesCommitted += 1;
       this.lastUrl = String(url ?? ""); // 页面自己 window.close() 后 url getter 已返回空串，日志里要留最后所在的页面
       this.lastStatus = typeof httpResponseCode === "number" && httpResponseCode > 0 ? httpResponseCode : null;
       this.refTable = null; // §3：该 tab 发生导航后旧 ref 全部失效
@@ -2135,6 +2152,10 @@ export class BrowserTab {
     }
     if (!evt || typeof evt !== "object") return;
     if (GESTURE_EVENT_TYPES.has(evt.type)) this.#lastGestureAt = this.now();
+    // 跨站 iframe（OOPIF，课件 / 文档常嵌在第三方域里）里的真实点击：点击被路由进子 frame，主 WebContents 的 input-event 看不到它——
+    // 录制器（只在 isTrusted 且此前有按下类输入时才外发，页面伪造不了）是它唯一的来源，补记一次下载额度。
+    // 只认子会话（sessionId 有值）：主 frame / 同进程 iframe 的点击已由 input-event 的 mouseDown 记过，这里再记会一次点击算两个额度
+    if (sessionId && evt.type === "click") this.#downloadGrant.noteInput();
     this.hooks.onRecorder({ ...evt, tabId: this.id });
   }
 
@@ -2149,6 +2170,26 @@ export class BrowserTab {
    */
   hadRecentTrustedInput(withinMs) {
     return this.#lastInputAt > 0 && this.now() - this.#lastInputAt <= withinMs;
+  }
+
+  /**
+   * 下载守卫：扣一个「真实输入额度」。最近 DOWNLOAD_INPUT_GRACE_MS 内有过真实按下（用户点击 / AI 的 CDP 点击 / 按键，页面脚本伪造不了）
+   * 且额度没用完 → true（扣 1）。will-download 里无论 hasUserGesture() 报什么都要问一次，让「一次按下最多换一个下载」成立
+   * （同步下载占掉额度后，同一次点击留下的第二个延迟下载就没得放行）；跨文档导航已清零。
+   * @returns {boolean}
+   */
+  takeDownloadInputGrant() {
+    return this.#downloadGrant.take();
+  }
+
+  /**
+   * 这个 tab 提交过真正的页面吗（about:blank 不算）？false = 从开出来到现在一直是空白页：
+   * 页面脚本 `window.open(下载URL)` / `a[target=_blank]` 开出的新标签，初始导航就是个附件（下载响应不提交导航）。
+   * 下载守卫据此决定能不能借 opener 的真实输入额度（加载过别的站点页面的新标签不借，免得它的脚本花掉 opener 的点击）。
+   * @returns {boolean}
+   */
+  get hasLoadedPage() {
+    return this.#pagesCommitted > 0;
   }
 
   /**

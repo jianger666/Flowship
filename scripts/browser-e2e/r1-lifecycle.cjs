@@ -3,7 +3,8 @@
  * R1 评审回归（真 Electron + 真 CDP + 真 IPC）：生命周期与「执行点」类修复，单测里只能用假对象验证的部分在这里落到真引擎上。
  *
  *   R1-09  页面 window.close()（点击触发 / 无手势自动）：不再 uncaughtException、tab 被摘掉、会话补空白页、状态可读、活动日志有记录
- *   R1-10  下载手势闸：AI 点击触发的下载放行；页面无手势自动下载被拦（不落盘、日志写「下载被拦截」）；点击后延迟触发的放行
+ *   R1-10  下载手势闸：AI 点击触发的下载放行；页面无手势自动下载被拦（不落盘、日志写「下载被拦截」、登记表里新增一条 blocked）；点击后延迟触发的放行
+ *          （点击 5 秒以后才发起的下载走「真实输入额度」，见 download-late.cjs）
  *   R1-33① URL 策略执行点（用真 createIsAppUrl）：直接导航 / 302 跳应用端口 / window.open 到应用端口 / 历史回退到「现在被禁」的页面
  *   R1-06  页面声明的 http favicon（指向应用端口）不会出现在 tab.favicon
  *   R1-08  标签页总数上限 20；页面脚本一次 window.open 多个，只放行窗口内前 3 个
@@ -260,13 +261,21 @@ const main = async () => {
   await call("navigate", { url: `${base}/dl-auto` });
   await sleep(1500);
   check("dl-auto-blocked-nofile", "页面无手势自动下载：被拦、不落盘", dlFiles().length === 1, dlFiles());
-  check("dl-auto-blocked-registry", "下载登记表里没有新增", (await listDl()).length === 1, (await listDl()).length);
+  // 2026-12-07 起被拦的下载以终态 blocked 进登记表（用户 / AI 都看得见原因）：新增恰好一条 blocked，没有新增 completed、没有落盘路径
+  const autoList = await listDl(); // 新→旧
+  check(
+    "dl-auto-blocked-registry",
+    "下载登记表里新增一条 blocked（无落盘路径、原因写明「再点一次」），没有新增 completed",
+    autoList.length === 2 && autoList[0].state === "blocked" && autoList[0].path === "" && /用户操作/.test(autoList[0].reason || "") && /再点一次/.test(autoList[0].reason || "") && autoList.filter((d) => d.state === "completed").length === 1,
+    autoList.map((d) => ({ state: d.state, path: d.path ? "(有路径)" : "", reason: d.reason })),
+  );
   const blockedLog = (await activity()).filter((e) => /下载被拦截/.test(e.summary));
   check("dl-auto-blocked-log", "活动日志写「下载被拦截」，带原因、不含 query 与目录", blockedLog.length >= 1 && !blockedLog.some((e) => e.summary.includes(DL) || /auto/.test(e.summary)), blockedLog.map((e) => e.summary));
 
   await call("navigate", { url: `${base}/dl-late` });
   await call("click", { ref: await refFor("延迟下载") });
-  const late = await call("downloads", { action: "wait", sinceId: dlOne.downloads[0].id, timeoutMs: 8000 });
+  // sinceId 取登记表里最新一条（含上面那条 blocked）：用更早的 id 会把已经终结的 blocked 当成「新下载已结束」，wait 立刻返回
+  const late = await call("downloads", { action: "wait", sinceId: autoList[0].id, timeoutMs: 8000 });
   check("dl-late-click-allowed", "点击后 1.2 秒才由页面脚本触发的下载：仍属用户手势，放行", late.downloads.length === 1 && late.downloads[0].state === "completed", late.downloads.map((d) => d.state));
 
   // ═══════════ R1-10 补测（评审打回①）：browser-initiated 的下载（navigate 直达附件 / target=_blank / window.open）═══════════

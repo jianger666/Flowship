@@ -418,6 +418,28 @@ const browserManager = createBrowserManager({
   getMainWindow: () => mainWindow,
   isAppUrl: createIsAppUrl(() => PORT),
   isTrustedIpcSender: (e, channel) => isTrustedIpcSender(e, channel ?? "browser:*"),
+  // 下载保存位置：放行的下载先弹系统保存框（挂主窗口、一定看得见）、用户确认后才开始下；取消返回空串 = 不下载。
+  // 同步版是刻意的：setSavePath 只能在 will-download 回调里调，走 Electron 默认保存框又会挂在隐藏的停车场窗口上（见 browser/index.mjs 的 deps 说明）
+  pickDownloadSavePath: ({ defaultPath }) => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    // 保存框是同步等的：主窗口最小化 / 不可见时先带到前台（评审 r65 P3-1），否则框挂在看不见的窗口上、应用像卡死还没有出路；
+    // 窗口本来就可见时不抢焦点（评审 r66 P3-2：用户正在别的软件里打字不能被打断，框挂在可见窗口上、切过来就能处理）
+    if (win) {
+      try {
+        if (win.isMinimized()) {
+          win.restore();
+          win.focus();
+        } else if (!win.isVisible()) {
+          win.show();
+          win.focus();
+        }
+      } catch {
+        /* 带前台失败不挡弹框 */
+      }
+    }
+    const opts = { title: "保存下载文件", defaultPath, buttonLabel: "下载", properties: ["createDirectory"] };
+    return win ? dialog.showSaveDialogSync(win, opts) : dialog.showSaveDialogSync(opts);
+  },
   // 电脑操作：desktop_* 请求经内置浏览器的 server 通道进来（hello-ack 里多报一个 desktop.v1 能力）；null = 不可用
   desktop: desktop?.manager ?? null,
   log,

@@ -911,7 +911,7 @@ const BrowserPanelInner = ({
             </Tooltip>
           )}
 
-          <BrowserDownloads taskId={taskId} downloads={downloads} />
+          <BrowserDownloads taskId={taskId} downloads={downloads} ready={!!state} />
 
           <IconButton
             label={picking ? "取消拾取元素" : "拾取元素"}

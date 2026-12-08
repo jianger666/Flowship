@@ -116,12 +116,15 @@ export interface DownloadInfo {
   fileName: string;
   path: string;
   url: string;
-  state: "progressing" | "completed" | "cancelled" | "interrupted";
+  /** blocked = 被下载策略拦下、根本没开始（没有落盘路径 / 进度）；其余是 Electron DownloadItem 的状态 */
+  state: "progressing" | "completed" | "cancelled" | "interrupted" | "blocked";
   receivedBytes: number;
   totalBytes: number;
   startedAt: number;
   endedAt?: number;
   tabId?: string;
+  /** state="blocked" 时的拦截原因（主进程写的固定文案，不含页面可控内容）；老壳 / 其他状态缺省 */
+  reason?: string;
 }
 
 /** 挂起中的 JS 对话框（契约 §14.1 对话框策略） */
@@ -184,7 +187,7 @@ export interface BrowserState {
   recent: ActivityEntry[];
   /** 挂起中的 JS 对话框（契约 §14.1）；老壳 / 没有时缺省或 null */
   dialog?: DialogInfo | null;
-  /** 最近 10 条下载（契约 §14.1）；老壳缺省 */
+  /** 状态推送的下载（契约 §14.1）：真实下载最新 10 条 + 被拦截最新 10 条、分开限条（评审 r64 P3-1）；老壳缺省 */
   downloads?: DownloadInfo[];
   /**
    * 主窗口此刻是否有系统焦点（BrowserWindow.isFocused()，焦点在原生浏览器视图里时也为 true；R1-35）。

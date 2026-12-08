@@ -2409,13 +2409,15 @@ describe("证据范围：Electron 版本钉子（R23-8）", () => {
    * 权限闸靠的几处行为是 Chromium / Electron 没有文档承诺的：检查处理器与 WebRTC 的 ICE 收集共用同一条媒体检查（回 true 就泄露真实 IP）、
    * PermissionStatus 没有变化通知（授予后不自己更新、要页面再 query 才更新）、跨站 iframe 里页内桩的安装时序、
    * CDP 新文档脚本的编号只在同一个调试会话内有效（detach → attach 后重新从 "1" 数，拿旧编号去摘会误摘新会话里同号的桩——tab 的 debuggerEpoch 与权限闸的 { id, epoch } 比对靠它）。
-   * 它们只在这个版本的真 Electron（macOS）上用 scripts/browser-e2e/r21-mic-prompt.cjs、cdp-script-ids.cjs 等脚本验证过。版本变了这条红 = 提醒「先重新验证、再改常量」，不是让你直接把常量改掉。
+   * 下载守卫（download-policy）同理：点击后才发起的下载靠「真实输入额度」放行，前提是 item.hasUserGesture() 的有效期约 5 秒、跨站 iframe 的输入不进主 frame 的 input-event、
+   * 内置 PDF 查看器工具栏的下载由子 frame 发起且恒为无手势——都是 Chromium 没承诺的行为（scripts/browser-e2e/download-late.cjs 钉着，BROWSER-AUTOMATION §25）。
+   * 它们只在这个版本的真 Electron（macOS）上用 scripts/browser-e2e/r21-mic-prompt.cjs、cdp-script-ids.cjs、download-late.cjs 等脚本验证过。版本变了这条红 = 提醒「先重新验证、再改常量」，不是让你直接把常量改掉。
    */
   const VERIFIED_ELECTRON_VERSION = "42.4.0";
   const HOW_TO_REVERIFY =
     "请先在 macOS 上用真 Electron 重跑 scripts/browser-e2e/r21-mic-prompt.cjs（唯一的哨兵：ICE 不泄露 / 桩时序 / 授予后状态的更新语义），" +
-    "再跑 r12-speaker-select.cjs、e2-p1-permissions-net.cjs、cdp-script-ids.cjs（页内脚本编号 / detach → attach / 崩溃重载语义：代数比对的前提）；全部通过（SKIP 要看原因，不算通过）后，把本测试里的 VERIFIED_ELECTRON_VERSION 改成新版本，" +
-    "并在 docs/BROWSER-AUTOMATION.md §19 记下新版本与结果（cdp-script-ids 的结果记在 §22.7）。";
+    "再跑 r12-speaker-select.cjs、e2-p1-permissions-net.cjs、cdp-script-ids.cjs（页内脚本编号 / detach → attach / 崩溃重载语义：代数比对的前提）、download-late.cjs（下载额度：hasUserGesture 的有效期 / 跨站 iframe 的输入路由 / PDF 查看器的下载路径）；全部通过（SKIP 要看原因，不算通过）后，把本测试里的 VERIFIED_ELECTRON_VERSION 改成新版本，" +
+    "并在 docs/BROWSER-AUTOMATION.md §19 记下新版本与结果（cdp-script-ids 的结果记在 §22.7，download-late 的结果记在 §25.3）。";
   /** 本机装的 electron 版本：没装（只跑服务端测试的 CI）= null；装了却读不出版本 = 直接抛（不静默当「没装」，P3-7） */
   const installed = (() => {
     try {
@@ -2444,13 +2446,13 @@ describe("证据范围：Electron 版本钉子（R23-8）", () => {
   it.skipIf(installed === null)("本机安装的 electron 与权限闸验证过的版本一致（没装 electron 时由上一条的锁文件判断兜底）", () => {
     expect(
       installed,
-      `本机 electron 是 ${installed}，而内置浏览器的权限闸（权限提示、麦克风 ICE 防泄露、页内查询桩、页内脚本的代数比对）只在 ${VERIFIED_ELECTRON_VERSION} 上验证过。${HOW_TO_REVERIFY}`,
+      `本机 electron 是 ${installed}，而内置浏览器的权限闸（权限提示、麦克风 ICE 防泄露、页内查询桩、页内脚本的代数比对）与下载守卫（点击额度）只在 ${VERIFIED_ELECTRON_VERSION} 上验证过。${HOW_TO_REVERIFY}`,
     ).toBe(VERIFIED_ELECTRON_VERSION);
   });
 
-  it("复验清单（HOW_TO_REVERIFY）：列出的脚本恰好是这四个、都真的在 scripts/browser-e2e/ 里，含 CDP 新文档脚本编号的哨兵 cdp-script-ids.cjs——升级 Electron 的红灯要提醒到它（评审 r60 P3-1）", () => {
+  it("复验清单（HOW_TO_REVERIFY）：列出的脚本恰好是这五个、都真的在 scripts/browser-e2e/ 里，含 CDP 新文档脚本编号的哨兵 cdp-script-ids.cjs（评审 r60 P3-1）与下载额度的哨兵 download-late.cjs——升级 Electron 的红灯要提醒到它们", () => {
     const listed = [...HOW_TO_REVERIFY.matchAll(/[\w-]+\.cjs/g)].map((m) => m[0]);
-    expect(listed).toEqual(["r21-mic-prompt.cjs", "r12-speaker-select.cjs", "e2-p1-permissions-net.cjs", "cdp-script-ids.cjs"]);
+    expect(listed).toEqual(["r21-mic-prompt.cjs", "r12-speaker-select.cjs", "e2-p1-permissions-net.cjs", "cdp-script-ids.cjs", "download-late.cjs"]);
     for (const f of listed) {
       expect(existsSync(new URL(`../scripts/browser-e2e/${f}`, import.meta.url)), `${f} 不在 scripts/browser-e2e/ 里（清单变成了死链）`).toBe(true);
     }

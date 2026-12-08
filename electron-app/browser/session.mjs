@@ -6,7 +6,7 @@
  *
  * 本文件刻意不 import electron：tab 工厂、窗口、拾取器都由 host 注入，状态机因此可以用假 tab + 假定时器直接单测。
  */
-import { createDownloadRegistry, STATE_DOWNLOADS } from "./downloads.mjs";
+import { createDownloadRegistry } from "./downloads.mjs";
 import { isIncognitoPartition, makeIncognitoPartition, nextIncognitoSeq } from "./incognito.mjs";
 import { decidePopup } from "./popup-policy.mjs";
 import { createPromptHub } from "./prompts.mjs";
@@ -502,7 +502,9 @@ export class BrowserSession {
               ? `开始下载：${fileName}`
               : state === "blocked"
                 ? `下载被拦截：${fileName}${reason ? `（${reason}）` : ""}`
-                : `下载未完成：${fileName}`;
+                : state === "cancelled"
+                  ? `下载已取消：${fileName}`
+                  : `下载未完成：${fileName}`;
         this.#logSystem({ kind: "download", tabId, url: tab?.url ?? "", summary });
         this.#changed();
       },
@@ -1318,8 +1320,8 @@ export class BrowserSession {
       recent: this.activityLog.recent(RECENT_COUNT).map((e) => ({ ...e })),
       // V5：当前激活 tab 挂起的 JS 对话框（没有为 null）；V4 的对话框条读它
       dialog: this.activeTab?.pendingDialog ? { ...this.activeTab.pendingDialog } : null,
-      // V3：最近 10 条下载（最新在前）；UI 的下载按钮 / 弹层读它
-      downloads: this.downloads.recent(STATE_DOWNLOADS),
+      // V3：状态推送的下载（最新在前；真实下载与 blocked 分开限条、互不挤占，评审 r64 P3-1）；UI 的下载按钮 / 弹层读它
+      downloads: this.downloads.recentForState(),
       // 契约 §15.1：等待用户处理的提示
       prompts: this.prompts.list(),
       // 增强包 E2 各模块的状态字段默认值（模块没贡献 = 没有这个东西）

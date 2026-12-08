@@ -60,7 +60,7 @@ import {
 } from "./network-render";
 import { keyTypesCharacter } from "./redact-args";
 import { parseScreenshotArgs, parseScrollArgs, renderLegend, renderUntilStable, UNTIL_STABLE_BRIDGE_TIMEOUT_MS, type UntilStableResult } from "./screenshot-scroll-args";
-import { EVALUATE_APPROVAL_WAIT_MS, WAITING_SLACK_MS } from "./approval-timeout";
+import { downloadSaveBridgeTimeoutMs, EVALUATE_APPROVAL_WAIT_MS, WAITING_SLACK_MS } from "./approval-timeout";
 import { getE2Tools } from "./tools-e2";
 import { renderInspectExtras, type InspectExtras } from "./inspect-render";
 import { redactSensitiveText } from "./redact-text";
@@ -572,7 +572,7 @@ const navigateTool: FlowshipToolDef = {
   name: "browser_navigate",
   label: "浏览器·打开网页",
   description:
-    "在内置浏览器里打开网址，或后退 / 前进 / 刷新（用 action）。打开后用 browser_snapshot 查看页面。",
+    "在内置浏览器里打开网址，或后退 / 前进 / 刷新（用 action）。打开后用 browser_snapshot 查看页面；直达文件 URL 会弹保存框等用户选位置，要等选完才返回，超时先查 browser_downloads、勿重复打开。",
   parameters: TBObject({
     url: TBOptional(TBString()),
     action: TBOptional(TBEnum(["back", "forward", "reload"])),
@@ -585,9 +585,10 @@ const navigateTool: FlowshipToolDef = {
     if (url) {
       return run<ActionResult & { status?: number | null }>(ctx, {
         op: "navigate",
-        // E2·P1：页面加载 30s + 认证 / 证书提示等用户处理最多再 60s（+ 加载宽限 15s）——桥的本地超时放宽到 100s，免得用户还在填密码这边先 TIMEOUT
+        // E2·P1：页面加载 30s + 认证 / 证书提示等用户处理最多再 60s（+ 加载宽限 15s）——桥的本地超时放宽到 100s，免得用户还在填密码这边先 TIMEOUT；
+        // r66：直达文件 URL 还会同步等用户在下载保存框里选位置（没有自己的超时），取两者较大的（现为选位置 315s，见 approval-timeout 的 DOWNLOAD_SAVE_DIALOG_WAIT_MS）
         args: { url, timeoutMs: 30_000 },
-        timeoutMs: NAVIGATE_BRIDGE_TIMEOUT_MS,
+        timeoutMs: Math.max(NAVIGATE_BRIDGE_TIMEOUT_MS, downloadSaveBridgeTimeoutMs()),
         render: (r, b) => {
           b.trusted(`已打开网址${r?.status ? `（HTTP ${r.status}）` : ""}。`);
           if (r) b.trusted(pageLine(r)).markUntrusted();
@@ -739,7 +740,7 @@ const clickTool: FlowshipToolDef = {
   name: "browser_click",
   label: "浏览器·点击",
   description:
-    "点击 browser_snapshot 里的某个元素（ref）。可选右键 / 中键 / 双击；modifiers 可带 Control / Meta / Shift / Alt（如 Meta 或 Control+点击链接 = 在新标签页打开）。",
+    "点击 browser_snapshot 里的某个元素（ref），可选右键 / 中键 / 双击，modifiers 可带 Control / Meta / Shift / Alt（如 Meta 或 Control+点击链接 = 在新标签页打开）。点下载按钮 / 链接会弹保存框等用户选位置，要等选完才返回（超时已放宽）；仍超时先查 browser_downloads、勿重复点击（会再弹框或下出两份）。",
   parameters: TBObject({
     ref: REF_SCHEMA,
     button: TBOptional(TBEnum(["left", "right", "middle"])),
@@ -753,6 +754,8 @@ const clickTool: FlowshipToolDef = {
     const modifiers = argModifiers(args);
     return run<ActionResult>(ctx, {
       op: "click",
+      // 点击可能触发下载保存框（同步等用户选位置，没有自己的超时）：本地超时放宽到选位置等待 + slack，见 approval-timeout 的 DOWNLOAD_SAVE_DIALOG_WAIT_MS（评审 r65 P2）
+      timeoutMs: downloadSaveBridgeTimeoutMs(),
       args: {
         ref,
         ...(button ? { button } : {}),
@@ -778,7 +781,7 @@ const hoverTool: FlowshipToolDef = {
 const typeTool: FlowshipToolDef = {
   name: "browser_type",
   label: "浏览器·输入文字",
-  description: "向输入框（ref）输入文字，默认先清空；submit=true 输入后按回车。密码框也可以直接输入（口令用用户给你的，别猜）。",
+  description: "向输入框（ref）输入文字，默认先清空；submit=true 输入后按回车（提交触发下载会弹保存框等选位置，超时先查 browser_downloads、勿重复提交）。密码框也可以直接输入（口令用用户给你的，别猜）。",
   parameters: TBObject({
     ref: REF_SCHEMA,
     text: TBString(),
@@ -803,7 +806,7 @@ const typeTool: FlowshipToolDef = {
 const pressKeyTool: FlowshipToolDef = {
   name: "browser_press_key",
   label: "浏览器·按键",
-  description: "按键或组合键，如 Enter、Escape、Control+a、Meta+Enter；可指定先聚焦某个元素（ref）。",
+  description: "按键或组合键，如 Enter、Escape、Control+a、Meta+Enter；可指定先聚焦某个元素（ref）；Enter 激活下载链接 / 提交表单触发下载会弹保存框等选位置，超时先查 browser_downloads、勿重复按键。",
   parameters: TBObject({ key: TBString(), ref: TBOptional(REF_SCHEMA) }),
   handler: guarded(async (args, ctx) => {
     const key = reqStr(args, "key");
@@ -1394,7 +1397,7 @@ const mouseTool: FlowshipToolDef = {
   name: "browser_mouse",
   label: "浏览器·鼠标",
   description:
-    "按视口 CSS 像素坐标操作鼠标（x、y 原点在视口左上角，与 browser_screenshot 结果里的「视口 W×H」同坐标系，越界报错；wheel 用 delta_y，正数向下；拖拽 = down → move → up）。仅在 canvas / 地图等无法用 ref 的场景用，日常用 browser_click / browser_scroll。",
+    "按视口 CSS 像素坐标操作鼠标（x、y 原点在视口左上角，与 browser_screenshot 结果里的「视口 W×H」同坐标系，越界报错；wheel 用 delta_y，正数向下；拖拽 = down → move → up）。仅在 canvas / 地图等无法用 ref 的场景用，日常用 browser_click / browser_scroll；坐标点击触发下载会弹保存框等选位置，超时先查 browser_downloads、勿重复点击。",
   parameters: TBObject({
     action: TBEnum([...MOUSE_ACTIONS]),
     x: TBNumber(),
@@ -1515,7 +1518,7 @@ const fillFormTool: FlowshipToolDef = {
   name: "browser_fill_form",
   label: "浏览器·填写表单",
   description:
-    "一次填多个表单字段（≤30）：文本 value、勾选 checked（状态不同才点）、原生下拉 values；submit_ref 可选（全部成功才点）；逐项返回成败。登录表单里的账号 / 密码框也可以直接填（口令用用户给你的，别猜；手里没有的凭据、短信验证码请用 browser_ask_user_to_act）。",
+    "一次填多个表单字段（≤30）：文本 value、勾选 checked（状态不同才点）、原生下拉 values；submit_ref 可选（全部成功才点）；逐项返回成败。登录表单里的账号 / 密码框也可以直接填（口令用用户给你的，别猜；手里没有的凭据、短信验证码请用 browser_ask_user_to_act）；提交触发下载会弹保存框等选位置，要等选完才返回，超时先查 browser_downloads、勿重填重交。",
   parameters: TBObject({
     fields: TBArray(
       TBObject({
@@ -1532,6 +1535,8 @@ const fillFormTool: FlowshipToolDef = {
     const submitRef = optRef(args, "submit_ref");
     return run<FillFormResult>(ctx, {
       op: "fill_form",
+      // 带提交才可能触发下载保存框（同步等用户选位置）：本地超时放宽，口径同 click（评审 r66 P2）；不提交的纯填写保持默认
+      ...(submitRef ? { timeoutMs: downloadSaveBridgeTimeoutMs() } : {}),
       args: { fields, ...(submitRef ? { submitRef } : {}) },
       render: (r, b) => renderFillForm(r, b, fields.length),
     });
@@ -1885,9 +1890,11 @@ export interface DownloadEntry {
   id: number;
   fileName: string;
   path: string;
-  state: "progressing" | "completed" | "cancelled" | "interrupted";
+  state: "progressing" | "completed" | "cancelled" | "interrupted" | "blocked";
   receivedBytes: number;
   totalBytes: number;
+  /** state=blocked 时的拦截原因（主进程写的固定文案）；老壳缺省 */
+  reason?: string;
 }
 
 const DOWNLOAD_STATE_ZH: Record<DownloadEntry["state"], string> = {
@@ -1895,10 +1902,17 @@ const DOWNLOAD_STATE_ZH: Record<DownloadEntry["state"], string> = {
   completed: "已完成",
   cancelled: "已取消",
   interrupted: "已中断",
+  blocked: "已拦截",
 };
 
-/** 一条下载的一行描述：#id 文件名 | 状态 | 大小 | 本机路径。文件名来自页面的下载响应，调用方要放进不可信块 */
+/**
+ * 一条下载的一行描述：#id 文件名 | 状态 | 大小 | 本机路径。文件名来自页面的下载响应，调用方要放进不可信块。
+ * 被拦截的（blocked）没有大小 / 路径：改写成 `#id 文件名 | 已拦截 | 原因：…`，让 AI 知道为什么没下载。
+ */
 export const renderDownloadLine = (d: DownloadEntry): string => {
+  if (d.state === "blocked") {
+    return `#${d.id} ${clipEntry(d.fileName, 120)} | ${DOWNLOAD_STATE_ZH.blocked} | 原因：${clipEntry(d.reason ?? "（未记录）", 300)}`;
+  }
   const pct =
     d.state === "progressing" && d.totalBytes > 0 ? `（${Math.min(100, Math.floor((d.receivedBytes / d.totalBytes) * 100))}%）` : "";
   const size = d.state === "completed" || d.totalBytes <= 0 ? formatBytes(d.receivedBytes) : `${formatBytes(d.receivedBytes)} / ${formatBytes(d.totalBytes)}`;
@@ -1909,7 +1923,7 @@ const downloadsTool: FlowshipToolDef = {
   name: "browser_downloads",
   label: "浏览器·下载",
   description:
-    "查看浏览器的下载记录（action=list），或点了下载按钮后等下载结束（action=wait：等 since_id 之后的下载全部结束，不给就等当前在途的）。文件存在本机下载目录，结果里给路径。",
+    "查看浏览器的下载记录（action=list），或点了下载按钮后等下载结束（action=wait：等 since_id 之后的下载全部结束，不给就等当前在途的）。放行的下载会弹保存框让用户选位置、确认才下（取消记已取消），文件存在所选位置、结果里给路径；browser_click 若超时，多半是用户还在框里（或刚确认），先用 action=list 确认、勿重复点击。",
   parameters: TBObject({
     action: TBEnum(["list", "wait"]),
     since_id: TBOptional(TBNumber({ description: "只关心 id 大于它的下载（取自上次结果里的 #id）" })),
@@ -1934,7 +1948,7 @@ const downloadsTool: FlowshipToolDef = {
           b.trusted(
             action === "list"
               ? "还没有任何下载记录。"
-              : "没有正在进行的下载（也没有 since_id 之后的新下载）。小文件可能已经下完了：用 action=list 看记录；list 里也没有的话，说明刚才的点击没有触发下载（也可能页面是在新标签页里直接打开了文件）。",
+              : "没有正在进行的下载（也没有 since_id 之后的新下载）。小文件可能已经下完了：用 action=list 看记录；list 里也没有的话，说明刚才的点击没有触发下载（也可能页面是在新标签页里直接打开了文件）。有的页面点击后要先生成 / 拉取文件，几秒甚至更久才开始下载：隔几秒再 list（或 wait 并传 since_id）确认一次，别马上重复点击，否则会下出重复的文件。",
           );
           return;
         }
@@ -1946,6 +1960,12 @@ const downloadsTool: FlowshipToolDef = {
           b.trusted("下载已全部结束：");
         }
         b.untrusted(truncateWithNote(lines.join("\n"), MAX_LOG_TEXT_CHARS).text);
+        // 被拦截的下载没有保存到本机：点了下载却「没东西」时，AI 靠这行知道是策略拦下的、该怎么办（原因文案在上面的行里）
+        if (list.some((d) => d.state === "blocked")) {
+          b.trusted(
+            "其中「已拦截」的下载被浏览器的下载策略拦下，没有保存到本机（原因见该行）。常见情形：页面没有任何点击就自动下载，或点击之后过了一分钟以上才开始下载；需要时重新点一次页面上的下载按钮，再 browser_downloads wait。",
+          );
+        }
         b.trusted(
           `路径是本机文件，可用读文件类工具查看，或在回复里告诉用户。只想等之后新出现的下载时，下次传 since_id=${maxId}。`,
         );

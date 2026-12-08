@@ -18,6 +18,14 @@
 
 /** 与主进程 evaluate-approval.mjs 的 `EVALUATE_PROMPT_TIMEOUT_MS` 一致（`tests/browser-r6-approval-timeout.test.ts` 对账） */
 export const EVALUATE_APPROVAL_WAIT_MS = 120_000;
+/**
+ * 下载保存框等用户选位置的等待（评审 r65 P2）：主进程的同步保存框没有自己的超时（用户不处理就一直等），
+ * 而 bridge 默认 60 秒会先把 `browser_click` 这次调用打成超时——框还在、用户确认后下载照常开始，AI 却以为点击失败、很可能再点一次下出两份。
+ * 给可能触发保存框的动作（click / 直达文件 URL 的 navigate / 带提交的 fill_form，评审 r65 P2 + r66 残余）留 5 分钟选位置时间
+ * （选位置比审批要点开目录慢慢挑，给得比审批的 120 秒宽）；超过仍超时，
+ * 工具说明会让 AI 先 `browser_downloads list` 确认、不要重复操作。代价与审批同理：这类动作在主进程真卡死时多等一会儿（评审 r66 P3-1，用户点停止仍立即生效）。
+ */
+export const DOWNLOAD_SAVE_DIALOG_WAIT_MS = 300_000;
 /** 本地超时要比对端自己的超时长一截，否则本地先炸、对端的语义（DENIED / matched:false …）就丢了 */
 export const WAITING_SLACK_MS = 15_000;
 /** 审批通过后动作自身的预算：创建 mock 规则（Fetch.enable ≤8s + 动作队列）/ 设条件断点（启用调试器 + setBreakpointByUrl） */
@@ -30,6 +38,9 @@ export const HEAP_SNAPSHOT_ACTION_BUDGET_MS = 180_000;
 /** 审批等待 + 动作预算 + slack */
 export const approvalBridgeTimeoutMs = (actionBudgetMs: number = APPROVAL_ACTION_BUDGET_MS): number =>
   EVALUATE_APPROVAL_WAIT_MS + Math.max(0, actionBudgetMs) + WAITING_SLACK_MS;
+
+/** 可能触发下载保存框的动作的本地超时：选位置等待 + slack（比对端久一点，语义同审批） */
+export const downloadSaveBridgeTimeoutMs = (): number => DOWNLOAD_SAVE_DIALOG_WAIT_MS + WAITING_SLACK_MS;
 
 /**
  * 「可能弹审批」的 action 的本地超时：总闸开着 → `undefined`（走 bridge 默认超时）；否则 {@link approvalBridgeTimeoutMs}。

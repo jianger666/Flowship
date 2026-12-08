@@ -80,7 +80,8 @@ const sameDownload = (a: DownloadInfo, b: DownloadInfo): boolean =>
   a.totalBytes === b.totalBytes &&
   a.startedAt === b.startedAt &&
   a.endedAt === b.endedAt &&
-  a.tabId === b.tabId;
+  a.tabId === b.tabId &&
+  a.reason === b.reason;
 
 /** 缺省（老壳）与空数组等价：都是「没有下载」 */
 const sameDownloads = (
