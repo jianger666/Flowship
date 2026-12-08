@@ -24,9 +24,26 @@
  * 静态 import 会把 `process.on` / `node:*` 一起拖进去刷警告。只在 nodejs
  * runtime 动态 import，Edge 编译顶层看不到那些 API。
  */
-export const register = (): void => {
+export const register = async (): Promise<void> => {
   // 只在 nodejs runtime 装：edge runtime 没有完整 process、也不跑 SDK
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
 
-  void import("./instrumentation-node").then((m) => m.registerNode());
+  // 数据导入的待生效替换（设置页「数据」卡安排的）必须赶在 registerNode 的任何启动读取之前：
+  // 它一加载就会读 config.json / 任务数据。替换只是两次改名很快；失败只记日志、用原数据启动。
+  // 逻辑在 data-import-apply（只用 Node 内置模块，不把打包库拖进启动图）；registerNode
+  // 保持同步实现（启动测试钉着它的同步契约），所以替换放在这里 await、它随后同步执行。
+  try {
+    const boot = await import("./lib/server/data-import-apply");
+    const applied = await boot.applyPendingImportOnBoot();
+    if (applied.applied) {
+      console.log(`[instrumentation] 数据导入已生效（导入前的旧数据备份在 ${applied.backupPath}）`);
+    }
+  } catch (err) {
+    console.error(
+      "[instrumentation] 数据导入生效检查失败（不阻断启动）：",
+      err instanceof Error ? err.message : err,
+    );
+  }
+  const m = await import("./instrumentation-node");
+  m.registerNode();
 };

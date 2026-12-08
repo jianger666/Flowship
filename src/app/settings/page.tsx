@@ -61,6 +61,7 @@ import {
   DefaultProviderSection,
 } from "@/components/settings/custom-provider-card";
 import { RepoCard } from "@/components/settings/repo-card";
+import { DataTransferCard } from "@/components/settings/data-transfer-card";
 import { GitLabSection } from "@/components/settings/git-card";
 import { PreferenceSections } from "@/components/settings/preference-card";
 import { BrowserSection } from "@/components/settings/browser-card";
@@ -83,6 +84,7 @@ const NAV_ITEMS: Array<{ focus: string; label: string }> = [
   { focus: "browser", label: "内置浏览器" },
   { focus: "computer-use", label: "电脑操作" },
   { focus: "repos", label: "仓库" },
+  { focus: "data", label: "数据" },
 ];
 
 // 旧 focus 值 → 新分组（全站 settingsUrl("api-key") 等旧跳转不断链）
@@ -658,6 +660,9 @@ const SettingsPage = () => {
             onCommit={handleReposCommit}
           />,
         )}
+
+        {/* ---- 数据：导出成 zip 搬到另一台电脑 / 导入后重启替换（导入安排在本卡里展示待生效状态） ---- */}
+        {wrapCard("data", <DataTransferCard />)}
           </>
         )}
       </div>
