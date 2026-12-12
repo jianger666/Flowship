@@ -23,6 +23,13 @@ import {
   interruptWaits,
 } from "@/lib/server/session-wait";
 
+// 「答完保持连接」挂住前要看一眼 chat 队列（队首是别人的内容时不能绕过中途标记直送）。
+// 真实实现在 chat-runner（依赖太重），这里只钉 handler 的两个分支。
+const { takeQueuedTextForKeepAlive } = vi.hoisted(() => ({
+  takeQueuedTextForKeepAlive: vi.fn<() => Promise<unknown>>(async () => null),
+}));
+vi.mock("@/lib/server/chat-runner", () => ({ takeQueuedTextForKeepAlive }));
+
 const waitDef = flowShipTools.find((t) => t.name === WAIT_TOOL_NAME)!;
 
 const textOf = (r: { content: Array<{ type: string; text?: string }> }): string =>
@@ -74,13 +81,18 @@ describe("wait 工具定义", () => {
     expect(d).toContain("立刻结束本轮");
   });
 
-  it("schema：seconds 必填、reason 可选", () => {
+  it("schema：seconds / reason / until_message 都是可选（until_message 模式不需要秒数）", () => {
     const schema = JSON.parse(JSON.stringify(waitDef.parameters)) as {
       required?: string[];
       properties: Record<string, unknown>;
     };
-    expect(Object.keys(schema.properties).sort()).toEqual(["reason", "seconds"]);
-    expect(schema.required).toEqual(["seconds"]);
+    expect(Object.keys(schema.properties).sort()).toEqual([
+      "reason",
+      "seconds",
+      "until_message",
+    ]);
+    // 两个模式各要一个：普通模式靠 handler 报用法错误，不靠 schema 必填（否则 keepalive 模式永远传不进）
+    expect(schema.required ?? []).not.toContain("seconds");
   });
 });
 
@@ -252,5 +264,34 @@ describe("pi 适配：execute 第三位 signal 与 taskId 必须透传（源码�
     expect(block).toMatch(/signal\?: AbortSignal/);
     expect(block).toMatch(/\.\.\.\(taskId \? \{ taskId \} : \{\}\)/);
     expect(block).toMatch(/\.\.\.\(signal \? \{ signal \} : \{\}\)/);
+  });
+});
+
+describe("wait(until_message)：队列分支（保活挂住前先看一眼 chat 队列）", () => {
+  it("队首有排队消息 → 直接当 [WAIT_MESSAGE] 返回、不挂住", async () => {
+    takeQueuedTextForKeepAlive.mockResolvedValueOnce({ kind: "text", text: "帮我把首页改蓝" });
+    const t = textOf(await waitDef.handler({ until_message: true }, "tok", { taskId: "tq1" }));
+    expect(t).toMatch(/^\[WAIT_MESSAGE\]/);
+    expect(t).toContain("帮我把首页改蓝");
+    expect(activeWaitCount("tq1")).toBe(0);
+  });
+
+  it("队首是别人的内容（不能绕过中途标记）→ [WAIT_SKIPPED]：结束保持连接，让队列带标记按序送出", async () => {
+    takeQueuedTextForKeepAlive.mockResolvedValueOnce({ kind: "defer_to_flush" });
+    const t = textOf(await waitDef.handler({ until_message: true }, "tok", { taskId: "tq2" }));
+    expect(t).toMatch(/^\[WAIT_SKIPPED\]/);
+    expect(t).toContain("**不要**再调一次 wait");
+    expect(activeWaitCount("tq2")).toBe(0);
+  });
+
+  it("队里没有东西 → 照常挂住等消息（返回 WAIT_MESSAGE 后不再占用等待表）", async () => {
+    const p = waitDef.handler({ until_message: true }, "tok", { taskId: "tq3" });
+    // 动态 import 那一跳要几个宏任务才轮到 runWait（fake timers 下要显式推进）
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activeWaitCount("tq3")).toBe(1);
+    interruptWaits("tq3", "steer", { message: "新消息" });
+    const t = textOf(await p);
+    expect(t).toMatch(/^\[WAIT_MESSAGE\]/);
+    expect(t).toContain("新消息");
   });
 });

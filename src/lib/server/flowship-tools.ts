@@ -65,12 +65,14 @@ import {
 import { cancelSchedule, createSchedule, readSchedules } from "./schedule-store";
 import { createCustomAction, getCustomAction, listCustomActions } from "./custom-action-fs";
 import {
+  WAIT_KEEPALIVE_MAX_MS,
   WAIT_MAX_SECONDS,
   WAIT_MIN_SECONDS,
   formatWaitResult,
   normalizeWaitSeconds,
   runWait,
 } from "./session-wait";
+import { keepAliveEnabledNow } from "./keep-alive";
 import { getAppSkillsDir } from "./skills-loader";
 import {
   ADVANCE_CHAIN_ACTIONS,
@@ -890,25 +892,75 @@ const waitDef: FlowshipToolDef = {
   label: "等待一段时间",
   description: [
     "等待一段时间再继续。需要等外部的事（后台命令跑完、CI / 流水线、文件生成、接口限流冷却、让某个服务先起来……）时用本工具——不要用 shell 的 `sleep`，也不要用 SDK 自带的 await / sleep：本工具在界面上会显示已等时长和原因、用户能随时「跳过等待」；停止任务、用户点「立即发送」插话、后台子代理交回结果也会让它提前返回（用户用普通发送排进队列的消息要等这一轮结束才会送达，不会唤醒它）。",
-    `入参：seconds（${WAIT_MIN_SECONDS}–${WAIT_MAX_SECONDS}，必填）；reason（一句话说明在等什么，会显示给用户，强烈建议填）。`,
+    `入参：seconds（${WAIT_MIN_SECONDS}–${WAIT_MAX_SECONDS} 秒；普通等待时必填，until_message 模式不需要）；reason（一句话说明在等什么，会显示给用户，强烈建议填）。`,
     "它只是睡觉：**不会替你检查**要等的事是否完成。醒来后你自己去确认；没好再决定要不要继续等，间隔适当拉长（几十秒到几分钟），别每隔几秒就轮询一次。",
     "别拿它空等：手头能做的先做完再等；等用户回答用 `ask_user`、等用户下一步直接正常结束本轮，都不用 `wait`；交卷（拿到 [SUBMITTED]）之后不要再调。",
-    "返回以 [WAIT_DONE]（等够了）/ [WAIT_SKIPPED]（用户不想再等——不代表要等的事已完成，仍要自己确认）/ [WAIT_INTERRUPTED]（有新消息：用户插话或后台子代理交回结果）/ [WAIT_CANCELLED]（任务被停止——立刻结束本轮、不再调任何工具）开头；后三种按返回文案里的指示做，不要不管不顾地再睡一遍。",
+    "**特殊情况 `until_message=true`（答完保持连接）**：系统提示里要求「保持连接」时用。此时不用传 seconds（传了也被忽略），调用后不按对话次数封顶地挂着，直到用户下一条消息到达——返回以 [WAIT_MESSAGE] 开头、正文就是用户这条消息，直接接着回答它；回答完按返回文案的指示决定要不要再挂（开关被关掉时会让你正常结束）。挂满 " +
+      `${WAIT_KEEPALIVE_MAX_MS / 60_000} 分钟没新消息会自然结束（[WAIT_DONE]）。没有要求保持连接时**不要**用这个参数：它会让本轮一直不结束。`,
+    "返回以 [WAIT_DONE]（等够了）/ [WAIT_MESSAGE]（用户下一条消息到了，正文见下）/ [WAIT_SKIPPED]（用户不想再等——不代表要等的事已完成，仍要自己确认）/ [WAIT_INTERRUPTED]（有新消息：用户插话或后台子代理交回结果）/ [WAIT_CANCELLED]（任务被停止——立刻结束本轮、不再调任何工具）开头；后四种按返回文案里的指示做，不要不管不顾地再睡一遍。",
   ].join("\n"),
   parameters: TBObject({
-    seconds: TBNumber(),
+    seconds: TBOptional(TBNumber()),
     reason: TBOptional(TBString()),
+    until_message: TBOptional(TBBoolean()),
   }),
   handler: async (args, _callerToken, ctx) => {
     // 不校验 callerToken：本工具没有 task_id 入参、也没有任何副作用（只是睡觉），
     // 被新 agent 接管后旧 agent 的等待最多白睡到自己的定时器 / 停止时被唤醒
+    const reason = str(args.reason).trim().slice(0, WAIT_REASON_MAX);
+    // 答完保持连接：不设上限地等下一条用户消息（见 session-wait 头注释）
+    if (args.until_message === true) {
+      // 挂住前先看一眼队列：用户也可能是 AI 还在回答时发的（那时只能入队）——
+      // 那条消息若就这么留在队里，就要等一个永不结束的轮次。取一条当作「下一条消息」直接返回。
+      // 动态 import：chat-runner 反向依赖本文件，静态 import 会成环
+      let queued: Awaited<
+        ReturnType<
+          typeof import("./chat-runner")["takeQueuedTextForKeepAlive"]
+        >
+      > = null;
+      if (ctx?.taskId) {
+        try {
+          const { takeQueuedTextForKeepAlive } = await import("./chat-runner");
+          queued = await takeQueuedTextForKeepAlive(ctx.taskId);
+        } catch (err) {
+          console.warn("[wait] keepalive 取队列消息失败:", err);
+        }
+      }
+      if (queued?.kind === "text") {
+        return text(
+          formatWaitResult(
+            { status: "message", elapsedMs: 0, plannedMs: null, message: queued.text },
+            { reason, keepAliveNext: keepAliveEnabledNow() },
+          ),
+        );
+      }
+      if (queued?.kind === "defer_to_flush") {
+        // 队首是「别人的内容」：不能绕过中途标记直接喂给模型 → 结束保持连接，让本轮收尾后由队列按序送出
+        return text(
+          formatWaitResult(
+            { status: "skip", elapsedMs: 0, plannedMs: null },
+            { reason },
+          ),
+        );
+      }
+      const outcome = await runWait({
+        key: ctx?.taskId,
+        scope: ctx?.scope,
+        plannedMs: 0,
+        untilMessage: true,
+        signal: ctx?.signal,
+      });
+      // 文案在唤醒那一刻生成，按**当时**的开关决定要不要再挂（用户中途关掉就不该无限续下去）
+      return text(
+        formatWaitResult(outcome, { reason, keepAliveNext: keepAliveEnabledNow() }),
+      );
+    }
     const norm = normalizeWaitSeconds(args.seconds);
     if (!norm) {
       return text(
-        `参数错误：seconds 必须是 ${WAIT_MIN_SECONDS}–${WAIT_MAX_SECONDS} 之间的数字（秒）。`,
+        `参数错误：seconds 必须是 ${WAIT_MIN_SECONDS}–${WAIT_MAX_SECONDS} 之间的数字（秒）；要等用户下一条消息请传 until_message=true。`,
       );
     }
-    const reason = str(args.reason).trim().slice(0, WAIT_REASON_MAX);
     const outcome = await runWait({
       key: ctx?.taskId,
       scope: ctx?.scope,
@@ -1307,6 +1359,9 @@ const setOwnerNoteDef: FlowshipToolDef = {
       if (!updated) {
         return text(JSON.stringify({ ok: false, error: "任务不存在" }));
       }
+      // 备注写盘后**不需要**去动会话的文档签名：`contextDocsSignature` 本来就排除「所有者备注」
+      //（见 context-docs-signature.ts 文件头），所以 AI 自己写备注不会让下一句 chat 消息重建会话。
+      // 也不用「就地刷签名」绕：签名不携带「是谁改的」，无条件覆盖会把期间并发的第三方文档改动一并吞掉（评审 P3）。
       return text(JSON.stringify({ ok: true, note: content || null }));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

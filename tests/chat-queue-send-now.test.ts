@@ -3,6 +3,12 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
+// 「答完保持连接」开关：默认关（多数用例与它无关），需要时在用例里打开
+const { keepAliveEnabledNow } = vi.hoisted(() => ({
+  keepAliveEnabledNow: vi.fn(() => false),
+}));
+vi.mock("@/lib/server/keep-alive", () => ({ keepAliveEnabledNow }));
+
 import type { QueuedChatMsg } from "@/lib/server/chat-queue";
 import {
   sendQueuedChatMessageNow,
@@ -520,6 +526,8 @@ describe("sendQueuedChatMessageNow · steer 插话路径", () => {
     expect(prompt).toContain("/tmp/a.png");
     expect(prompt).toContain("[ATTACHED_PATHS]");
     expect(prompt).toContain("/tmp/b.txt");
+    // 开关关着：不带保活段（与普通 send 同口径）
+    expect(prompt).not.toContain("答完保持连接");
     // 其余排队原样保留（不像打断重发那样重新编排）
     expect(queue.listQueuedChatMessages(tid).map((m) => m.itemId)).toEqual([
       "cq_a",
@@ -870,5 +878,56 @@ describe("sendQueuedChatMessageNow · steer 插话路径", () => {
     );
     expect(queue.isMessageHandedOff(tid, "cq_target")).toBe(true);
     queue.clearChatQueue(tid);
+  });
+});
+
+describe("「立即发送」的正文与普通 send 同口径：保活开着时也带那一段", () => {
+  it("keepAlive 开 → steer 的 prompt 以保活段收尾（否则插话后保活断一次）", async () => {
+    const { keepAliveSection } = await import("@/lib/server/turn-discipline");
+    keepAliveEnabledNow.mockReturnValue(true);
+    try {
+      const queue = await import("@/lib/server/chat-queue");
+      const tid = `cq_ka_${Date.now()}`;
+      queue.clearChatQueue(tid);
+      queue.enqueueChatMessage(tid, {
+        itemId: "cq_ka_target",
+        agentText: "插话内容",
+        displayText: "插话内容",
+        enqueuedAt: Date.now(),
+      });
+      const task = makeTask(tid);
+      const steer = vi.fn(async (_id: string, prompt: string) => {
+        void prompt;
+        return "delivered" as const;
+      });
+      const steerDeps = {
+        canSteer: vi.fn(() => true),
+        flushAssistant: vi.fn(async () => {}),
+        persistReply: vi.fn(async () => {
+          queue.markMessagePersisted(tid, "cq_ka_target");
+          return { ok: true as const };
+        }),
+        steer,
+        isRunActive: vi.fn(() => true),
+        hasSession: vi.fn(() => true),
+        flushQueue: vi.fn(async () => {}),
+      };
+      const deps: SendNowDeps = {
+        getTask: vi.fn(async () => task),
+        take: queue.takeQueuedChatMessage,
+        stop: vi.fn(async () => ({ hadAgent: true, task })),
+        start: vi.fn(async () => new Response("{}", { status: 202 })),
+        steer: steerDeps,
+      } as unknown as SendNowDeps;
+
+      const res = await sendQueuedChatMessageNow(tid, "cq_ka_target", validBoot, deps);
+      expect(res.status).toBe(202);
+      const prompt = steer.mock.calls[0]?.[1] ?? "";
+      expect(prompt).toContain("插话内容");
+      expect(prompt.trimEnd().endsWith(keepAliveSection())).toBe(true);
+      queue.clearChatQueue(tid);
+    } finally {
+      keepAliveEnabledNow.mockReturnValue(false);
+    }
   });
 });

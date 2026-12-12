@@ -518,7 +518,9 @@ describe("接线与模板", () => {
     const at = src.indexOf("const initialPrompt = buildInitialPrompt(");
     expect(at).toBeGreaterThan(0);
     const call = src.slice(at, at + 700);
-    expect(call).toMatch(/companyEnvBriefSection,\s*isCursorProvider\(providerId\),\s*historyInject,\s*\)/);
+    expect(call).toMatch(
+      /companyEnvBriefSection,\s*isCursorProvider\(providerId\),\s*historyInject,\s*[^\n]*\s*,?\s*\)/, 
+    );
     expect(call).not.toMatch(/!\s*isCursorProvider\(/);
   });
 

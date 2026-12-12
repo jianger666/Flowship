@@ -25,11 +25,12 @@ import type { ClaimHandle } from "./action-side-effects";
 import type { TaskOwnershipState } from "./task-op";
 import type { TalkQueueItem } from "@/lib/talk-queue";
 import type { SteerableRun } from "./steer-race";
+import { truncatedSuffix } from "@/lib/text-truncate";
 
 // ----------------- 工具截断 -----------------
 
 export const truncate = (s: string, max = 500): string =>
-  s.length <= max ? s : `${s.slice(0, max)}…(truncated ${s.length - max} chars)`;
+  s.length <= max ? s : `${s.slice(0, max)}${truncatedSuffix(s.length - max)}`;
 
 export const stringifyMeta = (v: unknown): string => {
   if (v == null) return "";

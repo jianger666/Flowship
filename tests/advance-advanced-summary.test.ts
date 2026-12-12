@@ -4,10 +4,11 @@
  *
  * 钉死的口径：
  *  - 没选中 action → 无适用项（整区不渲染、不出空折叠）；removeSourceBranch 只在 ship 出现
- *  - 摘要顺序固定：续用 → 提供方 → 模型 → 删源分支
- *  - 强调（emphasized）：续用偏离设置页默认（双向）、模型 / 思考档偏离打开瞬间默认、没选模型、
+ *  - 摘要顺序固定：提供方 → 模型 → 删源分支
+ *  - 强调（emphasized）：模型 / 思考档偏离打开瞬间默认、没选模型、
  *    弹窗内换了提供方、开了「合并后删源分支」（不看默认值，不可逆倾向每次都标）
- *  - 续用时不列提供方 / 模型（续接旧会话不能换模型，列出来反而误导）
+ *  - 「续用当前 Agent」开关已退役（同一会话不断改由「答完保持连接」承担，每个 action 一律起新会话），
+ *    所以不再有「续用 / 新 agent」段
  */
 import { describe, expect, it } from "vitest";
 
@@ -22,11 +23,9 @@ import type { ActionType } from "@/lib/types";
 
 const ALL_ACTIONS: ActionType[] = ["plan", "build", "review", "ship", "dev", "custom"];
 
-/** 默认形态：review、新 agent、模型 = 打开瞬间默认、没换提供方、保留源分支 */
+/** 默认形态：review、模型 = 打开瞬间默认、没换提供方、保留源分支 */
 const input = (over: Partial<AdvancedSummaryInput> = {}): AdvancedSummaryInput => ({
   actionType: "review",
-  reuseAgent: false,
-  reuseAgentDefault: false,
   providerChanged: false,
   providerLabel: "",
   model: { id: "sonnet-5" },
@@ -74,16 +73,16 @@ describe("buildAdvancedSummary：文案", () => {
     expect(buildAdvancedSummary(input({ actionType: null }))).toEqual([]);
   });
 
-  it("review 默认：新 agent + 模型，没有删源分支段，且全部不强调", () => {
+  it("review 默认：只有模型段，没有删源分支段，且全部不强调", () => {
     const segs = buildAdvancedSummary(input());
-    expect(segs.map((s) => s.key)).toEqual(["reuse", "model"]);
-    expect(segs.map((s) => s.text)).toEqual(["新 agent", "sonnet-5"]);
+    expect(segs.map((s) => s.key)).toEqual(["model"]);
+    expect(segs.map((s) => s.text)).toEqual(["sonnet-5"]);
     expect(segs.every((s) => !s.emphasized)).toBe(true);
   });
 
   it("ship 默认：多出「合并后保留源分支」，仍不强调", () => {
     const segs = buildAdvancedSummary(input({ actionType: "ship" }));
-    expect(segs.map((s) => s.text)).toEqual(["新 agent", "sonnet-5", "合并后保留源分支"]);
+    expect(segs.map((s) => s.text)).toEqual(["sonnet-5", "合并后保留源分支"]);
     expect(segs.every((s) => !s.emphasized)).toBe(true);
   });
 
@@ -95,27 +94,14 @@ describe("buildAdvancedSummary：文案", () => {
   });
 
   it("模型带思考档：「模型（档位）」", () => {
-    expect(texts({ thinkingLabel: "high" })).toEqual(["新 agent", "sonnet-5（high）"]);
+    expect(texts({ thinkingLabel: "high" })).toEqual(["sonnet-5（high）"]);
     // 空白档位当没有
-    expect(texts({ thinkingLabel: "  " })).toEqual(["新 agent", "sonnet-5"]);
+    expect(texts({ thinkingLabel: "  " })).toEqual(["sonnet-5"]);
   });
 
   it("modelLabel 为空串时回退用模型 id（列表没拉到、没有展示名）", () => {
     expect(texts({ modelLabel: "", model: { id: "raw-id" }, defaultModel: { id: "raw-id" } })).toEqual([
-      "新 agent",
       "raw-id",
-    ]);
-  });
-
-  it("续用：只剩「续用当前 agent」（续接旧会话不能换模型，不列模型 / 提供方）", () => {
-    const segs = buildAdvancedSummary(input({ reuseAgent: true, reuseAgentDefault: true }));
-    expect(segs.map((s) => s.text)).toEqual(["续用当前 agent"]);
-  });
-
-  it("续用 + ship：续用 / 删源分支两段", () => {
-    expect(texts({ actionType: "ship", reuseAgent: true, reuseAgentDefault: true })).toEqual([
-      "续用当前 agent",
-      "合并后保留源分支",
     ]);
   });
 
@@ -128,8 +114,8 @@ describe("buildAdvancedSummary：文案", () => {
         modelLabel: "deepseek-chat",
       }),
     );
-    expect(segs.map((s) => s.key)).toEqual(["reuse", "provider", "model"]);
-    expect(segs.map((s) => s.text)).toEqual(["新 agent", "提供方 DeepSeek", "deepseek-chat"]);
+    expect(segs.map((s) => s.key)).toEqual(["provider", "model"]);
+    expect(segs.map((s) => s.text)).toEqual(["提供方 DeepSeek", "deepseek-chat"]);
   });
 
   it("提供方名过长截断（自建提供方名字不受控，摘要挤在一行里）", () => {
@@ -142,7 +128,6 @@ describe("buildAdvancedSummary：文案", () => {
 
   it("没换提供方时不出现提供方段（providerLabel 传什么都不影响）", () => {
     expect(buildAdvancedSummary(input({ providerChanged: false, providerLabel: "DeepSeek" })).map((s) => s.key)).toEqual([
-      "reuse",
       "model",
     ]);
   });
@@ -150,8 +135,8 @@ describe("buildAdvancedSummary：文案", () => {
   it("没选模型：「未选模型」，不管 modelLabel / thinkingLabel 传了什么", () => {
     expect(
       texts({ model: { id: "" }, defaultModel: { id: "" }, modelLabel: "x", thinkingLabel: "high" }),
-    ).toEqual(["新 agent", "未选模型"]);
-    expect(texts({ model: { id: "  " }, defaultModel: { id: "" } })).toEqual(["新 agent", "未选模型"]);
+    ).toEqual(["未选模型"]);
+    expect(texts({ model: { id: "  " }, defaultModel: { id: "" } })).toEqual(["未选模型"]);
   });
 });
 
@@ -159,15 +144,6 @@ describe("buildAdvancedSummary：强调（偏离默认 / 不可逆倾向）", ()
   it("全是默认值：没有任何强调", () => {
     expect(emphasizedKeys()).toEqual([]);
     expect(emphasizedKeys({ actionType: "ship" })).toEqual([]);
-  });
-
-  it("续用与设置页默认不同：强调（双向——默认续用时改成新 agent 也标）", () => {
-    expect(emphasizedKeys({ reuseAgent: true, reuseAgentDefault: false })).toEqual(["reuse"]);
-    expect(emphasizedKeys({ reuseAgent: false, reuseAgentDefault: true })).toEqual(["reuse"]);
-  });
-
-  it("续用与默认一致（设置页默认就是续用）：不强调", () => {
-    expect(emphasizedKeys({ reuseAgent: true, reuseAgentDefault: true })).toEqual([]);
   });
 
   it("模型换了 id：强调模型段", () => {
@@ -219,27 +195,19 @@ describe("buildAdvancedSummary：强调（偏离默认 / 不可逆倾向）", ()
     expect(
       emphasizedKeys({
         actionType: "ship",
-        reuseAgent: false,
-        reuseAgentDefault: true,
         model: { id: "opus-4" },
         modelLabel: "opus-4",
         removeSourceBranch: true,
       }),
-    ).toEqual(["reuse", "model", "removeSource"]);
+    ).toEqual(["model", "removeSource"]);
   });
 });
 
 describe("formatAdvancedSummary：纯文本形态", () => {
-  it("需求里的示例：高级 · 新 agent · sonnet-5 · 合并后保留源分支", () => {
+  it("需求里的示例：高级 · sonnet-5 · 合并后保留源分支", () => {
     expect(formatAdvancedSummary(buildAdvancedSummary(input({ actionType: "ship" })))).toBe(
-      "高级 · 新 agent · sonnet-5 · 合并后保留源分支",
+      "高级 · sonnet-5 · 合并后保留源分支",
     );
-  });
-
-  it("续用：高级 · 续用当前 agent", () => {
-    expect(
-      formatAdvancedSummary(buildAdvancedSummary(input({ reuseAgent: true, reuseAgentDefault: true }))),
-    ).toBe("高级 · 续用当前 agent");
   });
 
   it("空摘要只剩「高级」", () => {

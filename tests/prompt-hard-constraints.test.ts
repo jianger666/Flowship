@@ -18,7 +18,11 @@ import { describe, expect, it } from "vitest";
 
 import { planBranchesForBuild } from "@/lib/server/action-gates";
 import { buildNotifyTestersResult, flowShipTools } from "@/lib/server/flowship-tools";
-import { buildNextActionDirective } from "@/lib/server/task-prompts";
+import {
+  ACTION_TURN_NO_KEEPALIVE_LINE,
+  buildNextActionDirective,
+  buildResumeActionInstruction,
+} from "@/lib/server/task-prompts";
 import type { ActionRecord, Task } from "@/lib/types";
 
 const read = (rel: string): string => readFileSync(path.join(process.cwd(), rel), "utf8");
@@ -130,6 +134,28 @@ describe("工具描述 / 动态指令里的硬约束", () => {
     expect(direct).toContain("不创建 / 不重置任何本地 dev 分支");
   });
 
+  it("「答完保持连接」段在 chat / task 两条注入链都接上了（单一源 keepAliveSection）", () => {
+    expect(read("src/lib/server/chat-runner.ts")).toContain("keepAliveSection()");
+    expect(read("src/lib/server/task-question-inject.ts")).toContain("keepAliveSection()");
+    expect(read("src/lib/server/turn-discipline.ts")).toContain("wait(until_message=true)");
+  });
+
+  it("action 轮明确不许挂 wait(until_message=true)：保持连接只用于对话轮，否则这一轮永不收尾、推进卡死", () => {
+    for (const mode of ["direct", "mr"] as const) {
+      const text = buildNextActionDirective({ action: devAction(mode), userInstruction: "改个按钮" });
+      expect(text, mode).toContain(ACTION_TURN_NO_KEEPALIVE_LINE);
+      expect(text).toContain("不要**调 `wait(until_message=true)`");
+    }
+    // 续接中断的 action 也是 action 轮，同样不许挂
+    const resume = buildResumeActionInstruction(
+      { id: "t_1", title: "t", repoPaths: [] } as unknown as Task,
+      { id: "act_1", type: "build", status: "error", n: 1, userInstruction: "", artifactPath: null, startedAt: 1, endedAt: null } as unknown as ActionRecord,
+      [],
+      "接着做",
+    );
+    expect(resume).toContain(ACTION_TURN_NO_KEEPALIVE_LINE);
+  });
+
   it("build 的 checkout 引导：失败 / 工作区脏时不许自己 force / reset（脚本 echo 里没这句，就近补在 hint 里）", () => {
     const task = {
       id: "t_1",
@@ -145,5 +171,126 @@ describe("工具描述 / 动态指令里的硬约束", () => {
     expect(plan).not.toBeNull();
     expect(plan!.promptHint).toContain("不要自己 force / reset");
     expect(plan!.promptHint).toContain("ask_user");
+  });
+});
+
+describe("保活段的**位置**：必须压在 recency 钉之后（评审 P2）", () => {
+  const task = {
+    id: "t_keepalive_order",
+    title: "保活顺序",
+    mode: "chat",
+    repoStatus: "developing",
+    runStatus: "idle",
+    currentActionId: null,
+    actions: [],
+    mrs: [],
+    repoPaths: [],
+    createdAt: 1,
+    updatedAt: 1,
+    events: [],
+  } as unknown as Task;
+
+  const build = async (keepAlive: boolean): Promise<string> => {
+    const { __buildChatInitialPromptForTest } = await import(
+      "@/lib/server/chat-runner"
+    );
+    return __buildChatInitialPromptForTest(
+      task,
+      [],
+      "（用户规则占位）",
+      { text: "帮我把首页改蓝" },
+      "",
+      "",
+      "",
+      "",
+      true,
+      { turns: [], truncated: false },
+      keepAlive,
+    );
+  };
+
+  it("keepAlive=true：保活段在 recency 钉之后，且是整份 prompt 的最后一段", async () => {
+    const { keepAliveSection } = await import("@/lib/server/turn-discipline");
+    const p = await build(true);
+    const pinAt = p.indexOf("把给用户的**完整答案直接写出来**");
+    const kaAt = p.indexOf(keepAliveSection());
+    expect(pinAt).toBeGreaterThan(0);
+    expect(kaAt).toBeGreaterThan(pinAt);
+    // 最后一段 = 保活段（末尾只有空白）
+    expect(p.slice(kaAt + keepAliveSection().length).trim()).toBe("");
+  });
+
+  it("keepAlive=true：钉子本身也改口（不再要求「说完自然结束回复」）", async () => {
+    const p = await build(true);
+    const pinLine = p
+      .split("\n")
+      .find((l) => l.includes("把给用户的**完整答案直接写出来**"))!;
+    expect(pinLine).toContain("wait(until_message=true)");
+    expect(pinLine).not.toContain("说完自然结束回复");
+  });
+
+  it("keepAlive=false：钉子保持原样、且整份 prompt 不含保活段", async () => {
+    const { keepAliveSection } = await import("@/lib/server/turn-discipline");
+    const p = await build(false);
+    const pinLine = p
+      .split("\n")
+      .find((l) => l.includes("把给用户的**完整答案直接写出来**"))!;
+    expect(pinLine).toContain("说完自然结束回复");
+    expect(p).not.toContain(keepAliveSection());
+  });
+
+  it("composeChatPrompt（后续每轮）同样以保活段结尾", async () => {
+    const { composeChatPrompt } = await import("@/lib/server/chat-runner");
+    const { keepAliveSection } = await import("@/lib/server/turn-discipline");
+    const p = composeChatPrompt("再来一句", undefined, undefined, true);
+    expect(p.trimEnd().endsWith(keepAliveSection())).toBe(true);
+    // 关着就不带
+    expect(composeChatPrompt("再来一句")).not.toContain(keepAliveSection());
+  });
+});
+
+describe("起手 prompt 的附件段也走共享拼装（不再各写一套文案）", () => {
+  it("带图 / 带附件的首条消息：文案与 composeChatPrompt 一致、且路径齐全", async () => {
+    const { __buildChatInitialPromptForTest } = await import(
+      "@/lib/server/chat-runner"
+    );
+    const { formatAttachmentsBlock } = await import(
+      "@/lib/server/attachment-block"
+    );
+    const t = {
+      id: "t_attach_open",
+      title: "附件",
+      mode: "chat",
+      repoStatus: "developing",
+      runStatus: "idle",
+      currentActionId: null,
+      actions: [],
+      mrs: [],
+      repoPaths: [],
+      createdAt: 1,
+      updatedAt: 1,
+      events: [],
+    } as unknown as Task;
+    const p = __buildChatInitialPromptForTest(
+      t,
+      [],
+      "（用户规则占位）",
+      { text: "这报错咋回事", imagePaths: ["/a.png"], attachmentPaths: ["/b.txt"] },
+      "",
+      "",
+      "",
+      "",
+      true,
+      { turns: [], truncated: false },
+    );
+    // 与共享拼装逐字一致（旧的「用户附了下面这些图」那套已退役）
+    const block = formatAttachmentsBlock({
+      imagePaths: ["/a.png"],
+      attachmentPaths: ["/b.txt"],
+    });
+    expect(p).toContain(block);
+    expect(p).not.toContain("用户附了下面这些图");
+    // 两份路径都在（图在前、文件在后）
+    expect(p.indexOf("/a.png")).toBeLessThan(p.indexOf("/b.txt"));
   });
 });

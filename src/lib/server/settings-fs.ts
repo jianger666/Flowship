@@ -80,7 +80,7 @@ const KNOWN_SETTINGS_KEYS = [
   "disabledMcpServers",
   "mcpServers",
   "actionLayout",
-  "reuseAgentDefault",
+  "keepAliveAfterReply",
   "agentShellGitBash",
   "isolateWorktreeDefault",
   "disabledSkills",
@@ -336,6 +336,23 @@ const jsonParseReason = (err: unknown): string => {
 export const settingsReadReasonKind = (reason: string): string =>
   /^(?:[A-Z][A-Z0-9_]{2,}|json_parse|settings_json_invalid)\b/.exec(reason)?.[0] ?? "读取失败";
 
+/**
+ * 最近一次成功解析出来的 settings 快照（进程级同步镜像）。
+ *
+ * 只为「同步上下文里要一个设置开关」准备：`sendChatMessage` 从「占 runActive → 送出去」
+ * 这一段**不允许出现 await**（TS 单线程原子性 + 外来内容中途标记必须紧贴 agent.send），
+ * 所以「答完保持连接」开关不能在那段现读盘。
+ *
+ * 快照在每次 `readSettingsFile` 成功 / 设置写入成功时刷新；没读过就为 null（调用方当「关」——
+ * 宁可少挂一次保活，也不能让一个本来该正常结束的轮次挂住）。
+ */
+let settingsSnapshot: Record<string, unknown> | null = null;
+
+/** 同步读最近一次的 settings（未读过 → null）。别拿它当唯一数据源，只用于不能 await 的热路径。 */
+// 只给同步热路径（sendChatMessage 的 keepAlive 判定）用；其它地方请直接 `await readSettingsFile()`
+export const readSettingsSnapshot = (): Record<string, unknown> | null =>
+  settingsSnapshot ? { ...settingsSnapshot } : null;
+
 /** 读整份 config.json：ENOENT → missing；JSON 坏 / 权限等 → error（坏 JSON 会先备份） */
 export const readSettingsFile = async (): Promise<SettingsReadResult> => {
   const filePath = settingsFilePath();
@@ -356,6 +373,8 @@ export const readSettingsFile = async (): Promise<SettingsReadResult> => {
     // 去 BOM 只用于解析；下面坏文件备份仍写原文 raw（保留证据）
     const parsed = JSON.parse(stripBom(raw)) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      // 同步快照跟着刷新：热路径（sendChatMessage）靠它读开关
+      settingsSnapshot = parsed as Record<string, unknown>;
       return { status: "ok", settings: parsed as Record<string, unknown> };
     }
     // 根节点不是对象（数组 / 原始类型）= 内容损坏
@@ -722,6 +741,8 @@ const putSettingsFileLocked = async (
   //（只改 actionLayout，与桥接开关无关）、用户手动编辑 config.json 都不会走到这里；
   // 这类写入若改到了桥接相关键，靠 inbound 的 30s 轮询 / outbound 缓存的 8s TTL 兜底，最坏晚到这两个时长。
   notifySettingsWritten(settings);
+  // 同步快照刷新（热路径 sendChatMessage 靠它读开关：写成功的 settings 就是最新那份）
+  settingsSnapshot = settings;
   return { status: "ok" as const, settings, previous };
 };
 

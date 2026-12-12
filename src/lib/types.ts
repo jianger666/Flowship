@@ -461,10 +461,11 @@ export interface FeAiFlowSettings {
    */
   actionLayout?: ActionLayoutPref;
   /**
-   * v0.9.11：推进 dialog「续用当前 Agent」开关的默认值（默认 false = 每 action 起新 agent）。
-   * 只影响 dialog 打开时的初始勾选、review 强起新 agent 的 server 铁律不受它影响。
+   * v1.x：设置页「答完保持连接」。开着时 AI 每轮回答完不结束本轮，而是调 `wait(until_message=true)` 挂着，
+   * 用户下一条消息直接顶进同一轮（同一会话）——会话不重建、对话上下文不断。
+   * 默认 false（用户按需手动开）：开着时这一轮会长期占用会话、不会自行结束。
    */
-  reuseAgentDefault?: boolean;
+  keepAliveAfterReply?: boolean;
   /**
    * Windows：Agent shell 改用 Git Bash（写 process.env.SHELL，绕开 SDK PowerShell 执行器挂死 bug）。
    * 仅 win32 设置页可见；默认 false / 未配 = 不改 SHELL。

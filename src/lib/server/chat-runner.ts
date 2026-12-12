@@ -86,8 +86,12 @@ import {
   setChatAwaitingNotifier,
 } from "./chat-pending";
 import { failpoint } from "./failpoints";
-import { interruptWaits } from "./session-wait";
-import { chatTurnProtocolSection } from "./turn-discipline";
+import {
+  claimMessageWaiter,
+  hasMessageWaiter,
+  interruptWaits,
+} from "./session-wait";
+import { chatTurnProtocolSection, keepAliveSection } from "./turn-discipline";
 import {
   mediaDisplayPromptSection,
   mediaDisplayReminder,
@@ -148,6 +152,9 @@ import {
   resolveGitHostForPrompt,
 } from "./trusted-git-host";
 import { readSettingsFile } from "./settings-fs";
+import { keepAliveEnabledNow, shouldKeepAliveTurn } from "./keep-alive";
+import { contextDocsSignature } from "@/lib/context-docs-signature";
+import { formatAttachmentsBlock } from "./attachment-block";
 import { enrichMcpServersWithOAuth } from "./mcp-oauth";
 import { filterHealthyMcp, invalidateMcpProbeCache } from "./mcp-probe";
 import {
@@ -212,8 +219,10 @@ import {
   listQueuedChatMessages,
   markChatSystemClose,
   markMessagePersisted,
+  peekQueuedChatHead,
   settleMessageFailed,
   settleMessageHandedOff,
+  takeQueuedChatMessage,
   type QueuedChatMsg,
 } from "./chat-queue";
 import {
@@ -286,6 +295,12 @@ interface RunningChatRecord {
   repoPaths: string[];
   // 本会话启动时绑定的提供方（cursor / 某条自定义 id）。切提供方必开新会话，禁止跨后端 resume。
   providerId: string;
+  /**
+   * 本会话启动时绑定的上下文文档签名（会话期间不可变：文档只在起会话时进 prompt）。
+   * 用户中途改文档后发下条消息，chat-inject 比对「现在 task.contextDocs 的签名 vs 这个」决定续接 or 重开会话
+   * （与切模型 / MCP / workdir 同一套懒重启语义）。
+   */
+  contextDocsSignature: string;
   /**
    * 本轮在消费的 run 句柄（consumeChatRun 接管时置、流结束 / 下一轮 send 起手清）。
    * 「立即发送」用它 steer 插话——只有 Cursor 本地 run 带 steer；claim / 冷启动占位期为 undefined。
@@ -1048,6 +1063,10 @@ export const reclaimChatSessionsForWatermark = async (opts: {
   const cands: ChatReclaimCandidate[] = [];
   for (const [taskId, rec] of runningChats) {
     if (taskId === opts.exceptTaskId) continue;
+    // 「答完保持连接」的会话：runActive 恒 true，三层回收都被 run-active 拦下，
+    // 水位下只能先把它的等待结束掉（收尾是安全的：不损用户消息，有 30 分钟空闲上限兜底）——
+    // 这一轮正常收尾后下一轮水位就能回收它。不结束的话：候选永远为空、发送侧只能一直 503。
+    if (hasMessageWaiter(taskId)) interruptWaits(taskId, "skip");
     if (chatReclaimBlock(taskId, rec) !== null) continue;
     cands.push({ taskId, usageBytes: 0, lastActiveAt: rec.lastActiveAt });
   }
@@ -1158,6 +1177,13 @@ export const getChatRunRepoPaths = (taskId: string): string[] | null =>
 /** 读当前活 chat 会话绑定的提供方（无活会话返 null） */
 export const getChatRunProvider = (taskId: string): string | null =>
   runningChats.get(taskId)?.providerId ?? null;
+
+/**
+ * 读当前活 chat 会话启动时绑定的上下文文档签名（无活会话返 null）。
+ * 改文档懒重启用：chat-reply 比对「现在 task.contextDocs 的签名 vs 这个」决定续接 or 重启。
+ */
+export const getChatRunContextDocsSignature = (taskId: string): string | null =>
+  runningChats.get(taskId)?.contextDocsSignature ?? null;
 
 /**
  * 等当前 chat Run 真退（轮询 runningChats、退了返 true、超时返 false）。
@@ -1428,6 +1454,8 @@ const buildInitialPrompt = (
    */
   isCursorBackend = false,
   historyInject: ChatHistoryInject = { turns: [], truncated: false },
+  /** 设置页「答完保持连接」开着 → 注入 keepalive 段（见 turn-discipline 的 keepAliveSection） */
+  keepAlive = false,
 ): string => {
   const eventsLogPath = getEventsLogPath(task.id);
 
@@ -1549,8 +1577,14 @@ const buildInitialPrompt = (
   if (contextDocsSection) lines.push(contextDocsSection, "");
 
   lines.push(
-    ...buildOpeningStanceSection(task.id, firstMessage, historyInject),
+    ...buildOpeningStanceSection(task.id, firstMessage, historyInject, keepAlive),
   );
+
+  // 保活段必须放**最后**（评审 P2）：起手 prompt 里还有一句「recency 钉」（说完自然结束回复），
+  // 它靠位置取胜——保活段插在中段的话，模型最后读到的仍是「说完结束」，
+  // 于是起会话 / 重建 / resume 后的第一句永远不挂住（第二句起走 composeChatPrompt 才生效）。
+  // 钉子本身也按开关改口（见 buildOpeningStanceSection），两道保险。
+  if (keepAlive) lines.push(keepAliveSection(), "");
 
   return lines.join("\n");
 };
@@ -1569,6 +1603,8 @@ const buildOpeningStanceSection = (
   taskId: string,
   firstMessage: InitialUserMessage | undefined,
   historyInject: ChatHistoryInject,
+  /** 设置页「答完保持连接」开着：末句钉子改口成「写完正文挂住」（否则它会与保活直接冲突） */
+  keepAlive = false,
 ): string[] => {
   void taskId;
   if (!firstMessage) {
@@ -1596,23 +1632,19 @@ const buildOpeningStanceSection = (
     "",
   );
 
-  if (firstMessage.imagePaths && firstMessage.imagePaths.length > 0) {
-    lines.push(
-      "[ATTACHED_IMAGES] 用户附了下面这些图（请先用 `read` 工具逐一看）：",
-      ...firstMessage.imagePaths.map((p) => `  - \`${p}\``),
-      "",
-    );
-  }
-  if (firstMessage.attachmentPaths && firstMessage.attachmentPaths.length > 0) {
-    lines.push(
-      "[ATTACHED_PATHS] 用户附了下面这些文件 / 目录路径（用 `read` / `grep` / `glob` 自己读）：",
-      ...firstMessage.attachmentPaths.map((p) => `  - \`${p}\``),
-      "",
-    );
-  }
-  // recency 钉子：钉在用户当前句之后、治「只说『我这就写』就结束回复、没真把正文输出」
+  // 附件段走共享拼装（与 composeChatPrompt / 保活直送同一份文案与格式）：
+  // 两套措辞并存时改一处忘另一处就会漂，`attachment-block.ts` 头注释承诺的是「唯一拼装入口」。
+  const openingAttachments = formatAttachmentsBlock({
+    imagePaths: firstMessage.imagePaths,
+    attachmentPaths: firstMessage.attachmentPaths,
+  });
+  if (openingAttachments) lines.push(openingAttachments, "");
+  // recency 钉子：钉在用户当前句之后、治「只说『我这就写』就结束回复、没真把正文输出」。
+  // 它是靠**位置**取胜的最后一句，所以措辞必须跟着保活开关走（否则第一句答完就被它拖着结束本轮）。
   lines.push(
-    "把给用户的**完整答案直接写出来**（正常输出、会实时显示）、说完自然结束回复。别只说「我这就写 / 我先查」就结束——要的是成品本身。",
+    keepAlive
+      ? "把给用户的**完整答案直接写出来**（正常输出、会实时显示）；正文写完后再按「答完保持连接」把本轮挂在 `wait(until_message=true)` 上。别只说「我这就写 / 我先查」就结束——要的是成品本身。"
+      : "把给用户的**完整答案直接写出来**（正常输出、会实时显示）、说完自然结束回复。别只说「我这就写 / 我先查」就结束——要的是成品本身。",
     "",
   );
   return lines;
@@ -1777,6 +1809,7 @@ export const runChatSession = async (
     // 记下本会话绑定的 workdir（create 时 cwd）、供「切 workdir 懒重启」比对
     repoPaths: [...(task.repoPaths ?? [])],
     providerId: task.provider ?? "cursor",
+    contextDocsSignature: contextDocsSignature(task.contextDocs),
     cancel: () => {
       cancelled = true;
       if (run) void run.cancel().catch(() => {});
@@ -2024,6 +2057,14 @@ export const runChatSession = async (
     const { loadCompanyEnvBriefSection } = await import("./company-env-fs");
     const companyEnvBriefSection = await loadCompanyEnvBriefSection();
     const historyInject = await historyPromise;
+    // 设置页「答完保持连接」：新会话起手就告诉模型答完挂着等（见 turn-discipline 的 keepAliveSection）。
+    // 外来内容轮 / 定时轮不保活（与 sendChatMessage 同一个口径，见下面 keepAlivePrompt 的注释）：
+    // 这两类轮次不能让 run 永不收尾——外来内容轮的 midRun 限制标记只在这一轮正常收尾时按名清。
+    const keepAliveOn = shouldKeepAliveTurn({
+      enabled: isKeepAliveEnabled(settingsResult),
+      foreignContentTurn,
+      text: firstMessage?.text ?? "",
+    });
     const initialPrompt = buildInitialPrompt(
       task,
       skills,
@@ -2035,6 +2076,7 @@ export const runChatSession = async (
       companyEnvBriefSection,
       isCursorProvider(providerId),
       historyInject,
+      keepAliveOn,
     );
     const perfPromptMs = Date.now() - perfPromptStart;
 
@@ -2438,6 +2480,7 @@ export const resumeChatSession = async (
       disabledMcpServers: task.disabledMcpServers ?? [],
       repoPaths: [...(task.repoPaths ?? [])],
       providerId,
+      contextDocsSignature: contextDocsSignature(task.contextDocs),
       // 与下面 registerChatNotifier 登记的是同一个 token（R19-2：finished 收尾据它发现 stop 已摘走表里的 token）
       callerToken,
       // claim 态没有真 run，stop（cancelChatRun 见 runActive 走 cancel）
@@ -3679,28 +3722,33 @@ export type SendChatMessageResult =
  * 只进 `agent.send` 的文本：事件日志 / 界面里的用户消息仍是原文，不带它。
  * 例外：正文里已带着「回复会原文发到该群、别出现产物路径」的群规则（所有者在需求群里的消息）时不带——见 {@link shouldAppendMediaReminder}。
  */
+/** 设置页「答完保持连接」（keepAliveAfterReply）单点判定：缺省 / 读不出来 = 关 */
+const isKeepAliveEnabled = (
+  result: { status: string; settings?: Record<string, unknown> },
+): boolean =>
+  result.status === "ok" && result.settings?.keepAliveAfterReply === true;
+
+/**
+ * sendChatMessage / buildInitialPrompt 用的同步版：从 settings-fs 的进程快照读（那段不允许 await，见 readSettingsSnapshot）。
+ * 快照没读过 = 关：宁可少挂一次保活，也不能让本来该结束的轮次挂住。
+ */
+const isKeepAliveEnabledNow = keepAliveEnabledNow;
+
 export const composeChatPrompt = (
   text: string,
   imagePaths?: string[],
   attachmentPaths?: string[],
+  /** 设置页「答完保持连接」开着 → 尾附 keepalive 段（用户中途开关也能下一轮立即生效） */
+  keepAlive = false,
 ): string => {
   const lines: string[] = [text];
-  if (imagePaths && imagePaths.length > 0) {
-    lines.push(
-      "",
-      "[ATTACHED_IMAGES] 用户附了以下图片、请用 `read` 工具逐一读取（会转成 vision、你能直接看到图像内容）：",
-      ...imagePaths.map((p, i) => `  ${i + 1}. ${p}`),
-    );
-  }
-  if (attachmentPaths && attachmentPaths.length > 0) {
-    lines.push(
-      "",
-      "[ATTACHED_PATHS] 用户附了以下文件 / 目录路径、按需用 `read` / `grep` / `glob` 读取：",
-      ...attachmentPaths.map((p, i) => `  ${i + 1}. ${p}`),
-    );
-  }
+  // 附件段走共享拼装（保活直送 / 队列取件也用同一份，别各写一遍——忘了拼 = 模型看不到用户贴的图）
+  const attachments = formatAttachmentsBlock({ imagePaths, attachmentPaths });
+  if (attachments) lines.push(attachments);
   // 例外：回复会原文发到飞书群的消息（所有者群消息的尾注已在 text 里）——那句规则要求别出现产物路径，两句相反，不带（见 shouldAppendMediaReminder）
   if (shouldAppendMediaReminder(text)) lines.push("", mediaDisplayReminder());
+  // 放最后（离生成点最近）：本轮开着 keepalive 就先回答、答完再调 wait 挂着
+  if (keepAlive) lines.push("", keepAliveSection());
   return lines.join("\n");
 };
 
@@ -3754,6 +3802,125 @@ export const flushChatAssistantBuffer = async (
   } catch (err) {
     console.warn(`[chat-runner] 插话前冲刷半截回复失败 task=${taskId}:`, err);
   }
+};
+
+// ----------------- 「答完保持连接」（keepalive）的投递入口 -----------------
+
+/**
+ * 会话此刻是否挂着「等下一条消息」的 `wait(until_message=true)`。
+ * 发消息的入口据此把「入队」改成「直接交给那个等待」——见 {@link deliverToKeepAliveWait}。
+ */
+export const isWaitingForNextMessage = (taskId: string): boolean =>
+  hasMessageWaiter(taskId);
+
+/**
+ * 「答完保持连接」：把用户这条消息直接交给正挂着的 `wait(until_message=true)`。
+ *
+ * 为什么必须走这条路：keepalive 期间 run 一直活着（runActive=true），普通发送会被判忙入队，
+ * 而队列只在 run 收尾时 flush——那一轮永远不会自己收尾，消息就永远发不出去。
+ * 所以这里落盘 + 叫醒等待，把正文随工具结果带回给模型（同一轮、同一会话，不重新建 agent）。
+ *
+ * 落盘失败不挡送达（宁可气泡缺一条、也不能让用户的话白说）：模型靠工具结果里的正文照常回答。
+ *
+ * @returns `delivered` = 正文真的交给了那个等待；`persisted` = user_reply 气泡已经落过盘。
+ *   `delivered=false` 时调用方要落回入队，**必须**把 `persisted` 带过去（否则 flush 时会再写一条同样的气泡，
+ *   用户看到自己那句话两遍）。没送达的两条窄路径：claim 之后、交付之前等待被 pi 的 signal abort 收尾，
+ *   或 30 分钟兜底定时器正好在这个当口到点。
+ */
+export const deliverToKeepAliveWait = async (
+  taskId: string,
+  opts: {
+    /** 进 agent 的文本（本来就包含附件提示 / 引用块等，直接作为「下一条消息」正文） */
+    text: string;
+    /**
+     * 落 user_reply 气泡（调用方用自己的口径：clientItemId / meta / checkpoint）。
+     * 在 claim 之后、deliver 之前调：事件顺序仍是「用户说 → AI 答」，且落盘失败也不会把消息丢了
+     * （等待还没被交付，调用方可以按失败收尾）。抛错不挡送达（finally 里仍会 deliver）。
+     */
+    persist?: () => Promise<unknown>;
+  },
+): Promise<{ delivered: boolean; persisted: boolean }> => {
+  // 同步摘走等待（零 await）：拿到「到底有没有人接」，同时不让表里再出现第二个到达者
+  const claim = claimMessageWaiter(taskId);
+  if (!claim) return { delivered: false, persisted: false };
+  let delivered = false;
+  let persisted = opts.persist === undefined;
+  try {
+    // AI 半截回复先冲刷：事件顺序才是「AI 说了半句 → 用户插话」
+    await flushChatAssistantBuffer(taskId);
+    try {
+      await opts.persist?.();
+      persisted = true;
+    } catch (err) {
+      console.error(
+        `[chat-runner] keepalive 落盘失败（不挡送达）task=${taskId}:`,
+        err,
+      );
+    }
+    delivered = claim.deliver(opts.text);
+  } finally {
+    // 任何异常路径都要把正文交出去：claim 之后不 deliver，模型就永远挂着
+    if (!delivered) claim.deliver(opts.text);
+  }
+  // 交没交出去以 deliver 的返回值为准：claim 已经把 waiter 从表里摘走，
+  // 这段 flush + 落盘的窗口里 run 被 abort 的话两次 deliver 都返回 false——
+  // 那就不能回「已送达」（调用方会 settleMessageHandedOff、用户那句话实际没进 AI）。
+  return { delivered, persisted };
+};
+
+/**
+ * keepalive 挂住前先查一眼队列：用户可能是在 AI 还在回答时发的消息（那时只能入队），
+ * 不取出来的话它要等一个永不结束的轮次。取出队首、落盘、标记 handedOff，返回它的正文。
+ *
+ * 只服务于 keepalive（普通路径的队列归 flushChatQueue 按序发），所以保守只取一条、且队列为空时返回 null。
+ */
+export const takeQueuedTextForKeepAlive = async (
+  taskId: string,
+): Promise<{ kind: "text"; text: string } | { kind: "defer_to_flush" } | null> => {
+  const head = peekQueuedChatHead(taskId);
+  if (!head) return null;
+  // 别人的内容不能走这条路（评审 P1-B）：它的中途标记（scope=desktop）按约定要在 agent.send 前一刻
+  // 由 sendChatMessage 同步登记；这里喂给模型等于绕开标记、fail-open。
+  // 改成让本轮收尾（skip）：收尾链里的 flushChatQueue 会带着标记按序把它送出。
+  if (head.foreignContentTurn === true) {
+    return { kind: "defer_to_flush" };
+  }
+  const taken = takeQueuedChatMessage(taskId, head.itemId);
+  if (!taken) return null;
+  if (!taken.skipPersistEvent) {
+    try {
+      const meta: Record<string, unknown> = { ...(taken.extraMeta ?? {}) };
+      meta.queueItemId = taken.itemId;
+      if (taken.savedImages && taken.savedImages.length > 0) {
+        meta.images = taken.savedImages;
+      }
+      if (taken.attachmentMetas && taken.attachmentMetas.length > 0) {
+        meta.attachments = taken.attachmentMetas;
+      }
+      await writeUserEventAndPublishStrict(taskId, {
+        kind: "user_reply",
+        text: taken.displayText,
+        meta,
+      });
+      markMessagePersisted(taskId, taken.itemId);
+    } catch (err) {
+      console.error(
+        `[chat-runner] keepalive 取队列消息落盘失败（不挡送达）task=${taskId}:`,
+        err,
+      );
+    }
+  }
+  settleMessageHandedOff(taskId, taken.itemId);
+  // 附件段：队列项自己带着图片 / 附件路径（用户是在 AI 回答时发的），不拼就等于丢了——
+  // 模型只看到正文、没有可 `read` 的绝对路径。与 composeChatPrompt 同一份拼装（第 4 参不传）。
+  return {
+    kind: "text",
+    text: composeChatPrompt(
+      taken.agentText,
+      taken.imageAbsPaths,
+      taken.attachmentAbsPaths?.length ? taken.attachmentAbsPaths : undefined,
+    ),
+  };
 };
 
 /**
@@ -3977,6 +4144,18 @@ export const sendChatMessage = async (
   // 审查发现：校验通过到 await send 完成之间有 TOCTOU，并发双发（连点/双标签）都能通过检查 →
   // 立刻占位；send 抛错时清回 false（consumeChatRun 入口置 true 保持幂等）
   // owner 认领场景：已是 true，再赋一次幂等
+  // 「答完保持连接」判定：读 settings-fs 的进程快照（同步）——
+  // 下面从占 runActive 到 start 这一段不得有 await（外来内容中途标记必须紧贴 agent.send）
+  //
+  // ⚠️ 不是所有轮都该保活（与 task 侧 task-question-inject 的 keepAliveCandidate 同口径）：
+  // - 外来内容（foreignContentTurn）：这一轮的 midRun 限制标记（scope=desktop）只在**正常收尾**时按名清，
+  //   保活会让这一轮永不收尾——群里别人 @ 一次之后，属主后面几条消息的 desktop_* / submit_work 会一直被硬拒；
+  // - 定时触发（isScheduledRunText）：那一轮是系统托管的一次性回合，没有「用户下一条消息」可等。
+  const keepAlivePrompt = shouldKeepAliveTurn({
+    enabled: isKeepAliveEnabledNow(),
+    foreignContentTurn: opts?.foreignContentTurn,
+    text,
+  });
   rec.runActive = true;
   // 上一轮的句柄已失效；新 run 由 consumeChatRun 接管时再置
   rec.currentRun = undefined;
@@ -4005,7 +4184,12 @@ export const sendChatMessage = async (
   let foreignToken: string | undefined;
   let run: ChatRun;
   try {
-    const prompt = composeChatPrompt(text, imagePaths, attachmentPaths);
+    const prompt = composeChatPrompt(
+      text,
+      imagePaths,
+      attachmentPaths,
+      keepAlivePrompt,
+    );
     const perfTracker = createRunPerfTracker({
       taskId: task.id,
       agentId: rec.agent.agentId,

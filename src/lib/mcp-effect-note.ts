@@ -8,13 +8,13 @@
  *  - 开关只写 `task.disabledMcpServers`；
  *  - agent 的 MCP 集合在**新起 / 恢复会话**时由 buildMergedMcpForTask 现读（internalStartAgent、resumeTaskSession），
  *    已启动的 agent 不会热更新；task 模式没有 chat 那套「改了就懒重启」；
- *  - 推进时默认每个 action 新起 agent（reuseAgentDefault 缺省 false），勾「续用当前 agent」则沿用旧会话。
+ *  - 推进时一律新起 agent（「续用当前 Agent」开关已退役、reuseAgent 恒为 false），所以下次推进必然按新开关加载。
  */
 
 import type { RunStatus } from "@/lib/types";
 
 const WHEN_EFFECTIVE =
-  "开关立即保存；已启动的 agent 不会热更新，下次推进新起 agent 时才按新开关加载（勾了「续用当前 agent」沿用旧会话时不会换）。";
+  "开关立即保存；已启动的 agent 不会热更新，下次推进新起 agent 时才按新开关加载。";
 
 export const mcpEffectNote = (runStatus: RunStatus): string =>
   runStatus === "running"

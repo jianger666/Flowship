@@ -46,6 +46,26 @@ describe("planAdvanceBlock", () => {
   it("待答提问由调用方决定算不算（「继续上次 Action」补救路径不算它）：传 false 就只看状态", () => {
     expect(planAdvanceBlock(task("developing", "awaiting_user"), false)).toBeNull();
   });
+
+  // 评审 P1-A：保活挂住时 runStatus 仍是 running，但本轮只卡在 wait 上、没活要干。
+  // 不区分的话 task 页的「推进」按钮会整块消失，用户只能先点停止——而每说一句话又把空闲上限重新计时。
+  it("keepAliveIdle=true：runStatus 虽是 running，也不按「运行中」拦（推进能安全接管）", () => {
+    expect(
+      planAdvanceBlock(task("developing", "running"), false, { keepAliveIdle: true }),
+    ).toBeNull();
+    // 终态 / 待答提问仍然优先
+    expect(
+      planAdvanceBlock(task("merged", "running"), false, { keepAliveIdle: true })?.kind,
+    ).toBe("terminal");
+    expect(
+      planAdvanceBlock(task("developing", "running"), true, { keepAliveIdle: true })?.kind,
+    ).toBe("pending_ask");
+    // 缺省（不传）= 维持旧口径
+    expect(planAdvanceBlock(task("developing", "running"), false)?.kind).toBe("running");
+    expect(
+      planAdvanceBlock(task("developing", "running"), false, { keepAliveIdle: false })?.kind,
+    ).toBe("running");
+  });
 });
 
 describe("planFixBugDeepLink：收件箱「改bug」深链（?advance=fix-bug）落到任务页", () => {
@@ -60,6 +80,10 @@ describe("planFixBugDeepLink：收件箱「改bug」深链（?advance=fix-bug）
   it("chat 对话没有「推进」：静默放弃（不弹窗也不提示），无论状态如何", () => {
     expect(dl("developing", "idle", false, "chat")).toEqual({ kind: "ignore" });
     expect(dl("merged", "running", true, "chat")).toEqual({ kind: "ignore" });
+    // 深链与按钮同一口径：保活挂着时也能开（否则收件箱「改bug」在保活期间会静默失效）
+    expect(planFixBugDeepLink(task("developing", "running"), false, { keepAliveIdle: true })).toEqual({
+      kind: "open",
+    });
   });
 
   it("被拦时原样带 planAdvanceBlock 的结论（与推进按钮 / 错误卡同一份：口径、优先级、文案都不会再各写一套）", () => {

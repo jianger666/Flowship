@@ -186,7 +186,10 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
     : null;
   const detailThumb = detailDoc ? imageThumbnailUrl(task.id, detailDoc) : null;
 
-  // 任务跑动中的提示文案
+  // 任务跑动中的提示文案。
+  // ⚠️ 不认 keepAliveIdle：这个面板只出现在 **task（action）页**，而 task 的送达链没有
+  // contextDocs 签名比对——保活里加的文档仍要等下次推进起 agent 才进 prompt。
+  // 所以「加了不生效却解了锁」比「锁着 + 说清楚」更糟，保持锁态、文案不变（chat 模式根本没有这个面板）。
   const isLive =
     task.runStatus === "running" || task.runStatus === "awaiting_user";
 

@@ -1213,6 +1213,17 @@ export const drainRemainingChatQueue = (taskId: string): QueuedChatMsg[] => {
 };
 
 /**
+ * 只读地看一眼队首（不改队列 / 不 settle）。
+ * 供「答完保持连接」在挂住前查一下：用户可能是在 AI 还在回答时发的消息（那时只能入队），
+ * 不取出来的话它要等一个永不结束的轮次。
+ */
+export const peekQueuedChatHead = (taskId: string): QueuedChatMsg | null => {
+  const cur = queues().get(taskId);
+  const head = cur?.[0];
+  return head ? { ...head } : null;
+};
+
+/**
  * 只读地看一眼某条排队消息（不改队列、不改顺序、不 settle）。
  * 供「立即发送」在**取出之前**判断这条是不是外来内容（foreignContentTurn）：取出再塞回会破坏它在队里的位置。
  * @returns 队里该条的浅拷贝；没有 → null

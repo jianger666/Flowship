@@ -91,6 +91,11 @@ export interface ComposerView {
    * 跟 running 的区别：有待答提问时 AI 虽挂着 run、其实在等人，不算忙；但提交飞行中永远算忙。
    */
   busy: boolean;
+  /**
+   * 本地提交飞行中（HTTP 还没返回）。单独暴露是为了「运行态下按条件放开一部分配置」的调用方：
+   * 例如保活挂着时允许换模型（靠下一条消息懒重启生效），但**提交飞行中**换模型仍没意义、要继续禁。
+   */
+  submitting: boolean;
 }
 
 /**
@@ -120,6 +125,7 @@ export const deriveComposerView = (i: ComposerViewInput): ComposerView => {
         : undefined,
     allowQueueWhileRunning: !i.awaitingAsk,
     busy: i.submitting || (i.isRunning && !i.awaitingAsk),
+    submitting: i.submitting,
   };
 };
 

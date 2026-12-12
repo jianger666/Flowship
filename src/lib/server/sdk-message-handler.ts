@@ -15,6 +15,7 @@
 import type { SDKMessage } from "@cursor/sdk";
 
 import { autoRetryEventMeta, autoRetryEventText } from "@/lib/auto-retry-display";
+import { WAIT_TOOL_NAME } from "@/lib/wait-display";
 import {
   compactionEventMeta,
   compactionEventText,
@@ -304,6 +305,17 @@ const TODO_TOOL_ARGS_TRUNCATE_MAX = 4000;
  */
 const BIG_ARGS_TOOL_TRUNCATE_MAX = 4000;
 
+/**
+ * `wait` 的入参截断上限。
+ *
+ * 为什么单独抬：`reason` 是模型自由写的（单行 120 字上限，但历史 / 异常调用可能更长），
+ * 一旦它占满 500 字窗口，尾部的 `until_message` 就会被截掉 → 落盘的 args 成了非法 JSON
+ * → `parseWaitToolArgs` 返回 null → `isKeepAliveWaitPending` 判 false
+ * → task 页的「推进」按钮在保活挂着时又整块消失（评审 P3）。
+ * 前置关键字段 + 抬上限两道保险（读取端另有截断容错）。
+ */
+const WAIT_TOOL_ARGS_TRUNCATE_MAX = 4000;
+
 const ARGS_PATH_KEYS = ["path", "file_path", "target_file", "filePath"] as const;
 
 /**
@@ -390,8 +402,22 @@ const stringifyToolCallArgs = (
       truncateMax: BIG_ARGS_TOOL_TRUNCATE_MAX,
     };
   }
+  // wait：关键字段（until_message / seconds）前置 + 放大上限。
+  // 这两个字段是「这条工具调用到底是什么」的唯一依据（保活判定 / 摘要时长），
+  // 被长 reason 挤到截断窗口外面就等于没写。
+  if (name.toLowerCase() === WAIT_TOOL_NAME) {
+    return {
+      argsStr: stringifyMeta(
+        frontLoadArgKeys(args, ["until_message", "seconds", "reason"]),
+      ),
+      truncateMax: WAIT_TOOL_ARGS_TRUNCATE_MAX,
+    };
+  }
   return { argsStr: stringifyMeta(args), truncateMax: 500 };
 };
+
+/** 仅供测试：直接调入参 stringify（生产只在 handleSdkMessage 里用） */
+export const __stringifyToolCallArgsForTest = stringifyToolCallArgs;
 
 // 「写文件」类工具名白名单——只有这些工具命中 actions/ 路径才算「在写 artifact」。
 // SDK 的 read（读）和 edit（写）都用 path 参数、无法靠 args 区分读写、只能靠工具名。

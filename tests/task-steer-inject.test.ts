@@ -54,6 +54,7 @@ const { STEER_OUTCOME_DELIVERED, STEER_OUTCOME_FOLLOWUP } = await import(
 );
 
 const { agentSessions, runningTasks } = taskStream;
+const { interruptWaits, runWait } = await import("@/lib/server/session-wait");
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -188,6 +189,7 @@ const json = async (res: Response) =>
   (await res.json()) as {
     ok?: boolean;
     steered?: boolean;
+    delivered?: boolean;
     deduped?: boolean;
     queued?: boolean;
     itemId?: string;
@@ -722,5 +724,203 @@ describe("midRun 脚注（AgentMessage.midRun）", () => {
     });
     expect(ack).not.toContain(MID_RUN_USER_MESSAGE_FOOTNOTE);
     expect(ack).toContain("〈产出审阅中〉");
+  });
+});
+
+describe("答完保持连接：task 侧不点「立即发送」也能直接送进挂着的那一轮", () => {
+  it("挂着 wait(until_message=true)、action 已 awaiting_ack（等收尾窗口）→ 不 409、不入队，回 200 delivered，且正文随 wait 返回、**不 steer**（只走一路，不双重回答）", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer, steerFn } = mkRun(order);
+    const { persist } = arrange(id, order, {
+      run,
+      actionStatus: "awaiting_ack",
+      runStatus: "idle",
+    });
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    try {
+      // 没带 steerIfBusy（用户是普通发送，不是排队条的「立即发送」）
+      const res = await handleTaskQuestionInject(id, { text: "接着把标题改掉" }, {});
+      expect(res.status).toBe(200);
+      expect(await json(res)).toMatchObject({ ok: true, delivered: true });
+      expect(order).toEqual(["flush", "persist"]);
+      expect(persist).toHaveBeenCalledTimes(1);
+      // 只走 wait 一路：不再 steer 一份相同正文（否则「工具结果 + 用户消息」两遍同样内容）
+      expect(steerFn).not.toHaveBeenCalled();
+      const outcome = await waiting;
+      expect(outcome.status).toBe("message");
+      expect(outcome.message).toContain("接着把标题改掉");
+    } finally {
+      steer.resolve(STEER_OUTCOME_DELIVERED);
+    }
+  });
+
+  it("没有 keepalive 在等 → 同一现场照旧 409 busy（不误开这个口子）", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run } = mkRun(order);
+    arrange(id, order, { run });
+    const res = await handleTaskQuestionInject(id, { text: "x" }, {});
+    expect(res.status).toBe(409);
+    expect(await json(res)).toMatchObject({ code: "task_busy" });
+    expect(order).toEqual([]);
+  });
+
+  it("只答疑 / 外来内容 → 不走 keepalive 直达（外来内容另有用例）", async () => {
+    const a = freshTaskId();
+    const order: string[] = [];
+    const ra = mkRun(order);
+    arrange(a, order, { run: ra.run });
+    const waiting = runWait({ key: a, plannedMs: 0, untilMessage: true });
+    try {
+      const res = await handleTaskQuestionInject(
+        a,
+        { text: "x" },
+        { restrictToQuestion: true },
+      );
+      expect(res.status).toBe(409);
+      expect(await json(res)).not.toMatchObject({ delivered: true });
+    } finally {
+      interruptWaits(a, "cancel");
+      await waiting;
+    }
+  });
+});
+
+describe("答完保持连接：不超车、pi 后端也能直达", () => {
+  it("talk 队列里已经有人排着 → 不直达、结束保持连接（否则保活期间 drain 不跑，排队消息会熬到 TTL 过期）", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer } = mkRun(order);
+    const { persist } = arrange(id, order, { run, actionStatus: "awaiting_ack", runStatus: "idle" });
+    // 队里先排一条（属主来源）
+    const { enqueueTalkMessage } = await import("@/lib/server/task-talk-queue");
+    enqueueTalkMessage(id, {
+      source: "app",
+      rawBody: { text: "先排着的这条" },
+      options: { queueIfBusy: { source: "app" } },
+    });
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    const res = await handleTaskQuestionInject(id, { text: "后到的这条" }, {});
+    // 不超车：这条在队尾排着（或不排队），但绝不能被直接塞进 wait
+    expect(await json(res)).not.toMatchObject({ delivered: true });
+    // 保活被结束：wait 收到 skip（不是 message），本轮会收尾、队列随后 drain
+    const outcome = await waiting;
+    expect(outcome.status).toBe("skip");
+    expect(persist).not.toHaveBeenCalled();
+    steer.resolve(STEER_OUTCOME_DELIVERED);
+
+    // 对照：把排队那条清掉后，同样的现场就能直达
+    runningTasks.clear();
+    taskStream.agentSessions.clear();
+    __resetTaskTalkQueueForTest();
+    vi.restoreAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const b = freshTaskId();
+    const orderB: string[] = [];
+    const rb = mkRun(orderB);
+    arrange(b, orderB, { run: rb.run, actionStatus: "awaiting_ack", runStatus: "idle" });
+    const waitingB = runWait({ key: b, plannedMs: 0, untilMessage: true });
+    const resB = await handleTaskQuestionInject(b, { text: "只有这一条" }, {});
+    expect(await json(resB)).toMatchObject({ ok: true, delivered: true });
+    expect((await waitingB).status).toBe("message");
+    rb.steer.resolve(STEER_OUTCOME_DELIVERED);
+  });
+
+  it("pi / 自定义后端（没有 run.steer）也能直达：这条路径只叫醒 wait、不 steer", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    // 不登记 currentRun（= 没有 run.steer 的后端形态）
+    const { persist } = arrange(id, order, {
+      actionStatus: "awaiting_ack",
+      runStatus: "idle",
+    });
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    const res = await handleTaskQuestionInject(id, { text: "接着干" }, {});
+    expect(await json(res)).toMatchObject({ ok: true, delivered: true });
+    expect(persist).toHaveBeenCalledTimes(1);
+    const outcome = await waiting;
+    expect(outcome.status).toBe("message");
+    expect(outcome.message).toContain("接着干");
+  });
+});
+
+describe("答完保持连接：进不了那个 wait 的消息要先结束保活（评审 P3：别走假死强杀）", () => {
+  it("保活挂着 + forceModel → 先 interruptWaits(skip)，不落到「等收尾 20s / 假死强杀」", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer } = mkRun(order);
+    arrange(id, order, { run, actionStatus: "awaiting_ack", runStatus: "idle" });
+    // 模拟「wait 被 skip 后本轮正常收尾」：真实实现会轮询 runningTasks，测试里永远在表里
+    const stopped = vi
+      .spyOn(taskStream, "waitForTaskToStop")
+      .mockResolvedValue(true);
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    // 显式换模型：这条进不了保活（要起新 agent），响应形态不是重点
+    await handleTaskQuestionInject(
+      id,
+      { text: "换模型接着说", forceModel: { id: "gpt-5" } },
+      {},
+    ).catch(() => null);
+    // 保活被结束（wait 收到 skip，而不是 message），本轮能正常收尾
+    expect((await waiting).status).toBe("skip");
+    // 走的是「等收尾」而不是「等不到 → 强杀 + 假告警」：stop 正常返回就不进 abortStuck 那条路
+    expect(stopped).toHaveBeenCalled();
+    steer.resolve(STEER_OUTCOME_DELIVERED);
+  });
+
+  it("保活挂着 + 外来内容 → 同样先结束保活（它不能绕过中途标记）", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer } = mkRun(order);
+    arrange(id, order, { run, actionStatus: "awaiting_ack", runStatus: "idle" });
+    vi.spyOn(taskStream, "waitForTaskToStop").mockResolvedValue(true);
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    await handleTaskQuestionInject(
+      id,
+      { text: "别人引用的话" },
+      { foreignContentTurn: true },
+    ).catch(() => null);
+    expect((await waiting).status).toBe("skip");
+    steer.resolve(STEER_OUTCOME_DELIVERED);
+  });
+
+  it("对照：普通消息（能直送）不会误结束保活", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer } = mkRun(order);
+    arrange(id, order, { run, actionStatus: "awaiting_ack", runStatus: "idle" });
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    const res = await handleTaskQuestionInject(id, { text: "接着说" }, {});
+    expect(await json(res)).toMatchObject({ ok: true, delivered: true });
+    expect((await waiting).status).toBe("message");
+    steer.resolve(STEER_OUTCOME_DELIVERED);
+  });
+});
+
+describe("task 保活直达也带附件段（评审 P2）", () => {
+  it("带附件的消息 → 交给 wait 的正文含 [ATTACHED_PATHS] 与绝对路径", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const dir = mkdtempSync(nodePath.join(os.tmpdir(), "ka-task-attach-"));
+    const file = nodePath.join(dir, "log.txt");
+    writeFileSync(file, "boom");
+
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer } = mkRun(order);
+    arrange(id, order, { run, actionStatus: "awaiting_ack", runStatus: "idle" });
+    const waiting = runWait({ key: id, plannedMs: 0, untilMessage: true });
+    await handleTaskQuestionInject(
+      id,
+      { text: "这报错咋回事", attachments: [file] },
+      {},
+    ).catch(() => null);
+    const outcome = await waiting;
+    expect(outcome.status).toBe("message");
+    expect(outcome.message).toContain("[ATTACHED_PATHS]");
+    expect(outcome.message).toContain(file);
+    steer.resolve(STEER_OUTCOME_DELIVERED);
   });
 });

@@ -25,6 +25,16 @@ interface Props {
   busy: boolean;
   /** 主 run 真在跑（只决定拦截文案：「正在运行中」还是「当前步骤运行中」） */
   isRunning: boolean;
+  /**
+   * 「答完保持连接」挂着等用户说话（见 wait-display 的 isKeepAliveWaitPending）。
+   * 这时 run 还活着、`busy` 恒真，但本轮只卡在 wait 上没在干活——
+   * 换模型靠 forceModel（本句覆盖）→ 起新 agent 生效（服务端 setTaskModel 无 run 守卫；
+   * task 侧没有 chat 那种 modelEquals 懒重启判定），锁着纯属多锁。
+   * **提供方不放开**：切提供方要重建会话，服务端会直接拒。
+   */
+  keepAliveIdle?: boolean;
+  /** 本地提交飞行中（ComposerView.submitting）：保活放开模型时也要继续禁 */
+  submitting?: boolean;
 }
 
 export const TaskTalkLeading = memo(function TaskTalkLeading({
@@ -32,6 +42,8 @@ export const TaskTalkLeading = memo(function TaskTalkLeading({
   talkModel,
   busy,
   isRunning,
+  keepAliveIdle = false,
+  submitting = false,
 }: Props) {
   const {
     pickedModel,
@@ -81,7 +93,8 @@ export const TaskTalkLeading = memo(function TaskTalkLeading({
           models={models}
           selection={pickedModel}
           onChange={changeModel}
-          disabled={busy || savingProvider}
+          // 保活挂着时放开（换模型靠下一句懒重启生效），但**提交飞行中**仍禁（刚发出去、换模型没意义）
+          disabled={(busy && !keepAliveIdle) || savingProvider || submitting}
           variant="compact"
           emptyPlaceholder="选择模型"
           providerId={resolveTaskProvider(task, getSettings())}

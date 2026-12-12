@@ -30,6 +30,12 @@ interface Props {
   selection: ModelSelection;
   onModelChange: (next: ModelSelection) => void;
   disabled?: boolean;
+  /**
+   * 只灰提供方下拉（模型仍可选）。缺省跟随 `disabled`。
+   * 为什么要分开：切模型靠「下一句懒重启」生效、保活挂着时也能安全切；
+   * 切提供方必须重建会话（服务端直接抛「正在运行中，不能切换提供方」），不能放开。
+   */
+  providerDisabled?: boolean;
   /** full：建任务 / 推进，多常用 chip；compact：对话 footer */
   variant?: "full" | "compact";
   /** false：只画模型（chat 已发过 / 推进）。默认 true */
@@ -49,6 +55,7 @@ export const ProviderModelPicker = ({
   selection,
   onModelChange,
   disabled = false,
+  providerDisabled,
   variant = "full",
   showProvider = true,
   emptyPlaceholder = "选择模型",
@@ -68,13 +75,14 @@ export const ProviderModelPicker = ({
   // 当前值不在可选列表里（绑定的自定义提供方被删了 / 地址被清空）：下拉显示占位，选哪家都会触发切换
   const unavailable =
     !isCursorProvider(providerId) && !options.some((o) => o.value === providerId);
+  const providerLocked = providerDisabled ?? disabled;
   const providerPicker = (
     <Picker
       value={providerId}
       placeholder={unavailable ? "请重选" : undefined}
       onChange={(id) => onProviderChange?.(id)}
       options={options}
-      disabled={disabled}
+      disabled={providerLocked}
       className="h-7 min-w-0 w-auto max-w-24 text-xs"
       wrapperClassName="w-auto min-w-0 max-w-full"
       contentClassName="w-56 min-w-56 max-w-64"
@@ -100,7 +108,7 @@ export const ProviderModelPicker = ({
   // 原生 disabled 控件收不到鼠标事件，所以 Tooltip 一律挂在外层 span 上。
   const providerTip = unavailable
     ? "原来绑定的提供方已删除或没配好，请重新选择一个提供方再发送"
-    : disabled && providerDisabledReason
+    : providerLocked && providerDisabledReason
       ? providerDisabledReason
       : showHint
         ? `本窗口用这个提供方，设置页默认是 ${providerDisplayName(settings, settingsDefault)}`

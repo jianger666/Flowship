@@ -1105,6 +1105,16 @@ const buildDevDirective = (action: ActionRecord): string | undefined => {
 // 构造一个 [NEXT_ACTION ...] 头部 + 任务字段热更 + 用户指令 + 附件段 + branch checkout hint
 // V0.6.27：续接路径（用户勾「续用当前 agent」）可传 actionPlaybook——super prompt 只注入了启动时
 // 那个 action 的 playbook、续接的新 action 指令必须随载荷下发（同类型也附、利用新近性强化遵循）
+/**
+ * action 轮不保持连接。
+ *
+ * 设置页的「答完保持连接」只管**对话轮**（用户在输入条 / 飞书上跟它说话）。action 轮（advance 起的 plan/build/…）
+ * 必须做到交完卷就结束——挂住 `wait(until_message=true)` 会让这一轮永不收尾、后续推进 / 审阅全部卡住。
+ * 钉在 action 指令里，是因为模型上下文里可能还留着上一轮对话的「答完挂着」要求。
+ */
+export const ACTION_TURN_NO_KEEPALIVE_LINE =
+  "- 本轮是 **action 执行轮**：做完就按流程交卷、结束本轮，**不要**调 `wait(until_message=true)`——保持连接只用于对话轮。";
+
 export const buildNextActionDirective = (input: {
   action: ActionRecord;
   userInstruction: string;
@@ -1182,6 +1192,8 @@ export const buildNextActionDirective = (input: {
       "",
     );
   }
+  // 放末尾（离生成点最近）：万一上下文里还留着上一轮对话的「答完挂着」，这句话把它盖掉
+  lines.push(ACTION_TURN_NO_KEEPALIVE_LINE, "");
   return lines.join("\n");
 };
 
@@ -1268,6 +1280,8 @@ export const buildResumeActionInstruction = (
   lines.push(
     "",
     "完成后调用 \`submit_work({ task_id, action_id, artifact_path })\` 对这个同一个 action 交卷、然后结束本轮回复。",
+    // action 轮不保持连接（与 buildNextActionDirective 同一个常量）
+    ACTION_TURN_NO_KEEPALIVE_LINE,
   );
   return lines.join("\n");
 };

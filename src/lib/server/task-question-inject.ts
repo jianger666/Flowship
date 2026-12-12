@@ -86,6 +86,11 @@ import {
   steerTaskRun,
   type SteerTaskResult,
 } from "@/lib/server/task-steer";
+import { claimMessageWaiter, hasMessageWaiter, interruptWaits } from "@/lib/server/session-wait";
+import { formatAttachmentsBlock } from "@/lib/server/attachment-block";
+import { keepAliveEnabledNow, shouldKeepAliveTurn } from "@/lib/server/keep-alive";
+import { readSettingsFile, readSettingsSnapshot } from "@/lib/server/settings-fs";
+import { keepAliveSection } from "@/lib/server/turn-discipline";
 import {
   getChatLifecycle,
   type ChatLifecyclePhase,
@@ -350,6 +355,13 @@ const staleResponse = (taskId: string): Response =>
 
 const MAX_IMAGES = 6;
 const MAX_ATTACHMENTS = 10;
+
+/**
+ * keepalive 直达走到「这条不能送达」的出口时，交给那个等待的说明。
+ * claim 之后必须交付（否则模型永远挂着），但这条用户消息确实没进 AI——要让它知道不要再等它。
+ */
+const KEEPALIVE_UNDELIVERED_NOTE =
+  "（系统提示：用户这条消息没能送达本轮（分支守卫拦截 / 任务正在停止）。保持连接就到这里结束：直接结束本轮回复，不要等这条、也不要用它答复。）";
 // skill 上限走 protocol-signals 的 MAX_SKILL_REFS（客户端截断同源）——见 parseAndValidateSkills 默认值
 
 /**
@@ -813,6 +825,17 @@ const runTaskQuestionInject = async (
   };
   // 只答疑（群里非属主）：下面三处按它剪掉写路径——活会话送达 / ackContext / resume 唤醒
   const questionOnly = options.restrictToQuestion === true;
+  // 「答完保持连接」：只给属主自己的对话消息带（非属主答疑 / 回执 / 外来内容 / 定时不算）
+  const keepAliveCandidate =
+    !questionOnly &&
+    !options.groupNonOwner &&
+    !options.correlatedAnswer &&
+    options.foreignContentTurn !== true;
+  // 开关从 settings-fs 的进程快照读（同步）；快照没读过（服务刚起、只走 task 链路）就先补一次读盘，
+  // 否则开关永远被当成关。只给候选路径付这一次 IO。
+  if (keepAliveCandidate && !readSettingsSnapshot()) {
+    await sendTimed("settingsSnapshot", readSettingsFile().catch(() => null));
+  }
   // 群里非属主并入活会话：与 questionOnly 共享「不 ack / 不 askSkip / 不唤醒」，但会 send 进活会话
   const nonOwner = !questionOnly && !!options.groupNonOwner;
   const guarded = questionOnly || nonOwner;
@@ -825,6 +848,13 @@ const runTaskQuestionInject = async (
   let browserNote: string | null = null;
 
   const text = (body.text ?? "").trim();
+  // 「答完保持连接」：只给属主自己的对话消息带（非属主答疑 / 回执 / 外来内容 / 定时不算）；
+  // 具体条件见 shouldKeepAliveTurn（chat 侧同一个函数）
+  const keepAliveOn = keepAliveCandidate && shouldKeepAliveTurn({
+    enabled: keepAliveEnabledNow(),
+    foreignContentTurn: options.foreignContentTurn,
+    text,
+  });
   const imagesResult = parseAndValidateImages(body.images, MAX_IMAGES);
   if (!imagesResult.ok) return imagesResult.errorResponse;
   const images = imagesResult.images;
@@ -943,6 +973,8 @@ const runTaskQuestionInject = async (
   const pendingAskOpen = !!findPendingAskEvent(askEvents);
   // 本条走「插话」分支（见下方 busy 判定里的 steerable）：为真时在送达点分叉成直接塞进当前这一轮，不起新 run
   let steerPlan = false;
+  // 本条走「答完保持连接」直达（见下方 busy 判定里的 keepAliveDelivery）：真时只在插话之前那一段用
+  let keepAlivePlan = false;
 
   // run 还在表里：真·干活中 → 409；下面两类只是收尾还没 drain → 等 runner 退出再发。
   // - 已交卷（awaiting_ack）但收尾旁白未完：UI 已放开输入框，runningTasks 还占着
@@ -978,8 +1010,52 @@ const runTaskQuestionInject = async (
       !bodyHasForceModel(body) &&
       drainStatus === "running" &&
       canSteerTaskRun(task.id);
+    // 「答完保持连接」：这一轮正挂在 wait(until_message=true) 上等用户下一条消息——
+    // 不 409、也不排到队里（队列要等 run 收尾才 flush，而它不会自己收尾）。
+    // 比「立即发送」宽一些：不要求 currentAction 处于 running（对话轮可能在 action 交付之后），
+    // 也不要求用户先点「立即发送」。
+    // 队里已经有人在排时**不许超车**（评审 P2-C）：而保活期间 drain 根本不跑（runningTasks / runStatus 拦着），
+    // 所以先把保持连接结束掉——本轮收尾后 runActive 释放，队列按序 drain（同时 30 分钟 TTL 也不会把别人熬死）。
+    const hadKeepAlive = hasMessageWaiter(task.id);
+    // 这一条本来**就进不了那个 wait** 的几种情形（与 keepAliveDelivery 的排除项同一张表）：
+    // 外来内容不能绕过中途标记、回执 / 定时不是属主对话、forceModel 要起新 agent。
+    // 它们也不能落到下面的「等收尾 20s」：模型正挂在 wait 里、不会自己收尾 → 20 秒后 abortStuckRunForSend
+    // 强杀并写一条「上一轮疑似假死」的假告警（评审 P3）；drainStatus=running 时更会掉进队列黑洞（drain 不跑、熬到 TTL 丢弃）。
+    // 所以统一：先把保持连接结束掉，让本轮正常收尾，后面的 drain / forceModel 才走得通。
+    const cannotDeliverIntoWait =
+      guarded ||
+      !!options.correlatedAnswer ||
+      !!options.scheduledTrigger ||
+      options.foreignContentTurn === true ||
+      bodyHasForceModel(body);
+    if (hadKeepAlive && (hasTalkQueueAhead(task.id, "app") || cannotDeliverIntoWait)) {
+      interruptWaits(task.id, "skip");
+    }
+    // 上一步刚刚结束了保活 + 队里有人排着：这条也排到队尾就走（不走下面「等收尾 20s」那一条——
+    // 那个分支是为 awaiting_ack 等旁白流完设的，而这里本轮本来就要收尾、队列马上会按序 drain）。
+    // 其它「进不了 wait」的情形（forceModel / 外来内容 / 回执 / 定时）不在这里入队：它们要么必须起新 agent，
+    // 要么本来就该回 409 让调用方重试——只把保活结束掉就够，下面的原有分支照常走。
+    const keepAliveDeferred =
+      hadKeepAlive && !steerable && hasTalkQueueAhead(task.id, "app");
+    const keepAliveDelivery =
+      !steerable &&
+      !guarded &&
+      !options.correlatedAnswer &&
+      !options.scheduledTrigger &&
+      options.foreignContentTurn !== true &&
+      !bodyHasForceModel(body) &&
+      // 不要求 run 可 steer（评审 P2-D）：这条路径根本不 steer、只叫醒已有的 wait，
+      // pi / 自定义后端（没有 run.steer）同样有 wait，要求它只会让开关在那条后端上静默失效。
+      !hasTalkQueueAhead(task.id, "app") &&
+      hasMessageWaiter(task.id);
     if (steerable) {
       steerPlan = true;
+    } else if (keepAliveDeferred) {
+      const queued = tryQueueWhenBusy(opGen);
+      if (queued) return queued;
+      return busyResponse("agent 正在跑、等它说完这轮再问");
+    } else if (keepAliveDelivery) {
+      keepAlivePlan = true;
     } else if (waitingForDrain && !nonOwner) {
       let stopped = await sendTimed("drainWait", waitForTaskToStop(task.id, 20_000));
       if (!stopped) {
@@ -1089,8 +1165,8 @@ const runTaskQuestionInject = async (
   // questionOnly 恒不送达（见选项注释）→ 必须有起一次性 agent 的凭据，否则这里就 400。
   const canDeliver = !questionOnly && !forceModel && agentSessions.has(task.id);
   const hasWakeCreds = hasApiKey && !!fallbackModel;
-  // 插话直接塞进在跑的 run、不起 agent，不需要凭据
-  if (!steerPlan && !canDeliver && !hasWakeCreds) {
+  // 插话直接塞进在跑的 run；keepalive 直达只叫醒已有等待——都不起 agent，不需要凭据
+  if (!steerPlan && !keepAlivePlan && !canDeliver && !hasWakeCreds) {
     return errorResponse("缺 bootArgs（apiKey / model）、agent 起不来", 400);
   }
 
@@ -1205,6 +1281,10 @@ const runTaskQuestionInject = async (
   // - **登记之后要跨过 fulfillAskSkipViaWait 的长 await**（槽上没有 curl 时最长 ASK_WAIT_ATTACH_MS = 15 秒）：窗口里别路的外来内容可能沿用这个标记，
   //   所以回滚走 rollbackForeignContentMidRun（沿用过且此刻还有 run 在跑就让位；与 ask-inject 同一套，第十一轮评审 P3-3），不是紧贴 send 的 endNonOwnerTurn。
   //   这段回滚之前没有别的登记（deliverTaskQuestion 在它之后才登记），所以标记不会被自己沿用、回滚清得掉。
+  // 答完保持连接：把「答完挂着等下一条」的要求紧跟在这条用户消息后面（离生成点最近）。
+  // 只看属主自己的对话轮——action 轮走 advance、不经过这里；非属主 / 回执 / 外来内容不带。
+  if (keepAliveOn) liveAgentText = `${liveAgentText}\n\n${keepAliveSection()}`;
+
   const foreignMidRunToken =
     askSkip?.claimed && options.foreignContentTurn === true
       ? beginForeignContentMidRun(task.id)
@@ -1268,10 +1348,80 @@ const runTaskQuestionInject = async (
     });
   };
 
+  // —— 答完保持连接：这一轮正挂在 wait(until_message=true) 上 → 正文只交给它，**不再 steer** ——
+  // 为什么只走一路：wait 的返回文案已经说「直接接着处理这条消息」；再 steer 一条同样正文会变成
+  // 「工具结果 + 一条用户消息」两遍同样的内容，双重回答风险很实在（评审 P2-1）。
+  // 顺序：先 claim（同步摘走等待，零 await，拿到「到底有没有人接」）→ 落气泡 → deliver。
+  // 这样事件的先后还是「用户说 → AI 答」，不会因「先叫醒、后落盘」而颠倒（评审 P3）。
+  if (keepAlivePlan) {
+    const claim = claimMessageWaiter(task.id);
+    if (!claim) {
+      // 极窄：判定到 claim 之间先被别的路径摘走 / 收尾了——没送达，让用户重发
+      return busyResponse("agent 正在跑、等它说完这轮再问");
+    }
+    let delivered = false;
+    // claim 之后必须交付：不给正文就会让模型永远挂着（无论下面从哪个口子出去）
+    const giveUp = (note: string): void => {
+      if (!delivered) delivered = claim.deliver(note);
+    };
+    try {
+      let kaNotice: string | undefined;
+      try {
+        kaNotice = await sendTimed(
+          "branchGuard",
+          guardTaskBranchForUserTurn(task, () => !isTaskOpStale(task.id, opGen)),
+        );
+      } catch (err) {
+        if (err instanceof WorktreeLeaseLostError) {
+          giveUp(KEEPALIVE_UNDELIVERED_NOTE);
+          return staleResponse(task.id);
+        }
+        if (err instanceof TaskBranchGuardError) {
+          giveUp(KEEPALIVE_UNDELIVERED_NOTE);
+          return errorResponse(err.message, 409, { code: TASK_BRANCH_GUARD_CODE });
+        }
+        throw err;
+      }
+      if (isTaskOpStale(task.id, opGen)) {
+        giveUp(KEEPALIVE_UNDELIVERED_NOTE);
+        return staleResponse(task.id);
+      }
+      await sendTimed("flushPartial", flushRunningTaskPartialOutput(task.id));
+      // 落气泡在交付之前（顺序：用户说 → AI 答）。失败不挡送达（气泡缺一条，不能把用户的话丢了）。
+      try {
+        const wrote = await sendTimed("persistUserReply", persistUserReply());
+        if (!wrote) console.warn(`[question] keepalive 落盘未写入 task=${task.id}`);
+      } catch (persistErr) {
+        console.error(`[question] keepalive 落盘失败（不挡送达）task=${task.id}:`, persistErr);
+      }
+      // 正文用 agentText（不含保活段）：要不要再挂由 wait 的返回文案按当前开关说。
+      // 附件段必须拼上：图片 / 文件是靠绝对路径 + `read` 交给模型的，不拼的话保活挂着时用户贴的截图
+      // 模型完全看不到（与 steer 分支的 buildAgentMessage 同口径）。
+      const kaBody = kaNotice ? `${agentText}\n\n${kaNotice}` : agentText;
+      const kaAttachments = formatAttachmentsBlock({
+        imagePaths: imageAbsPaths,
+        attachmentPaths,
+      });
+      delivered = claim.deliver(
+        kaAttachments ? `${kaBody}\n${kaAttachments}` : kaBody,
+      );
+      if (!delivered) return busyResponse("agent 正在跑、等它说完这轮再问");
+      timing?.("keepalive=delivered");
+      const fresh = await getTaskMeta(task.id).catch(() => null);
+      return new Response(
+        JSON.stringify({ ok: true, delivered: true, task: fresh ?? task }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    } finally {
+      // 任何非常出口（抛错 / 中途 return）都要把正文交出去，不能留一个永远挂着的模型
+      giveUp(KEEPALIVE_UNDELIVERED_NOTE);
+    }
+  }
+
   // —— 插话分支（steerPlan，见 options.steerIfBusy）：action 正在跑，不停止、不起新 run，把消息直接塞进当前这一轮 ——
   // 顺序与 chat 的立即发送一致：半截回复先落盘 → user_reply 气泡落盘 → fire-and-forget 地 steer → 立即回 200。
   // steer 要等这一轮真正收下才落定（主 AI 卡在长工具里能挂很久），HTTP 绝不等它；结果经 onSettled 交给调用方。
-  if (steerPlan && options.steerIfBusy) {
+  if (steerPlan) {
     // 与送活会话同款分支守卫（用户可能在 IDE 里把仓库切走了）：提醒附在这条消息后面；切不回来 → 这条没送给 AI
     let steerText = agentText;
     try {
@@ -1287,6 +1437,8 @@ const runTaskQuestionInject = async (
       }
       throw err;
     }
+    // 答完保持连接：这条也是用户对话消息，后面同样接上「答完挂着等下一条」的要求
+    if (keepAliveOn) steerText = `${steerText}\n\n${keepAliveSection()}`;
     // 守卫是长 await：期间 stop / DELETE 可能整个跑完——用户停了就不要再往一个已作废的意图里落气泡 / 发消息
     if (isTaskOpStale(task.id, opGen)) return staleResponse(task.id);
     // 半截回复先落盘：assistant 文本按「一段」缓冲、遇到工具调用 / 收尾才写盘，而插话的气泡直接落盘——
@@ -1316,10 +1468,24 @@ const runTaskQuestionInject = async (
       console.warn(`[question] 插话异常 task=${task.id}、按未送达处理:`, err);
       return "followup";
     });
-    options.steerIfBusy.onSettled(settled, {
-      browserNote,
-      isStale: () => isTaskOpStale(task.id, opGen),
-    });
+    if (options.steerIfBusy) {
+      options.steerIfBusy.onSettled(settled, {
+        browserNote,
+        isStale: () => isTaskOpStale(task.id, opGen),
+      });
+    } else {
+      // 防御：steerPlan 只由 steerable 触发、而它要求带了 steerIfBusy；没带就没人回收结果 → 至少把失败告诉用户
+      void settled
+        .then((r) => {
+          if (r === "followup" || r === "timeout") {
+            return writeEventAndPublish(task.id, {
+              kind: "info",
+              text: "这条消息没送进 AI 正在跑的这一轮，请重发一次",
+            });
+          }
+        })
+        .catch(() => {});
+    }
     timing?.("steer=fired");
     // 回包里的 task 只是顺手带上：steer 已经发出、气泡已落盘，这一步读盘失败不能把整个请求变成 5xx——
     // 调用方会当成「没发出去」把条目放回队里，agent 却收到了、重放后又收到一遍

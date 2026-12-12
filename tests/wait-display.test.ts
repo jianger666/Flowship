@@ -18,6 +18,7 @@ import {
 import { toolBlockSummary, type ToolBlock } from "@/lib/tool-display";
 import {
   WAIT_TOOL_NAME,
+  isKeepAliveWaitPending,
   isSkippableWaitBlock,
   parseWaitToolArgs,
   waitToolSummary,
@@ -297,5 +298,146 @@ describe("isSkippableWaitBlock：工具块上「跳过等待」的出现条件",
     expect(isSkippableWaitBlock({ name: "shell", status: "running" })).toBe(false);
     expect(isSkippableWaitBlock({ name: "subagent", status: "running" })).toBe(false);
     expect(isSkippableWaitBlock({ name: "Wait", status: "running" })).toBe(true);
+  });
+});
+
+describe("isKeepAliveWaitPending：task 页据此不把「推进」藏掉", () => {
+  const call = (callId: string, name: string, args: string) => ({
+    kind: "tool_call" as const,
+    meta: { callId, name, args },
+  });
+  const result = (callId: string) => ({ kind: "tool_result" as const, meta: { callId } });
+
+  it("唯一未完成的调用是 wait(until_message) → true", () => {
+    expect(
+      isKeepAliveWaitPending([
+        call("c0", "read", "{}"),
+        result("c0"),
+        call("c1", "wait", '{"until_message":true,"reason":"等用户下一条消息"}'),
+      ]),
+    ).toBe(true);
+  });
+
+  it("wait 已完成（有 tool_result）→ false（本轮已经继续了）", () => {
+    expect(
+      isKeepAliveWaitPending([
+        call("c1", "wait", '{"until_message":true}'),
+        result("c1"),
+      ]),
+    ).toBe(false);
+  });
+
+  it("最后一个未完成的是普通 wait（带 seconds）→ false", () => {
+    expect(
+      isKeepAliveWaitPending([call("c1", "wait", '{"seconds":60,"reason":"等 CI"}')]),
+    ).toBe(false);
+  });
+
+  it("最后一个未完成的是别的工具 → false（真在干活）", () => {
+    expect(
+      isKeepAliveWaitPending([
+        call("c1", "wait", '{"until_message":true}'),
+        result("c1"),
+        call("c2", "shell", '{"command":"pnpm build"}'),
+      ]),
+    ).toBe(false);
+  });
+
+  it("空事件 / 参数坏掉的 wait → false（不误放）", () => {
+    expect(isKeepAliveWaitPending([])).toBe(false);
+    expect(isKeepAliveWaitPending([call("c1", "wait", "not-json")])).toBe(false);
+  });
+});
+
+describe("isKeepAliveWaitPending：残缺事件一律 fail-closed（误判会放开推进、cancel 掉正在跑的那一轮）", () => {
+  it("tool_result 缺 callId（配对不可判定）→ false", () => {
+    expect(
+      isKeepAliveWaitPending([
+        { kind: "tool_call", meta: { callId: "c1", name: "wait", args: '{"until_message":true}' } },
+        { kind: "tool_result", meta: {} },
+      ]),
+    ).toBe(false);
+  });
+
+  it("最后一个 tool_call 缺 callId → false（不知道它是不是 wait）", () => {
+    expect(
+      isKeepAliveWaitPending([
+        { kind: "tool_call", meta: { callId: "c1", name: "wait", args: '{"until_message":true}' } },
+        { kind: "tool_result", meta: { callId: "c1" } },
+        { kind: "tool_call", meta: { name: "shell", args: "{}" } },
+      ]),
+    ).toBe(false);
+  });
+
+  it("tool_call 缺 name → false（认不出工具就不当保活）", () => {
+    expect(
+      isKeepAliveWaitPending([
+        { kind: "tool_call", meta: { callId: "c1", args: '{"until_message":true}' } },
+      ]),
+    ).toBe(false);
+  });
+});
+
+describe("落盘截断后的 wait 入参（评审 P3）：长 reason 不该让保活判定打穿", () => {
+  const truncatedTail = (n: number) => `…(truncated ${n} chars)`;
+
+  it("args 被截断（JSON 非法）但头部有 until_message → 仍认出保活", () => {
+    // 落盘端前置关键字段后的真实形态：{"until_message":true,"reason":"很长……被截断
+    const args = `{"until_message":true,"seconds":1800,"reason":"${"等".repeat(400)}${truncatedTail(123)}`;
+    expect(parseWaitToolArgs(args)).toEqual({ untilMessage: true });
+    expect(isKeepAliveWaitPending([{ kind: "tool_call", meta: { callId: "c1", name: "wait", args } }])).toBe(true);
+  });
+
+  it("截断串里没有 until_message（普通定时 wait）→ 不认保活", () => {
+    const args = `{"seconds":600,"reason":"${"等".repeat(400)}${truncatedTail(99)}`;
+    expect(parseWaitToolArgs(args)).toEqual({});
+    expect(isKeepAliveWaitPending([{ kind: "tool_call", meta: { callId: "c1", name: "wait", args } }])).toBe(false);
+  });
+
+  it("不是截断尾巴的坏 JSON → 仍然 null（不靠正则硬猜）", () => {
+    expect(parseWaitToolArgs('{"until_message":true,"reason":"半截')).toBeNull();
+    expect(parseWaitToolArgs("not-json")).toBeNull();
+  });
+});
+
+describe("落盘端：wait 的关键字段前置 + 上限（评审 P3）", () => {
+  it("超长 reason 也把 until_message / seconds 留在头部，且不会被 500 截掉", async () => {
+    const { __stringifyToolCallArgsForTest } = await import(
+      "@/lib/server/sdk-message-handler"
+    );
+    const { argsStr, truncateMax } = __stringifyToolCallArgsForTest("wait", {
+      reason: "等".repeat(600),
+      seconds: 1800,
+      until_message: true,
+    });
+    // 前置：关键字段在最前（键序 = 前置顺序）
+    expect(argsStr.startsWith('{"until_message":true,"seconds":1800,"reason":')).toBe(true);
+    expect(truncateMax).toBeGreaterThanOrEqual(argsStr.length); // 600 字 reason 也不会被截
+    // 即使将来 reason 更长被截，头部也一定含 until_message
+    expect(argsStr.slice(0, 80)).toContain('"until_message":true');
+  });
+
+  it("普通 wait（只有 seconds）同样前置；其它工具维持原上限", async () => {
+    const { __stringifyToolCallArgsForTest } = await import(
+      "@/lib/server/sdk-message-handler"
+    );
+    expect(
+      __stringifyToolCallArgsForTest("wait", { reason: "等 CI", seconds: 600 }).argsStr,
+    ).toBe('{"seconds":600,"reason":"等 CI"}');
+    expect(__stringifyToolCallArgsForTest("grep", { pattern: "x" }).truncateMax).toBe(500);
+  });
+});
+
+describe("截断尾巴的单一真相源（评审 P4：不靠跨模块字符串约定）", () => {
+  it("truncate 生成的尾巴能被 isTruncated 认出来（生成 / 识别同源）", async () => {
+    const { truncate } = await import("@/lib/server/task-stream");
+    const { isTruncated, truncatedSuffix } = await import("@/lib/text-truncate");
+    const cut = truncate("x".repeat(600), 500);
+    expect(isTruncated(cut)).toBe(true);
+    expect(cut.endsWith(truncatedSuffix(100))).toBe(true);
+    // 没截断的不算
+    expect(isTruncated("x".repeat(600))).toBe(false);
+    // 尾巴不在末尾不算（中间提到不算）
+    expect(isTruncated(`…(truncated 5 chars) 后面还有字`)).toBe(false);
   });
 });

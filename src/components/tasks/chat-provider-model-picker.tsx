@@ -29,9 +29,19 @@ import {
 interface Props {
   task: Task;
   onTaskUpdate: (next: Task) => void;
+  /**
+   * 「答完保持连接」正挂着等用户说话：这时 runStatus 也是 running，但本轮只卡在 wait 上。
+   * 注意只放开**切模型**（靠下一句懒重启生效）；提供方切换必须重建会话、服务端会直接拒，仍然锁着。
+   * 调用方传 isKeepAliveWaitPending(task.events)。
+   */
+  keepAliveIdle?: boolean;
 }
 
-export const ChatProviderModelPicker = ({ task, onTaskUpdate }: Props) => {
+export const ChatProviderModelPicker = ({
+  task,
+  onTaskUpdate,
+  keepAliveIdle = false,
+}: Props) => {
   // 只在切提供方时锁 UI。切模型 / 思考档也会 PATCH，但不能 disabled：
   // Picker 在 disabled 时会强制关弹层，请求一结束又按还开着的 open 重开，下拉会闪一下。
   // 切换动作走共享 hook（输入条 / 推进弹窗同款：有锚点先确认、清覆盖、toast）
@@ -71,7 +81,9 @@ export const ChatProviderModelPicker = ({ task, onTaskUpdate }: Props) => {
     });
   }, [providerId, fetchModels]);
 
-  const busy = task.runStatus === "running" || savingProvider;
+  // 保活挂着时：模型放开（下一句懒重启生效），提供方**仍然锁**（服务端 task-fs 会抛「正在运行中，不能切换提供方」）
+  const providerLocked = task.runStatus === "running";
+  const busy = (providerLocked && !keepAliveIdle) || savingProvider;
   // V1：chat 一直露提供方（发过消息也行），running 只走 `disabled`（由 busy 灰掉），后端再判一次。
   // 以前这里用 `!isProviderSwitchLocked(task)` 当「显不显示」：每轮开始 / 结束提供方下拉整个卸载 / 冒出，
   // 模型框左移再回弹（每轮抖两次），运行中也看不出「当前在用哪家」（第二轮 review V5-04）。
@@ -82,7 +94,8 @@ export const ChatProviderModelPicker = ({ task, onTaskUpdate }: Props) => {
   const handleProviderChange = async (nextId: string) => {
     if (!nextId || nextId === providerId) return;
     // 硬约束 1：running 中禁止切，前端先拦（后端 setTaskProvider 还会再判）。
-    if (task.runStatus === "running") {
+    // ⚠️ 不看 keepAliveIdle：切提供方要重建会话，保活挂着时也不能中途换家
+    if (providerLocked) {
       toast.error("正在运行中，不能切换提供方，等停下来再切");
       return;
     }
@@ -114,9 +127,11 @@ export const ChatProviderModelPicker = ({ task, onTaskUpdate }: Props) => {
       selection={current}
       onModelChange={(next) => void handleModelChange(next)}
       disabled={busy}
+      // 提供方单独锁（模型在保活态可切）
+      providerDisabled={providerLocked || savingProvider}
       // 运行中灰掉提供方时说明原因（V5-04：以前是整个卸载，用户看不出「现在在用哪家」也不知道为什么没了）
       providerDisabledReason={
-        task.runStatus === "running" ? "AI 运行中不能切换提供方，等它停下来再切" : undefined
+        providerLocked ? "AI 运行中不能切换提供方，等它停下来再切" : undefined
       }
       differFromSettingsHint={showProvider}
       onModelOpenChange={(open) => {

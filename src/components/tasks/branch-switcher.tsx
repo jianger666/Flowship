@@ -104,6 +104,8 @@ export const BranchSwitcher = ({ task, repoPath, variant, warning }: Props) => {
   const REFRESH_THROTTLE_MS = 5 * 60 * 1000;
   const lastTaskIdRef = useRef<string | undefined>(undefined);
 
+  // 运行中一律锁：分支切换会扰乱 agent 正在用的工作区，服务端 branches route 会回 409
+  //（保活挂着时这一轮仍然持有会话与工作区，所以**不**跟 keepAliveIdle 放——另几项靠懒重启生效、它不是）
   const running = task.runStatus === "running";
   // task 隔离 worktree 未建好：只读提示、禁止切换
   const worktreeMissing = state?.worktreeMissing === true;

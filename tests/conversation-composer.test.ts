@@ -40,6 +40,7 @@ describe("deriveComposerView：输入条这一刻的运行态外观", () => {
       stopLabel: undefined,
       allowQueueWhileRunning: true,
       busy: false,
+      submitting: false,
     });
   });
 
@@ -160,5 +161,15 @@ describe("isConversationHalted：提问没人接了（placeholder 不再指路�
         currentActionId: undefined,
       } as unknown as Task),
     ).toBe(false);
+  });
+});
+
+describe("ComposerView.submitting：给「运行态下按条件放开配置」的调用方用（保活换模型）", () => {
+  it("透传 submitting，与 busy 独立（有待答提问时 busy=false 但 submitting 仍可能为真）", () => {
+    expect(deriveComposerView({ ...idle, submitting: true }).submitting).toBe(true);
+    expect(deriveComposerView({ ...idle, isRunning: true }).submitting).toBe(false);
+    const waiting = deriveComposerView({ ...idle, submitting: true, awaitingAsk: true });
+    expect(waiting.busy).toBe(true);
+    expect(waiting.submitting).toBe(true);
   });
 });

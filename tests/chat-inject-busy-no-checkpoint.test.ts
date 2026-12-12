@@ -29,6 +29,8 @@ const {
   captureChatCheckpoint,
   isChatSendBusy,
   isChatQueueDraining,
+  isWaitingForNextMessage,
+  deliverToKeepAliveWait,
   getChatQueueCount,
   enqueueChatMessage,
 } = vi.hoisted(() => {
@@ -54,6 +56,9 @@ const {
     sendChatMessage: vi.fn<AnyFn>(async () => "sent"),
     publishTaskStreamEvent: vi.fn<AnyFn>(),
     isChatSendBusy: vi.fn<AnyFn>(() => false),
+    // 「答完保持连接」：本文件默认没有等待中的 keepalive，按用例再打开
+    isWaitingForNextMessage: vi.fn<AnyFn>(() => false),
+    deliverToKeepAliveWait: vi.fn<AnyFn>(async () => ({ delivered: false, persisted: false })),
     isChatQueueDraining: vi.fn<AnyFn>(() => false),
     getChatQueueCount: vi.fn<AnyFn>(() => 0),
     enqueueChatMessage: vi.fn<AnyFn>(() => ({ ok: true, itemId: "item-1", queuedCount: 1 })),
@@ -71,7 +76,28 @@ vi.mock("@/lib/server/task-artifacts", () => ({
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
   cancelChatRun: vi.fn(),
+  // 保活直送要用它拼附件段（真实实现是纯字符串拼装，这里直接给一份等价的）
+  composeChatPrompt: (
+    text: string,
+    imagePaths?: string[],
+    attachmentPaths?: string[],
+    keepAlive?: boolean,
+  ) => {
+    const lines = [text];
+    if (imagePaths && imagePaths.length > 0) {
+      lines.push("", "[ATTACHED_IMAGES] 用户附了以下图片、请用 `read` 工具逐一读取：", ...imagePaths);
+    }
+    if (attachmentPaths && attachmentPaths.length > 0) {
+      lines.push("", "[ATTACHED_PATHS] 用户附了以下文件 / 目录路径、按需用 `read` / `grep` / `glob` 读取：", ...attachmentPaths);
+    }
+    if (keepAlive) lines.push("", "## 答完保持连接（本次已开启）");
+    return lines.join("\n");
+  },
+  // 「答完保持连接」直达路径：默认没有等待中的 keepalive（按用例再打开）
+  deliverToKeepAliveWait,
   forceClearChatRun: vi.fn(),
+  // 上下文文档只在起会话时进 prompt；改了要懒重启（chat-inject 的 contextDocsUnchanged）
+  getChatRunContextDocsSignature: vi.fn(() => null),
   getChatRunDisabledMcp: vi.fn(() => null),
   getChatRunModel: vi.fn(() => ({ id: "grok-4.6" })),
   getChatRunProvider: vi.fn(() => null),
@@ -81,6 +107,7 @@ vi.mock("@/lib/server/chat-runner", () => ({
   // 起新会话 / 队列优先路径用（本文件不走）；与「忙线判定」是两个函数
   isChatRunActive: vi.fn(() => false),
   isChatSendBusy,
+  isWaitingForNextMessage,
   releaseChatRunClaim: vi.fn(),
   resumeChatSession,
   runChatSession,
@@ -175,6 +202,8 @@ describe("run 在跑时的发送：先入队、不白打快照", () => {
     sessionAlive = true; // 热会话
     isChatSendBusy.mockImplementation(() => false);
     isChatQueueDraining.mockImplementation(() => false);
+    isWaitingForNextMessage.mockImplementation(() => false);
+    deliverToKeepAliveWait.mockImplementation(async () => ({ delivered: false, persisted: false }));
     getChatQueueCount.mockImplementation(() => 0);
     getTask.mockResolvedValue(baseTask);
   });
@@ -247,5 +276,124 @@ describe("run 在跑时的发送：先入队、不白打快照", () => {
     expect(resumeChatSession).toHaveBeenCalledTimes(1);
     expect(sendChatMessage).toHaveBeenCalledTimes(1);
     expect(enqueueChatMessage).not.toHaveBeenCalled();
+  });
+
+  // ---------- 答完保持连接：消息不走队列，直接交给挂着的那一轮 ----------
+
+  it("keepalive 等待中：不入队、不 send，直接交给那个等待并回 200 delivered", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    deliverToKeepAliveWait.mockImplementation(async () => ({ delivered: true, persisted: true }));
+    const resp = await handleChatReplyInject(baseTask.id, body);
+    expect(resp.status).toBe(200);
+    expect(await resp.json()).toMatchObject({ ok: true, autoStarted: false });
+    expect(deliverToKeepAliveWait).toHaveBeenCalledTimes(1);
+    // 文案原样交给模型（含附件提示 / 引用块）
+    expect(deliverToKeepAliveWait.mock.calls[0]?.[1]).toMatchObject({
+      text: expect.stringContaining("先把小红书html给我"),
+    });
+    expect(enqueueChatMessage).not.toHaveBeenCalled();
+    expect(sendChatMessage).not.toHaveBeenCalled();
+    expect(captureChatCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it("没有 keepalive 在等（isWaitingForNextMessage=false）：run 忙时照旧入队", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    deliverToKeepAliveWait.mockImplementation(async () => ({ delivered: true, persisted: true }));
+    const resp = await handleChatReplyInject(baseTask.id, body);
+    expect(resp.status).toBe(202);
+    expect(enqueueChatMessage).toHaveBeenCalledTimes(1);
+    expect(deliverToKeepAliveWait).not.toHaveBeenCalled();
+  });
+
+  it("队列非空时就算有 keepalive 在等也不劫持：仍按 FIFO 入队", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    deliverToKeepAliveWait.mockImplementation(async () => ({ delivered: true, persisted: true }));
+    getChatQueueCount.mockImplementation(() => 1);
+    const resp = await handleChatReplyInject(baseTask.id, body);
+    expect(resp.status).toBe(202);
+    expect(deliverToKeepAliveWait).not.toHaveBeenCalled();
+    expect(enqueueChatMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("keepalive 直达失败但气泡已落盘 → 落回入队时带 skipPersistEvent（否则用户看到自己那句话两遍）", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    // claim 之后、交付之前等待被 abort / 兜底定时器收尾：气泡已落、正文没交出去
+    deliverToKeepAliveWait.mockImplementation(async () => ({
+      delivered: false,
+      persisted: true,
+    }));
+    const resp = await handleChatReplyInject(baseTask.id, body);
+    expect(resp.status).toBe(202);
+    expect(enqueueChatMessage).toHaveBeenCalledTimes(1);
+    expect(enqueueChatMessage.mock.calls[0]?.[1]).toMatchObject({
+      skipPersistEvent: true,
+    });
+  });
+
+  it("keepalive 直达失败且气泡没落成（persist 抛错）→ 入队时不带 skipPersistEvent（气泡得补一条）", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    deliverToKeepAliveWait.mockImplementation(async () => ({
+      delivered: false,
+      persisted: false,
+    }));
+    await handleChatReplyInject(baseTask.id, body);
+    expect(enqueueChatMessage).toHaveBeenCalledTimes(1);
+    expect(enqueueChatMessage.mock.calls[0]?.[1] ?? {}).not.toMatchObject({
+      skipPersistEvent: true,
+    });
+  });
+
+  it("keepalive 直达没叫醒任何人（等待在这几个 await 里消失）→ 不算送达、不入 200，落回入队", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    // deliverToKeepAliveWait 内部 woken===0 就返 false（停止 / 后台结果先到 / 跳过）
+    deliverToKeepAliveWait.mockImplementation(async () => ({ delivered: false, persisted: false }));
+    const resp = await handleChatReplyInject(baseTask.id, body);
+    expect(resp.status).toBe(202);
+    expect(enqueueChatMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("外来内容 + keepalive 等待中：不直送（不走无中途标记的那条路），先叫醒保持连接让本轮收尾，再入队", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    deliverToKeepAliveWait.mockImplementation(async () => ({ delivered: true, persisted: true }));
+    const resp = await handleChatReplyInject(baseTask.id, body, {
+      foreignContentTurn: true,
+    });
+    expect(resp.status).toBe(202);
+    expect(deliverToKeepAliveWait).not.toHaveBeenCalled();
+    expect(enqueueChatMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("保活直送带附件段（评审 P2）", () => {
+  it("用户带图 + 带附件 → 交给 wait 的正文含两段与绝对路径（否则模型看不到图）", async () => {
+    isChatSendBusy.mockImplementation(() => true);
+    isWaitingForNextMessage.mockImplementation(() => true);
+    deliverToKeepAliveWait.mockImplementation(async () => ({
+      delivered: true,
+      persisted: true,
+    }));
+    // 附件要走真实的路径校验（会 stat），所以建一个真文件
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const dir = mkdtempSync(nodePath.join(os.tmpdir(), "ka-attach-"));
+    const file = nodePath.join(dir, "log.txt");
+    writeFileSync(file, "boom");
+    const withAttach = {
+      text: "这报错咋回事",
+      attachments: [file],
+      bootArgs: { apiKey: "k", model: { id: "grok-4.6" } },
+    };
+    const resp = await handleChatReplyInject(baseTask.id, withAttach);
+    expect(resp.status).toBe(200);
+    const arg = deliverToKeepAliveWait.mock.calls[0]?.[1] as { text?: string } | undefined;
+    expect(arg?.text).toContain("[ATTACHED_PATHS]");
+    expect(arg?.text).toContain(file);
   });
 });

@@ -61,11 +61,11 @@ afterAll(async () => {
 
 describe("PATCH /api/settings：只替换补丁里的键", () => {
   it("陈旧客户端改一个开关：盘上别处刚改的 apiKey 轮换 / 仓库 2 条原样保留（整包 PUT 会还原成旧值）", async () => {
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
     const disk = await readDisk();
-    expect(disk.reuseAgentDefault).toBe(true);
+    expect(disk.branchTemplate).toBe(true);
     expect(disk.apiKey).toBe(BASE.apiKey);
     expect(disk.repos).toEqual(BASE.repos);
     expect(disk.gitToken).toBe(BASE.gitToken);
@@ -76,7 +76,7 @@ describe("PATCH /api/settings：只替换补丁里的键", () => {
       apiKey: "sk-old-revoked-key-0001",
       defaultModel: { id: "composer-2" },
       repos: [{ name: "web", path: "/repo/web" }],
-      reuseAgentDefault: true,
+      branchTemplate: true,
     };
     const res = await PUT(
       new Request("http://localhost/api/settings", {
@@ -90,10 +90,10 @@ describe("PATCH /api/settings：只替换补丁里的键", () => {
   });
 
   it("remove：删掉可选键；但不能删必备三项", async () => {
-    await patch({ patch: { reuseAgentDefault: true } });
-    const ok = await patch({ remove: ["reuseAgentDefault"] });
+    await patch({ patch: { branchTemplate: true } });
+    const ok = await patch({ remove: ["branchTemplate"] });
     expect(ok.status).toBe(200);
-    expect("reuseAgentDefault" in (await readDisk())).toBe(false);
+    expect("branchTemplate" in (await readDisk())).toBe(false);
     for (const k of ["apiKey", "defaultModel", "repos"]) {
       const res = await patch({ remove: [k] });
       expect(res.status).toBe(400);
@@ -129,14 +129,14 @@ describe("PATCH /api/settings：只替换补丁里的键", () => {
 
   it("盘上没有 config.json → 409（补丁没有基线）", async () => {
     await fs.rm(settingsFilePath(), { force: true });
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(409);
     await expect(fs.stat(settingsFilePath())).rejects.toThrow();
   });
 
   it("盘上 config.json 损坏 → 500 settings_unreadable，坏文件原样不动", async () => {
     await fs.writeFile(settingsFilePath(), "{ not json", "utf-8");
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(500);
     expect(((await res.json()) as { error?: string }).error).toBe("settings_unreadable");
     expect(await fs.readFile(settingsFilePath(), "utf-8")).toBe("{ not json");
@@ -144,13 +144,13 @@ describe("PATCH /api/settings：只替换补丁里的键", () => {
 
   it("并发两个补丁（不同字段）都落地：写锁内读改写，不丢更新", async () => {
     const [a, b] = await Promise.all([
-      patch({ patch: { reuseAgentDefault: true } }),
+      patch({ patch: { branchTemplate: true } }),
       patch({ patch: { teamKnowledgeEnabled: false } }),
     ]);
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
     const disk = await readDisk();
-    expect(disk.reuseAgentDefault).toBe(true);
+    expect(disk.branchTemplate).toBe(true);
     expect(disk.teamKnowledgeEnabled).toBe(false);
   });
 });
@@ -161,14 +161,14 @@ describe("PATCH 合并后补全必备三项（第四轮 Q2-03）：盘上缺项 
 
   it("盘上只有 apiKey（缺 defaultModel / repos）：PATCH 单字段成功，补默认、不改别的字段", async () => {
     await writeDisk({ apiKey: "sk-only", gitToken: "glpat-keep", jumpIde: "vscode" });
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(200);
     const disk = await readDisk();
     expect(disk).toMatchObject({
       apiKey: "sk-only",
       gitToken: "glpat-keep",
       jumpIde: "vscode",
-      reuseAgentDefault: true,
+      branchTemplate: true,
       defaultModel: { id: "" },
       repos: [],
     });
@@ -187,9 +187,9 @@ describe("PATCH 合并后补全必备三项（第四轮 Q2-03）：盘上缺项 
 
   it("反例对：配置完整时不凭空加键（没配过提供方的盘不会多出 provider / customProviders），也不动任何已有字段", async () => {
     await writeDisk({ ...BASE, jumpIde: "vscode" });
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(200);
-    expect(await readDisk()).toEqual({ ...BASE, jumpIde: "vscode", reuseAgentDefault: true });
+    expect(await readDisk()).toEqual({ ...BASE, jumpIde: "vscode", branchTemplate: true });
   });
 
   it("反例对：补丁自己把必备字段写成坏值仍是 400（不被悄悄补成默认把仓库清空）", async () => {
@@ -234,7 +234,7 @@ describe("PATCH 与 PUT 同口径归一（第四轮 Q2-05）：遗留键清掉�
 
   it("PATCH 一个无关开关：退役键与旧单槽 customProvider 升级进 customProviders[]、旧键清掉（旧 PUT 会清）", async () => {
     await writeDisk(legacyDisk);
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(200);
     const disk = await readDisk();
     for (const k of ["username", "gitHost", "groupCollab", "customProvider"]) {
@@ -248,7 +248,7 @@ describe("PATCH 与 PUT 同口径归一（第四轮 Q2-05）：遗留键清掉�
       }),
     ]);
     expect(disk.provider).toBe("cp_legacy"); // provider: "custom" 解析成迁后那条 id
-    expect(disk.reuseAgentDefault).toBe(true);
+    expect(disk.branchTemplate).toBe(true);
     expect(disk.apiKey).toBe(BASE.apiKey);
   });
 
@@ -266,7 +266,7 @@ describe("PATCH 与 PUT 同口径归一（第四轮 Q2-05）：遗留键清掉�
 
   it("remove customProviders 同样不让旧单槽复活", async () => {
     await writeDisk(legacyDisk);
-    const res = await patch({ remove: ["customProviders"], patch: { reuseAgentDefault: true } });
+    const res = await patch({ remove: ["customProviders"], patch: { branchTemplate: true } });
     expect(res.status).toBe(200);
     const disk = await readDisk();
     expect("customProvider" in disk).toBe(false);
@@ -288,12 +288,12 @@ describe("PATCH 与 PUT 同口径归一（第四轮 Q2-05）：遗留键清掉�
 
   it("反例对：现代盘（无旧键）PATCH 后遗留键表里的键一个也不存在、其余原样", async () => {
     await writeDisk({ ...BASE, provider: "cursor", customProviders: [] });
-    await patch({ patch: { reuseAgentDefault: true } });
+    await patch({ patch: { branchTemplate: true } });
     expect(await readDisk()).toEqual({
       ...BASE,
       provider: "cursor",
       customProviders: [],
-      reuseAgentDefault: true,
+      branchTemplate: true,
     });
   });
 });
@@ -351,7 +351,7 @@ describe("服务端也拒绝地址带用户名 / 密码的提供方（第四轮 
       JSON.stringify({ ...BASE, customProviders: [cp("https://u:old@api.example.com/v1")] }),
       "utf-8",
     );
-    const res = await patch({ patch: { reuseAgentDefault: true } });
+    const res = await patch({ patch: { branchTemplate: true } });
     expect(res.status).toBe(200);
   });
 });
@@ -380,28 +380,28 @@ describe("local-store：带 changedKeys 的保存走 PATCH、只发改动的键"
       calls.length = 0;
       const base = store.getSettings();
 
-      const r1 = await store.saveSettingsDetailed({ ...base, reuseAgentDefault: true }, [
-        "reuseAgentDefault",
+      const r1 = await store.saveSettingsDetailed({ ...base, keepAliveAfterReply: true }, [
+        "keepAliveAfterReply",
       ]);
       expect(r1.ok).toBe(true);
       expect(calls).toHaveLength(1);
       expect(calls[0]).toEqual({
         method: "PATCH",
-        body: { patch: { reuseAgentDefault: true } },
+        body: { patch: { keepAliveAfterReply: true } },
       });
 
       // undefined 值走 remove（JSON 会吞掉 undefined，不能当 patch 值）
       calls.length = 0;
-      await store.saveSettingsDetailed({ ...store.getSettings(), reuseAgentDefault: undefined }, [
-        "reuseAgentDefault",
+      await store.saveSettingsDetailed({ ...store.getSettings(), keepAliveAfterReply: undefined }, [
+        "keepAliveAfterReply",
       ]);
       expect(calls[0]).toEqual({
         method: "PATCH",
-        body: { patch: {}, remove: ["reuseAgentDefault"] },
+        body: { patch: {}, remove: ["keepAliveAfterReply"] },
       });
 
       calls.length = 0;
-      await store.saveSettingsDetailed({ ...store.getSettings(), reuseAgentDefault: false });
+      await store.saveSettingsDetailed({ ...store.getSettings(), keepAliveAfterReply: false });
       expect(calls).toHaveLength(1);
       expect(calls[0]?.method).toBe("PUT");
     } finally {

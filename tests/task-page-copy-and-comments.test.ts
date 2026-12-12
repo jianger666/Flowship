@@ -64,9 +64,12 @@ describe("task-mcp-panel：头部注释与实现一致 + V11-02 何时生效说�
     }
   });
 
-  it("两种文案都点出「续用当前 agent」不会换——这是推进弹窗里真实存在的开关", () => {
-    expect(mcpEffectNote("running")).toContain("续用当前 agent");
-    expect(mcpEffectNote("idle")).toContain("续用当前 agent");
-    expect(read("src/components/tasks/advance-dialog.tsx")).toContain("续用当前");
+  it("两种文案都点出「每个 action 都起新 agent、不暖用旧会话」——同会话不断改由「答完保持连接」承担", () => {
+    expect(mcpEffectNote("running")).toContain("新起 agent");
+    expect(mcpEffectNote("idle")).toContain("新起 agent");
+    // 切换开关已从推进弹窗删干净（不再有那个勾选；注释里的历史说明不算）
+    const dialog = read("src/components/tasks/advance-dialog.tsx");
+    expect(dialog).not.toContain("advance-reuse-agent");
+    expect(dialog).not.toContain("onCheckedChange={setReuseAgent}");
   });
 });

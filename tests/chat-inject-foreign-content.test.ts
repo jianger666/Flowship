@@ -57,6 +57,8 @@ vi.mock("@/lib/server/task-fs", () => ({
 }));
 vi.mock("@/lib/server/settings-fs", () => ({
   readSettingsFile: vi.fn(async () => ({ status: "missing" })),
+  // chat-inject 入口会用同步快照判「答完保持连接」；未读过 → null，会补一次 readSettingsFile
+  readSettingsSnapshot: vi.fn(() => null),
 }));
 vi.mock("@/lib/server/task-artifacts", () => ({
   saveImageAttachments: vi.fn(async () => []),
@@ -64,6 +66,8 @@ vi.mock("@/lib/server/task-artifacts", () => ({
 vi.mock("@/lib/server/chat-runner", () => ({
   cancelChatRun: vi.fn(),
   forceClearChatRun: vi.fn(),
+  // 上下文文档只在起会话时进 prompt；改了要懒重启（chat-inject 的 contextDocsUnchanged）
+  getChatRunContextDocsSignature: vi.fn(() => null),
   getChatRunDisabledMcp: vi.fn(() => null),
   getChatRunModel: vi.fn(() => ({ id: "grok-4.6" })),
   getChatRunProvider: vi.fn(() => null),
@@ -72,6 +76,9 @@ vi.mock("@/lib/server/chat-runner", () => ({
   isChatQueueDraining: vi.fn(() => false),
   isChatRunActive: vi.fn(() => h.state.sessionAlive),
   isChatSendBusy: vi.fn(() => h.state.sendBusy),
+  // 「答完保持连接」直达路径：本文件不涉及，永远没有等待中的 keepalive
+  isWaitingForNextMessage: vi.fn(() => false),
+  deliverToKeepAliveWait: vi.fn(async () => false),
   releaseChatRunClaim: vi.fn(),
   resumeChatSession: vi.fn(async () => null),
   runChatSession: h.runChatSession,

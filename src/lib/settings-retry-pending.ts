@@ -31,7 +31,7 @@ export const SETTING_FIELD_LABELS = {
   disabledMcpServers: "MCP 服务开关",
   mcpServers: "MCP 服务配置",
   actionLayout: "Action 布局",
-  reuseAgentDefault: "推进时默认续用当前 Agent",
+  keepAliveAfterReply: "答完保持连接",
   agentShellGitBash: "Agent shell 用 Git Bash",
   isolateWorktreeDefault: "新任务默认使用 worktree",
   disabledSkills: "Skill 开关",

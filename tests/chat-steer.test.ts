@@ -354,8 +354,9 @@ describe("composeChatPrompt：与普通 send 同口径", () => {
     const start = src.indexOf("export const sendChatMessage = async");
     expect(start).toBeGreaterThan(0);
     const body = src.slice(start, src.indexOf("\nexport const ", start + 10));
-    expect(body).toContain(
-      "composeChatPrompt(text, imagePaths, attachmentPaths)",
+    // keepalive 开关是第 4 个参数（同步快照读，不进 await 链）；允许换行
+    expect(body).toMatch(
+      /composeChatPrompt\(\s*text,\s*imagePaths,\s*attachmentPaths,\s*keepAlivePrompt,\s*\)/,
     );
     // 附件段文案不许在 sendChatMessage 里再拼一份（steer 与普通 send 喂给模型的文本必须一致）
     expect(body).not.toContain("[ATTACHED_IMAGES]");

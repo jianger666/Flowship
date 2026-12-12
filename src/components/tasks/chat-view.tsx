@@ -49,6 +49,7 @@ import { useConversationLive } from "@/hooks/use-conversation-live";
 import { useReplyActions } from "@/hooks/use-reply-actions";
 import { useStopControl } from "@/hooks/use-stop-control";
 import type { ComposerApi } from "@/lib/composer-api";
+import { isKeepAliveWaitPending } from "@/lib/wait-display";
 import { makeChatSend, type ConversationChannel } from "@/lib/conversation-channel";
 import type { LiveStreamControls } from "@/lib/conversation-live";
 import { useDialog } from "@/hooks/use-dialog";
@@ -148,6 +149,13 @@ export const ChatView = ({
   // pendingAskId 要先于 hook 算：浏览器「放大」着切走再切回时 hook 会恢复放大，但此刻有等待回答的提问就不恢复（答题卡在对话栏里）
   // 只看 askId 的上升沿，按 events 引用缓存（流式吐字不重扫）
   const pendingAskId = useMemo(() => pendingAskIdOf(task.events), [task.events]);
+  // 「答完保持连接」挂着等用户说话：runStatus 仍是 running，但本轮没在干活——
+  // 那几个「运行中不能切」的 footer 选择器（提供方 / 模型 / 工作目录 / 分支 / MCP）都要放行，
+  // 切了会懒重启、顺带结束保活。按 events 引用缓存（流式吐字不重扫）
+  const keepAliveIdle = useMemo(
+    () => isKeepAliveWaitPending(task.events),
+    [task.events],
+  );
   const browserPane = useChatBrowserPane(task.id, true, { hasPendingAsk: pendingAskId !== null });
   // 浏览器「放大」盖住了对话栏时来了新的待回答提问（答题卡就在被盖住的栏里）→ 自动还原（审核 R8-05 ①）
   useRevealOnNewAsk(pendingAskId, () => browserPane.chatCovered, browserPane.revealChat);
@@ -888,16 +896,27 @@ export const ChatView = ({
             onDeletePending: handleDeletePending,
           }}
           dock={{
-            leading: <ChatProviderModelPicker task={task} onTaskUpdate={onTaskUpdate} />,
+            leading: (
+              <ChatProviderModelPicker
+                task={task}
+                onTaskUpdate={onTaskUpdate}
+                keepAliveIdle={keepAliveIdle}
+              />
+            ),
             topRow: (
               <>
                 <ChatWorkdirPicker
                   ref={workdirPickerRef}
                   task={task}
                   onTaskUpdate={onTaskUpdate}
+                  keepAliveIdle={keepAliveIdle}
                 />
                 <BranchSwitcher task={task} variant="select" />
-                <ChatMcpPicker task={task} onTaskUpdate={onTaskUpdate} />
+                <ChatMcpPicker
+                  task={task}
+                  onTaskUpdate={onTaskUpdate}
+                  keepAliveIdle={keepAliveIdle}
+                />
               </>
             ),
             queue: queueBanner,

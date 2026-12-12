@@ -105,6 +105,7 @@ import { useStopControl } from "@/hooks/use-stop-control";
 import { useTalkModel } from "@/hooks/use-talk-model";
 import { useTaskChannel } from "@/hooks/use-task-channel";
 import { planAdvanceBlock, planFixBugDeepLink } from "@/lib/advance-guard";
+import { isKeepAliveWaitPending } from "@/lib/wait-display";
 import { findPendingAskEvent } from "@/lib/ask-pending";
 import { pendingAskIdOf } from "@/lib/ask-reveal";
 import { useRevealOnNewAsk } from "@/hooks/use-reveal-on-new-ask";
@@ -460,8 +461,11 @@ const TaskDetailPage = () => {
     if (!task) return;
     fixBugDeepLinkConsumedRef.current = token;
     // 与「推进」按钮的 canAdvance 同一份判定（planFixBugDeepLink → planAdvanceBlock）：
-    // chat 模式 / running / 终态 / 等提问答案不开弹窗（深链不能绕过叠跑推进、也不能绕开未答的 ask）
-    const deepLink = planFixBugDeepLink(task, !!findPendingAskEvent(task.events));
+    // chat 模式 / running / 终态 / 等提问答案不开弹窗（深链不能绕过叠跑推进、也不能绕开未答的 ask）；
+    // 唯一例外：「答完保持连接」正挂着等用户说话时不算「在跑」（见 canAdvance 的注释）
+    const deepLink = planFixBugDeepLink(task, !!findPendingAskEvent(task.events), {
+      keepAliveIdle: isKeepAliveWaitPending(task.events),
+    });
     if (deepLink.kind === "open") {
       const bugTitle = searchParams.get("bugTitle") ?? "";
       const bugUrl = searchParams.get("bugUrl") ?? "";
@@ -568,6 +572,14 @@ const TaskDetailPage = () => {
   // 还会给 ArtifactPanel 递新 props（V11-07）。⚠️ 别把 liveToolOutputs 之类逐帧变的对象喂进这些 memo
   // （HANDOFF「别进 activeStatus memo」：它们会扫全量 events）
   const taskActions = task?.actions;
+  // 「答完保持连接」挂着等用户说话（runStatus 仍是 running，但本轮只卡在 wait 上）。
+  // 按 events 引用缓存：不缓存的话每条 SSE 事件（流式吐字）都要全量扫一遍事件流。
+  // 放在这里（第一个 hook 区）而不是用到的 1100 行附近——那边在 early return 之后，不能调 hook
+  const taskEvents = task?.events;
+  const keepAliveIdle = useMemo(
+    () => (taskEvents ? isKeepAliveWaitPending(taskEvents) : false),
+    [taskEvents],
+  );
   const selectedAction = useMemo<ActionRecord | null>(() => {
     if (!taskActions || !selectedActionId) return null;
     return taskActions.find((a) => a.id === selectedActionId) ?? null;
@@ -940,7 +952,9 @@ const TaskDetailPage = () => {
       onReadvance: () => {
         const cur = taskRef.current;
         if (!cur) return;
-        const block = planAdvanceBlock(cur, !!findPendingAskEvent(cur.events));
+        const block = planAdvanceBlock(cur, !!findPendingAskEvent(cur.events), {
+          keepAliveIdle: isKeepAliveWaitPending(cur.events),
+        });
         if (block) {
           if (block.level === "error") toast.error(block.message);
           else toast.info(block.message);
@@ -1093,7 +1107,12 @@ const TaskDetailPage = () => {
   //   - idle / error：没活 agent、推进会起新 Run
   //   - awaiting_user（含当前 action 等 ack 时）：去掉「通过」按钮后、推进会隐式认可当前 action、
   //     再走 submitNextAction 续接 / force-new 起新（V0.x 去掉了原先「先 ack 才解锁」的 !canAck 限制）
-  const canAdvance = planAdvanceBlock(task, awaitingAskAnswer) === null;
+  //   - 保活挂着等用户说话（keepAliveIdle）：runStatus 也是 running，但本轮只卡在 wait 上、没活要干，
+  //     推进能安全接管（advance 的串行受理段会 cancel 旧轮并等它退），不把它当「在跑」拦掉
+  //     —— 否则 task 页的「推进」会整块消失，用户只能先点停止
+  // keepAliveIdle 在组件顶部算好（那边才能调 hook）、按 events 引用缓存
+  const canAdvance =
+    planAdvanceBlock(task, awaitingAskAnswer, { keepAliveIdle }) === null;
 
   // 恢复按钮：终态（merged / abandoned）才显示——给历史上已标「已合入 / 已放弃」的任务留出路
   // （2026-11-12：「已合入 / 放弃」按钮已去掉、归档足够用；新任务不会再进入这两个终态，但老任务里还有）
@@ -1107,9 +1126,8 @@ const TaskDetailPage = () => {
   const handleAdvance = async (input: {
     actionType: ActionType;
     userInstruction: string;
-    // V0.6.27：默认每 action 新 agent、勾「续用当前 agent」才续接
-    reuseAgent: boolean;
-    // 用户在 advance-dialog 里临时挑的模型；仅起新 agent 时透传、续接 Run 不能换
+    // 每个 action 都起新会话（「续用当前 Agent」已退役）
+    // 用户在 advance-dialog 里临时挑的模型
     model?: ModelSelection;
     // 指令配的截图附件（选填）
     images?: ImagePayload[];
@@ -1177,7 +1195,6 @@ const TaskDetailPage = () => {
               : undefined,
           apiKey: args.apiKey,
           model,
-          reuseAgent: input.reuseAgent,
           // V0.6.1 ship action 用：每次推进带上 settings 最新 PAT（host 服务端按 remote 现推）
           gitToken: settings.gitToken?.trim() || undefined,
           // V0.6.14 ship action：合并后是否删源分支（advance-dialog 仅 ship 时给值、否则 undefined）
@@ -1249,7 +1266,13 @@ const TaskDetailPage = () => {
     if (await handleAdvance(input)) return;
     const cur = taskRef.current;
     // 失败期间任务已变成在跑 / 终态：别再弹推进弹窗（与 onReadvance 同一份判定；待答提问不算——这里是在补救一次没提交成功的推进）
-    if (!cur || planAdvanceBlock(cur, false)) return;
+    if (
+      !cur ||
+      planAdvanceBlock(cur, false, {
+        keepAliveIdle: isKeepAliveWaitPending(cur.events),
+      })
+    )
+      return;
     setAdvancePrefill({
       instruction: input.userInstruction,
       customActionId: input.customActionId,
@@ -1727,6 +1750,9 @@ const TaskDetailPage = () => {
                       talkModel={talkModel}
                       busy={ctx.busy}
                       isRunning={live.mainRunActive}
+                      // 保活挂着时放开「换模型」（提供方仍锁：切家要重建会话）
+                      keepAliveIdle={keepAliveIdle}
+                      submitting={ctx.submitting}
                     />
                   ),
                 }}

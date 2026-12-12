@@ -37,9 +37,15 @@ interface Props {
   task: Task;
   // 开关 PATCH 成功后回传最新 task（黑名单变更不走 SSE、必须主动刷新页面 state）
   onTaskUpdate: (next: Task) => void;
+  /** 保活挂着等用户说话：runStatus 是 running 但本轮没在干活，当轮改开关会懒重启，不该拦 */
+  keepAliveIdle?: boolean;
 }
 
-export const ChatMcpPicker = ({ task, onTaskUpdate }: Props) => {
+export const ChatMcpPicker = ({
+  task,
+  onTaskUpdate,
+  keepAliveIdle = false,
+}: Props) => {
   // popover 开关（受控）
   const [open, setOpen] = useState(false);
   // 当前 Cursor 配的所有 MCP server 名（hook 内置首拉 + focus 刷新）
@@ -62,8 +68,8 @@ export const ChatMcpPicker = ({ task, onTaskUpdate }: Props) => {
     probeOne,
   } = useMcpHealth(enabledServers, open && !mcpLoading);
 
-  // running 时整组禁用（当轮换不了、对齐 model / workdir / branch picker）
-  const running = task.runStatus === "running";
+  // 保活挂着时不算「运行中」（当轮改动会懒重启、顺带结束保活，拦它没意义）
+  const running = task.runStatus === "running" && !keepAliveIdle;
   // 启用计数（trigger 上的数字提示）
   const enabledCount = enabledServers.length;
 

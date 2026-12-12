@@ -22,13 +22,17 @@ import {
   publishBootProgress,
 } from "@/lib/server/boot-progress";
 import { saveImageAttachments } from "@/lib/server/task-artifacts";
+import { contextDocsSignature } from "@/lib/context-docs-signature";
 import {
   deriveChatTitleFromMessage,
   isPlaceholderChatTitle,
 } from "@/lib/task-display";
 import {
   cancelChatRun,
+  composeChatPrompt,
+  deliverToKeepAliveWait,
   forceClearChatRun,
+  getChatRunContextDocsSignature,
   getChatRunDisabledMcp,
   getChatRunModel,
   getChatRunProvider,
@@ -37,6 +41,7 @@ import {
   isChatQueueDraining,
   isChatRunActive,
   isChatSendBusy,
+  isWaitingForNextMessage,
   reclaimChatSessionsForWatermark,
   releaseChatRunClaim,
   resumeChatSession,
@@ -84,6 +89,7 @@ import {
   writeUserEventAndPublishStrict,
 } from "@/lib/server/task-stream";
 import { checkUpdatePendingRestart } from "@/lib/server/update-pending";
+import { interruptWaits } from "@/lib/server/session-wait";
 import {
   beginAskSkip,
   fulfillAskSkipViaWait,
@@ -109,7 +115,7 @@ import {
   migrateProviderSettings,
   providerDisplayName,
 } from "@/lib/agent-provider";
-import { readSettingsFile } from "@/lib/server/settings-fs";
+import { readSettingsFile, readSettingsSnapshot } from "@/lib/server/settings-fs";
 import {
   errorResponse,
   isValidModel,
@@ -202,6 +208,17 @@ const MAX_ATTACHMENTS_PER_REPLY = 10;
 // 切模型懒重启：cancel 旧 Run 后等它真退的上限（对齐 task-runner force-new 的 5s）、超时强清继续
 const CHAT_RESTART_STOP_TIMEOUT_MS = 5000;
 
+/**
+ * 「答完保持连接」直送路径专用：不打 git 快照（这一轮何时结束不可预知，快照会白打）。
+ * 只落 user_reply 气泡 + 客户端 id 对账；回退点由后续真正起 run 的那一轮补。
+ */
+const KEEPALIVE_NO_CHECKPOINT: CaptureCheckpointResult = {
+  ok: false,
+  repoSnapshots: [],
+  elapsedMsByRepo: {},
+  warnings: [],
+};
+
 
 /**
  * 注入一条 chat 用户消息。返回值形态与原 chat-reply HTTP 响应一致（便于 route 原样透传）。
@@ -284,6 +301,12 @@ const runChatReplyInject = async (
   skipRef: { handle: AskSkipHandle | null },
   foreignRef: ForeignMarkRef,
 ): Promise<Response> => {
+  // 刷新 settings 同步快照：sendChatMessage 的「占 runActive → 送出去」那段不允许 await（见 settings-fs 的
+  // readSettingsSnapshot），「答完保持连接」开关只能从快照读。读过就不重复读盘（设置写入会自己刷新快照），
+  // 没读过（服务刚起 / 从没打开设置页）才补一次。
+  if (!readSettingsSnapshot()) {
+    await readSettingsFile().catch(() => {});
+  }
   const parsed = (body ?? {}) as ChatInjectBody;
 
   /**
@@ -586,7 +609,13 @@ const runChatReplyInject = async (
    * rewind 占门闩后会复查 queueCount>0 并拒绝回退——两边交叉闭合。
    * 统一「检查门闩 → enqueue → 满则 409 → 202」消掉 5 处复制粘贴。
    */
-  const enqueueOrReject = async (): Promise<Response> => {
+  /**
+   * @param opts.skipPersistEvent 这条消息的 user_reply 气泡已经落过盘（保活直送失败回落）——
+   *   flush 时不再写第二个，否则用户看到自己那句话两遍。
+   */
+  const enqueueOrReject = async (opts?: {
+    skipPersistEvent?: boolean;
+  }): Promise<Response> => {
     // 与 rewind 占门闩后复查 queueCount 交叉闭合：门闩已占则绝不入队
     //（否则 202 后 rewind 清队列，消息静默消失）
     // 软拒绝不手动 release——外层 finally 统一 release accepting
@@ -638,6 +667,8 @@ const runChatReplyInject = async (
           : undefined,
       // 外来内容：出队送达时再登记中途标记（见上、QueuedChatMsg.foreignContentTurn）
       ...(options.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
+      // 气泡已落过（保活直送失败回落）：别在 flush 时再写一条
+      ...(opts?.skipPersistEvent === true ? { skipPersistEvent: true } : {}),
     });
     if (!queued.ok) {
       // 同 id 已在 recentSettled → 终态 JSON（禁止再 append）
@@ -890,6 +921,7 @@ const runChatReplyInject = async (
     const runMcp = getChatRunDisabledMcp(task.id);
     const runRepos = getChatRunRepoPaths(task.id);
     const runProvider = getChatRunProvider(task.id);
+    const runContextDocs = getChatRunContextDocsSignature(task.id);
     const wantProvider = task.provider ?? runProvider ?? "cursor";
     const mcpUnchanged =
       runMcp === null || stringSetEquals(runMcp, task.disabledMcpServers ?? []);
@@ -900,6 +932,11 @@ const runChatReplyInject = async (
         runRepos.every((p, i) => p === task.repoPaths[i]));
     const providerUnchanged =
       runProvider === null || runProvider === wantProvider;
+    // 上下文文档只在**起会话**时渲染进 prompt（buildInitialPrompt）——没纳入比对的话，
+    // 热会话（12 分钟内）/ 保活挂着的轮次里新加或改了文档，AI 根本看不到、也没有「下一句懒重启」帮它生效。
+    const contextDocsUnchanged =
+      runContextDocs === null ||
+      runContextDocs === contextDocsSignature(task.contextDocs);
     const canRestart = hasBootArgs;
     // 保命轮换（2026-09-03 OOM 根治）：当前 SDK 会话累计 input 超水位 → 不续接、
     // 走下面懒重启分支关旧建新（起手 prompt 注入近 12 轮摘要、与 resume 失败降级同路）。
@@ -926,6 +963,7 @@ const runChatReplyInject = async (
         mcpUnchanged &&
         reposUnchanged &&
         providerUnchanged &&
+        contextDocsUnchanged &&
         !rotationDue);
 
     if (unchanged) {
@@ -941,13 +979,67 @@ const runChatReplyInject = async (
       // 这几秒里点开排队面板只能看到「队列已空」（2026-11-19 实测：快照 10.4s、sendChatMessage=0ms 即这条路径）。
       // 判定与入队之间没有 await（enqueueOrReject 入队前同步），与上面两个条件同等原子；
       // 判定后 run 恰好结束的窄窗口由 run 末尾的「放 runActive → 同步 flush」兜住（排队时 runActive 仍为 true）。
+      // 保活直送失败回落时用：气泡已落过盘就别在入队后重复写（见 enqueueOrReject 的 skipPersistEvent）
+      let keepAlivePersisted = false;
       if (
         !resumedAsOwner &&
         (getChatQueueCount(task.id) > 0 ||
           isChatQueueDraining(task.id) ||
           isChatSendBusy(task.id))
       ) {
-        return enqueueOrReject();
+        // 「答完保持连接」：会话正挂着 wait(until_message=true)（run 活着、但没在干活）→ 这条消息直接交给它。
+        // 不能入队：队列只在 run 收尾时 flush，而 keepalive 下那一轮永远不会自己收尾，消息会永远卡在队里。
+        // 队列非空 / drain 中 / 外来内容不劫持：那些按既有队列语义走。
+        if (
+          getChatQueueCount(task.id) === 0 &&
+          !isChatQueueDraining(task.id) &&
+          isChatSendBusy(task.id) &&
+          !options.foreignContentTurn &&
+          isWaitingForNextMessage(task.id)
+        ) {
+          const ka = await deliverToKeepAliveWait(task.id, {
+            // 附件段必须在这里拼上：`agentText`（composeUserTurnText）只出正文 + 上下文尾巴，
+            // 图片 / 文件是**靠绝对路径 + `read`** 交给模型的——不拼的话保活挂着时用户贴的截图模型完全看不到。
+            // 第 4 个参数（keepalive 段）不传：要不要再挂由 `[WAIT_MESSAGE]` 的返回文案说，避免双份。
+            text: composeChatPrompt(
+              agentText || fallbackText,
+              imageAbsPaths,
+              attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
+            ),
+            // 不打 git 快照（与上面的 busy 入队同口径：这一轮结束时间不可预知，快照会白打）
+            persist: () => persistReplyAndCheckpoint(KEEPALIVE_NO_CHECKPOINT),
+          });
+          if (ka.delivered) {
+            if (clientItemId) {
+              settleMessageHandedOff(task.id, clientItemId);
+            }
+            // agent 已接管这条消息 → 那组没答的提问就此跳过
+            await askSkip.commit();
+            const fresh = await getTask(task.id);
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                task: fresh ?? task,
+                autoStarted: false,
+                ...(clientItemId
+                  ? { itemId: clientItemId, settled: true, outcome: "delivered" }
+                  : {}),
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          // 没送达（等待在这几个 await 里被 abort / 兜底定时器收尾）→ 落回入队。
+          // 气泡已经落过盘的话必须带 skipPersistEvent，否则 flush 时再写一条一模一样的
+          //（用户看到自己那句话两遍）。
+          keepAlivePersisted = ka.persisted;
+        }
+        // 别人的内容不能直送（直送不经过中途标记 = 无标记送达；见 ChatInjectOptions.foreignContentTurn），
+        // 但它也不能光排队：keepalive 下这一轮永远不会自己收尾，队列就永远不 flush。
+        // 所以先把那个等待结束掉（叫醒 = 本轮正常收尾 → 收尾链里的 flushChatQueue 会把这条按序送出）。
+        if (options.foreignContentTurn && isWaitingForNextMessage(task.id)) {
+          interruptWaits(task.id, "skip");
+        }
+        return enqueueOrReject({ skipPersistEvent: keepAlivePersisted });
       }
       // owner 场景 unchanged 必为 true：会话刚用本请求 bootArgs.model / 当前 task 设置建的。
       // try/catch：resume→send 之间任一 throw 必须释放认领；send 成功后勿释放（已是真 run）。

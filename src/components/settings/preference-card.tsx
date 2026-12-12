@@ -56,11 +56,11 @@ interface PreferenceSectionsProps {
   branchTemplate: string;
   onBranchTemplateChange: (next: string) => void;
   onBranchTemplateCommit: (value: string) => void;
-  // 提交快捷键 / 续用 Agent / Agent shell Git Bash / 隔离工作区默认值 / 系统通知
+  // 提交快捷键 / 答完保持连接 / Agent shell Git Bash / 隔离工作区默认值 / 系统通知
   submitShortcut: SubmitShortcut;
-  reuseAgentDefault: boolean;
+  keepAliveAfterReply: boolean;
   onSubmitShortcutChange: (next: SubmitShortcut) => void;
-  onReuseAgentDefaultChange: (next: boolean) => void;
+  onKeepAliveAfterReplyChange: (next: boolean) => void;
   /** Windows：Agent shell 用 Git Bash（非 win32 不传也无妨、UI 按 platform 隐藏） */
   agentShellGitBash: boolean;
   /** 落盘完成后再 resolve，便于拨开关后刷新 agentShellKind */
@@ -83,9 +83,9 @@ export const PreferenceSections = ({
   onBranchTemplateChange,
   onBranchTemplateCommit,
   submitShortcut,
-  reuseAgentDefault,
+  keepAliveAfterReply,
   onSubmitShortcutChange,
-  onReuseAgentDefaultChange,
+  onKeepAliveAfterReplyChange,
   agentShellGitBash,
   onAgentShellGitBashChange,
   isolateWorktreeDefault,
@@ -318,15 +318,14 @@ export const PreferenceSections = ({
         }
       />
 
-      {/* 下面两个是「默认值」不是全局行为开关（用户点名歧义）——hint 说清只影响默认勾选 */}
+      {/* 下面两个是「默认值 / 长连接开关」（用户点名歧义）——hint 说清只影响默认勾选 / 只影响下一轮 */}
       <SettingRow
-        label="推进时默认续用当前 Agent"
-        hint="控制推进弹窗的默认勾选、每次推进可改"
-        // 不绑 htmlFor：点标题就切开关误触率高（用户点名）、只有开关本体可点
+        label="答完保持连接"
+        hint="开启后回答完不结束本轮，AI 挂着等你下一条消息、同一会话继续（省会话次数）；对未结束的对话下一轮生效"
         control={
           <Switch
-            checked={reuseAgentDefault}
-            onCheckedChange={onReuseAgentDefaultChange}
+            checked={keepAliveAfterReply}
+            onCheckedChange={onKeepAliveAfterReplyChange}
           />
         }
       />

@@ -77,6 +77,8 @@ vi.mock("@/lib/server/chat-runner", async (importOriginal) => {
     deliverChatAskReply: (...args: unknown[]) =>
       mockDeliverChatAskReply(...(args as [])),
     getChatRunModel: vi.fn(() => ({ id: "test-model" })),
+    // 上下文文档只在起会话时进 prompt；改了要懒重启（chat-inject 的 contextDocsUnchanged）
+    getChatRunContextDocsSignature: vi.fn(() => null),
     getChatRunDisabledMcp: vi.fn(() => []),
     getChatRunRepoPaths: vi.fn(() => []),
     cancelChatRun: vi.fn(),

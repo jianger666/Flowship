@@ -22,7 +22,7 @@ import type { ActionType, ModelSelection } from "@/lib/types";
 export interface AdvancedItems {
   /**
    * 运行参数块：续用当前 agent + 提供方 / 模型（同一视觉块、同进同退）。
-   * 推进 payload 对每个已选 action 都带 reuseAgent / model，所以适用面 = 所有已选 action；
+   * 推进 payload 对每个已选 action 都带 model，所以适用面 = 所有已选 action；
    * 将来若某类 action 真不需要 agent（提交时也不带这两个字段），只在这里改一处。
    */
   agentRuntime: boolean;
@@ -42,7 +42,7 @@ export const resolveAdvancedItems = (
 export const hasAdvancedItems = (items: AdvancedItems): boolean =>
   items.agentRuntime || items.removeSourceBranch;
 
-export type AdvancedSummaryKey = "reuse" | "provider" | "model" | "removeSource";
+export type AdvancedSummaryKey = "provider" | "model" | "removeSource";
 
 /** 摘要的一段；emphasized 由 UI 映射成 warning 徽标 */
 export interface AdvancedSummarySegment {
@@ -53,10 +53,6 @@ export interface AdvancedSummarySegment {
 
 export interface AdvancedSummaryInput {
   actionType: ActionType | null;
-  /** 本次提交实际生效的续用值（调用方已叠加「换了提供方 = 必然新会话」） */
-  reuseAgent: boolean;
-  /** 打开瞬间的续用默认（设置页「交互偏好」的 reuseAgentDefault） */
-  reuseAgentDefault: boolean;
   /** 弹窗内是否换了提供方（跟打开瞬间快照比） */
   providerChanged: boolean;
   /** 当前选中提供方的展示名（只在 providerChanged 时用） */
@@ -95,8 +91,10 @@ const modelSegment = (input: AdvancedSummaryInput): AdvancedSummarySegment => {
 };
 
 /**
- * 折叠头摘要段（按固定顺序：续用 → 提供方 → 模型 → 删源分支）；没有适用项返回空数组。
- * 续用时不列提供方 / 模型：续接旧会话不能换模型（服务端走 task.model），列出来反而误导。
+ * 折叠头摘要段（按固定顺序：提供方 → 模型 → 删源分支）；没有适用项返回空数组。
+ *
+ * 「续用当前 Agent」开关已退役（同一会话不断改由设置页「答完保持连接」承担，每个 action 一律起新会话），
+ * 所以不再有「续用 / 新 agent」段。
  */
 export const buildAdvancedSummary = (
   input: AdvancedSummaryInput,
@@ -104,21 +102,14 @@ export const buildAdvancedSummary = (
   const items = resolveAdvancedItems(input.actionType);
   const segments: AdvancedSummarySegment[] = [];
   if (items.agentRuntime) {
-    segments.push({
-      key: "reuse",
-      text: input.reuseAgent ? "续用当前 agent" : "新 agent",
-      emphasized: input.reuseAgent !== input.reuseAgentDefault,
-    });
-    if (!input.reuseAgent) {
-      if (input.providerChanged) {
-        segments.push({
-          key: "provider",
-          text: `提供方 ${truncateLabel(input.providerLabel, PROVIDER_LABEL_MAX)}`,
-          emphasized: true,
-        });
-      }
-      segments.push(modelSegment(input));
+    if (input.providerChanged) {
+      segments.push({
+        key: "provider",
+        text: `提供方 ${truncateLabel(input.providerLabel, PROVIDER_LABEL_MAX)}`,
+        emphasized: true,
+      });
     }
+    segments.push(modelSegment(input));
   }
   if (items.removeSourceBranch) {
     segments.push({
@@ -131,7 +122,7 @@ export const buildAdvancedSummary = (
   return segments;
 };
 
-/** 摘要的纯文本形态（「高级 · 新 agent · sonnet-5 · 合并后保留源分支」）：测试 / 日志 / 读屏兜底用 */
+/** 摘要的纯文本形态（「高级 · sonnet-5 · 合并后保留源分支」）：测试 / 日志 / 读屏兜底用 */
 export const formatAdvancedSummary = (
   segments: readonly AdvancedSummarySegment[],
 ): string => ["高级", ...segments.map((s) => s.text)].join(" · ");

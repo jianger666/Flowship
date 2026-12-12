@@ -49,8 +49,9 @@ describe("入口：只有两处，各管一种模式", () => {
     const topAt = src.indexOf("topRow:");
     expect(topAt).toBeGreaterThan(-1);
     expect(src.slice(topAt)).not.toContain("<TaskChangesPanel");
-    // 工具行本身没被误删：分支切换器仍在
-    expect(src.slice(topAt)).toContain('<BranchSwitcher task={task} variant="select" />');
+    // 工具行本身没被误删：分支切换器仍在（保活态也不锁它，所以还多带了 keepAliveIdle）
+    expect(src.slice(topAt)).toContain('<BranchSwitcher');
+    expect(src.slice(topAt)).toContain('variant="select"');
     // key 带工作目录；尺寸 xs = 标题栏一行的高度（sm 会撑高标题栏，入口异步出现时标题栏会跳一下）
     expect(src).toContain(
       '<TaskChangesPanel key={`${task.id}:${task.workCwd ?? ""}`} task={task} size="xs" />',
@@ -525,5 +526,59 @@ describe("只读与安全", () => {
         `${rel} 用了 innerHTML 类写法`,
       );
     }
+  });
+});
+
+describe("保活态（keepAliveIdle）：只放开靠懒重启生效的控件，服务端硬拒的仍锁着", () => {
+  it("切提供方不看 keepAliveIdle：服务端 task-fs 会抛「正在运行中，不能切换提供方」", () => {
+    const src = read("components/tasks/chat-provider-model-picker.tsx");
+    // 提供方的锁判据只认 runStatus（不带 keepAliveIdle）
+    expect(src).toContain('const providerLocked = task.runStatus === "running";');
+    // 拦截点用 providerLocked（不再写 runStatus）
+    expect(src).toContain("if (providerLocked) {");
+    // 模型用 busy（保活态放开），并且把两者分开传给 Picker
+    expect(src).toContain("disabled={busy}");
+    expect(src).toContain("providerDisabled={providerLocked || savingProvider}");
+    // Picker 支持分开禁用
+    expect(read("components/ui/provider-model-picker.tsx")).toContain("providerDisabled");
+  });
+
+  it("切分支不看 keepAliveIdle：branches route 会回 409（agent 正用这个工作区）", () => {
+    const src = read("components/tasks/branch-switcher.tsx");
+    expect(src).toContain('const running = task.runStatus === "running";');
+    // 不是「传了 keepAliveIdle 但没用」——prop 声明都删了（注释里提一句不算）
+    expect(src).not.toContain("keepAliveIdle?: boolean");
+    // 调用点也不再传
+    expect(read("components/tasks/chat-view.tsx")).not.toContain(
+      "<BranchSwitcher\n                  task={task}\n                  variant=\"select\"\n                  keepAliveIdle",
+    );
+  });
+});
+
+describe("上下文文档面板只出现在 task 页：不跟 keepAliveIdle（那边没有生效机制）", () => {
+  it("面板的「跑动中」锁不认保活；页面也不再传 prop", () => {
+    const panel = read("components/tasks/context-docs-panel.tsx");
+    // 不是「传了没用」——连 prop 声明都没有（注释里提一句为什么不算）
+    expect(panel).not.toContain("keepAliveIdle?: boolean");
+    expect(panel).toContain('task.runStatus === "running" || task.runStatus === "awaiting_user"');
+    expect(read("app/tasks/[id]/page.tsx")).toContain(
+      "<ContextDocsPanel task={task} onTaskUpdate={absorbTask} />",
+    );
+  });
+});
+
+describe("task 输入条的模型选择器：保活挂着时放开（与 chat footer 同口径）", () => {
+  it("模型按 keepAliveIdle 放开、提交飞行中仍禁；提供方保持锁", () => {
+    const src = read("components/tasks/task-talk-leading.tsx");
+    // 模型：保活放开 + submitting 兜底
+    expect(src).toContain(
+      "disabled={(busy && !keepAliveIdle) || savingProvider || submitting}",
+    );
+    // 提供方：不看 keepAliveIdle（切家要重建会话、服务端会拒）
+    expect(src).toContain("disabled={busy || savingProvider || providerLocked}");
+    // 页面把两个值都传下去
+    const page = read("app/tasks/[id]/page.tsx");
+    expect(page).toContain("keepAliveIdle={keepAliveIdle}");
+    expect(page).toContain("submitting={ctx.submitting}");
   });
 });

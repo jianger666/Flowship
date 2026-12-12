@@ -189,7 +189,7 @@ const FIELD_EQ_KIND = {
   submitShortcut: "stringEmpty",
   linkOpenMode: "stringEmpty",
   userRole: "stringEmpty",
-  reuseAgentDefault: "boolFalse",
+  keepAliveAfterReply: "boolFalse",
   agentShellGitBash: "boolFalse",
   feishuChatBridge: "boolFalse",
   isolateWorktreeDefault: "boolTrue",
@@ -417,8 +417,8 @@ export const useSettings = (): UseSettingsResult => {
       ),
       mcpServers: !isFieldEqual("mcpServers", settings, savedSettings),
       actionLayout: !isFieldEqual("actionLayout", settings, savedSettings),
-      reuseAgentDefault: !isFieldEqual(
-        "reuseAgentDefault",
+      keepAliveAfterReply: !isFieldEqual(
+        "keepAliveAfterReply",
         settings,
         savedSettings,
       ),

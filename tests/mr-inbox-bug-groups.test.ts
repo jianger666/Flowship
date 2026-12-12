@@ -42,6 +42,8 @@ vi.mock("@/lib/server/meegle-cli", () => {
   };
 });
 vi.mock("@/lib/server/settings-fs", () => ({
+  // chat-inject 入口用同步快照判「答完保持连接」；未读过 → null（会补一次 readSettingsFile）
+  readSettingsSnapshot: vi.fn(() => null),
   readSettingsFile: async () => ({
     status: "ok",
     settings: { gitToken: "", repos: [{ path: "/x" }], userRole: sim.role },

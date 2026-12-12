@@ -59,6 +59,8 @@ vi.mock("@/lib/server/task-fs", () => ({
   syncTaskPendingAskId: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/server/settings-fs", () => ({
+  // chat-inject 入口用同步快照判「答完保持连接」；未读过 → null（会补一次 readSettingsFile）
+  readSettingsSnapshot: vi.fn(() => null),
   readSettingsFile: vi.fn(async () => ({ status: "missing" })),
 }));
 vi.mock("@/lib/server/task-artifacts", () => ({
@@ -70,8 +72,13 @@ vi.mock("@/lib/server/sdk-store-gc", async (importOriginal) => ({
   maybeGcSdkStore: h.maybeGc,
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  // 「答完保持连接」直达路径（chat-inject 会读）：本文件不涉及
+  isWaitingForNextMessage: vi.fn(() => false),
+  deliverToKeepAliveWait: vi.fn(async () => false),
   cancelChatRun: vi.fn(),
   forceClearChatRun: vi.fn(),
+  // 上下文文档只在起会话时进 prompt；改了要懒重启（chat-inject 的 contextDocsUnchanged）
+  getChatRunContextDocsSignature: vi.fn(() => null),
   getChatRunDisabledMcp: vi.fn(() => null),
   getChatRunModel: vi.fn(() => ({ id: "grok-4.6" })),
   getChatRunProvider: vi.fn(() => null),

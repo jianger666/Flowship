@@ -560,9 +560,11 @@ const SettingsPage = () => {
                 onBranchTemplateChange={(v) => update("branchTemplate", v)}
                 onBranchTemplateCommit={(v) => saveFieldValue("branchTemplate", v)}
                 submitShortcut={settings.submitShortcut ?? "mod-enter"}
-                reuseAgentDefault={settings.reuseAgentDefault ?? false}
+                keepAliveAfterReply={settings.keepAliveAfterReply === true}
                 onSubmitShortcutChange={(v) => saveFieldValue("submitShortcut", v)}
-                onReuseAgentDefaultChange={(v) => saveFieldValue("reuseAgentDefault", v)}
+                onKeepAliveAfterReplyChange={(v) =>
+                  saveFieldValue("keepAliveAfterReply", v)
+                }
                 agentShellGitBash={settings.agentShellGitBash ?? false}
                 onAgentShellGitBashChange={(v) =>
                   saveFieldValue("agentShellGitBash", v)

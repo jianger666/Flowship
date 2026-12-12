@@ -46,6 +46,8 @@ import { cn } from "@/lib/utils";
 interface Props {
   task: Task;
   onTaskUpdate: (next: Task) => void;
+  /** 保活挂着等用户说话：runStatus 是 running 但本轮没在干活，切目录会懒重启，不该拦 */
+  keepAliveIdle?: boolean;
 }
 
 /** 警示条「绑定」等外部入口：打开下拉（最近 + 浏览） */
@@ -61,7 +63,7 @@ const basename = (p: string): string => {
 };
 
 export const ChatWorkdirPicker = forwardRef<ChatWorkdirPickerHandle, Props>(
-  ({ task, onTaskUpdate }, ref) => {
+  ({ task, onTaskUpdate, keepAliveIdle = false }, ref) => {
   // popover 开关（受控）
   const [open, setOpen] = useState(false);
   // 持久化飞行中：PATCH 期间禁用、防连点
@@ -75,7 +77,8 @@ export const ChatWorkdirPicker = forwardRef<ChatWorkdirPickerHandle, Props>(
   const current = task.repoPaths[0] ?? "";
   // 未绑 → 显示「~」（紧凑）、hover / popover 给完整真实路径
   const label = current ? basename(current) : "~";
-  const running = task.runStatus === "running";
+  // 保活挂着时不算「运行中」（切换会懒重启、顺带结束保活）
+  const running = task.runStatus === "running" && !keepAliveIdle;
   // 最近列表排除「当前已绑」那个（顶部已单独展示、避免重复）
   const recentOthers = recent.filter((p) => p && p !== current);
 

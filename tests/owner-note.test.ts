@@ -696,3 +696,32 @@ describe("一次性 agent 清单", () => {
     expect(ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES).not.toContain(OWNER_NOTE_TOOL_NAME);
   });
 });
+
+describe("AI 写备注不该把下一句会话拆掉（评审 P3）", () => {
+  it("set_owner_note 写盘后**不**去动会话的文档签名：签名本身已排除「所有者备注」", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { contextDocsSignature } = await import("@/lib/context-docs-signature");
+    // 行为口径：只有备注变了 → 签名不变 → 下一句 chat 消息不会判「文档改过」
+    const before = [{ id: "d1", title: "背景", content: "x", type: "text" as const, createdAt: 1 }];
+    const after = [...before, doc({ title: OWNER_NOTE_TITLE, content: "记下了" })];
+    expect(contextDocsSignature(after)).toBe(contextDocsSignature(before));
+
+    // 而工具层不该再「就地刷签名」——那会把期间并发的第三方文档改动一并吞掉
+    const src = readFileSync(
+      new URL("../src/lib/server/flowship-tools.ts", import.meta.url),
+      "utf-8",
+    );
+    const at = src.indexOf("const updated = await setOwnerNote(taskId, content)");
+    expect(at).toBeGreaterThan(0);
+    expect(src.slice(at, at + 900)).not.toContain("refreshChatRunContextDocsSignature");
+  });
+
+  it("chat-runner 不再导出「就地刷签名」那个函数（做事的是签名本身）", async () => {
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(
+      new URL("../src/lib/server/chat-runner.ts", import.meta.url),
+      "utf-8",
+    );
+    expect(src).not.toContain("export const refreshChatRunContextDocsSignature");
+  });
+});

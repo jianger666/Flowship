@@ -59,6 +59,7 @@ const view: ComposerView = {
   stopLabel: "停止（含 2 个后台子代理）",
   allowQueueWhileRunning: true,
   busy: true,
+  submitting: false,
 };
 
 const task = {

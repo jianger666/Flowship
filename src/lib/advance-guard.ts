@@ -23,11 +23,15 @@ export type AdvanceBlock =
 /**
  * @param awaitingAsk 有没有未答的提问（调用方用 findPendingAskEvent(events) 算；
  *   这里不碰事件流，让「待答提问」这一条由调用方按场景决定要不要算进来）
+ * @param opts.keepAliveIdle 「答完保持连接」正挂着等用户说话（调用方用 isKeepAliveWaitPending(events) 算）。
+ *   这时 runStatus 也是 running，但本轮其实只卡在 wait 上、没有活要干：推进能安全接管（advance 的串行受理段
+ *   会 cancel 旧轮并等它退），所以不按「运行中」拦——否则 task 页的「推进」按钮会被整块藏掉，用户只能先点停止。
  * @returns 不能推进时给出原因（kind 供分流、level + message 供 toast）；能推进返回 null
  */
 export const planAdvanceBlock = (
   task: { repoStatus: RepoStatus; runStatus: RunStatus },
   awaitingAsk: boolean,
+  opts?: { keepAliveIdle?: boolean },
 ): AdvanceBlock | null => {
   if (task.repoStatus === "merged" || task.repoStatus === "abandoned") {
     return {
@@ -36,7 +40,7 @@ export const planAdvanceBlock = (
       message: "任务已终态（已合入 / 已放弃），恢复后才能推进",
     };
   }
-  if (task.runStatus === "running") {
+  if (task.runStatus === "running" && opts?.keepAliveIdle !== true) {
     return { kind: "running", level: "info", message: "任务正在运行中，等它跑完再推进" };
   }
   if (awaitingAsk) {
@@ -64,8 +68,9 @@ export type FixBugDeepLinkPlan =
 export const planFixBugDeepLink = (
   task: { mode?: string; repoStatus: RepoStatus; runStatus: RunStatus },
   awaitingAsk: boolean,
+  opts?: { keepAliveIdle?: boolean },
 ): FixBugDeepLinkPlan => {
   if (task.mode === "chat") return { kind: "ignore" };
-  const block = planAdvanceBlock(task, awaitingAsk);
+  const block = planAdvanceBlock(task, awaitingAsk, opts);
   return block ? { kind: "blocked", block } : { kind: "open" };
 };

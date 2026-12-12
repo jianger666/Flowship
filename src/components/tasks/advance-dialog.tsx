@@ -12,7 +12,7 @@
  *     - V0.6.0.1 起 chat 不再是 action 类型——chat 走 task.mode="chat" 独立通路、ChatView 渲染、跟本 dialog 无关
  *     - dialog 打开时按 task 状态选一个默认 chip 选中、纯减少用户点击；UI 不再标「推荐」二字（避免「我跟你说要走这个」的语义）
  *   - 用户指令（textarea、选填）、placeholder 跟着 action 类型动态变
- *   - reuseAgent（开关、默认起新 agent、V0.6.27 语义反转；v0.9.11 默认勾选可在设置页「交互偏好」配）：
+ *   - 模型选择（每个 action 一律起新会话；「续用当前 Agent」开关已退役，同一会话不断的行为改由设置页「答完保持连接」承担）：
  *     想省 send 配额 / 要连续上下文时打开续用
  *     - 默认（起新 agent）显示模型选择（常用 chips + 下拉、无单独小标题）、默认值 = 本 task 最近 action
  *       实际用的模型 → task.model → settings.defaultModel、可以临时换 base + 调 thinking/effort 等 params；
@@ -26,7 +26,7 @@
  *     模型没选又不续用时（提交会被拦）高级区临时强制展开，保证选择器看得见。
  *
  * 行为：
- *   - 提交后父组件调 advanceTask(taskId, { actionType, userInstruction, reuseAgent, model? })
+ *   - 提交后父组件调 advanceTask(taskId, { actionType, userInstruction, model? })
  *   - 成功后父组件自行关 dialog、新 ActionRecord 通过 SSE 推回来
  *
  * 历史决策：
@@ -398,9 +398,7 @@ interface Props {
   onSubmit: (input: {
     actionType: ActionType;
     userInstruction: string;
-    // V0.6.27：默认每 action 新 agent、勾「续用当前 agent」时为 true
-    reuseAgent: boolean;
-    // 用户在 dialog 里临时挑的模型；只在起新 agent 时传、续接场景父组件用默认
+    // 用户在 dialog 里临时挑的模型（每个 action 都起新 agent，总是按它跑）
     model?: ModelSelection;
     // 弹窗内换了提供方时带上切后的 task（父组件用它算新家的凭据、不再读旧 task.provider）
     switchedTask?: Task;
@@ -497,22 +495,19 @@ export const AdvanceDialog = ({
     consumePendingSlash: false,
   });
   const setInstruction = rich.setValue;
-  // V0.6.27 语义反转：默认每 action 起新 agent（context 截断治跑偏）、勾「续用当前 agent」才续接；
-  // v0.9.11：默认勾选可在设置页「交互偏好」配置（打开 dialog 时从 settings 读、见 reset effect）
-  const [reuseAgent, setReuseAgent] = useState(false);
+  // 每个 action 一律起新会话（context 截断治跑偏）；「续用当前 Agent」开关已退役，
+  // 「同一会话不断」改由设置页「答完保持连接」承担（见 turn-discipline 的 keepAliveSection）
   // V0.6.14：ship 提测「合并后删除源分支」开关（默认保留、用户拍板；dialog 打开时按 task 上次选择初始化）
   const [removeSourceBranch, setRemoveSourceBranch] = useState(false);
   // V0.x：联调（dev action）推送方式——direct 直推 / mr 提 PR、默认直推（最快触发流水线）
   const [devPushMode, setDevPushMode] = useState<DevPushMode>("direct");
-  // 起新 agent 时用的模型 selection、默认从 settings.defaultModel 拷一份
-  // 仅起新 agent（默认）时透传给父组件、勾续用时 ignore（续接 Run 不能换模型）
+  // 起新 agent 时用的模型 selection、默认从 settings.defaultModel 拷一份（每个 action 都起新 agent，没有「续用时不传模型」的分支了）
   const [pickedModel, setPickedModel] = useState<ModelSelection>({ id: "" });
-  // 打开瞬间的续用 / 模型默认值快照：高级区折叠头摘要据此判断「是否偏离默认」并强调
+  // 打开瞬间的模型默认值快照：高级区折叠头摘要据此判断「是否偏离默认」并强调
   // （打开时随表单初始化一起灌入；SSE 推 task 不会重灌，弹窗内改过的才算偏离）
   const [openDefaults, setOpenDefaults] = useState<{
-    reuseAgent: boolean;
     model: ModelSelection;
-  }>({ reuseAgent: false, model: { id: "" } });
+  }>({ model: { id: "" } });
   // 「高级」折叠区开合：用户偏好走 view-memory 记忆；forceAdvancedExpand 给阻断项（没选模型）临时撑开、不落盘
   const {
     expanded: advancedExpanded,
@@ -615,18 +610,16 @@ export const AdvanceDialog = ({
     // 打开瞬间的家另存 ref，providerChanged 跟快照比、不跟实时 prop 比（P1-5）
     openProviderRef.current = providerId;
     setPickedProvider(providerId);
-    // v0.9.11：「续用当前 Agent」默认勾选走设置页偏好（缺省 false = 每 action 新 agent）；dialog 内仍可临时切
-    const initialReuse = s.reuseAgentDefault ?? false;
+    // 「续用当前 Agent」开关已删（同一会话不断改由「答完保持连接」承担）：不再从设置读默认勾选
     const initialModel: ModelSelection =
       defaultPickedModelRef.current ??
       defaultModelForProvider(s, providerId) ??
       { id: "" };
-    setReuseAgent(initialReuse);
     setPickedModel(initialModel);
     // 高级区摘要判「偏离默认」用的快照
-    setOpenDefaults({ reuseAgent: initialReuse, model: initialModel });
+    setOpenDefaults({ model: initialModel });
     // 起新 agent 却没模型：提交会被拦「请选择模型」，选择器收在高级区里——临时撑开让它看得见（不落盘）
-    if (!initialReuse && !initialModel.id.trim()) forceAdvancedExpand();
+    if (!initialModel.id.trim()) forceAdvancedExpand();
     setGitToken(s.gitToken?.trim() || undefined);
     // 团队规范开关：缺省 true；关了推进列表隐藏挂载 knowledge skill 的自定义 action
     teamKnowledgeEnabledRef.current = s.teamKnowledgeEnabled !== false;
@@ -753,7 +746,6 @@ export const AdvanceDialog = ({
       setPickedModel(
         defaultModelForProvider(getSettings(), nextId) ?? { id: "" },
       );
-      setReuseAgent(false);
     },
     [pickedProvider],
   );
@@ -1135,8 +1127,6 @@ export const AdvanceDialog = ({
     );
     return buildAdvancedSummary({
       actionType,
-      reuseAgent: reuseAgent && !providerChanged,
-      reuseAgentDefault: openDefaults.reuseAgent,
       providerChanged,
       providerLabel: providerChanged
         ? providerDisplayName(getSettings(), providerId)
@@ -1157,7 +1147,6 @@ export const AdvanceDialog = ({
     });
   }, [
     actionType,
-    reuseAgent,
     providerChanged,
     pickedProvider,
     taskProvider,
@@ -1186,9 +1175,9 @@ export const AdvanceDialog = ({
   const handleSubmit = async () => {
     // actionType 判空给 TS narrow 用（canSubmit 已含该拦截）
     if (!canSubmit || !actionType) return;
-    // 起新 agent 却没选模型：父组件 prepareRunArgs 会 toast「请选择模型」，而选择器收在高级区里——
+    // 没选模型：父组件 prepareRunArgs 会 toast「请选择模型」，而选择器收在高级区里——
     // 先把高级区撑开让它看得见（只展开、不拦提交、不动 payload；拦截仍由父组件那一道负责）
-    if (!reuseAgent && !pickedModel.id.trim()) forceAdvancedExpand();
+    if (!pickedModel.id.trim()) forceAdvancedExpand();
     // 富输入四件套：正文（`/skill`、`@文件` 以原文内联其中）+ 图 + 路径附件 + skill 引用
     const { text, images, attachments, skillRefs } = rich.payload();
     // 弹窗内换了提供方：先切后推（共用 hook：有锚点确认、清覆盖、toast），
@@ -1221,15 +1210,11 @@ export const AdvanceDialog = ({
         )) ?? undefined;
       if (!switchedTask) return;
     }
-    // 本次是否真切了家（needSwitch 精确值）：切了 = 必然新会话，模型透传用户刚挑的
-    const effectiveReuse = needSwitch ? false : reuseAgent;
     await onSubmit({
       actionType,
       userInstruction: text,
-      // 换了提供方 = 必然新会话（续用旧会话无意义，续接开关此时已禁用，这里再兜一道）
-      reuseAgent: effectiveReuse,
-      // 只在起新 agent（默认）时透传模型选择、续接走 task.model
-      model: !effectiveReuse && pickedModel.id ? pickedModel : undefined,
+      // 每个 action 都起新会话（reuseAgent 已退役、不再传）
+      model: pickedModel.id ? pickedModel : undefined,
       // 弹窗内换了提供方时带上切后的 task（父组件用它算新家的凭据）
       switchedTask,
       // 截图附件（选填）、后端落盘后把路径注入 agent prompt
@@ -1470,66 +1455,25 @@ export const AdvanceDialog = ({
                   </div>
                 )}
 
-                {/* 续用开关 + 提供方/模型选择合并视觉块；续用时模型区收起（续接 Run 不能换模型） */}
+                {/* 模型选择；每个 action 都起新会话（「续用当前 Agent」开关已退役） */}
                 {advancedItems.agentRuntime && (
                   <div className="rounded-md border bg-muted/30 px-3 py-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="advance-reuse-agent"
-                        className="flex-1 cursor-pointer text-xs font-medium text-foreground"
-                      >
-                        续用当前 Agent
-                      </label>
-                      <Tooltip
-                        content={
-                          providerChanged
-                            ? "换了提供方、只能起新会话，续用不可选"
-                            : "默认每 action 起新会话，勾上则续接当前会话"
-                        }
-                      >
-                        <span className="inline-flex">
-                          <Switch
-                            id="advance-reuse-agent"
-                            checked={reuseAgent}
-                            onCheckedChange={setReuseAgent}
-                            disabled={submitting || switchingProvider || providerChanged}
-                          />
-                        </span>
-                      </Tooltip>
-                    </div>
                     {/* 换了提供方：明示本次推进的新家 + 上下文代价（顶栏 chip 是弹窗确认，这里是行内提示） */}
                     {providerChanged && (
-                      <p className="mt-1.5 text-[11px] text-muted-foreground">
-                        本次推进将换到新提供方（精细上下文不保留，只留消息记录 + 磁盘文件），续用不可选
+                      <p className="mb-2 text-[11px] text-muted-foreground">
+                        本次推进将换到新提供方（精细上下文不保留，只留消息记录 + 磁盘文件）
                       </p>
                     )}
-
-                    {/* 展开 / 收起走 grid-rows 0fr↔1fr 过渡：高度平滑变化、弹窗不猛跳；
-                        收起时 inert 挡 tab 焦点（视觉隐藏但仍挂载、状态不丢） */}
-                    <div
-                      className={cn(
-                        "grid transition-[grid-template-rows,opacity] duration-200",
-                        reuseAgent
-                          ? "grid-rows-[0fr] opacity-0"
-                          : "grid-rows-[1fr] opacity-100",
-                      )}
-                      inert={reuseAgent}
-                    >
-                      <div className="overflow-hidden">
-                        <div className="mt-2 border-t border-border/60 pt-2">
-                          <ProviderModelPicker
-                            variant="full"
-                            providerId={pickedProvider || taskProvider}
-                            onProviderChange={handleProviderChange}
-                            models={availableModels}
-                            selection={pickedModel}
-                            onModelChange={setPickedModel}
-                            disabled={submitting || switchingProvider}
-                            emptyPlaceholder="选择模型"
-                          />
-                        </div>
-                      </div>
-                    </div>
+                    <ProviderModelPicker
+                      variant="full"
+                      providerId={pickedProvider || taskProvider}
+                      onProviderChange={handleProviderChange}
+                      models={availableModels}
+                      selection={pickedModel}
+                      onModelChange={setPickedModel}
+                      disabled={submitting || switchingProvider}
+                      emptyPlaceholder="选择模型"
+                    />
                   </div>
                 )}
               </div>

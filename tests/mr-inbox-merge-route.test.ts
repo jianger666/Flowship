@@ -15,6 +15,8 @@ vi.mock("@/lib/server/mr-inbox-scanner", () => ({
   removeMrFromInboxCache: vi.fn(),
 }));
 vi.mock("@/lib/server/settings-fs", () => ({
+  // chat-inject 入口用同步快照判「答完保持连接」；未读过 → null（会补一次 readSettingsFile）
+  readSettingsSnapshot: vi.fn(() => null),
   readSettingsFile: vi.fn(async () => ({
     status: "ok",
     settings: { gitToken: "tok", repos: [{ path: "/x" }] },
