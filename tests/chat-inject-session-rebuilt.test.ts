@@ -68,6 +68,8 @@ vi.mock("@/lib/server/task-fs", () => ({
 }));
 vi.mock("@/lib/server/settings-fs", () => ({
   // chat-inject 入口用同步快照判「答完保持连接」；未读过 → null（会补一次 readSettingsFile）
+  // 注入链改为不阻塞补快照（primeSettingsSnapshot）；这里是空实现
+  primeSettingsSnapshot: vi.fn(),
   readSettingsSnapshot: vi.fn(() => null),
   // 换提供方分支要读设置拿展示名；缺文件 → 走空 customProviders 兜底
   readSettingsFile: vi.fn(async () => ({ status: "missing" })),

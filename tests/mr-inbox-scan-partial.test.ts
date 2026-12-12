@@ -61,6 +61,8 @@ vi.mock("@/lib/server/meegle-cli", () => {
 });
 vi.mock("@/lib/server/settings-fs", () => ({
   // chat-inject 入口用同步快照判「答完保持连接」；未读过 → null（会补一次 readSettingsFile）
+  // 注入链改为不阻塞补快照（primeSettingsSnapshot）；这里是空实现
+  primeSettingsSnapshot: vi.fn(),
   readSettingsSnapshot: vi.fn(() => null),
   readSettingsFile: async () => ({
     status: "ok",

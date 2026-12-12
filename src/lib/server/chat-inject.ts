@@ -115,7 +115,10 @@ import {
   migrateProviderSettings,
   providerDisplayName,
 } from "@/lib/agent-provider";
-import { readSettingsFile, readSettingsSnapshot } from "@/lib/server/settings-fs";
+import {
+  primeSettingsSnapshot,
+  readSettingsFile,
+} from "@/lib/server/settings-fs";
 import {
   errorResponse,
   isValidModel,
@@ -304,9 +307,8 @@ const runChatReplyInject = async (
   // 刷新 settings 同步快照：sendChatMessage 的「占 runActive → 送出去」那段不允许 await（见 settings-fs 的
   // readSettingsSnapshot），「答完保持连接」开关只能从快照读。读过就不重复读盘（设置写入会自己刷新快照），
   // 没读过（服务刚起 / 从没打开设置页）才补一次。
-  if (!readSettingsSnapshot()) {
-    await readSettingsFile().catch(() => {});
-  }
+  // 不阻塞地补（见 primeSettingsSnapshot 的注释：热路径上 await 真实读盘会拖垮测试里的 tick 同步点）
+  primeSettingsSnapshot();
   const parsed = (body ?? {}) as ChatInjectBody;
 
   /**

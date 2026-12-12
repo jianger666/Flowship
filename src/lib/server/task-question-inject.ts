@@ -89,7 +89,7 @@ import {
 import { claimMessageWaiter, hasMessageWaiter, interruptWaits } from "@/lib/server/session-wait";
 import { formatAttachmentsBlock } from "@/lib/server/attachment-block";
 import { keepAliveEnabledNow, shouldKeepAliveTurn } from "@/lib/server/keep-alive";
-import { readSettingsFile, readSettingsSnapshot } from "@/lib/server/settings-fs";
+import { primeSettingsSnapshot } from "@/lib/server/settings-fs";
 import { keepAliveSection } from "@/lib/server/turn-discipline";
 import {
   getChatLifecycle,
@@ -831,11 +831,10 @@ const runTaskQuestionInject = async (
     !options.groupNonOwner &&
     !options.correlatedAnswer &&
     options.foreignContentTurn !== true;
-  // 开关从 settings-fs 的进程快照读（同步）；快照没读过（服务刚起、只走 task 链路）就先补一次读盘，
-  // 否则开关永远被当成关。只给候选路径付这一次 IO。
-  if (keepAliveCandidate && !readSettingsSnapshot()) {
-    await sendTimed("settingsSnapshot", readSettingsFile().catch(() => null));
-  }
+  // 开关从 settings-fs 的进程快照读（同步）；快照没读过（服务刚起、只走 task 链路）就**不阻塞地**补一次。
+  // ⚠️ 不能在这条热路径上 await 真实读盘：注入链的同步点（测试里的 flush(N) / setImmediate 轮次）会被拖垮，
+  // CI 慢机器上直接判失败（v1.10.5 发版被这个炸过）。首次可能按「关」处理一次，下一轮就有值。
+  if (keepAliveCandidate) primeSettingsSnapshot();
   // 群里非属主并入活会话：与 questionOnly 共享「不 ack / 不 askSkip / 不唤醒」，但会 send 进活会话
   const nonOwner = !questionOnly && !!options.groupNonOwner;
   const guarded = questionOnly || nonOwner;

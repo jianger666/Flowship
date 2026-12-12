@@ -353,6 +353,25 @@ let settingsSnapshot: Record<string, unknown> | null = null;
 export const readSettingsSnapshot = (): Record<string, unknown> | null =>
   settingsSnapshot ? { ...settingsSnapshot } : null;
 
+/**
+ * 快照还没读过时，**不阻塞地**补一次读盘（单飞：同一时刻只会有一个读在飞）。
+ *
+ * 为什么不能 `await readSettingsFile()`：调用它的热路径（task 注入链）要维持原有的 tick 数——
+ * 生产代码里多一次真实 fs 读没人感知，但测试里 `flush(N)` / 按 setImmediate 轮次计数的同步点会因此
+ * 多出几十个 tick、在慢机器（CI）上直接判失败（v1.10.5 发版就是被这个炸的）。
+ * 代价：**首次**调用可能还拿不到值（按「关」处理一次），下一轮就有了——对一个开关来说完全可以接受。
+ */
+let snapshotPrimeInFlight = false;
+export const primeSettingsSnapshot = (): void => {
+  if (settingsSnapshot || snapshotPrimeInFlight) return;
+  snapshotPrimeInFlight = true;
+  void readSettingsFile()
+    .catch(() => {})
+    .finally(() => {
+      snapshotPrimeInFlight = false;
+    });
+};
+
 /** 读整份 config.json：ENOENT → missing；JSON 坏 / 权限等 → error（坏 JSON 会先备份） */
 export const readSettingsFile = async (): Promise<SettingsReadResult> => {
   const filePath = settingsFilePath();
