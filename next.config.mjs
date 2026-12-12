@@ -185,6 +185,13 @@ const nextConfig = {
         if (request === "cpu-features") {
           return callback(null, "commonjs cpu-features");
         }
+        // unzipper 的 S3 分支会 require @aws-sdk/client-s3：那是它的可选依赖，本仓不装、也用不到
+        //（data-transfer 只解本地上传的 zip）。webpack 硬解析会在 CI 的 hoisted 安装下报
+        // Module not found → next build 失败 → 发版链断在 build-release（v1.10.4 / v1.10.5 都栽在这）。
+        // 外部化后运行时也不会走到（用到 S3 流才会 require）。
+        if (request === "@aws-sdk/client-s3") {
+          return callback(null, "commonjs @aws-sdk/client-s3");
+        }
         callback();
       });
       config.externals = list;
