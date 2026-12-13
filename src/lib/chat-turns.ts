@@ -30,7 +30,7 @@ import {
   isInTurnToolErrorEvent,
   streamItemStableId,
 } from "@/lib/tool-display";
-import { WAIT_TOOL_NAME, waitToolSummary } from "@/lib/wait-display";
+import { LOOP_WAIT_DETAIL, LOOP_WAIT_STATUS_LABEL, LOOP_WAIT_TOOL_NAME, WAIT_TOOL_NAME, waitToolSummary } from "@/lib/wait-display";
 
 // ---------- 类型 ----------
 
@@ -97,6 +97,11 @@ export type ActiveStatus = {
    * 只在 chat 状态行有；跳过 = 叫醒那个在睡的 `wait`，模型收到 [WAIT_SKIPPED] 后继续。
    */
   skippable?: boolean;
+  /**
+   * 跳过按钮的文案（缺省「跳过等待」）：保活（答完保持连接）挂的是「等人说话」，
+   * 点它等于结束本轮保持连接，叫「结束保持」才不把人饶进去。
+   */
+  skipLabel?: string;
   /**
    * 「让位」标记：这一状态的信息，在列表末尾已经有一行进度行（PendingRow / BootStageRow）
    * 在说的时候，状态行就不再画，免得上下各说一遍「在启动」。
@@ -802,6 +807,18 @@ const deriveActiveStatusBase = (
         label: WAIT_STATUS_LABEL,
         detail: summary ? clipDetail(summary) : undefined,
         skippable: true,
+        ...since,
+      });
+    }
+    // 连续对话的保活（模型 shell 前台 curl 我们自己的等待接口，落盘前已改名）：
+    // 它不是「在等某件外部的事」，而是「会话挂着、等人说话」——说「等待中」会被读成卡住，
+    // 所以单开一条文案，并把点它的后果（结束保持）写进按钮。
+    if (name.toLowerCase() === LOOP_WAIT_TOOL_NAME) {
+      return busyBase({
+        label: LOOP_WAIT_STATUS_LABEL,
+        detail: LOOP_WAIT_DETAIL,
+        skippable: true,
+        skipLabel: "结束保持",
         ...since,
       });
     }

@@ -14,6 +14,52 @@ import { isTruncated } from "@/lib/text-truncate";
 export const WAIT_TOOL_NAME = "wait";
 
 /**
+ * 「答完保持连接」的伪工具名（UI 上要跟普通 `wait`、普通 shell 都区分开）。
+ *
+ * 真实调用是模型用 **shell 前台 curl** 我们自己的 `/api/tasks/<id>/loop-wait` 长连接
+ * （见 lib/server/loop-wait.ts：Cursor 会掐断长挂的 customTool，所以载体换成 shell）。
+ * 事件落盘前在 sdk-message-handler 里把它改名成这个（args 也换成 `{until_message:true}`）：
+ *   - 不改名 → 界面摊出带 token 的 curl 命令，用户不知道那是什么；
+ *   - 叫 `wait` → 状态行说「等待中 · 跳过等待」，读起来像在等外部条件，而不是「会话挂着等人说话」。
+ */
+export const LOOP_WAIT_TOOL_NAME = "loop_wait";
+
+/** 工具块折叠行 / 状态行的说明：一句话讲清「会话没断、直接发消息就接着聊」 */
+export const LOOP_WAIT_DETAIL = "会话未断开 · 直接发消息就能接着聊";
+
+/** 状态行主文案（与普通 wait 的「等待中」区分开） */
+export const LOOP_WAIT_STATUS_LABEL = "会话保持中";
+
+/**
+ * 这条 shell 命令是不是保活 curl？
+ *
+ * 只认命令本身（`command` / `cmd` 字段）里的本机等待路径，不认工具名——Cursor 与 pi 的 shell 工具名不同，
+ * 而 curl 的地址是我们自己造的，写死特征（`?token=`）不会跟用户 / 模型的正常命令撞上
+ * （`grep loop-wait` 这种不含 `?token=`，不算）。
+ */
+export const isLoopWaitCommand = (command: string): boolean =>
+  /\/api\/tasks\/[^/\s"'`]+\/loop-wait\?token=/.test(command);
+
+/**
+ * 从工具入参里认出保活 curl 的命令原文（认不出 → null）。
+ * 只看 `command` / `cmd` 两个字段：别的字段（write 的 content、grep 的 pattern）里出现同样的字符串
+ * 不是「正在这条长连接上等」，不能改写。
+ */
+export const loopWaitCommandOf = (args: unknown): string | null => {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const o = args as Record<string, unknown>;
+  for (const key of ["command", "cmd"] as const) {
+    const v = o[key];
+    if (typeof v === "string" && isLoopWaitCommand(v)) return v;
+  }
+  return null;
+};
+
+/** 这个工具块是不是「答完保持连接」的保活等待 */
+export const isLoopWaitBlock = (block: { name: string }): boolean =>
+  block.name.toLowerCase() === LOOP_WAIT_TOOL_NAME;
+
+/**
  * 这个工具块是不是「正在睡的 wait」——工具块上挂「跳过等待」按钮的条件。
  *
  * 为什么按钮要放在工具块上：状态行上的按钮只在状态行有文案的那一帧才有，而模型在 task 里 `wait 1800` 时
@@ -28,7 +74,10 @@ export const isSkippableWaitBlock = (block: {
   block.status === "running" && block.name.toLowerCase() === WAIT_TOOL_NAME;
 
 /**
- * 事件流里此刻是不是正挂着「答完保持连接」的 wait（唯一未完成的 tool_call 就是它，且带 until_message）。
+ * 事件流里此刻是不是正挂着「答完保持连接」的等待（唯一未完成的 tool_call 就是它）。
+ *
+ * 两种形态都认：旧 / 兜底的 `wait(until_message=true)` customTool，以及现在的保活（shell 前台 curl 我们自己的
+ * loop-wait 接口，落盘前已改名成 `loop_wait`）。为什么不直接用 shell 名：改名之后就只靠名字判，不用解析命令。
  *
  * 为什么要这个判定：保活挂住时 run 还活着、`runStatus` 仍是 running，但这时点「推进」是安全的
  * （advance 的串行受理段会接管 / 取消当前轮）。不区分的话 task 页会把「推进」「继续上次 Action」整块藏掉，
@@ -63,6 +112,8 @@ export const isKeepAliveWaitPending = (
     if (!cid) return false;
     if (done.has(cid)) continue;
     const name = typeof ev.meta?.name === "string" ? ev.meta.name : "";
+    // 连续对话的保活（shell 前台 curl，落盘前已改名）本身就是「等人说话」，不看入参
+    if (name.toLowerCase() === LOOP_WAIT_TOOL_NAME) return true;
     if (name.toLowerCase() !== WAIT_TOOL_NAME) return false;
     const args = typeof ev.meta?.args === "string" ? ev.meta.args : undefined;
     return parseWaitToolArgs(args)?.untilMessage === true;

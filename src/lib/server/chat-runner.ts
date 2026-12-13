@@ -86,6 +86,7 @@ import {
   setChatAwaitingNotifier,
 } from "./chat-pending";
 import { failpoint } from "./failpoints";
+import { ensureLoopWaitCurl } from "./loop-wait";
 import {
   claimMessageWaiter,
   hasMessageWaiter,
@@ -1456,6 +1457,8 @@ const buildInitialPrompt = (
   historyInject: ChatHistoryInject = { turns: [], truncated: false },
   /** 设置页「答完保持连接」开着 → 注入 keepalive 段（见 turn-discipline 的 keepAliveSection） */
   keepAlive = false,
+  /** 保活等待通道的 curl（不给 = 退回 `wait(until_message=true)` 模式，见 keepAliveSection） */
+  loopWaitCurl?: string,
 ): string => {
   const eventsLogPath = getEventsLogPath(task.id);
 
@@ -1577,14 +1580,14 @@ const buildInitialPrompt = (
   if (contextDocsSection) lines.push(contextDocsSection, "");
 
   lines.push(
-    ...buildOpeningStanceSection(task.id, firstMessage, historyInject, keepAlive),
+    ...buildOpeningStanceSection(task.id, firstMessage, historyInject, keepAlive, loopWaitCurl),
   );
 
   // 保活段必须放**最后**（评审 P2）：起手 prompt 里还有一句「recency 钉」（说完自然结束回复），
   // 它靠位置取胜——保活段插在中段的话，模型最后读到的仍是「说完结束」，
   // 于是起会话 / 重建 / resume 后的第一句永远不挂住（第二句起走 composeChatPrompt 才生效）。
   // 钉子本身也按开关改口（见 buildOpeningStanceSection），两道保险。
-  if (keepAlive) lines.push(keepAliveSection(), "");
+  if (keepAlive) lines.push(keepAliveSection(loopWaitCurl), "");
 
   return lines.join("\n");
 };
@@ -1605,6 +1608,8 @@ const buildOpeningStanceSection = (
   historyInject: ChatHistoryInject,
   /** 设置页「答完保持连接」开着：末句钉子改口成「写完正文挂住」（否则它会与保活直接冲突） */
   keepAlive = false,
+  /** 保活通道的 shell curl（有 = 挂住靠「前台跑这条命令」，没有 = 退回 customTool 的 wait） */
+  loopWaitCurl?: string,
 ): string[] => {
   void taskId;
   if (!firstMessage) {
@@ -1643,7 +1648,9 @@ const buildOpeningStanceSection = (
   // 它是靠**位置**取胜的最后一句，所以措辞必须跟着保活开关走（否则第一句答完就被它拖着结束本轮）。
   lines.push(
     keepAlive
-      ? "把给用户的**完整答案直接写出来**（正常输出、会实时显示）；正文写完后再按「答完保持连接」把本轮挂在 `wait(until_message=true)` 上。别只说「我这就写 / 我先查」就结束——要的是成品本身。"
+      ? loopWaitCurl
+        ? "把给用户的**完整答案直接写出来**（正常输出、会实时显示）；正文写完后再按「答完保持连接」在**前台**运行那条等待命令把本轮挂住。别只说「我这就写 / 我先查」就结束——要的是成品本身。"
+        : "把给用户的**完整答案直接写出来**（正常输出、会实时显示）；正文写完后再按「答完保持连接」把本轮挂在 `wait(until_message=true)` 上。别只说「我这就写 / 我先查」就结束——要的是成品本身。"
       : "把给用户的**完整答案直接写出来**（正常输出、会实时显示）、说完自然结束回复。别只说「我这就写 / 我先查」就结束——要的是成品本身。",
     "",
   );
@@ -2077,6 +2084,8 @@ export const runChatSession = async (
       isCursorProvider(providerId),
       historyInject,
       keepAliveOn,
+      // 保活通道：起手句就要带上 shell curl（每轮 prompt 里那条命令都要能用）
+      keepAliveOn ? ensureLoopWaitCurl(task.id) : undefined,
     );
     const perfPromptMs = Date.now() - perfPromptStart;
 
@@ -3740,6 +3749,11 @@ export const composeChatPrompt = (
   attachmentPaths?: string[],
   /** 设置页「答完保持连接」开着 → 尾附 keepalive 段（用户中途开关也能下一轮立即生效） */
   keepAlive = false,
+  /**
+   * 保活等待通道的 shell curl（见 lib/server/loop-wait.ts）。
+   * 不给 → keepAliveSection 退回 customTool 的 `wait(until_message=true)` 模式（老会话 / 通道没开起来）。
+   */
+  loopWaitCurl?: string,
 ): string => {
   const lines: string[] = [text];
   // 附件段走共享拼装（保活直送 / 队列取件也用同一份，别各写一遍——忘了拼 = 模型看不到用户贴的图）
@@ -3747,8 +3761,8 @@ export const composeChatPrompt = (
   if (attachments) lines.push(attachments);
   // 例外：回复会原文发到飞书群的消息（所有者群消息的尾注已在 text 里）——那句规则要求别出现产物路径，两句相反，不带（见 shouldAppendMediaReminder）
   if (shouldAppendMediaReminder(text)) lines.push("", mediaDisplayReminder());
-  // 放最后（离生成点最近）：本轮开着 keepalive 就先回答、答完再调 wait 挂着
-  if (keepAlive) lines.push("", keepAliveSection());
+  // 放最后（离生成点最近）：本轮开着 keepalive 就先回答、答完再跑那条等待命令挂着
+  if (keepAlive) lines.push("", keepAliveSection(loopWaitCurl));
   return lines.join("\n");
 };
 
@@ -4189,6 +4203,7 @@ export const sendChatMessage = async (
       imagePaths,
       attachmentPaths,
       keepAlivePrompt,
+      keepAlivePrompt ? ensureLoopWaitCurl(task.id) : undefined,
     );
     const perfTracker = createRunPerfTracker({
       taskId: task.id,

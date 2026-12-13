@@ -89,6 +89,7 @@ import {
 import { claimMessageWaiter, hasMessageWaiter, interruptWaits } from "@/lib/server/session-wait";
 import { formatAttachmentsBlock } from "@/lib/server/attachment-block";
 import { keepAliveEnabledNow, shouldKeepAliveTurn } from "@/lib/server/keep-alive";
+import { ensureLoopWaitCurl } from "@/lib/server/loop-wait";
 import { primeSettingsSnapshot } from "@/lib/server/settings-fs";
 import { keepAliveSection } from "@/lib/server/turn-discipline";
 import {
@@ -1282,7 +1283,7 @@ const runTaskQuestionInject = async (
   //   这段回滚之前没有别的登记（deliverTaskQuestion 在它之后才登记），所以标记不会被自己沿用、回滚清得掉。
   // 答完保持连接：把「答完挂着等下一条」的要求紧跟在这条用户消息后面（离生成点最近）。
   // 只看属主自己的对话轮——action 轮走 advance、不经过这里；非属主 / 回执 / 外来内容不带。
-  if (keepAliveOn) liveAgentText = `${liveAgentText}\n\n${keepAliveSection()}`;
+  if (keepAliveOn) liveAgentText = `${liveAgentText}\n\n${keepAliveSection(ensureLoopWaitCurl(task.id))}`;
 
   const foreignMidRunToken =
     askSkip?.claimed && options.foreignContentTurn === true
@@ -1437,7 +1438,7 @@ const runTaskQuestionInject = async (
       throw err;
     }
     // 答完保持连接：这条也是用户对话消息，后面同样接上「答完挂着等下一条」的要求
-    if (keepAliveOn) steerText = `${steerText}\n\n${keepAliveSection()}`;
+    if (keepAliveOn) steerText = `${steerText}\n\n${keepAliveSection(ensureLoopWaitCurl(task.id))}`;
     // 守卫是长 await：期间 stop / DELETE 可能整个跑完——用户停了就不要再往一个已作废的意图里落气泡 / 发消息
     if (isTaskOpStale(task.id, opGen)) return staleResponse(task.id);
     // 半截回复先落盘：assistant 文本按「一段」缓冲、遇到工具调用 / 收尾才写盘，而插话的气泡直接落盘——

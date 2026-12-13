@@ -89,7 +89,12 @@ describe("SDK customTool execute 兜底", () => {
     const r = await exec({ task_id: "t_1", x: 1 });
     expect(r).toEqual({ content: [{ type: "text", text: "做完了" }] });
     expect(Object.keys(r as object)).toEqual(["content"]);
-    expect(handler).toHaveBeenCalledWith({ task_id: "t_1", x: 1 }, "caller_x", { taskId: "t_1", scope: "scope_1" });
+    expect(handler).toHaveBeenCalledWith({ task_id: "t_1", x: 1 }, "caller_x", {
+      taskId: "t_1",
+      scope: "scope_1",
+      // 后端标记：`wait` 据此决定单次挂多久（Cursor 会掉断长挂无流活动的 customTool）
+      backend: "cursor",
+    });
     expect(warnSpy).not.toHaveBeenCalled();
   });
 

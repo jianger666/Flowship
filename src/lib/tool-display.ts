@@ -15,7 +15,7 @@ import { LIVE_OUTPUT_MAX_LINES, trimLiveOutput } from "@/lib/live-output-cap";
 import { isMcpToolName } from "@/lib/mcp-tool-name";
 import type { TaskEvent, ToolResultEventMeta } from "@/lib/types";
 import { SCHEDULE_TOOL_NAME, scheduleToolSummary } from "@/lib/schedule";
-import { WAIT_TOOL_NAME, waitToolSummary } from "@/lib/wait-display";
+import { LOOP_WAIT_DETAIL, LOOP_WAIT_TOOL_NAME, WAIT_TOOL_NAME, waitToolSummary } from "@/lib/wait-display";
 import { browserToolSummary, isBrowserToolName } from "@/lib/browser-tool-display";
 import { desktopToolSummary, isDesktopToolName } from "@/lib/desktop-tool-display";
 
@@ -796,6 +796,12 @@ const cachedOrphanResultBlock = (
   return block;
 };
 
+/** 已结束的保活块（隐藏用）——run 中那条不在此列，见 mergeToolDisplayEvents 末尾注释 */
+const isDoneLoopWaitBlock = (it: StreamRenderItem): boolean =>
+  isToolBlock(it) &&
+  it.name.toLowerCase() === LOOP_WAIT_TOOL_NAME &&
+  it.status !== "running";
+
 /**
  * 把 tool_call + tool_result 按 callId 配对，再对连续 verb-group 成员收组。
  * tool_result 单独出现（历史缺 running）→ 合成 completed 块。
@@ -879,8 +885,16 @@ export const mergeToolDisplayEvents = (
     raw.push(ev);
   }
 
-  // 连续 updateTodos 只留最新（中间状态无回看价值）；再进 verb-group
-  return groupVerbRuns(collapseConsecutiveTodoBlocks(raw, useCache), useCache);
+  // 保活结束后的块一律不画：它只是「这一轮里我又挂了一次」的心跳（每 10 分钟一条），
+  // 画出来就是串乘行的「loop_wait + 一段协议输出」，把真正要看的东西顶走。
+  // running 的那条留着——它是「会话还挂着」的实时信号（事件流里唯一一条）。
+  return groupVerbRuns(
+    collapseConsecutiveTodoBlocks(
+      raw.filter((it) => !isDoneLoopWaitBlock(it)),
+      useCache,
+    ),
+    useCache,
+  );
 };
 
 /**
@@ -1329,6 +1343,9 @@ export const toolBlockSummary = (block: ToolBlock): string => {
     const todos = parseTodoToolArgs(block.args);
     if (todos) return todoListSummary(todos);
   }
+
+  // 保活（答完保持连接）：不报入参，只讲「会话没断」
+  if (n === LOOP_WAIT_TOOL_NAME) return LOOP_WAIT_DETAIL;
 
   // wait：共 1m0s · 等 CI 跑完（没有可读入参时回落到下面的通用逻辑）
   if (n === WAIT_TOOL_NAME) {

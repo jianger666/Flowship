@@ -14,6 +14,20 @@ export const keepAliveEnabledNow = (): boolean =>
   readSettingsSnapshot()?.keepAliveAfterReply === true;
 
 /**
+ * 开关的**三态**（供“某个已经在跑的等待该不该继续”类判定用）：
+ * `true` 开 / `false` 明确关 / `null` 快照还没读过（不知道）。
+ *
+ * 为什么不直接用 {@link keepAliveEnabledNow}：它把“没读过”也归成 false，对“要不要**开始**保活”是安全方向；
+ * 但对“已经在挂的保活要不要**提前收尾**”就不是了——快照没读过时贸然收尾会把一个本该继续的会话断掉。
+ */
+export const keepAliveSettingNow = (): boolean | null => {
+  const snap = readSettingsSnapshot();
+  if (!snap) return null;
+  const v = snap.keepAliveAfterReply;
+  return typeof v === "boolean" ? v : null;
+};
+
+/**
  * 这一轮该不该带「答完保持连接」的提示。
  *
  * chat 与 task 两条注入链共用同一把尺子（评审 P1-1：chat 侧此前无条件注入，口径与 task 不一致）：

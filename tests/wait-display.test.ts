@@ -17,9 +17,14 @@ import {
 } from "@/lib/chat-turns";
 import { toolBlockSummary, type ToolBlock } from "@/lib/tool-display";
 import {
+  LOOP_WAIT_DETAIL,
+  LOOP_WAIT_STATUS_LABEL,
+  LOOP_WAIT_TOOL_NAME,
   WAIT_TOOL_NAME,
   isKeepAliveWaitPending,
+  isLoopWaitCommand,
   isSkippableWaitBlock,
+  loopWaitCommandOf,
   parseWaitToolArgs,
   waitToolSummary,
 } from "@/lib/wait-display";
@@ -439,5 +444,92 @@ describe("截断尾巴的单一真相源（评审 P4：不靠跨模块字符串�
     expect(isTruncated("x".repeat(600))).toBe(false);
     // 尾巴不在末尾不算（中间提到不算）
     expect(isTruncated(`…(truncated 5 chars) 后面还有字`)).toBe(false);
+  });
+});
+
+// ---------- 连续对话的保活：shell 前台 curl → 伪工具 loop_wait ----------
+
+describe("连续对话的保活（落盘前改写成 loop_wait）", () => {
+  const curlCmd = (token = "tok-1") =>
+    `curl -NsS --no-buffer "http://127.0.0.1:8876/api/tasks/t_abc/loop-wait?token=${token}"`;
+
+  it("isLoopWaitCommand 只认我们自己的等待地址（grep / 写文件里出现同样的词不算）", () => {
+    expect(isLoopWaitCommand(curlCmd())).toBe(true);
+    expect(isLoopWaitCommand("grep -rn loop-wait src")).toBe(false);
+    expect(isLoopWaitCommand("curl http://127.0.0.1:8876/api/tasks/t1/wait?token=x")).toBe(false);
+  });
+
+  it("loopWaitCommandOf 只看 command / cmd 字段：write 的 content、grep 的 pattern 里出现不算", () => {
+    expect(loopWaitCommandOf({ command: curlCmd() })).toBe(curlCmd());
+    expect(loopWaitCommandOf({ cmd: curlCmd() })).toBe(curlCmd());
+    expect(loopWaitCommandOf({ path: "a.md", content: curlCmd() })).toBeNull();
+    expect(loopWaitCommandOf({ pattern: "loop-wait?token=" })).toBeNull();
+    expect(loopWaitCommandOf(null)).toBeNull();
+    expect(loopWaitCommandOf("curl")).toBeNull();
+  });
+
+  it("isKeepAliveWaitPending 认这条未完成的 loop_wait（推进 / 切换靠它放行）", () => {
+    expect(
+      isKeepAliveWaitPending([
+        { kind: "tool_call", meta: { callId: "c1", name: LOOP_WAIT_TOOL_NAME } },
+      ]),
+    ).toBe(true);
+    // 已经配上 tool_result（这一轮心跳结束了）→ 不再算挂着
+    expect(
+      isKeepAliveWaitPending([
+        { kind: "tool_call", meta: { callId: "c1", name: LOOP_WAIT_TOOL_NAME } },
+        { kind: "tool_result", meta: { callId: "c1", name: LOOP_WAIT_TOOL_NAME } },
+      ]),
+    ).toBe(false);
+  });
+
+  it("toLoopWaitDisplayCall 把保活 curl 改写成 loop_wait + 保活入参，其它调用原样返回", async () => {
+    const { toLoopWaitDisplayCall } = await import("@/lib/server/sdk-message-handler");
+    const rewritten = toLoopWaitDisplayCall({
+      type: "tool_call",
+      name: "shell",
+      args: { command: curlCmd() },
+      status: "running",
+    });
+    expect(rewritten.name).toBe(LOOP_WAIT_TOOL_NAME);
+    expect(rewritten.args).toEqual({ until_message: true });
+
+    // 普通 shell 命令不动（含「碰巧有 loop-wait 字样但没 ?token=」的）
+    for (const command of ["ls -la", "grep -rn loop-wait src"]) {
+      const msg = { type: "tool_call", name: "shell", args: { command }, status: "running" };
+      expect(toLoopWaitDisplayCall(msg)).toBe(msg);
+    }
+  });
+
+  it("状态行：说「会话保持中 + 会话未断开」，跳过按钮叫「结束保持」（不是 wait 的「等待中」）", () => {
+    const status = deriveActiveStatus([
+      ev({ id: "u", kind: "user_reply", text: "你好", ts: 1 }),
+      ev({
+        id: "lw",
+        kind: "tool_call",
+        text: `调用 shell:${curlCmd()}`,
+        ts: 2,
+        meta: { callId: "lw1", name: LOOP_WAIT_TOOL_NAME, args: '{"until_message":true}' },
+      }),
+    ]);
+    expect(status?.label).toBe(LOOP_WAIT_STATUS_LABEL);
+    expect(status?.label).not.toBe(WAIT_STATUS_LABEL);
+    expect(status?.detail).toBe(LOOP_WAIT_DETAIL);
+    expect(status?.skippable).toBe(true);
+    expect(status?.skipLabel).toBe("结束保持");
+  });
+
+  it("工具块摘要：讲清「会话未断开、直接发消息就能接着聊」，不摊 curl", () => {
+    const block = {
+      kind: "__tool_block__",
+      id: "b1",
+      callId: "lw1",
+      name: LOOP_WAIT_TOOL_NAME,
+      status: "running",
+      text: "调用 shell",
+      args: '{"until_message":true}',
+      ts: 1,
+    } satisfies ToolBlock;
+    expect(toolBlockSummary(block)).toBe(LOOP_WAIT_DETAIL);
   });
 });

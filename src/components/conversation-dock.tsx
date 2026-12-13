@@ -19,7 +19,7 @@
  *  - footer：task 栏底的通栏条（次要入口：用户可能正在读产物 / 答题卡，不抢焦点）。
  */
 
-import { useRef, type MutableRefObject, type ReactNode } from "react";
+import { useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 
 import { ConversationComposer } from "@/components/conversation-composer";
 import { ScheduleChip } from "@/components/tasks/schedule-chip";
@@ -31,6 +31,7 @@ import type { ConversationChannel } from "@/lib/conversation-channel";
 import type { ConversationKind } from "@/lib/conversation-capabilities";
 import type { ComposerView } from "@/lib/conversation-composer";
 import type { Task } from "@/lib/types";
+import { isKeepAliveWaitPending } from "@/lib/wait-display";
 
 export type ConversationDockLayout = "island" | "footer";
 
@@ -82,12 +83,20 @@ export const ConversationDock = ({
   hideComposer = false,
 }: ConversationDockProps) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  // 「答完保持连接」正挂着等用户说话：runStatus 仍是 running，但本轮只卡在等待上、没活要干，
+  // 用户这条消息会被直接交给那个等待（同一轮、同一会话）。输入条据此说「直接发就接着聊」，
+  // 而不是「排队发送」——chat 与 task 共用本组件，所以在这里算一次。
+  const keepAliveIdle = useMemo(
+    () => isKeepAliveWaitPending(task.events),
+    [task.events],
+  );
   const { composerProps, view, awaitingAsk } = useConversationComposer({
     kind,
     task,
     channel,
     isRunning,
     backgroundSubagentCount,
+    keepAliveIdle,
     // 单列页里它是主交互（agent 答完立刻能接着打字）；task 里是次要入口，不抢焦点
     autoFocus: layout === "island",
     rootRef,

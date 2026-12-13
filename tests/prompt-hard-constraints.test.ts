@@ -134,9 +134,17 @@ describe("工具描述 / 动态指令里的硬约束", () => {
     expect(direct).toContain("不创建 / 不重置任何本地 dev 分支");
   });
 
-  it("「答完保持连接」段在 chat / task 两条注入链都接上了（单一源 keepAliveSection）", () => {
-    expect(read("src/lib/server/chat-runner.ts")).toContain("keepAliveSection()");
-    expect(read("src/lib/server/task-question-inject.ts")).toContain("keepAliveSection()");
+  it("「答完保持连接」段在 chat / task 两条注入链都接上了（单一源 keepAliveSection，且都带保活通道 curl）", () => {
+    for (const file of [
+      "src/lib/server/chat-runner.ts",
+      "src/lib/server/task-question-inject.ts",
+    ]) {
+      const src = read(file);
+      expect(src, file).toContain("keepAliveSection(");
+      // 壳内保活靠 shell 前台 curl（customTool 会被 Cursor 掉断，见 lib/server/loop-wait.ts）
+      expect(src, file).toContain("ensureLoopWaitCurl(");
+    }
+    // 拿不到 curl 时仍退回 customTool 的 wait 模式（老会话 / 通道没开起来）
     expect(read("src/lib/server/turn-discipline.ts")).toContain("wait(until_message=true)");
   });
 

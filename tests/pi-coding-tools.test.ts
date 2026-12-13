@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ASK_WAIT_SHELL_TIMEOUT_MS,
+  LOOP_WAIT_SHELL_TIMEOUT_MS,
   buildCodingToolDefs,
   formatShellFailureText,
   prepareEditPathArgs,
@@ -48,6 +49,19 @@ describe("resolveShellTimeoutMs", () => {
       ASK_WAIT_SHELL_TIMEOUT_MS,
     );
     expect(resolveShellTimeoutMsForCommand("ls", 120_000)).toBe(120_000);
+  });
+
+  it("保活 curl（答完保持连接）也不能被默认 60s 杀掉：给到 11 分钟（盖住接口侧的 10 分钟单次上限）", () => {
+    const cmd =
+      'curl -NsS --no-buffer "http://127.0.0.1:8676/api/tasks/t1/loop-wait?token=abc"';
+    expect(resolveShellTimeoutMsForCommand(cmd, undefined)).toBe(
+      LOOP_WAIT_SHELL_TIMEOUT_MS,
+    );
+    expect(LOOP_WAIT_SHELL_TIMEOUT_MS).toBeGreaterThan(10 * 60 * 1000);
+    // 模型自己写小超时也盖掉（它习惯写 120s）
+    expect(resolveShellTimeoutMsForCommand(cmd, 120_000)).toBe(
+      LOOP_WAIT_SHELL_TIMEOUT_MS,
+    );
   });
 });
 

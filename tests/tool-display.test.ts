@@ -23,6 +23,7 @@ import {
   verbGroupLabel,
 } from "../src/lib/tool-display";
 import { truncate } from "../src/lib/server/task-stream";
+import { LOOP_WAIT_TOOL_NAME } from "../src/lib/wait-display";
 import type { TaskEvent } from "../src/lib/types";
 
 const ev = (
@@ -1058,5 +1059,57 @@ describe("parseTodoToolArgs / updateTodos 合并", () => {
       callId: "c4",
     });
     expect((out[2] as ToolBlock).args).toContain("v4");
+  });
+});
+
+describe("答完保持连接的保活块（loop_wait）：只画「当前正挂着」的那条", () => {
+  const lwCall = (cid: string) =>
+    ev({
+      id: `c-${cid}`,
+      kind: "tool_call",
+      text: "调用 shell",
+      meta: { callId: cid, name: LOOP_WAIT_TOOL_NAME, args: '{"until_message":true}' },
+    });
+  const lwResult = (cid: string, output = "[LOOP_TIMEOUT]") =>
+    ev({
+      id: `r-${cid}`,
+      kind: "tool_result",
+      text: "工具完成 loop_wait",
+      meta: { callId: cid, name: LOOP_WAIT_TOOL_NAME, status: "success", output },
+    });
+
+  it("已结束的心跳（tool_result 已到）不渲染：不会每次 10 分钟刷一行协议输出", () => {
+    const items = mergeToolDisplayEvents([lwCall("lw1"), lwResult("lw1")]);
+    expect(items.filter((it): it is ToolBlock => it.kind === "__tool_block__")).toHaveLength(0);
+  });
+
+  it("当前在挂的那条照常渲染（它是「会话还挂着」的实时信号）", () => {
+    const items = mergeToolDisplayEvents([
+      lwCall("lw1"),
+      lwResult("lw1"),
+      lwCall("lw2"),
+    ]);
+    const blocks = items.filter((it): it is ToolBlock => it.kind === "__tool_block__");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]!.name).toBe(LOOP_WAIT_TOOL_NAME);
+    expect(blocks[0]!.status).toBe("running");
+  });
+
+  it("普通 shell / wait 块不受影响（隐藏只针对保活这个伪工具名）", () => {
+    const items = mergeToolDisplayEvents([
+      ev({
+        id: "c-shell",
+        kind: "tool_call",
+        text: "调用 shell",
+        meta: { callId: "sh1", name: "shell", args: '{"command":"ls"}' },
+      }),
+      ev({
+        id: "r-shell",
+        kind: "tool_result",
+        text: "工具完成 shell",
+        meta: { callId: "sh1", name: "shell", status: "success", output: "a" },
+      }),
+    ]);
+    expect(items.filter((it) => it.kind === "__tool_block__")).toHaveLength(1);
   });
 });

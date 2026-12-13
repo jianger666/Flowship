@@ -11,6 +11,7 @@ import {
   AWAITING_ANSWER_PLACEHOLDER,
   COMPOSER_COPY,
   COMPOSER_DRAFT_SCOPE,
+  KEEP_ALIVE_PLACEHOLDER,
   composerPlaceholder,
   deriveComposerView,
   isConversationHalted,
@@ -171,5 +172,43 @@ describe("ComposerView.submitting：给「运行态下按条件放开配置」�
     const waiting = deriveComposerView({ ...idle, submitting: true, awaitingAsk: true });
     expect(waiting.busy).toBe(true);
     expect(waiting.submitting).toBe(true);
+  });
+});
+
+describe("答完保持连接（keepAliveIdle）：输入条说「直接发就接着聊」，不是「排队发送」", () => {
+  it("保活挂着 → 不画运行态、发送键仍是「发送」、停止键留着（用户可能就想结束这一轮）", () => {
+    const v = deriveComposerView({ ...idle, isRunning: true, keepAliveIdle: true });
+    expect(v.running).toBe(false);
+    expect(v.stopOnly).toBe(true);
+    expect(v.allowQueueWhileRunning).toBe(false);
+    expect(v.busy).toBe(false);
+  });
+
+  it("保活 + 提交飞行中：仍然算忙（HTTP 没回来前别让人再点）", () => {
+    const v = deriveComposerView({ ...idle, isRunning: true, keepAliveIdle: true, submitting: true });
+    expect(v.busy).toBe(true);
+  });
+
+  it("有待答提问时保活标志让位：答题卡的优先级更高", () => {
+    const v = deriveComposerView({ ...idle, isRunning: true, keepAliveIdle: true, awaitingAsk: true });
+    expect(v.running).toBe(false);
+    expect(v.allowQueueWhileRunning).toBe(false);
+  });
+
+  it("placeholder：保活说「直接发消息就接着聊」，不再是运行中的排队提示", () => {
+    const base = {
+      kind: "chat" as const,
+      awaitingAnswer: false,
+      runActive: true,
+      submitShortcut: "enter" as const,
+      focusKeyLabel: "⌘J",
+    };
+    expect(composerPlaceholder({ ...base, keepAliveIdle: true })).toBe(KEEP_ALIVE_PLACEHOLDER);
+    // 没保活 → 仍是运行中的排队提示
+    expect(composerPlaceholder(base)).toBe(getRunningQueuePlaceholder("enter"));
+    // 待答提问优先于保活
+    expect(
+      composerPlaceholder({ ...base, awaitingAnswer: true, keepAliveIdle: true }),
+    ).toBe(AWAITING_ANSWER_PLACEHOLDER);
   });
 });

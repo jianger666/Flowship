@@ -26,6 +26,7 @@ import { stripGitTokenEnv } from "./git-token-env";
 import { dataRoot } from "./data-root";
 import { detectGitBashPath } from "./agent-shell";
 import { isAskWaitCommand } from "./ask-wait";
+import { isLoopWaitCommand } from "@/lib/wait-display";
 import {
   Number as TBNumber,
   Object as TBObject,
@@ -58,6 +59,11 @@ const MIN_SHELL_TIMEOUT_MS = 1_000;
 const MAX_SHELL_TIMEOUT_MS = 10 * 60 * 1000;
 /** ask-wait curl 要挂到用户答题，不能夹在 10 分钟上限里 */
 export const ASK_WAIT_SHELL_TIMEOUT_MS = 86_400_000;
+/**
+ * 保活（答完保持连接）的 curl：接口侧单次只挂 LOOP_WAIT_CAP_MS（10 分钟）就回 `[LOOP_TIMEOUT]`
+ * 让模型重跑，所以 shell 这侧给 11 分钟就够——但必须**高于** 10 分钟，否则默认 60s 就把 curl 杀了。
+ */
+export const LOOP_WAIT_SHELL_TIMEOUT_MS = 11 * 60 * 1000;
 
 /**
  * Node `exec` 的 timeout 是毫秒。模型（Cursor / Claude 习惯）经常传秒：15、30、60。
@@ -72,12 +78,13 @@ export const resolveShellTimeoutMs = (raw: unknown): number => {
   return Math.min(MAX_SHELL_TIMEOUT_MS, Math.max(MIN_SHELL_TIMEOUT_MS, asMs));
 };
 
-/** ask-wait 那条 curl 无视模型给的 120s，按 24h 挂 */
+/** ask-wait / 保活 curl 无视模型给的 120s：前者按 24h，后者盖住接口侧的 10 分钟单次上限 */
 export const resolveShellTimeoutMsForCommand = (
   command: string,
   raw: unknown,
 ): number => {
   if (isAskWaitCommand(command)) return ASK_WAIT_SHELL_TIMEOUT_MS;
+  if (isLoopWaitCommand(command)) return LOOP_WAIT_SHELL_TIMEOUT_MS;
   return resolveShellTimeoutMs(raw);
 };
 

@@ -439,3 +439,32 @@ describe("claimMessageWaiter：同步摘走 → 落盘 → 交付（保活直送
     await timed;
   });
 });
+
+describe("claimMessageWaiter 取最新的那条（评审 P2：孤儿 waiter 会静默吃掉消息）", () => {
+  it("同一个 key 上两条保活 → 交给**较晚**登记的那条（旧的通常已经没人读）", async () => {
+    const old = runWait({ key: "k-newest", plannedMs: 0, untilMessage: true });
+    const fresh = runWait({ key: "k-newest", plannedMs: 0, untilMessage: true });
+    const claim = claimMessageWaiter("k-newest");
+    expect(claim).not.toBeNull();
+    expect(claim!.deliver("给最新那条")).toBe(true);
+
+    const freshOut = await fresh;
+    expect(freshOut.status).toBe("message");
+    expect(freshOut.message).toBe("给最新那条");
+
+    // 旧的那条仍然挂着（不是被丢弃）：它还能被停止 / 跳过 / 空闲上限收尾
+    expect(activeWaitCount("k-newest")).toBe(1);
+    interruptWaits("k-newest", "cancel");
+    expect((await old).status).toBe("cancel");
+  });
+
+  it("普通定时 wait 不算「等下一条消息」，不会被选中（优先规则只作用于 message waiter）", async () => {
+    const timed = runWait({ key: "k-mixed", plannedMs: 10 * 60_000 });
+    const ka = runWait({ key: "k-mixed", plannedMs: 0, untilMessage: true });
+    const claim = claimMessageWaiter("k-mixed")!;
+    expect(claim.deliver("给保活")).toBe(true);
+    expect((await ka).message).toBe("给保活");
+    interruptWaits("k-mixed", "cancel");
+    await timed;
+  });
+});

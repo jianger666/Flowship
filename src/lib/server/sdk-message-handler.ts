@@ -15,7 +15,7 @@
 import type { SDKMessage } from "@cursor/sdk";
 
 import { autoRetryEventMeta, autoRetryEventText } from "@/lib/auto-retry-display";
-import { WAIT_TOOL_NAME } from "@/lib/wait-display";
+import { LOOP_WAIT_TOOL_NAME, WAIT_TOOL_NAME, loopWaitCommandOf } from "@/lib/wait-display";
 import {
   compactionEventMeta,
   compactionEventText,
@@ -418,6 +418,26 @@ const stringifyToolCallArgs = (
 
 /** 仅供测试：直接调入参 stringify（生产只在 handleSdkMessage 里用） */
 export const __stringifyToolCallArgsForTest = stringifyToolCallArgs;
+
+/**
+ * 把「答完保持连接」的保活 curl 改写成扁平的伪工具 `loop_wait`。
+ *
+ * 载体是 **shell 前台 curl** 我们自己的 `/api/tasks/<id>/loop-wait` 长连接（Cursor 会掉断长挂的 customTool，
+ * 见 lib/server/loop-wait.ts）。不改写的话事件流里就只是一条 shell：折叠行甩出一条带 token 的 curl 命令，
+ * 用户既看不懂、也看不出「会话还挂着、可以直接说话」。改名 + 换成 `wait` 的保活入参之后，
+ * 状态行说「会话保持中」、工具块画成保持连接行，`isKeepAliveWaitPending`（推进 / 切换放行）也靠它认。
+ *
+ * 只改展示 / 落盘用的副本：模型手里的工具真实入参不动（它还要靠那条命令地址重跑）。
+ */
+export const toLoopWaitDisplayCall = <
+  M extends { type: string; name: string; args?: unknown },
+>(
+  msg: M,
+): M => {
+  if (msg.type !== "tool_call") return msg;
+  if (!loopWaitCommandOf(msg.args)) return msg;
+  return { ...msg, name: LOOP_WAIT_TOOL_NAME, args: { until_message: true } };
+};
 
 // 「写文件」类工具名白名单——只有这些工具命中 actions/ 路径才算「在写 artifact」。
 // SDK 的 read（读）和 edit（写）都用 path 参数、无法靠 args 区分读写、只能靠工具名。
@@ -936,10 +956,12 @@ export const handleSdkMessage = async (
           // browser_* 先拆 MCP 外壳成扁平 `browser_xxx`（折叠行摘要按名字认它）再脱敏：redact 两种形态都认，顺序不影响安全
           toBrowserDisplayCall(
             toWaitDisplayCall(
-              toSubagentDisplayCall(rawMsg, {
-                parentModel: assistantCtx.subagentParentModel,
-                ...assistantCtx.subagentDisplayLookup,
-              }),
+              toLoopWaitDisplayCall(
+                toSubagentDisplayCall(rawMsg, {
+                  parentModel: assistantCtx.subagentParentModel,
+                  ...assistantCtx.subagentDisplayLookup,
+                }),
+              ),
             ),
           ),
         )

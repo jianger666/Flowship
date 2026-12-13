@@ -1,0 +1,119 @@
+/**
+ * 「连续对话」（答完保持连接）的本机等待通道：模型用 **shell 前台 curl** 来领下一条用户消息。
+ *
+ * # 为什么不用 customTool
+ * 原来靠 `wait(until_message=true)` 这个 customTool 挂着等，pi 侧实测 9 分钟没问题；
+ * 但 **Cursor 会把长挂且长时间没有任何流活动的 customTool 调用掐断/重投**（实测 ≈256s：日志里同一个 callId 出现两次
+ * `perf-tool phase=start`、gap=256046ms，之后既没有 tool_result 也没有新 run，整轮卡死）。
+ * lk-harness 用的是「模型 shell 前台 curl 本机接口」——shell 命令能挂很久（**他们**实测 25 分钟），
+ * 我们自己在跑的 ask_user 那条 curl 也是同一形态，所以这里照抄这个载体。
+ *
+ * ⚠️ 已知未验证项（评审 P3）：**Cursor SDK 内置 shell 的单次阻塞上限**不归我们管
+ * （`pi-coding-tools` 里的 11 分钟只对 pi 生效）。如果 Cursor 的 shell 在 2 分钟左右就回收，
+ * 这条特性在 Cursor 上会变成「curl 提前结束、模型重跑」（提示词里已写了「没有标记就再跑一次」兑底），
+ * 但就是无效心跳。需要真机验一次（Cursor provider + 开保活，看 10 分钟内有没有 `[LOOP_TIMEOUT]`）。
+ *
+ * # 服务端等待表完全复用
+ * HTTP handler 里 await 的还是 `session-wait` 的 `runWait({ untilMessage: true })`，
+ * 所以 `deliverToKeepAliveWait` / `claimMessageWaiter` / `interruptWaits` / 跳过 / 停止全都照旧生效 ——
+ * 换的只是「谁在等」，不是「怎么等」。
+ *
+ * # 单次上限 10 分钟
+ * 到点以 `[LOOP_TIMEOUT]` 返回、让模型立刻再跑同一条命令（等于心跳续期），
+ * 这样任何一层的单次调用上限都踩不到；提示词里也写清了「这条命令要循环跑」。
+ */
+
+import { randomBytes } from "node:crypto";
+
+import { detectAgentShellKind, type AgentShellKind } from "./agent-shell";
+
+/** 单次等待上限：到点让模型重跑同一条命令（小于任何已知单次调用上限） */
+export const LOOP_WAIT_CAP_MS = 10 * 60 * 1000;
+
+/**
+ * curl 长时间无输出会被 agent shell 的 idle-timeout 杀掉（ask-wait 实测 45s 就要发一次心跳），
+ * 这里沿用同一个节奏：定期写一行 `# loop-wait idle <ts>` 注释。
+ */
+export const LOOP_WAIT_HEARTBEAT_MS = 45_000;
+
+/** 命令输出第一行的标记（模型据此分流；也是识别「这次工具调用是不是等待」的依据） */
+export const LOOP_MESSAGES_MARK = "[LOOP_MESSAGES]";
+export const LOOP_TIMEOUT_MARK = "[LOOP_TIMEOUT]";
+export const LOOP_END_MARK = "[LOOP_END]";
+
+/** 每次投递末尾都要带的一句：上下文变长后模型会忘（实测漏挂过一次） */
+export const LOOP_REPLY_REMINDER =
+  "（提醒：回复完这条后立即再运行同一条等待命令，不要结束本回合。）";
+
+const GLOBAL_KEY = "__flowshipLoopWaitV1__";
+
+interface LoopWaitSlot {
+  taskId: string;
+  token: string;
+  createdAt: number;
+}
+
+type LoopWaitState = {
+  slots: Map<string, LoopWaitSlot>;
+};
+
+const state = (): LoopWaitState => {
+  const g = globalThis as unknown as Record<string, LoopWaitState | undefined>;
+  g[GLOBAL_KEY] ??= { slots: new Map() };
+  return g[GLOBAL_KEY]!;
+};
+
+/** 本机 Next 监听端口（壳注入 PORT / dev:web 是 8676），与 ask-wait 同源 */
+const listenPort = (): string => process.env.PORT?.trim() || "8876";
+
+export const buildLoopWaitUrl = (taskId: string, token: string): string =>
+  `http://127.0.0.1:${listenPort()}/api/tasks/${encodeURIComponent(taskId)}/loop-wait?token=${encodeURIComponent(token)}`;
+
+/**
+ * 返给模型的前台 curl。
+ * Windows 默认壳是 PowerShell 5.1，`curl` 是 Invoke-WebRequest 的别名 → 必须 `curl.exe`（同 ask-wait）。
+ * `-NsS --no-buffer`：不缓冲、静默进度、出错也照样打印正文（模型读的是正文首行标记）。
+ */
+export const buildLoopWaitCurl = (
+  taskId: string,
+  token: string,
+  shellKind: AgentShellKind = detectAgentShellKind(),
+): string =>
+  `${shellKind === "PowerShell" ? "curl.exe" : "curl"} -NsS --no-buffer ${JSON.stringify(buildLoopWaitUrl(taskId, token))}`;
+
+/**
+ * 开一条等待通道（同一任务顶掉旧的：旧 curl 再来会拿到 `[LOOP_END]`）。
+ * @returns 给模型跑的 curl 命令
+ */
+export const openLoopWait = (taskId: string): { token: string; curl: string } => {
+  const token = randomBytes(16).toString("base64url");
+  state().slots.set(taskId, { taskId, token, createdAt: Date.now() });
+  return { token, curl: buildLoopWaitCurl(taskId, token) };
+};
+
+/**
+ * 拿这个任务的保活 curl：已经有通道就**原样复用**，没有才开一条。
+ *
+ * 为什么不每次现开：prompt 每轮都带这段（普通发送 / 插话 / 首句各拼一次），每次换 token 的话
+ * 模型手里正在跑的那条 curl 会立刻失效——它答完再跑「同一条命令」可能跑的是旧那条 → 拿到
+ * `[LOOP_END]`、这一轮就正常结束了，正好是「会话被断掉」的症状。一个任务一个 token 最简单。
+ * 安全性不靠轮换：token 只管「本机 127.0.0.1 上能领这个任务的消息」，随进程生死。
+ */
+export const ensureLoopWaitCurl = (taskId: string): string => {
+  const slot = state().slots.get(taskId);
+  if (slot) return buildLoopWaitCurl(taskId, slot.token);
+  return openLoopWait(taskId).curl;
+};
+
+/** 当前通道 token（没有 → null）：路由校验用 */
+export const getLoopWaitToken = (taskId: string): string | null =>
+  state().slots.get(taskId)?.token ?? null;
+
+// 没有 closeLoopWait：通道 token 随进程生死，也不需要手动作废——
+// “开关关掉后不该继续挂”由 route 每轮读设置（keepAliveSettingNow）直接收尾，
+// 换通道时 openLoopWait 顶掉旧 token 就能让旧 curl 拿到 `[LOOP_END]`。
+
+/** 测试用：清空全部通道 */
+export const __resetLoopWaitForTest = (): void => {
+  state().slots.clear();
+};

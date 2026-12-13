@@ -132,7 +132,7 @@ export const ActiveStatusLine = ({
             }
           }}
         >
-          跳过等待
+          {status.skipLabel ?? "跳过等待"}
         </Button>
       ) : null}
     </div>

@@ -61,6 +61,11 @@ export interface UseConversationComposerOptions {
   isRunning: boolean;
   /** 此刻还在后台跑的子代理个数（task 没有生产者，恒 0） */
   backgroundSubagentCount: number;
+  /**
+   * 「答完保持连接」正挂着等用户说话（调用方用 isKeepAliveWaitPending(events) 算）。
+   * 这时 run 还活着、但没在干活：发送键 / placeholder 按「可直接续聊」画，不当成运行中。
+   */
+  keepAliveIdle?: boolean;
   /** 进入「可输入」时自动聚焦（chat 是主交互所以开；task 的输入条是次要入口，不抢焦点） */
   autoFocus: boolean;
   /** 输入条根节点：发送后补焦判「焦点还在输入条内」要用 */
@@ -121,6 +126,7 @@ export const useConversationComposer = (
     channel,
     isRunning,
     backgroundSubagentCount,
+    keepAliveIdle = false,
     autoFocus,
     rootRef,
     apiRef,
@@ -305,6 +311,7 @@ export const useConversationComposer = (
     submitting: channel.submitting,
     awaitingAsk,
     backgroundSubagentCount,
+    keepAliveIdle,
   });
 
   const submitShortcut = useSubmitShortcut();
@@ -315,6 +322,7 @@ export const useConversationComposer = (
     runActive: isRunning && !awaitingAsk,
     submitShortcut,
     focusKeyLabel: getModShortcutLabel(shellPlatform, "J"),
+    keepAliveIdle: keepAliveIdle && !awaitingAsk,
   });
 
   const stop = channel.stop;

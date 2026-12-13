@@ -65,6 +65,7 @@ import {
   type SteerChatResult,
 } from "@/lib/server/chat-runner";
 import { keepAliveEnabledNow } from "@/lib/server/keep-alive";
+import { ensureLoopWaitCurl } from "@/lib/server/loop-wait";
 import { interruptWaits } from "@/lib/server/session-wait";
 import { stopTaskAgent } from "@/lib/server/stop-task";
 import {
@@ -602,11 +603,14 @@ const steerQueuedMessage = async (
   // 「答完保持连接」开着时插话正文也要带那段（与普通 send 的 composeChatPrompt 同一入口，别在 steerChatRun 里再补一份）：
   // 不带的话，保活挂着时点「立即发送」→ wait 以 [WAIT_INTERRUPTED] 收尾、模型答完这条就正常结束本轮，
   // 保活断一次、要等下一条普通消息才恢复（task 侧的 steer 一直带着，这里对齐）。
+  const keepAliveOn = keepAliveEnabledNow();
   const prompt = composeChatPrompt(
     taken.agentText || taken.displayText,
     taken.imageAbsPaths,
     taken.attachmentAbsPaths?.length ? taken.attachmentAbsPaths : undefined,
-    keepAliveEnabledNow(),
+    keepAliveOn,
+    // 保活通道的 curl（见 chat-runner 的 composeChatPrompt 第 5 参）：不传就退回 customTool 模式
+    keepAliveOn ? ensureLoopWaitCurl(taskId) : undefined,
   );
 
   /**

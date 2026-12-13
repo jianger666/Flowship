@@ -19,6 +19,7 @@ import {
 import { WAIT_TOOL_NAME } from "@/lib/wait-display";
 import {
   WAIT_MAX_SECONDS,
+  WAIT_SAFE_SECONDS,
   activeWaitCount,
   interruptWaits,
 } from "@/lib/server/session-wait";
@@ -119,8 +120,11 @@ describe("wait handler", () => {
     expect(activeWaitCount("t1")).toBe(0);
   });
 
-  it("超上限：按上限等，并在返回里说一声", async () => {
-    const p = waitDef.handler({ seconds: 99_999 }, "tok", { taskId: "t1" });
+  it("超上限：按上限等，并在返回里说一声（pi：单次 30 分钟）", async () => {
+    const p = waitDef.handler({ seconds: 99_999 }, "tok", {
+      taskId: "t1",
+      backend: "pi",
+    });
     await vi.advanceTimersByTimeAsync(WAIT_MAX_SECONDS * 1000);
     const t = textOf(await p);
     expect(t).toMatch(/^\[WAIT_DONE\]/);
@@ -138,14 +142,20 @@ describe("wait handler", () => {
   });
 
   it("skip / steer：被对应原因叫醒，文案各自带下一步指示", async () => {
-    const a = waitDef.handler({ seconds: 600 }, "tok", { taskId: "t1" });
+    const a = waitDef.handler({ seconds: 600 }, "tok", {
+      taskId: "t1",
+      backend: "pi",
+    });
     await vi.advanceTimersByTimeAsync(4000);
     interruptWaits("t1", "skip");
     const skip = textOf(await a);
     expect(skip).toMatch(/^\[WAIT_SKIPPED\]/);
     expect(skip).toContain("已等 4s / 计划 10m0s");
 
-    const b = waitDef.handler({ seconds: 600 }, "tok", { taskId: "t1" });
+    const b = waitDef.handler({ seconds: 600 }, "tok", {
+      taskId: "t1",
+      backend: "pi",
+    });
     interruptWaits("t1", "steer");
     expect(textOf(await b)).toMatch(/^\[WAIT_INTERRUPTED\]/);
   });
@@ -293,5 +303,64 @@ describe("wait(until_message)：队列分支（保活挂住前先看一眼 chat 
     const t = textOf(await p);
     expect(t).toMatch(/^\[WAIT_MESSAGE\]/);
     expect(t).toContain("新消息");
+  });
+});
+
+// ---------- 单次挂起的安全窗口（Cursor 会把「长挂 + 无流活动」的 customTool 当死连接重投，实测 ≈256s） ----------
+
+describe("wait 的 backend 差异：Cursor 拆段续等，pi 不拆", () => {
+  it("Cursor：要 600s 只挂 150s，到点让模型立刻再 wait(剩余 450s)", async () => {
+    const p = waitDef.handler({ seconds: 600 }, "tok", {
+      taskId: "t1",
+      backend: "cursor",
+    });
+    await vi.advanceTimersByTimeAsync(WAIT_SAFE_SECONDS * 1000);
+    const t = textOf(await p);
+    expect(t).toMatch(/^\[WAIT_DONE\]/);
+    expect(t).toContain(`单次最多挂 ${WAIT_SAFE_SECONDS}s`);
+    expect(t).toContain("wait(seconds=450)");
+    expect(t).toContain("不要输出任何文字");
+    // 表里不能留下僵尸等待
+    expect(activeWaitCount("t1")).toBe(0);
+  });
+
+  it("Cursor：不足安全窗口就按原时长等（不拆、不多一次往返）", async () => {
+    const p = waitDef.handler({ seconds: 60 }, "tok", {
+      taskId: "t1",
+      backend: "cursor",
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const t = textOf(await p);
+    expect(t).toMatch(/^\[WAIT_DONE\]/);
+    expect(t).not.toContain("还没到点");
+  });
+
+  it("Cursor：until_message 也只挂一段，到点叫模型再挂一次（不是保持连接结束）", async () => {
+    const p = waitDef.handler({ until_message: true }, "tok", {
+      taskId: "t1",
+      backend: "cursor",
+    });
+    await vi.advanceTimersByTimeAsync(WAIT_SAFE_SECONDS * 1000);
+    const t = textOf(await p);
+    expect(t).toMatch(/^\[WAIT_DONE\]/);
+    expect(t).toContain("立刻再调一次 wait(until_message=true)");
+    expect(t).not.toContain("已自动结束");
+  });
+
+  it("pi：until_message 一段能挂很久（安全窗口不生效）", async () => {
+    const p = waitDef.handler({ until_message: true }, "tok", {
+      taskId: "t1",
+      backend: "pi",
+    });
+    await vi.advanceTimersByTimeAsync((WAIT_SAFE_SECONDS + 60) * 1000);
+    expect(activeWaitCount("t1")).toBe(1);
+    interruptWaits("t1", "skip");
+    expect(textOf(await p)).toMatch(/^\[WAIT_SKIPPED\]/);
+  });
+
+  it("后端未知（老调用方）按安全方向算：当成 Cursor 拆段", async () => {
+    const p = waitDef.handler({ seconds: 600 }, "tok", { taskId: "t1" });
+    await vi.advanceTimersByTimeAsync(WAIT_SAFE_SECONDS * 1000);
+    expect(textOf(await p)).toContain(`单次最多挂 ${WAIT_SAFE_SECONDS}s`);
   });
 });

@@ -16,7 +16,14 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { skipWait } from "@/lib/task-store";
 
-export const SkipWaitButton = ({ taskId }: { taskId: string }) => {
+export const SkipWaitButton = ({
+  taskId,
+  label = "跳过等待",
+}: {
+  taskId: string;
+  /** 按钮文案（缺省「跳过等待」）：保活挂着时是「结束保持」（点它 = 结束本轮保持连接） */
+  label?: string;
+}) => {
   const [skipping, setSkipping] = useState(false);
   return (
     <Button
@@ -38,7 +45,7 @@ export const SkipWaitButton = ({ taskId }: { taskId: string }) => {
         }
       }}
     >
-      跳过等待
+      {label}
     </Button>
   );
 };

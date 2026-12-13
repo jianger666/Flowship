@@ -858,7 +858,12 @@ const buildCustomTools = (
                 t,
                 params as Record<string, unknown>,
                 callerToken,
-                { ...(taskId ? { taskId } : {}), ...(signal ? { signal } : {}) },
+                {
+                  ...(taskId ? { taskId } : {}),
+                  ...(signal ? { signal } : {}),
+                  // 后端标记：`wait` 据此决定单次能挂多久（pi 稳、不拆段；见 FlowshipToolContext.backend）
+                  backend: "pi",
+                },
               );
               return piToolResult(t.name, r);
             },

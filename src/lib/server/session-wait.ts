@@ -63,6 +63,18 @@ export const WAIT_MIN_SECONDS = 1;
  */
 export const WAIT_KEEPALIVE_MAX_MS = 30 * 60 * 1000;
 
+/**
+ * 单次挂起的「安全窗口」（秒）：超过这个长度、且**期间没有任何流活动**的 customTool 调用，Cursor 会把它
+ * 当死连接重投/掉断（实测 ≈256s：同一个 callId 两次 `perf-tool phase=start`、gap=256046ms，之后既没
+ * tool_result 也没新 run，整轮卡死）。150s 留出富余；更长的等待拆成多次——到点让模型再调一次。
+ *
+ * 为什么不是所有 customTool 都掐：subagent（`task`）也长挂，但它一直在流进度，从没出过事；
+ * 这里的判据是「长挂 + 长时间没有任何流活动」。
+ *
+ * 只对 Cursor 生效（pi 侧实测 30 分钟稳）；后端未知时按**安全**方向算（当成 Cursor）。
+ */
+export const WAIT_SAFE_SECONDS = 150;
+
 export type WaitInterruptReason = "skip" | "steer" | "cancel";
 export type WaitStatus = "done" | "message" | WaitInterruptReason;
 
@@ -74,6 +86,11 @@ export interface WaitOutcome {
   plannedMs: number | null;
   /** status=message 时用户那条消息的正文（可能为空：唤醒来自后台结果等非用户消息） */
   message?: string;
+  /**
+   * 「等下一条消息」模式是被**单次挂起上限**（{@link WaitRunOpts.keepAliveCapMs}）到点结束的，
+   * 而不是 30 分钟空闲上限。模型据此「立刻再挂一次」，不要当成保持连接结束。
+   */
+  capped?: boolean;
 }
 
 export interface WaitInterruptOpts {
@@ -146,11 +163,17 @@ export const runWait = (opts: {
    * 旧实例被取消只该叫醒旧实例自己的等待，不能误伤新实例刚开始的那个。
    */
   scope?: string;
+  /**
+   * 「等下一条消息」模式的单次挂起上限（缺省 {@link WAIT_KEEPALIVE_MAX_MS}）。
+   * Cursor 侧不能长挂：给 {@link WAIT_SAFE_SECONDS} 的毫秒数，到点以 `capped` 收尾、让模型再挂一次。
+   * 普通定时等待忽略本项（它的上限是 `plannedMs` 自己）。
+   */
+  keepAliveCapMs?: number;
   plannedMs: number;
   signal?: AbortSignal;
 }): Promise<WaitOutcome> =>
   new Promise<WaitOutcome>((resolve) => {
-    const { key, scope, plannedMs, signal, untilMessage } = opts;
+    const { key, scope, plannedMs, signal, untilMessage, keepAliveCapMs } = opts;
     const keys = [key, scope].filter((k): k is string => !!k);
     const startedAt = Date.now();
     let settled = false;
@@ -178,6 +201,9 @@ export const runWait = (opts: {
 
     const onAbort = (): void => finish("cancel");
 
+    /** 这次收尾是不是「单次挂起上限到点」（而不是 30 分钟空闲上限） */
+    let cappedByShortCap = false;
+
     function finish(status: WaitStatus, message?: string): void {
       if (settled) return;
       settled = true;
@@ -192,6 +218,7 @@ export const runWait = (opts: {
         status,
         elapsedMs: Math.max(0, Date.now() - startedAt),
         plannedMs: waiter.acceptsUserMessage ? null : plannedMs,
+        ...(cappedByShortCap ? { capped: true } : {}),
         ...(message !== undefined && message !== "" ? { message } : {}),
       });
     }
@@ -214,7 +241,14 @@ export const runWait = (opts: {
     if (!waiter.acceptsUserMessage) {
       timer.id = setTimeout(() => finish("done"), plannedMs);
     } else {
-      timer.id = setTimeout(() => finish("done"), WAIT_KEEPALIVE_MAX_MS);
+      const capMs =
+        typeof keepAliveCapMs === "number" && keepAliveCapMs > 0
+          ? Math.min(keepAliveCapMs, WAIT_KEEPALIVE_MAX_MS)
+          : WAIT_KEEPALIVE_MAX_MS;
+      timer.id = setTimeout(() => {
+        cappedByShortCap = capMs < WAIT_KEEPALIVE_MAX_MS;
+        finish("done");
+      }, capMs);
     }
   });
 
@@ -274,6 +308,12 @@ export const interruptWaits = (
  * 摘走之后表里已经没有了（新消息会走 busy / 入队），但 wait 还没收尾——
  * 于是可以「claim → 落盘 → deliver」，既拿到确定送不送得出去，又保证事件顺序。
  * 调用方**必须**在 finally 里 deliver（否则模型永远挂着）。
+ *
+ * # 多个 message waiter 时取**最新**那个
+ * 同一个任务可能同时挂着两条「等下一条消息」：customTool 的 `wait(until_message)` 与 shell 前台 curl 的
+ * loop-wait（迁移期 / 模型两手都试）。旧的（尤其已经没人读的孤儿连接）先到并不代表它还活着；
+ * 按 Set 插入顺序取最早那个，会把消息交给一个已经断开、`write` 直接丢弃的连接——
+ * 弃主拿到 `deliver()===true`，消息却静默消失（评审 P2）。最新那条才是模型此刻真的在等的那条。
  */
 export const claimMessageWaiter = (
   key: string | null | undefined,
@@ -281,9 +321,11 @@ export const claimMessageWaiter = (
   if (!key) return null;
   const set = waiters().get(key);
   if (!set || set.size === 0) return null;
-  const target = [...set].find(
-    (w) => w.acceptsUserMessage && typeof w.claimMessage === "function",
-  );
+  const target = [...set]
+    .filter(
+      (w) => w.acceptsUserMessage && typeof w.claimMessage === "function",
+    )
+    .at(-1);
   if (!target?.claimMessage) return null;
   // 从所有 key 的表里摘掉它（scope 那份也要摘），避免间插的 interruptWaits 抢先收尾
   for (const [k, s] of [...waiters()]) {
@@ -343,8 +385,13 @@ export const formatWaitResult = (
     : "";
   switch (outcome.status) {
     case "done":
-      // plannedMs=null = 「答完保持连接」挂到空闲上限自然结束（不是定时睡醒，别让模型去「确认要等的事」）
+      // plannedMs=null = 「答完保持连接」挂到上限自然结束（不是定时睡醒，别让模型去「确认要等的事」）
       if (outcome.plannedMs === null) {
+        // capped = 后端单次挂不了那么久（Cursor 会掉断长时间无流活动的 customTool），
+        // 到点必须**立刻再挂一次**，不能当成「保持连接结束了」
+        if (outcome.capped) {
+          return `[WAIT_DONE] 保持连接已挂 ${fmt(outcome.elapsedMs)}，暂时没有新消息${what}。单次只能挂这么长——**不要输出任何文字**，立刻再调一次 wait(until_message=true) 继续挂着。${clampNote}`;
+        }
         return `[WAIT_DONE] 「答完保持连接」挂满 ${fmt(outcome.elapsedMs)} 一直没有新消息，已自动结束${what}。直接结束本轮回复就好；用户再发消息会开新的一轮（那时再按当时的开关决定要不要挂）。${clampNote}`;
       }
       return `[WAIT_DONE] 已等待 ${fmt(outcome.elapsedMs)}${what}。等待只是睡觉、不会替你检查要等的事——现在自己去确认它是否就绪。${clampNote}`;

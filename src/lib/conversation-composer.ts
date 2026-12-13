@@ -75,6 +75,12 @@ export interface ComposerViewInput {
   awaitingAsk: boolean;
   /** 此刻还在后台跑的子代理个数 */
   backgroundSubagentCount: number;
+  /**
+   * 「答完保持连接」正挂着等用户说话（客户端用 isKeepAliveWaitPending(events) 算）。
+   * 这时 runStatus 也是 running，但本轮没在干活：发出去的消息会被直接交给那个等待（同一轮、同一会话），
+   * 不是排队。所以输入条不能画成「运行中」：发送键说「发送」而不是「排队发送」，但保留停止键。
+   */
+  keepAliveIdle?: boolean;
 }
 
 export interface ComposerView {
@@ -104,17 +110,25 @@ export interface ComposerView {
  * 那段 1.3–6.7s 里 task 输入条只有一个转圈的发送键、停不了，而 chat 早就覆盖了（见 chat-pending-display）。
  */
 export const deriveComposerView = (i: ComposerViewInput): ComposerView => {
-  const running = shouldShowComposerRunning({
-    isRunning: i.isRunning,
-    submitting: i.submitting,
-    awaitingAsk: i.awaitingAsk,
-  });
-  const stopOnly = shouldShowComposerStopOnly({
-    isRunning: i.isRunning,
-    submitting: i.submitting,
-    awaitingAsk: i.awaitingAsk,
-    backgroundSubagentCount: i.backgroundSubagentCount,
-  });
+  // 保活挂着：主 AI 空着、没有任何一活在跑，发出去的消息直接续进同一轮。
+  // 按「运行中」画就会把发送键写成「排队发送」（其实不排队）、还得叠一个「AI 在跑」的转圈（其实没跑）。
+  // 但停止键要留着（用户可能就是想把这一轮结束掉）。
+  const keepAliveIdle = i.keepAliveIdle === true && !i.awaitingAsk;
+  const running = keepAliveIdle
+    ? false
+    : shouldShowComposerRunning({
+        isRunning: i.isRunning,
+        submitting: i.submitting,
+        awaitingAsk: i.awaitingAsk,
+      });
+  const stopOnly = keepAliveIdle
+    ? true
+    : shouldShowComposerStopOnly({
+        isRunning: i.isRunning,
+        submitting: i.submitting,
+        awaitingAsk: i.awaitingAsk,
+        backgroundSubagentCount: i.backgroundSubagentCount,
+      });
   return {
     running,
     stopOnly,
@@ -123,8 +137,8 @@ export const deriveComposerView = (i: ComposerViewInput): ComposerView => {
       i.backgroundSubagentCount > 0
         ? `停止（含 ${i.backgroundSubagentCount} 个后台子代理）`
         : undefined,
-    allowQueueWhileRunning: !i.awaitingAsk,
-    busy: i.submitting || (i.isRunning && !i.awaitingAsk),
+    allowQueueWhileRunning: !i.awaitingAsk && !keepAliveIdle,
+    busy: i.submitting || (i.isRunning && !i.awaitingAsk && !keepAliveIdle),
     submitting: i.submitting,
   };
 };
@@ -138,7 +152,16 @@ export interface ComposerPlaceholderInput {
   submitShortcut: SubmitShortcut;
   /** 聚焦输入条的快捷键文案（如 ⌘J；SSR / 首帧平台未知时由调用方给个稳定值） */
   focusKeyLabel: string;
+  /** 「答完保持连接」挂着等用户说话：提示「直接说就行、会话没断」，而不是「排队发送」 */
+  keepAliveIdle?: boolean;
 }
+
+/**
+ * 「答完保持连接」挂着时的 placeholder。
+ * 说两件事就够：会话没断（不然用户以为得等）、直接发就行（而不是排队）。
+ */
+export const KEEP_ALIVE_PLACEHOLDER =
+  "会话保持中，直接发消息就接着聊（不会断开）";
 
 /**
  * 输入框 placeholder。优先级：待答提问 > 运行中（提示排队键位，跟个人提交快捷键走）> 空闲（按会话形态）。
@@ -146,6 +169,7 @@ export interface ComposerPlaceholderInput {
  */
 export const composerPlaceholder = (i: ComposerPlaceholderInput): string => {
   if (i.awaitingAnswer) return AWAITING_ANSWER_PLACEHOLDER;
+  if (i.keepAliveIdle) return KEEP_ALIVE_PLACEHOLDER;
   if (i.runActive) return getRunningQueuePlaceholder(i.submitShortcut);
   return COMPOSER_COPY[i.kind].idle({
     submitHint: getSubmitShortcutHint(i.submitShortcut),

@@ -68,6 +68,7 @@ import {
   WAIT_KEEPALIVE_MAX_MS,
   WAIT_MAX_SECONDS,
   WAIT_MIN_SECONDS,
+  WAIT_SAFE_SECONDS,
   formatWaitResult,
   normalizeWaitSeconds,
   runWait,
@@ -137,6 +138,13 @@ export interface FlowshipToolContext {
   scope?: string;
   /** 本次调用被取消的信号。pi 有；Cursor SDK 的 customTool 回调没有（靠注册表在停止时主动唤醒） */
   signal?: AbortSignal;
+  /**
+   * 这个会话跑在哪条后端上。`wait` 据此决定单次能挂多久：
+   * Cursor 会把「长挂 + 长时间没有任何流活动」的 customTool 当死连接重投（实测 ≈256s），
+   * 所以那边单次只挂 {@link WAIT_SAFE_SECONDS}，到点让模型再调一次；pi 侧实测 30 分钟稳，不动。
+   * 缺省（未知）按安全方向算——当成 Cursor。
+   */
+  backend?: "cursor" | "pi";
 }
 
 export interface FlowshipToolDef {
@@ -894,6 +902,7 @@ const waitDef: FlowshipToolDef = {
     "等待一段时间再继续。需要等外部的事（后台命令跑完、CI / 流水线、文件生成、接口限流冷却、让某个服务先起来……）时用本工具——不要用 shell 的 `sleep`，也不要用 SDK 自带的 await / sleep：本工具在界面上会显示已等时长和原因、用户能随时「跳过等待」；停止任务、用户点「立即发送」插话、后台子代理交回结果也会让它提前返回（用户用普通发送排进队列的消息要等这一轮结束才会送达，不会唤醒它）。",
     `入参：seconds（${WAIT_MIN_SECONDS}–${WAIT_MAX_SECONDS} 秒；普通等待时必填，until_message 模式不需要）；reason（一句话说明在等什么，会显示给用户，强烈建议填）。`,
     "它只是睡觉：**不会替你检查**要等的事是否完成。醒来后你自己去确认；没好再决定要不要继续等，间隔适当拉长（几十秒到几分钟），别每隔几秒就轮询一次。",
+    "单次能挂多久取决于后端：超过上限会按上限等，并在返回里告诉你「还剩 N 秒、立刻再调一次 wait(seconds=N)」——照它做就行，不要改成 shell sleep / 轮询脚本。",
     "别拿它空等：手头能做的先做完再等；等用户回答用 `ask_user`、等用户下一步直接正常结束本轮，都不用 `wait`；交卷（拿到 [SUBMITTED]）之后不要再调。",
     "**特殊情况 `until_message=true`（答完保持连接）**：系统提示里要求「保持连接」时用。此时不用传 seconds（传了也被忽略），调用后不按对话次数封顶地挂着，直到用户下一条消息到达——返回以 [WAIT_MESSAGE] 开头、正文就是用户这条消息，直接接着回答它；回答完按返回文案的指示决定要不要再挂（开关被关掉时会让你正常结束）。挂满 " +
       `${WAIT_KEEPALIVE_MAX_MS / 60_000} 分钟没新消息会自然结束（[WAIT_DONE]）。没有要求保持连接时**不要**用这个参数：它会让本轮一直不结束。`,
@@ -908,6 +917,8 @@ const waitDef: FlowshipToolDef = {
     // 不校验 callerToken：本工具没有 task_id 入参、也没有任何副作用（只是睡觉），
     // 被新 agent 接管后旧 agent 的等待最多白睡到自己的定时器 / 停止时被唤醒
     const reason = str(args.reason).trim().slice(0, WAIT_REASON_MAX);
+    // 单次挂起的安全上限（秒）：Cursor（及未知后端）不能长挂，拆成短段；pi 实测稳、不额外限制
+    const safeSeconds = ctx?.backend === "pi" ? null : WAIT_SAFE_SECONDS;
     // 答完保持连接：不设上限地等下一条用户消息（见 session-wait 头注释）
     if (args.until_message === true) {
       // 挂住前先看一眼队列：用户也可能是 AI 还在回答时发的（那时只能入队）——
@@ -948,6 +959,8 @@ const waitDef: FlowshipToolDef = {
         scope: ctx?.scope,
         plannedMs: 0,
         untilMessage: true,
+        // Cursor 侧单次挂不住那么久（≈256s 就被当死连接重投），拆成短段、到点再挂
+        ...(safeSeconds !== null ? { keepAliveCapMs: safeSeconds * 1000 } : {}),
         signal: ctx?.signal,
       });
       // 文案在唤醒那一刻生成，按**当时**的开关决定要不要再挂（用户中途关掉就不该无限续下去）
@@ -961,13 +974,28 @@ const waitDef: FlowshipToolDef = {
         `参数错误：seconds 必须是 ${WAIT_MIN_SECONDS}–${WAIT_MAX_SECONDS} 之间的数字（秒）；要等用户下一条消息请传 until_message=true。`,
       );
     }
+    // 单次挂起的安全上限（见 FlowshipToolContext.backend）：Cursor 侧超了就拆段，到点让模型接着等
+    const seconds = safeSeconds === null ? norm.seconds : Math.min(norm.seconds, safeSeconds);
+    const remaining = norm.seconds - seconds;
     const outcome = await runWait({
       key: ctx?.taskId,
       scope: ctx?.scope,
-      plannedMs: norm.seconds * 1000,
+      plannedMs: seconds * 1000,
       signal: ctx?.signal,
     });
-    return text(formatWaitResult(outcome, { reason, clamped: norm.clamped }));
+    const base = formatWaitResult(outcome, {
+      reason,
+      // 只有「超过工具上限 1800s」才叫 clamped。拆段不是用户要错了：
+      // 复用 clamped 会输出「你要的时长超过单次上限 600s」这种错话（评审）。
+      clamped: norm.clamped,
+    });
+    // 还没到点：明确让它再调一次（不要输出文字、不要说「等完了」）
+    if (remaining > 0 && outcome.status === "done") {
+      return text(
+        `[WAIT_DONE] 已等 ${Math.round(outcome.elapsedMs / 1000)}s / 计划 ${norm.seconds}s（单次最多挂 ${seconds}s，还没到点）${reason ? `（${reason}）` : ""}。\n不要输出任何文字，立刻再调一次 wait(seconds=${remaining}) 继续等。`,
+      );
+    }
+    return text(base);
   },
 };
 
@@ -1745,6 +1773,7 @@ export const buildSdkCustomTools = (
       ? {
           ...(opts.taskId ? { taskId: opts.taskId } : {}),
           ...(opts.waitScope ? { scope: opts.waitScope } : {}),
+          backend: "cursor",
         }
       : undefined;
   // 浏览器工具不进 flowShipTools 常量（它是静态清单、不少测试按它的长度 / 名字断言）：

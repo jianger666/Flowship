@@ -924,7 +924,12 @@ describe("「立即发送」的正文与普通 send 同口径：保活开着时�
       expect(res.status).toBe(202);
       const prompt = steer.mock.calls[0]?.[1] ?? "";
       expect(prompt).toContain("插话内容");
-      expect(prompt.trimEnd().endsWith(keepAliveSection())).toBe(true);
+      // 保活段现在带 shell curl（见 lib/server/loop-wait.ts）——token 是随机的，比「以保活段收尾」不看具体口令
+      expect(prompt).toContain("答完保持连接");
+      expect(prompt).toContain("/loop-wait?token=");
+      expect(prompt.trimEnd()).toContain("[LOOP_MESSAGES]");
+      // 退路还在：没有 curl 时是 customTool 的 wait 模式（老会话 / 通道没开起来）
+      expect(keepAliveSection()).toContain("wait(until_message=true)");
       queue.clearChatQueue(tid);
     } finally {
       keepAliveEnabledNow.mockReturnValue(false);

@@ -518,8 +518,9 @@ describe("接线与模板", () => {
     const at = src.indexOf("const initialPrompt = buildInitialPrompt(");
     expect(at).toBeGreaterThan(0);
     const call = src.slice(at, at + 700);
+    // 后面新增了保活通道的专业实参（loop-wait curl），所以只钉到 keepAliveOn 为止；极性与顺序不变
     expect(call).toMatch(
-      /companyEnvBriefSection,\s*isCursorProvider\(providerId\),\s*historyInject,\s*[^\n]*\s*,?\s*\)/, 
+      /companyEnvBriefSection,\s*isCursorProvider\(providerId\),\s*historyInject,\s*keepAliveOn,/,
     );
     expect(call).not.toMatch(/!\s*isCursorProvider\(/);
   });
