@@ -517,19 +517,46 @@ describe("连续对话的保活（落盘前改写成 loop_wait）", () => {
     expect(status?.detail).toBe(LOOP_WAIT_DETAIL);
     expect(status?.skippable).toBe(true);
     expect(status?.skipLabel).toBe("结束保持");
+    // 状态行据此换成一整条保活栏（不跟普通状态行同形）
+    expect(status?.keepAlive).toBe(true);
+  });
+});
+
+describe("保活栏的计时：跨心跳连续（评审：跟着当前心跳走会每 10 分钟归零）", () => {
+  const loopCall = (cid: string, ts: number) => ({
+    id: `c-${cid}`,
+    kind: "tool_call" as const,
+    text: "调用 shell",
+    ts,
+    meta: { callId: cid, name: LOOP_WAIT_TOOL_NAME, args: '{"until_message":true}' },
+  });
+  const loopResult = (cid: string, ts: number) => ({
+    id: `r-${cid}`,
+    kind: "tool_result" as const,
+    text: "工具完成 loop_wait",
+    ts,
+    meta: { callId: cid, name: LOOP_WAIT_TOOL_NAME, status: "success", output: "[LOOP_TIMEOUT]" },
   });
 
-  it("工具块摘要：讲清「会话未断开、直接发消息就能接着聊」，不摊 curl", () => {
-    const block = {
-      kind: "__tool_block__",
-      id: "b1",
-      callId: "lw1",
-      name: LOOP_WAIT_TOOL_NAME,
-      status: "running",
-      text: "调用 shell",
-      args: '{"until_message":true}',
-      ts: 1,
-    } satisfies ToolBlock;
-    expect(toolBlockSummary(block)).toBe(LOOP_WAIT_DETAIL);
+  it("第二次心跳挂着时，起点仍是这段保活的第一条心跳", () => {
+    const events = [
+      ev({ id: "u", kind: "user_reply", text: "在吗", ts: 500 }),
+      ev({ id: "a", kind: "assistant_message", text: "在", ts: 900 }),
+      loopCall("h1", 1000),
+      loopResult("h1", 601_000),
+      loopCall("h2", 601_500),
+    ] as unknown as Parameters<typeof deriveActiveStatus>[0];
+    expect(deriveActiveStatus(events)?.sinceTs).toBe(1000);
+  });
+
+  it("用户插话后模型答完重新挂 → 新的一段从新心跳起算（不把上一段算进来）", () => {
+    const events = [
+      loopCall("h1", 1000),
+      loopResult("h1", 601_000),
+      ev({ id: "u2", kind: "user_reply", text: "说个别的", ts: 700_000 }),
+      ev({ id: "a2", kind: "assistant_message", text: "好", ts: 701_000 }),
+      loopCall("h2", 702_000),
+    ] as unknown as Parameters<typeof deriveActiveStatus>[0];
+    expect(deriveActiveStatus(events)?.sinceTs).toBe(702_000);
   });
 });

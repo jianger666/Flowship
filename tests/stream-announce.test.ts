@@ -262,7 +262,9 @@ describe("播报区接线契约", () => {
 
   it("event-stream.tsx：播报区挂在列表外（状态行槽位之后），statusLabel 取自 activeStatus", () => {
     expect(stream).toContain('import { StreamAnnouncer } from "./stream-announcer"');
-    const iSlot = stream.indexOf('reserveStatusSlot ? "h-7" : "h-0"');
+    // 锚点只认三元本身、不认高度字面量：槽位高度会随状态形态变（保活栏是 h-9、普通状态行 h-7），
+    // 钉死 "h-7" 的话每次调高度都会误伤这条「播报区在槽位之后」的接线契约（本轮就是）
+    const iSlot = stream.indexOf("reserveStatusSlot ?");
     const iAnnouncer = stream.indexOf("<StreamAnnouncer");
     expect(iSlot).toBeGreaterThan(-1);
     expect(iAnnouncer).toBeGreaterThan(iSlot);

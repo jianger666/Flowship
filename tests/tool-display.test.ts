@@ -1062,7 +1062,7 @@ describe("parseTodoToolArgs / updateTodos 合并", () => {
   });
 });
 
-describe("答完保持连接的保活块（loop_wait）：只画「当前正挂着」的那条", () => {
+describe("答完保持连接的保活块（loop_wait）：整个不进事件流（状态由输入框上方的保活栏承担）", () => {
   const lwCall = (cid: string) =>
     ev({
       id: `c-${cid}`,
@@ -1078,21 +1078,18 @@ describe("答完保持连接的保活块（loop_wait）：只画「当前正挂�
       meta: { callId: cid, name: LOOP_WAIT_TOOL_NAME, status: "success", output },
     });
 
-  it("已结束的心跳（tool_result 已到）不渲染：不会每次 10 分钟刷一行协议输出", () => {
+  it("已结束的心跳不渲染：不会每次 10 分钟刷一行协议输出", () => {
     const items = mergeToolDisplayEvents([lwCall("lw1"), lwResult("lw1")]);
     expect(items.filter((it): it is ToolBlock => it.kind === "__tool_block__")).toHaveLength(0);
   });
 
-  it("当前在挂的那条照常渲染（它是「会话还挂着」的实时信号）", () => {
+  it("正在挂的那条也不渲染：它不属于「工作过程」，跟 shell / read 混在一组会让人以为在跑命令", () => {
     const items = mergeToolDisplayEvents([
       lwCall("lw1"),
       lwResult("lw1"),
       lwCall("lw2"),
     ]);
-    const blocks = items.filter((it): it is ToolBlock => it.kind === "__tool_block__");
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0]!.name).toBe(LOOP_WAIT_TOOL_NAME);
-    expect(blocks[0]!.status).toBe("running");
+    expect(items.filter((it) => it.kind === "__tool_block__")).toHaveLength(0);
   });
 
   it("普通 shell / wait 块不受影响（隐藏只针对保活这个伪工具名）", () => {

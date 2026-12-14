@@ -93,7 +93,7 @@ import {
   resolveActiveOutlineId,
 } from "@/lib/stream-outline";
 import { StreamOutlineRail } from "./stream-outline-rail";
-import { fetchEarlierEvents, skipWait } from "@/lib/task-store";
+import { fetchEarlierEvents } from "@/lib/task-store";
 import type { Task, TaskEvent } from "@/lib/types";
 import { isCompactionInfo } from "@/lib/compaction-display";
 import {
@@ -1222,19 +1222,9 @@ const EventStreamImpl = ({
   // 不再同一句废话上下各说一遍；没有状态行可让位时（没在跑 / 让位给流尾进度行），组尾仍兜底
   const statusLineVisible = !!activeStatus;
 
-  // 状态行「跳过等待」：叫醒本会话里在睡的 wait（0 个 = 刚好到点自己醒了，不提示）。
-  // 失败才 toast；成功后状态行靠事件流里 wait 的 tool_result 自己切走
-  const taskIdForSkip = task.id;
-  const handleSkipWait = useCallback(async () => {
-    try {
-      await skipWait(taskIdForSkip);
-    } catch (err) {
-      toast.error(`跳过等待失败：${(err as Error).message}`);
-    }
-  }, [taskIdForSkip]);
-
   // 状态行槽位（chat / task 同一条规则，判据与理由见 shouldReserveStatusSlot）：运行期间始终占住 h-7 的位置，
-  // 状态行出没时输入框和事件流可视区高度不变（不预留的话，输入框会整体上下跳 28px）
+  // 状态行出没时输入框和事件流可视区高度不变（不预留的话，输入框会整体上下跳 28px）；
+  // 保活栏也是 h-7，所以进出保活同样不抖
   const reserveStatusSlot = shouldReserveStatusSlot({
     mainRunActive,
     hasInflight,
@@ -2411,21 +2401,18 @@ const EventStreamImpl = ({
           版式随容器宽度走：chat 是居中窄列（与输入岛同宽同边距），task 是整栏通宽 */}
       <div className={cn("shrink-0", centered ? "px-6 pt-1" : "px-4")}>
         <div className={cn(centered && "mx-auto w-full max-w-3xl")}>
-          {/* 槽位：运行期间始终占住 h-7（ActiveStatusLine 自己也是 h-7、不叠加），
+          {/* 槽位：运行期间始终占住 h-7（保活栏也是 h-7、不叠加），
               状态行出没不带着输入框 / 列表可视区上下跳 */}
           <div
             className={cn(
-              // 高度过渡：run 结束 / 开始时槽位 28px ↔ 0 平滑伸缩，输入框和事件流底边不再整体硬跳一格
-              // （run 一结束这 28px 就消失、恰好跟「吐字收尾 / 工作过程组收起」撞在同一帧——就是「完成后抖一下」的一份）
+              // 高度过渡：run 结束 / 开始时槽位伸缩，输入框和事件流底边不再整体硬跳一格
+              // （run 一结束就消失、恰好跟「吐字收尾 / 工作过程组收起」撞在同一帧——就是「完成后抖一下」的一份）
               "overflow-hidden transition-[height] duration-200 ease-out motion-reduce:transition-none",
               reserveStatusSlot ? "h-7" : "h-0",
             )}
           >
             {activeStatus && (
-              <ActiveStatusLine
-                status={activeStatus}
-                onSkipWait={handleSkipWait}
-              />
+              <ActiveStatusLine status={activeStatus} taskId={task.id} />
             )}
           </div>
           {/* 后台子代理还在干活的提示条：独立于 run 状态——主 AI 说完这一轮、状态行收起之后它仍然挂着，

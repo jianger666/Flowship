@@ -18,7 +18,6 @@ import {
   FileCode2,
   ListTodo,
   Loader2,
-  Radio,
   Terminal,
   X,
 } from "lucide-react";
@@ -50,7 +49,7 @@ import {
   subagentBarMetaText,
   subagentTargetFromToolBlock,
 } from "@/lib/subagent-run-display";
-import { isSkippableWaitBlock, LOOP_WAIT_DETAIL, LOOP_WAIT_TOOL_NAME } from "@/lib/wait-display";
+import { isSkippableWaitBlock } from "@/lib/wait-display";
 import { cn } from "@/lib/utils";
 import {
   countDiffStats,
@@ -1080,39 +1079,10 @@ const TodoStatusIcon = ({ status }: { status: TodoItem["status"] }) => {
   return <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />;
 };
 
-/**
- * 连续对话的保活行（`loop_wait`）：模型正用 shell 前台 curl 挂在我们自己的等待接口上、等人说话。
- *
- * 为什么单开一种行（不画成普通工具块）：
- *   - 它不是命令、也不产出东西，把 curl 命令 / 协议输出摊给用户只是噪音（地址里还带着连接口令）；
- *   - 它要传达的是「会话没断、你可以直接说话」——跟普通 `wait`（在等外部条件、带「跳过等待」）是两件事，
- *     所以这里不转圈、不折叠、没有「加载完整输出」。
- * 已结束的那些根本不渲染（见 tool-display 的 mergeToolDisplayEvents）：每 10 分钟一次的心跳不该刷屏，
- * 所以屏上最多只有这一条「当前正挂着」的行。
- */
-const LoopWaitBlock = ({ block, taskId }: ToolBlockRowProps) => (
-  <div className="flex w-full min-w-0 max-w-full items-center gap-1.5 py-0.5">
-    <Radio className="size-3.5 shrink-0 text-info" aria-hidden />
-    <span className="shrink-0 text-xs font-medium text-foreground">
-      会话保持中
-    </span>
-    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
-      {LOOP_WAIT_DETAIL}
-    </span>
-    {block.status === "running" ? (
-      <SkipWaitButton taskId={taskId} label="结束保持" />
-    ) : null}
-  </div>
-);
-
 const ToolBlockRowImpl = (props: ToolBlockRowProps) => {
   // task 子代理：走专属卡片（独立组件，避免 hooks 条件分支）
   if (props.block.name.toLowerCase() === "task") {
     return <TaskSubagentBlock {...props} />;
-  }
-  // 答完保持连接（loop_wait）：专属的「会话保持中」行
-  if (props.block.name.toLowerCase() === LOOP_WAIT_TOOL_NAME) {
-    return <LoopWaitBlock {...props} />;
   }
   // updateTodos：解析成功才走专属卡；失败回退普通行（别渲空清单）
   if (isTodoTool(props.block.name) && parseTodoToolArgs(props.block.args)) {

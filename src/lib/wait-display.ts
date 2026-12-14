@@ -24,8 +24,8 @@ export const WAIT_TOOL_NAME = "wait";
  */
 export const LOOP_WAIT_TOOL_NAME = "loop_wait";
 
-/** 工具块折叠行 / 状态行的说明：一句话讲清「会话没断、直接发消息就接着聊」 */
-export const LOOP_WAIT_DETAIL = "会话未断开 · 直接发消息就能接着聊";
+/** 保活栏的说明：主文案已是「会话保持中 · 12m」，这里只补「你能做什么」，不重复「没断开」 */
+export const LOOP_WAIT_DETAIL = "直接发消息就能接着聊";
 
 /** 状态行主文案（与普通 wait 的「等待中」区分开） */
 export const LOOP_WAIT_STATUS_LABEL = "会话保持中";

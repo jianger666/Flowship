@@ -103,6 +103,12 @@ export type ActiveStatus = {
    */
   skipLabel?: string;
   /**
+   * 「答完保持连接」的等待：状态行会换成一整条保活栏（带底色 / 左边框 / 呼吸点）。
+   * 它不是「在干活」的进度，而是「会话还挂着、你可以直接说话」的状态——
+   * 跟其它状态行长一样只是一行灰字，会让人误以为卡住了。
+   */
+  keepAlive?: boolean;
+  /**
    * 「让位」标记：这一状态的信息，在列表末尾已经有一行进度行（PendingRow / BootStageRow）
    * 在说的时候，状态行就不再画，免得上下各说一遍「在启动」。
    *
@@ -785,6 +791,27 @@ const deriveActiveStatusBase = (
   // 还没配上 tool_result 的 tool_call（按出现顺序）= 并行工具 / 子代理里还在跑的那些（V16-02）
   const openCalls = calledEvents.filter((e) => !doneCallIds.has(getCallId(e)));
 
+  /**
+   * 保活计时起点：**这段保活里第一条** `loop_wait` 调用的 ts，而不是当前那条的。
+   *
+   * 心跳每 10 分钟一条新调用（新 callId、新 ts），跟着当前那条走的话，屏上「会话保持中 · 9m58s」
+   * 到点会跳回「· 2s」——看起来像刚连上。往回跳过所有 `loop_wait` 的 call / result，
+   * 撞到第一个别的事件（上一条 user_reply / assistant_message / 工具）就停，那之后才是本次保活。
+   */
+  const keepAliveSince = (openEv: TaskEvent): number => {
+    const openIdx = events.indexOf(openEv);
+    let start = openEv.ts;
+    for (let i = openIdx - 1; i >= 0; i -= 1) {
+      const prev = events[i]!;
+      const isLoopHeartbeat =
+        (prev.kind === "tool_call" || prev.kind === "tool_result") &&
+        getToolName(prev).toLowerCase() === LOOP_WAIT_TOOL_NAME;
+      if (!isLoopHeartbeat) break;
+      if (prev.kind === "tool_call" && Number.isFinite(prev.ts)) start = prev.ts;
+    }
+    return start;
+  };
+
   /** 一个还没配上结果的 tool_call 此刻的状态行：子代理 / wait / 其它工具各有各的说法 */
   const runningToolStatus = (ev: TaskEvent): StatusBase => {
     const cid = getCallId(ev);
@@ -814,12 +841,15 @@ const deriveActiveStatusBase = (
     // 它不是「在等某件外部的事」，而是「会话挂着、等人说话」——说「等待中」会被读成卡住，
     // 所以单开一条文案，并把点它的后果（结束保持）写进按钮。
     if (name.toLowerCase() === LOOP_WAIT_TOOL_NAME) {
+      const keepAliveStart = keepAliveSince(ev);
       return busyBase({
         label: LOOP_WAIT_STATUS_LABEL,
         detail: LOOP_WAIT_DETAIL,
         skippable: true,
         skipLabel: "结束保持",
-        ...since,
+        keepAlive: true,
+        // 取这段保活的第一条心跳：否则每 10 分钟续期一次，已保持时长会归零
+        ...(Number.isFinite(keepAliveStart) ? { sinceTs: keepAliveStart } : {}),
       });
     }
     const live = cid && liveToolOutputs ? liveToolOutputs[cid] : undefined;

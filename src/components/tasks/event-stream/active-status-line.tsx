@@ -27,8 +27,8 @@ import {
   msUntilStall,
   stallFallbackStatus,
 } from "@/lib/chat-turns";
-import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { SkipWaitButton } from "./skip-wait-button";
 
 /** 走字刷新间隔：秒级显示，1s 足够，比 PendingRow 的 500ms 省一半重渲染 */
 const ELAPSED_TICK_MS = 1000;
@@ -73,16 +73,15 @@ const useElapsedMs = (sinceTs: number | undefined): number | null => {
 
 export const ActiveStatusLine = ({
   status: base,
-  onSkipWait,
+  taskId,
 }: {
   status: ActiveStatus;
   /**
-   * 「跳过等待」：仅 status.skippable（`wait` 工具在跑）时画按钮。抛错 / 失败由调用方自己提示，
-   * 这里只负责「点了就禁用、处理完恢复」，别让人连点出一串请求。
+   * 「跳过等待」按钮（仅 status.skippable 时画）要按任务叫醒那个在睡的 wait；
+   * 不传 = 不画按钮（无任务的预览态）。
    */
-  onSkipWait?: () => void | Promise<void>;
+  taskId?: string;
 }) => {
-  const [skipping, setSkipping] = useState(false);
   const stalled = useStalled(base.stallSinceTs);
   // 静默够久 → 换成「仍在等待」；sinceTs 随之变成上一次活动的时间、useElapsedMs 据此开始走字
   const status =
@@ -91,6 +90,48 @@ export const ActiveStatusLine = ({
       : base;
   const elapsedMs = useElapsedMs(status.sinceTs);
   const elapsed = elapsedMs === null ? null : formatStatusElapsed(elapsedMs);
+
+  // 「答完保持连接」单独一种形态：它不是「在干活」的进度，而是「会话挂着、你随时可以直接说话」的状态。
+  // 画成普通状态行（一行灰字 + 转圈感）会让人以为卡住了，所以给它一整条带底色的保活栏：
+  // 静态圆点（动效仍只留 label 的微光）+ 状态名 + 已保持时长 + 一句说明 + 右侧「结束保持」。
+  // 高度与普通状态行一致（h-7）：进出保活时槽位不伸缩，输入框不会被下推 8px。
+  if (status.keepAlive) {
+    return (
+      <div className="flex h-7 w-full min-w-0 items-center gap-2 rounded-lg border border-info/25 bg-info/[0.06] px-3 text-xs">
+        <span className="relative flex size-2 shrink-0" aria-hidden>
+          <span className="inline-flex size-2 rounded-full bg-info ring-2 ring-info/20" />
+        </span>
+        <span
+          className={cn(
+            "status-shimmer shrink-0 bg-gradient-to-r from-muted-foreground via-foreground to-muted-foreground",
+            "bg-[length:200%_100%] bg-clip-text font-medium text-transparent",
+          )}
+        >
+          {status.label}
+        </span>
+        {elapsed ? (
+          <span className="shrink-0 tabular-nums text-muted-foreground">
+            · {elapsed}
+          </span>
+        ) : null}
+        {status.detail ? (
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">
+            {status.detail}
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1" />
+        )}
+        {taskId ? (
+          <SkipWaitButton
+            taskId={taskId}
+            label={status.skipLabel ?? "结束保持"}
+            variant="outline"
+            className="shrink-0 bg-background/60 text-muted-foreground hover:text-foreground"
+          />
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div className="flex h-7 min-w-0 items-center gap-2 px-1 text-xs">
       {/* 静态 info 色点（running = info）：不动，动效留给 label 的 shimmer */}
@@ -114,26 +155,15 @@ export const ActiveStatusLine = ({
           {status.detail}
         </span>
       ) : null}
-      {status.skippable && onSkipWait ? (
+      {status.skippable && taskId ? (
         // 跳过等待：叫醒那个在睡的 wait，模型收到 [WAIT_SKIPPED] 后继续往下做。
         // ml-auto：detail 没有时（flex-1 不在）也贴右；h-6 放得进 h-7 的行、不撑高状态行
-        <Button
-          type="button"
+        <SkipWaitButton
+          taskId={taskId}
+          label={status.skipLabel ?? "跳过等待"}
           variant="ghost"
-          size="xs"
           className="ml-auto shrink-0 text-muted-foreground"
-          disabled={skipping}
-          onClick={async () => {
-            setSkipping(true);
-            try {
-              await onSkipWait();
-            } finally {
-              setSkipping(false);
-            }
-          }}
-        >
-          {status.skipLabel ?? "跳过等待"}
-        </Button>
+        />
       ) : null}
     </div>
   );
