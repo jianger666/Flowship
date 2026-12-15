@@ -467,6 +467,16 @@ export interface FeAiFlowSettings {
    */
   keepAliveAfterReply?: boolean;
   /**
+   * v1.10.7：推进时是否**续用当前会话**（同一个 AI）。
+   * 默认 true（与「一律续用」口径一致）；关掉则每次推进都起新 agent（旧行为）。
+   * 推进弹窗里可单次覆盖。
+   * 代价（设置页写明了）：续用时**换模型 / 改 MCP 不会当场生效**——模型是起会话时定下的，
+   * 续用发送不带 model；要生效先停一次（或下次起新会话）。
+   * 仅渲染以下的强制 fresh 不受本开关影响：review（换人复审）、custom、仓库漂移、
+   * 切提供方、会话水位轮换、以及**本轮选的模型与会话不一致**。
+   */
+  advanceReuseSession?: boolean;
+  /**
    * Windows：Agent shell 改用 Git Bash（写 process.env.SHELL，绕开 SDK PowerShell 执行器挂死 bug）。
    * 仅 win32 设置页可见；默认 false / 未配 = 不改 SHELL。
    */

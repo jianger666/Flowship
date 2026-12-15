@@ -9,7 +9,12 @@
  * 输出协议（首行标记，模型据此分流）：
  *   `[LOOP_MESSAGES]` + 正文   用户新消息到了 → 处理并回复，回复完再跑同一条命令
  *   `[LOOP_TIMEOUT]`          单次到点（10 分钟）没有新消息 → 不要输出文字，立刻再跑
- *   `[LOOP_END]`             通道已失效 / 本轮已停止 / 用户关掉了开关 → 结束本回合
+ *   `[LOOP_END]`             通道已失效 / 本轮已停止 / 开关已关 / **整段保活空闲超 30 分钟** → 结束本回合
+ *
+ * 空闲上限（v1.10.7 评审 P1）：单次上限每 10 分钟重计，没有累计判据的话「人走、开关开着」就是无上限循环
+ * （实测 5.6 小时、≈34 次心跳、一次自然收尾都没有），还会把 chat-reclaim 的 run-active 拦永远堵死。
+ * 所以单次上限取 `min(10 分钟, 距 30 分钟空闲还剩多少)`，到点回 `[LOOP_END]`；
+ * 用户回来（`ensureLoopWaitCurl` / 领到消息）就刷新活动时间。
  *
  * 心跳：curl 长时间无输出会被 agent shell 的 idle-timeout 杀掉，所以每 45 秒写一行
  * `# loop-wait idle <ts>` 注释（与 ask-wait 同一套做法）。
@@ -26,7 +31,10 @@ import {
   LOOP_TIMEOUT_MARK,
   LOOP_WAIT_CAP_MS,
   LOOP_WAIT_HEARTBEAT_MS,
+  LOOP_WAIT_IDLE_MAX_MS,
   getLoopWaitToken,
+  loopWaitIdleMs,
+  markLoopWaitActivity,
 } from "@/lib/server/loop-wait";
 import { runWait } from "@/lib/server/session-wait";
 
@@ -120,20 +128,25 @@ export const GET = async (req: Request, { params }: Ctx) => {
       }
       conn.signal.addEventListener("abort", onAbort, { once: true });
 
+      const idleAtStart = loopWaitIdleMs(id) ?? 0;
       void runWait({
         key: id,
         plannedMs: LOOP_WAIT_CAP_MS,
         untilMessage: true,
-        // ⚠️ untilMessage 模式下 plannedMs 是被忽略的（见 session-wait）：单次上限只能走 keepAliveCapMs，
-        // 少了这一项，“10 分钟到点回 [LOOP_TIMEOUT] 让模型重跑”就不成立（只会在 30 分钟空闲上限收尾，
-        // 而 shell 侧 11 分钟就把 curl 杀了）——评审 P1。
-        keepAliveCapMs: LOOP_WAIT_CAP_MS,
+        // ⚠️ untilMessage 模式下 plannedMs 是被忽略的（见 session-wait）：单次上限只能走 keepAliveCapMs。
+        // 取「单次上限」与「距空闲上限还剩多少」的较小值——这样整段保活一共只能挂到 30 分钟，
+        // 而不是每 10 分钟重新计一次、永远不算完。
+        keepAliveCapMs: Math.min(
+          LOOP_WAIT_CAP_MS,
+          Math.max(1_000, LOOP_WAIT_IDLE_MAX_MS - idleAtStart),
+        ),
         signal: conn.signal,
       })
         .then((outcome) => {
           switch (outcome.status) {
             case "message": {
-              // 开关可能在挂着的时候被关掉：那时不要再叫它“回复完继续挂”（否则用户关了也永不收尾）
+              // 用户回来了：整段保活的空闲计时从零开始（否则有人说话也会按上次的空闲被收尾）
+              markLoopWaitActivity(id);
               const tail = keepAliveExplicitlyOff()
                 ? "（「答完保持连接」已关：回复完就正常结束本轮，不要再去跑这条命令。）"
                 : LOOP_REPLY_REMINDER;
@@ -142,15 +155,26 @@ export const GET = async (req: Request, { params }: Ctx) => {
               );
               break;
             }
-            case "done":
-              // 单次到点：不是结束，让模型立刻重跑同一条命令。
-              // 开关已关则是真的该收尾（同理：不能让一个已关掉保活的会话无限重挂）。
-              write(
-                keepAliveExplicitlyOff()
-                  ? `${LOOP_END_MARK}\n「答完保持连接」已关。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`
-                  : `${LOOP_TIMEOUT_MARK}\n暂时没有新消息。不要输出任何文字，立即再运行同一条等待命令。\n`,
-              );
+            case "done": {
+              // 单次到点。三种收尾，剩下才是继续重挂：
+              //   ① 开关被关掉；② 整段保活空闲超上限（否则每 10 分钟一条新等待，空闲永远从零开始 = 无上限）；
+              //   ③ 以上都不成立 → `[LOOP_TIMEOUT]` 让模型立刻重跑同一条命令。
+              const idleMs = loopWaitIdleMs(id) ?? 0;
+              if (keepAliveExplicitlyOff()) {
+                write(
+                  `${LOOP_END_MARK}\n「答完保持连接」已关。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`,
+                );
+              } else if (idleMs >= LOOP_WAIT_IDLE_MAX_MS) {
+                write(
+                  `${LOOP_END_MARK}\n已经 ${Math.round(idleMs / 60_000)} 分钟没有新消息，保持连接到此结束。不要再运行任何命令，也不要输出任何文字；用户再发消息会开新的一轮。\n`,
+                );
+              } else {
+                write(
+                  `${LOOP_TIMEOUT_MARK}\n暂时没有新消息。不要输出任何文字，立即再运行同一条等待命令。\n`,
+                );
+              }
               break;
+            }
             case "skip":
               write(
                 `${LOOP_END_MARK}\n用户点了「结束保持」（或本轮被提前收尾）。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`,

@@ -1126,7 +1126,8 @@ const TaskDetailPage = () => {
   const handleAdvance = async (input: {
     actionType: ActionType;
     userInstruction: string;
-    // 每个 action 都起新会话（「续用当前 Agent」已退役）
+    // 本次推进是否续用当前会话（弹窗里可单次覆盖）；不给 = 服务端按设置页开关算
+    reuseAgent?: boolean;
     // 用户在 advance-dialog 里临时挑的模型
     model?: ModelSelection;
     // 指令配的截图附件（选填）
@@ -1195,6 +1196,8 @@ const TaskDetailPage = () => {
               : undefined,
           apiKey: args.apiKey,
           model,
+          // 本次是否续用当前会话（undefined = 服务端按设置页「推进时保持同一会话」算）
+          reuseAgent: input.reuseAgent,
           // V0.6.1 ship action 用：每次推进带上 settings 最新 PAT（host 服务端按 remote 现推）
           gitToken: settings.gitToken?.trim() || undefined,
           // V0.6.14 ship action：合并后是否删源分支（advance-dialog 仅 ship 时给值、否则 undefined）

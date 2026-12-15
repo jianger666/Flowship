@@ -190,6 +190,7 @@ const FIELD_EQ_KIND = {
   linkOpenMode: "stringEmpty",
   userRole: "stringEmpty",
   keepAliveAfterReply: "boolFalse",
+  advanceReuseSession: "boolTrue",
   agentShellGitBash: "boolFalse",
   feishuChatBridge: "boolFalse",
   isolateWorktreeDefault: "boolTrue",
@@ -419,6 +420,11 @@ export const useSettings = (): UseSettingsResult => {
       actionLayout: !isFieldEqual("actionLayout", settings, savedSettings),
       keepAliveAfterReply: !isFieldEqual(
         "keepAliveAfterReply",
+        settings,
+        savedSettings,
+      ),
+      advanceReuseSession: !isFieldEqual(
+        "advanceReuseSession",
         settings,
         savedSettings,
       ),

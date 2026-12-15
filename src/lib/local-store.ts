@@ -75,6 +75,8 @@ export const DEFAULT_SETTINGS: FeAiFlowSettings = {
   },
   // 答完保持连接——默认关，用户按需手动开
   keepAliveAfterReply: false,
+  // 推进时续用当前会话（同一个 AI）——默认开；关 = 回到「每个 action 新起 agent」
+  advanceReuseSession: true,
   // Windows Agent shell 用 Git Bash——默认关、非 win32 UI 也不展示
   agentShellGitBash: false,
   isolateWorktreeDefault: true,
@@ -280,6 +282,8 @@ export const normalizeSettings = (
     actionLayout: normalizeActionLayout(parsed.actionLayout),
     // v1.x：答完保持连接——缺省 / 坏值回退 false（关 = 每轮正常结束）
     keepAliveAfterReply: parsed.keepAliveAfterReply === true,
+    // v1.10.7：推进续用当前会话——缺省 / 坏值回退 true（只有显式 false 才新起 agent）
+    advanceReuseSession: parsed.advanceReuseSession !== false,
     // Windows：Agent shell 用 Git Bash、缺省 / 坏值回退 false（不改 SHELL）
     agentShellGitBash: parsed.agentShellGitBash === true,
     // v1.1.x：新任务默认隔离工作区、缺省 / 坏值回退 true（只有显式 false 才默认直跑原仓）

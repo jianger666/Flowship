@@ -93,8 +93,8 @@ const modelSegment = (input: AdvancedSummaryInput): AdvancedSummarySegment => {
 /**
  * 折叠头摘要段（按固定顺序：提供方 → 模型 → 删源分支）；没有适用项返回空数组。
  *
- * 「续用当前 Agent」开关已退役（同一会话不断改由设置页「答完保持连接」承担，每个 action 一律起新会话），
- * 所以不再有「续用 / 新 agent」段。
+ * 「续用当前会话」v1.10.7 又回来了（默认开、设置页「推进时保持同一会话」控制默认值、推进弹窗可单次改），
+ * 但它不进折叠头摘要：摘要是「会改变运行姿势」的 提供方 → 模型 → 删源分支（续用已在高级区常驻开关里）。
  */
 export const buildAdvancedSummary = (
   input: AdvancedSummaryInput,

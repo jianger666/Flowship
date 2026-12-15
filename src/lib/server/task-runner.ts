@@ -1489,6 +1489,20 @@ const advanceTaskCore = async (
     }
   }
 
+  // 续用要求「本轮选的模型 == 会话实际在用的模型」：模型是起会话时定下的，续用发送不带 model
+  //（Cursor 的 send 换不了模型）——不一致时不 fresh 的话，用户在推进弹窗里换的模型会被静默吞掉。
+  // 只认阳性信号：会话没记 modelId（resume 上来 / 老数据）不猜。
+  {
+    const memSession = agentSessions.get(task.id);
+    const sessionModelId = memSession?.modelId;
+    const wantedModelId = model?.id ?? resolveSessionModel(task)?.id;
+    if (sessionModelId && wantedModelId && sessionModelId !== wantedModelId) {
+      console.warn(
+        `[task-runner] task=${task.id} 模型已切（${sessionModelId}→${wantedModelId}）、复用强制 fresh`,
+      );
+      effectiveForceNewAgent = true;
+    }
+  }
   // V0.x：去掉手动「通过」按钮后、推进吸收认可——若当前 action 还在等 ack、推进时先隐式认可它。
   //   放在准入之前 + 认可后重读 task：下面 checkActionPrerequisites 看到的就是
   //   「认可后」状态（当前 action 已 completed）、原准入逻辑一行不用动。
@@ -3604,6 +3618,8 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
               startSnapshot: captureTaskFieldsSnapshot(task),
               repoPaths: [...task.repoPaths],
               providerId: createdProviderId,
+              // 续用防线：本轮选的模型跟这里不一致时推进强制 fresh（续用发送换不了模型）
+              ...(model?.id ? { modelId: model.id } : {}),
             };
             if (
               !installSessionIfCurrent(

@@ -12,8 +12,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GET } from "@/app/api/tasks/[id]/loop-wait/route";
-import { LOOP_WAIT_CAP_MS, __resetLoopWaitForTest, openLoopWait } from "@/lib/server/loop-wait";
-import { activeWaitCount, hasMessageWaiter, interruptWaits } from "@/lib/server/session-wait";
+import {
+  LOOP_WAIT_CAP_MS,
+  __resetLoopWaitForTest,
+  getLoopWaitToken,
+  openLoopWait,
+} from "@/lib/server/loop-wait";
+import {
+  activeWaitCount,
+  hasMessageWaiter,
+  interruptWaits,
+} from "@/lib/server/session-wait";
 
 const TASK = "t_loop_wait_route";
 
@@ -34,6 +43,17 @@ const ctx = { params: Promise.resolve({ id: TASK }) };
 /** 打开通道、返回带 token 的请求（与 model 跑的那条 curl 同一个 URL） */
 const openRequest = (opts: { signal?: AbortSignal } = {}) => {
   const { token } = openLoopWait(TASK);
+  return requestWithToken(token, opts);
+};
+
+/** 用**当前**通道的 token 再请求一次（模拟模型「重跑同一条命令」，不动活动时间） */
+const requestWithCurrentToken = (opts: { signal?: AbortSignal } = {}) => {
+  const token = getLoopWaitToken(TASK);
+  if (!token) throw new Error("通道不在了");
+  return requestWithToken(token, opts);
+};
+
+const requestWithToken = (token: string, opts: { signal?: AbortSignal } = {}) => {
   const url = new URL(`http://127.0.0.1/api/tasks/${TASK}/loop-wait`);
   url.searchParams.set("token", token);
   return new Request(url, { signal: opts.signal });
@@ -130,6 +150,48 @@ describe("客户端断开（评审 P2：孤儿 waiter 会抢走用户消息）",
     const res = await GET(openRequest({ signal: ac.signal }), ctx);
     expect(activeWaitCount(TASK)).toBe(0);
     await drain(res.body);
+    vi.useRealTimers();
+  });
+});
+
+describe("整段保活的空闲上限（v1.10.7 评审 P1：心跳重跑让空闲计时永远从零）", () => {
+  /** 跑一次「模型重跑同一条命令」：返回这次到点写出的标记块 */
+  const rerunTick = async (): Promise<string> => {
+    const res = await GET(requestWithCurrentToken(), ctx);
+    await vi.advanceTimersByTimeAsync(LOOP_WAIT_CAP_MS + 1000);
+    return drain(res.body);
+  };
+
+  it("连续 3 次心跳（无任何用户消息）→ 第 3 次到点直接 [LOOP_END]，不再无限重挂", async () => {
+    const first = await GET(openRequest(), ctx);
+    await vi.advanceTimersByTimeAsync(LOOP_WAIT_CAP_MS + 1000);
+    expect(await drain(first.body)).toContain("[LOOP_TIMEOUT]");
+
+    const second = await rerunTick(); // 累计空闲 20 分钟
+    expect(second).toContain("[LOOP_TIMEOUT]");
+
+    const third = await rerunTick(); // 累计空闲 30 分钟 → 收尾
+    expect(third).toContain("[LOOP_END]");
+    expect(third).toContain("保持连接到此结束");
+    expect(third).not.toContain("[LOOP_TIMEOUT]");
+    expect(activeWaitCount(TASK)).toBe(0);
+    vi.useRealTimers();
+  });
+
+  it("中途有用户消息 → 空闲计时重置，到点仍是 [LOOP_TIMEOUT]", async () => {
+    const first = await GET(openRequest(), ctx);
+    await vi.advanceTimersByTimeAsync(LOOP_WAIT_CAP_MS + 1000);
+    await drain(first.body);
+
+    // 第二个心跳里用户说话了：领消息后计时从零开始
+    const res = await GET(requestWithCurrentToken(), ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    interruptWaits(TASK, "steer", { message: "我回来了" });
+    expect(await drain(res.body)).toContain("[LOOP_MESSAGES]");
+
+    // 再挂一个 10 分钟（距用户消息才 10 分钟）→ 仍在保活窗口内
+    const after = await rerunTick();
+    expect(after).toContain("[LOOP_TIMEOUT]");
     vi.useRealTimers();
   });
 });

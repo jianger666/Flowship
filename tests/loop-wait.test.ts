@@ -4,16 +4,20 @@
  * 重点钉「同任务复用同一个 token」：prompt 每轮都带这段，每次换 token 会让模型手里正在跑的
  * 那条 curl 立刻失效 → 它跑「同一条命令」拿到 `[LOOP_END]`、这一轮就被断掉了（正是用户报的症状）。
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   LOOP_WAIT_CAP_MS,
+  LOOP_WAIT_IDLE_MAX_MS,
   __resetLoopWaitForTest,
   buildLoopWaitUrl,
   ensureLoopWaitCurl,
   getLoopWaitToken,
+  loopWaitIdleMs,
+  markLoopWaitActivity,
   openLoopWait,
 } from "@/lib/server/loop-wait";
+import { WAIT_KEEPALIVE_MAX_MS } from "@/lib/server/session-wait";
 
 const TASK = "t_loop_wait_1";
 
@@ -56,5 +60,30 @@ describe("loop-wait 通道", () => {
 
   it("单次上限小于「保活空闲上限」：到点靠 [LOOP_TIMEOUT] 续，而不是一路挂到没有心跳", () => {
     expect(LOOP_WAIT_CAP_MS).toBe(10 * 60 * 1000);
+  });
+});
+
+describe("整段保活的空闲计时（v1.10.7 评审 P1）", () => {
+  it("空闲上限与旧载体同一个数（30 分钟），别在两处各写一个", () => {
+    expect(LOOP_WAIT_IDLE_MAX_MS).toBe(WAIT_KEEPALIVE_MAX_MS);
+    expect(LOOP_WAIT_IDLE_MAX_MS).toBe(30 * 60 * 1000);
+    // 单次上限必须小于空闲上限，否则一次就挂过头
+    expect(LOOP_WAIT_CAP_MS).toBeLessThan(LOOP_WAIT_IDLE_MAX_MS);
+  });
+
+  it("markLoopWaitActivity 把空闲计时清零；ensure 也算一次活动（新一轮拼 prompt = 用户回来了）", () => {
+    vi.useFakeTimers();
+    ensureLoopWaitCurl(TASK);
+    vi.setSystemTime(new Date(Date.now() + 20 * 60_000));
+    expect(loopWaitIdleMs(TASK)).toBe(20 * 60_000);
+    markLoopWaitActivity(TASK);
+    expect(loopWaitIdleMs(TASK)).toBe(0);
+    vi.setSystemTime(new Date(Date.now() + 5 * 60_000));
+    expect(loopWaitIdleMs(TASK)).toBe(5 * 60_000);
+    ensureLoopWaitCurl(TASK);
+    expect(loopWaitIdleMs(TASK)).toBe(0);
+    // 没通道 = null（路由按「不知道」处理，不据此收尾）
+    expect(loopWaitIdleMs("t_none")).toBeNull();
+    vi.useRealTimers();
   });
 });

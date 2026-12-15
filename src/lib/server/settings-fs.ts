@@ -81,6 +81,7 @@ const KNOWN_SETTINGS_KEYS = [
   "mcpServers",
   "actionLayout",
   "keepAliveAfterReply",
+  "advanceReuseSession",
   "agentShellGitBash",
   "isolateWorktreeDefault",
   "disabledSkills",

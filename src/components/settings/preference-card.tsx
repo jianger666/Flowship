@@ -61,6 +61,9 @@ interface PreferenceSectionsProps {
   keepAliveAfterReply: boolean;
   onSubmitShortcutChange: (next: SubmitShortcut) => void;
   onKeepAliveAfterReplyChange: (next: boolean) => void;
+  /** 推进时续用当前会话（同一个 AI）；默认开 */
+  advanceReuseSession: boolean;
+  onAdvanceReuseSessionChange: (next: boolean) => void;
   /** Windows：Agent shell 用 Git Bash（非 win32 不传也无妨、UI 按 platform 隐藏） */
   agentShellGitBash: boolean;
   /** 落盘完成后再 resolve，便于拨开关后刷新 agentShellKind */
@@ -86,6 +89,8 @@ export const PreferenceSections = ({
   keepAliveAfterReply,
   onSubmitShortcutChange,
   onKeepAliveAfterReplyChange,
+  advanceReuseSession,
+  onAdvanceReuseSessionChange,
   agentShellGitBash,
   onAgentShellGitBashChange,
   isolateWorktreeDefault,
@@ -326,6 +331,17 @@ export const PreferenceSections = ({
           <Switch
             checked={keepAliveAfterReply}
             onCheckedChange={onKeepAliveAfterReplyChange}
+          />
+        }
+      />
+
+      <SettingRow
+        label="推进时保持同一会话"
+        hint="推进下一个 action 继续用同一个 AI；换模型 / 改 MCP 要停一次才生效（推进弹窗可单次改）"
+        control={
+          <Switch
+            checked={advanceReuseSession}
+            onCheckedChange={onAdvanceReuseSessionChange}
           />
         }
       />

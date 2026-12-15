@@ -153,6 +153,8 @@ describe("advance 续用当前 agent × 仓库漂移判定（a6b0ce1 回归）",
     agent: ReturnType<typeof makeFakeAgent>,
     repoPaths: string[] | undefined,
     title: string,
+    /** 建会话时的模型 id（v1.10.7 续用防线用；undefined = 老会话 / resume 上来的、不知道） */
+    modelId?: string,
   ): void => {
     agentSessions.set(id, {
       instanceId: allocTaskRunInstanceId(),
@@ -162,6 +164,7 @@ describe("advance 续用当前 agent × 仓库漂移判定（a6b0ce1 回归）",
       lastActiveAt: Date.now(),
       startSnapshot: { title },
       ...(repoPaths ? { repoPaths } : {}),
+      ...(modelId ? { modelId } : {}),
     });
   };
 
@@ -257,6 +260,50 @@ describe("advance 续用当前 agent × 仓库漂移判定（a6b0ce1 回归）",
     expect(mockCreate).not.toHaveBeenCalled();
     expect(mockResume).not.toHaveBeenCalled();
     expect(live.close).not.toHaveBeenCalled();
+  });
+
+  it("会话的模型跟本轮选的不一致 + 续用 → 强制新 agent（v1.10.7：否则换的模型被静默吞掉）", async () => {
+    const id = alloc();
+    await writeMeta(makeMeta(id));
+    const task = (await getTask(id))!;
+    // 会话建在别的模型上、本轮推进选了 CREDS.model
+    const live = makeFakeAgent("agent_live_model_old");
+    installMemSession(id, live, [], task.title, "model-old");
+    mockCreate.mockResolvedValue(makeFakeAgent("agent_fresh_after_model_switch"));
+
+    await advanceTask({
+      task,
+      actionType: "plan",
+      userInstruction: "换了模型",
+      apiKey: CREDS.apiKey,
+      model: CREDS.model,
+      reuseAgent: true,
+    });
+    await waitUntil(() => mockCreate.mock.calls.length > 0);
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(live.send).not.toHaveBeenCalled();
+    expect(live.close).toHaveBeenCalled();
+  });
+
+  it("会话的模型与本轮一致 + 续用 → 照旧发到活会话（防线不误伤）", async () => {
+    const id = alloc();
+    await writeMeta(makeMeta(id));
+    const task = (await getTask(id))!;
+    const live = makeFakeAgent("agent_live_same_model");
+    installMemSession(id, live, [], task.title, CREDS.model.id);
+
+    await advanceTask({
+      task,
+      actionType: "plan",
+      userInstruction: "模型没换",
+      apiKey: CREDS.apiKey,
+      model: CREDS.model,
+      reuseAgent: true,
+    });
+
+    expect(live.send).toHaveBeenCalled();
+    expect(mockCreate).not.toHaveBeenCalled();
   });
 
   it("内存会话的仓库集合真变化（旧 cwd 可能已拆）+ 勾续用 → 仍强制新 agent、旧会话被关（a6b0ce1 原意）", async () => {

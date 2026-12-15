@@ -178,6 +178,12 @@ export interface AgentSessionRecord {
    * 缺省 = 老会话（V2a 前建的）、按落盘锚点逻辑兼容，不据此强制换 agent。
    */
   providerId?: string;
+  /**
+   * 本会话创建时用的模型 id（v1.10.7）。推进续用时用它判「本轮选的模型跟会话是否一致」——
+   * 模型是起会话时定下的、续用发送换不了模型，不一致时必须 fresh，否则用户换的模型会被静默吞掉。
+   * 缺省（resume 上来的会话 / 老数据）= 不知道，不据此强制 fresh。
+   */
+  modelId?: string;
 }
 
 // V0.8.18：一个 action 正在后台跑的后置 check 句柄（见 task-runner 的 runActionPostCheck）

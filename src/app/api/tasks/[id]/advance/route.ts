@@ -15,7 +15,7 @@
  *   attachments?: string[],            // 文件 / 目录绝对路径（原生 picker 选的）
  *   apiKey: string,
  *   model: ModelSelection,
- *   reuseAgent?: boolean,              // UI「续用当前 agent」勾选时为 true（V0.6.27 默认每 action 新 agent）
+ *   reuseAgent?: boolean,              // 不给 = 跟设置页「推进时保持同一会话」走（见 lib/server/advance-reuse）
  * }
  * ```
  *
@@ -67,6 +67,10 @@ import {
   parseExpectedCurrentActionId,
 } from "@/lib/server/advance-expectation";
 import { getCustomAction } from "@/lib/server/custom-action-fs";
+import {
+  advanceReuseSessionSettingNow,
+  resolveAdvanceReuseAgent,
+} from "@/lib/server/advance-reuse";
 import { getChatLifecycle } from "@/lib/server/chat-gate";
 import {
   getTaskOpGeneration,
@@ -362,7 +366,10 @@ export const POST = async (req: Request, { params }: Ctx) => {
       skillRefs: skillRefs.length > 0 ? skillRefs : undefined,
       apiKey,
       model,
-      reuseAgent: body.reuseAgent === true,
+      reuseAgent: resolveAdvanceReuseAgent(
+        body.reuseAgent,
+        advanceReuseSessionSettingNow(),
+      ),
       gitToken: body.gitToken?.trim() || undefined,
       // V0.x：联调推送方式（仅 dev 有意义、缺省 direct——advanceTask/appendAction 内部也按 type 过滤）
       devPushMode:

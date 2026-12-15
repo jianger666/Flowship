@@ -565,6 +565,10 @@ const SettingsPage = () => {
                 onKeepAliveAfterReplyChange={(v) =>
                   saveFieldValue("keepAliveAfterReply", v)
                 }
+                advanceReuseSession={settings.advanceReuseSession !== false}
+                onAdvanceReuseSessionChange={(v) =>
+                  saveFieldValue("advanceReuseSession", v)
+                }
                 agentShellGitBash={settings.agentShellGitBash ?? false}
                 onAgentShellGitBashChange={(v) =>
                   saveFieldValue("agentShellGitBash", v)

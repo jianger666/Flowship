@@ -25,10 +25,23 @@
 
 import { randomBytes } from "node:crypto";
 
+import { WAIT_KEEPALIVE_MAX_MS } from "./session-wait";
 import { detectAgentShellKind, type AgentShellKind } from "./agent-shell";
 
 /** 单次等待上限：到点让模型重跑同一条命令（小于任何已知单次调用上限） */
 export const LOOP_WAIT_CAP_MS = 10 * 60 * 1000;
+
+/**
+ * 整段保活的**空闲上限**（30 分钟，与旧载体 customTool 的 `WAIT_KEEPALIVE_MAX_MS` 同一个数）。
+ *
+ * 为什么必须有：心跳每 10 分钟一条新调用，单次上限永远从零计——没有累计判据的话，
+ * 「用户离开、开关开着」就是一个**无上限**的循环（实测挂了 5.6 小时、≈34 次心跳、一次自然收尾都没有）。
+ * 后果不只是烧模型回合：保活期间 `runActive` 恒 true，`chat-reclaim` 的 run-active 拦截永不放开，
+ * 会话就永久热着（内存治理的直接漏洞）。
+ *
+ * 所以「要不要继续重挂」由**通道层**判：距最后一次活动（开通道 / 领到用户消息）超了就回 `[LOOP_END]`。
+ */
+export const LOOP_WAIT_IDLE_MAX_MS = WAIT_KEEPALIVE_MAX_MS;
 
 /**
  * curl 长时间无输出会被 agent shell 的 idle-timeout 杀掉（ask-wait 实测 45s 就要发一次心跳），
@@ -51,6 +64,8 @@ interface LoopWaitSlot {
   taskId: string;
   token: string;
   createdAt: number;
+  /** 最后一次有活动的时刻：开通道 / 新一轮来拼 prompt（用户回来了）/ 尽头领到用户消息时刷新 */
+  lastActivityAt: number;
 }
 
 type LoopWaitState = {
@@ -87,8 +102,33 @@ export const buildLoopWaitCurl = (
  */
 export const openLoopWait = (taskId: string): { token: string; curl: string } => {
   const token = randomBytes(16).toString("base64url");
-  state().slots.set(taskId, { taskId, token, createdAt: Date.now() });
+  const now = Date.now();
+  state().slots.set(taskId, {
+    taskId,
+    token,
+    createdAt: now,
+    lastActivityAt: now,
+  });
   return { token, curl: buildLoopWaitCurl(taskId, token) };
+};
+
+/**
+ * 刷新通道的「最后一次活动」（用户回来了 / 尽头领到了一条用户消息）。
+ * 空闲上限按它算：只要有人露面，30 分钟就重新开始计。
+ */
+export const markLoopWaitActivity = (taskId: string): void => {
+  const slot = state().slots.get(taskId);
+  if (slot) slot.lastActivityAt = Date.now();
+};
+
+/**
+ * 这条通道已经空闲了多久（毫秒）；没通道时 null。
+ * 路由用它判「是不是该结束整段保活了」——见 LOOP_WAIT_IDLE_MAX_MS 的说明。
+ */
+export const loopWaitIdleMs = (taskId: string): number | null => {
+  const slot = state().slots.get(taskId);
+  if (!slot) return null;
+  return Math.max(0, Date.now() - slot.lastActivityAt);
 };
 
 /**
@@ -101,7 +141,11 @@ export const openLoopWait = (taskId: string): { token: string; curl: string } =>
  */
 export const ensureLoopWaitCurl = (taskId: string): string => {
   const slot = state().slots.get(taskId);
-  if (slot) return buildLoopWaitCurl(taskId, slot.token);
+  if (slot) {
+    // 新一轮在拼 prompt = 用户刚露过面：空闲计时从零开始（否则人回来了也按上次的空闲收尾）
+    markLoopWaitActivity(taskId);
+    return buildLoopWaitCurl(taskId, slot.token);
+  }
   return openLoopWait(taskId).curl;
 };
 

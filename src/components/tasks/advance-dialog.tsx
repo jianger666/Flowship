@@ -12,12 +12,12 @@
  *     - V0.6.0.1 起 chat 不再是 action 类型——chat 走 task.mode="chat" 独立通路、ChatView 渲染、跟本 dialog 无关
  *     - dialog 打开时按 task 状态选一个默认 chip 选中、纯减少用户点击；UI 不再标「推荐」二字（避免「我跟你说要走这个」的语义）
  *   - 用户指令（textarea、选填）、placeholder 跟着 action 类型动态变
- *   - 模型选择（每个 action 一律起新会话；「续用当前 Agent」开关已退役，同一会话不断的行为改由设置页「答完保持连接」承担）：
- *     想省 send 配额 / 要连续上下文时打开续用
- *     - 默认（起新 agent）显示模型选择（常用 chips + 下拉、无单独小标题）、默认值 = 本 task 最近 action
- *       实际用的模型 → task.model → settings.defaultModel、可以临时换 base + 调 thinking/effort 等 params；
- *       勾续用后本段隐藏、续接走 task.model
- *   - 「高级」折叠区（默认收起、开合走 view-memory）：只收低频纯运行参数——续用 agent + 提供方 / 模型
+ *   - 模型选择 / 续用当前会话（v1.10.7 用户拍板：默认续用同一个 AI，默认值来自设置页「推进时保持同一会话」，
+ *     本弹窗可单次取消）：
+ *     - 模型默认值 = 本 task 最近 action 实际用的模型 → task.model → settings.defaultModel、
+ *       可以临时换 base + 调 thinking/effort 等 params；
+ *     - **换模型与续用互斥**：模型变了服务端自动退回新会话（续用发送换不了模型，否则换的模型会被静默吞掉）
+ *   - 「高级」折叠区（默认收起、开合走 view-memory）：只收低频纯运行参数——续用当前会话 + 提供方 / 模型
  *     + ship 的「合并后删源分支」。近期推进里 dev 97% / ship 80% / review 72% / build 43% 一个字指令都没写，
  *     用户基本是「弹窗 → 点推进」，这些项每次摆出来是噪音。折叠头显示当前取值摘要（偏离默认 / 开了删分支
  *     用 warning 徽标标出，纯函数见 lib/advance-advanced-summary）。默认值与提交 payload 一字未改，折叠只是呈现。
@@ -400,6 +400,8 @@ interface Props {
     userInstruction: string;
     // 用户在 dialog 里临时挑的模型（每个 action 都起新 agent，总是按它跑）
     model?: ModelSelection;
+    // 本次推进是否续用当前会话（缺省跟设置页一致）
+    reuseAgent?: boolean;
     // 弹窗内换了提供方时带上切后的 task（父组件用它算新家的凭据、不再读旧 task.provider）
     switchedTask?: Task;
     // 指令配的截图附件（选填、贴图说明改哪）
@@ -503,6 +505,11 @@ export const AdvanceDialog = ({
   const [devPushMode, setDevPushMode] = useState<DevPushMode>("direct");
   // 起新 agent 时用的模型 selection、默认从 settings.defaultModel 拷一份（每个 action 都起新 agent，没有「续用时不传模型」的分支了）
   const [pickedModel, setPickedModel] = useState<ModelSelection>({ id: "" });
+  /**
+   * 本次推进要不要续用当前会话（同一个 AI）。默认跟设置页「推进时保持同一会话」（缺省开），
+   * 打开时灌入、弹窗内可单次改（v1.10.7 用户拍板：默认续用，但给一次性的逃生门）。
+   */
+  const [reuseSession, setReuseSession] = useState(true);
   // 打开瞬间的模型默认值快照：高级区折叠头摘要据此判断「是否偏离默认」并强调
   // （打开时随表单初始化一起灌入；SSE 推 task 不会重灌，弹窗内改过的才算偏离）
   const [openDefaults, setOpenDefaults] = useState<{
@@ -610,7 +617,9 @@ export const AdvanceDialog = ({
     // 打开瞬间的家另存 ref，providerChanged 跟快照比、不跟实时 prop 比（P1-5）
     openProviderRef.current = providerId;
     setPickedProvider(providerId);
-    // 「续用当前 Agent」开关已删（同一会话不断改由「答完保持连接」承担）：不再从设置读默认勾选
+    // 「续用当前 Agent」勾选框 v0.6.27 删过，v1.10.7 又以「本次推进保持同一会话」回来：
+    // 默认值读设置页那个开关（缺省开），用户可在本次推进里单次取消
+    setReuseSession(s.advanceReuseSession !== false);
     const initialModel: ModelSelection =
       defaultPickedModelRef.current ??
       defaultModelForProvider(s, providerId) ??
@@ -1213,8 +1222,9 @@ export const AdvanceDialog = ({
     await onSubmit({
       actionType,
       userInstruction: text,
-      // 每个 action 都起新会话（reuseAgent 已退役、不再传）
+      // 续不续用当前会话：默认跟设置页一致，本次可在弹窗里单次覆盖
       model: pickedModel.id ? pickedModel : undefined,
+      reuseAgent: reuseSession,
       // 弹窗内换了提供方时带上切后的 task（父组件用它算新家的凭据）
       switchedTask,
       // 截图附件（选填）、后端落盘后把路径注入 agent prompt
@@ -1474,6 +1484,21 @@ export const AdvanceDialog = ({
                       disabled={submitting || switchingProvider}
                       emptyPlaceholder="选择模型"
                     />
+                    {/* v1.10.7：本次推进续不续用同一个 AI（默认跟设置页一致，只影响这一次） */}
+                    <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/50 pt-2">
+                      <label
+                        htmlFor="advance-reuse-session"
+                        className="flex-1 cursor-pointer text-xs text-muted-foreground"
+                      >
+                        续用当前会话（同一个 AI，刚才聊的都记得）
+                      </label>
+                      <Switch
+                        id="advance-reuse-session"
+                        checked={reuseSession}
+                        onCheckedChange={setReuseSession}
+                        disabled={submitting}
+                      />
+                    </div>
                   </div>
                 )}
               </div>
