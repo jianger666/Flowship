@@ -91,3 +91,36 @@ describe("taskStageLine", () => {
     });
   });
 });
+
+describe("会话保持中（v1.10.8）：保活挂着等你说话，不写「运行中」", () => {
+  it("running + keepAliveIdle → 会话保持中（wait 色），优先于「运行中」", () => {
+    const line = taskStageLine(
+      base({
+        runStatus: "running",
+        lastActionStatus: "running",
+        hasPendingAsk: false,
+        keepAliveIdle: true,
+      }),
+      0,
+    );
+    expect(line).toEqual({ stage: "方案", status: "会话保持中", tone: "wait" });
+  });
+
+  it("没挂保活（keepAliveIdle 缺省）→ 仍是「运行中」（不误伤）", () => {
+    const line = taskStageLine(
+      base({ runStatus: "running", lastActionStatus: "running", hasPendingAsk: false }),
+      0,
+    );
+    expect(line?.status).toBe("运行中");
+    expect(line?.tone).toBe("run");
+  });
+
+  it("chat 形态仍然不出第二行（保活也不出）", () => {
+    expect(
+      taskStageLine(
+        base({ mode: "chat", runStatus: "running", lastActionStatus: "running", keepAliveIdle: true }),
+        0,
+      ),
+    ).toBeNull();
+  });
+});

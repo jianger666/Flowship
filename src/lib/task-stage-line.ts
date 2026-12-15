@@ -7,6 +7,7 @@
  */
 
 import { actionDisplayLabel } from "@/lib/task-display";
+import { KEEP_ALIVE_LABEL } from "@/lib/task-header-status";
 import type { TaskSummary } from "@/lib/types";
 
 /**
@@ -41,6 +42,12 @@ export const taskStageLine = (
     : "未开始";
   if (task.hasPendingAsk) {
     return { stage, status: "待回答", tone: "wait" };
+  }
+  // 「答完保持连接」挂着等你说话：runStatus 仍是 running，但 AI 没在干活
+  // （只看 runStatus 会写「运行中」、陪着转圈，用户根据 v1.10.7 截图指出）
+  // 文案取 KEEP_ALIVE_LABEL（与头部徽标同一个常量、同一个词，别写第二份字面量）
+  if (task.keepAliveIdle) {
+    return { stage, status: KEEP_ALIVE_LABEL, tone: "wait" };
   }
   if (task.runStatus === "running") {
     return { stage, status: "运行中", tone: "run" };

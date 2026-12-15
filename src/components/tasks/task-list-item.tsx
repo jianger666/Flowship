@@ -32,6 +32,7 @@ import {
   ListTodo,
   Loader2,
   MessageCircle,
+  MessagesSquare,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -48,6 +49,7 @@ import {
 import { formatRelative } from "@/lib/task-display";
 import { isLightweightDailyTask } from "@/lib/lightweight-task";
 import { isAwaitingAnswer, taskStageLine } from "@/lib/task-stage-line";
+import { KEEP_ALIVE_LABEL } from "@/lib/task-header-status";
 import { hasBackgroundSubagents } from "@/lib/task-background";
 import { cn } from "@/lib/utils";
 import { getTaskSeenAt } from "@/lib/view-memory";
@@ -102,6 +104,16 @@ const LeadingIndicator = ({
       >
         <span className="size-2 rounded-full bg-brand" />
       </span>
+    );
+  }
+  // 「答完保持连接」挂着等你说话：**不能转圈**（那会说「AI 在干活」）——
+  // 换成「会话等你开口」的图标（不是 loading），与第二行「会话保持中」同口径。
+  if (task.keepAliveIdle) {
+    return (
+      <MessagesSquare
+        className="size-3.5 shrink-0 text-brand"
+        aria-label={KEEP_ALIVE_LABEL}
+      />
     );
   }
   // AI 正在跑：转圈

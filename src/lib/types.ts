@@ -1891,6 +1891,13 @@ export type TaskSummary = Omit<Task, "events" | "actions" | "pendingAskId"> & {
    */
   backgroundSubagentCount?: number;
   /**
+   * 「答完保持连接」正挂着等你说话（v1.10.8；纯内存读数、只有 `GET /api/tasks` 列表接口会带）。
+   * 此刻 `runStatus` 仍是 running，但本轮就卡在一条等消息的等待上、没在干活——
+   * 侧栏不该转圈写「运行中」（那会说「AI 在干活」），得画成「会话保持中」的非 loading 形态。
+   * 缺省 / false = 没有。
+   */
+  keepAliveIdle?: boolean;
+  /**
    * 该会话还有「会触发」的定时（active，或 paused 但有待投递）——纯内存索引读数、不落盘；
    * 只有 `GET /api/tasks` 列表接口会带，且为 true 才带。
    *

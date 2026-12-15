@@ -796,7 +796,11 @@ export const ChatView = ({
     () => !!findPendingAskEvent(task.events),
     [task.events],
   );
-  const headerRunBadge = deriveChatHeaderRunBadge(task.runStatus, awaitingAsk);
+  const headerRunBadge = deriveChatHeaderRunBadge(
+    task.runStatus,
+    awaitingAsk,
+    keepAliveIdle,
+  );
 
   const statusHint = (() => {
     if (task.runStatus === "error") {

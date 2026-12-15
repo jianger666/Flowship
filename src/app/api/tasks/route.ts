@@ -23,6 +23,7 @@ import { ensureFeishuBridgeBootstrapped } from "@/lib/server/feishu-bridge/boots
 import { failpoint } from "@/lib/server/failpoints";
 import { prewarmTaskWorkspace } from "@/lib/server/task-runner";
 import { getBackgroundSubagentCount } from "@/lib/server/subagent-background";
+import { hasMessageWaiter } from "@/lib/server/session-wait";
 import { scheduleLiveTaskIds } from "@/lib/server/schedule-store";
 import { markLiveScheduleTasks } from "@/lib/task-list-poll";
 import { isValidReqId } from "@/lib/req-id";
@@ -78,13 +79,21 @@ const withBackgroundSubagentCounts = (tasks: TaskSummary[]): TaskSummary[] =>
     return count > 0 ? { ...t, backgroundSubagentCount: count } : t;
   });
 
+/**
+ * 给列表里挂着「答完保持连接」的任务补 `keepAliveIdle`（纯内存读数；true 才带，其余行 payload 不变）。
+ * 这时 runStatus 仍是 running（那条等消息的等待还活着），但 AI 没在干活、是在等你说话——
+ * 侧栏 / 头部的「运行中」转圈会误导成「AI 在干活」（用户 v1.10.7 截图指出）。
+ */
+const withKeepAliveIdle = (tasks: TaskSummary[]): TaskSummary[] =>
+  tasks.map((t) => (hasMessageWaiter(t.id) ? { ...t, keepAliveIdle: true } : t));
+
 export const GET = async () => {
   try {
     const listed = await listTasksWithCorrupt();
     // 再给「还有会触发的定时」的会话打 hasLiveSchedule（读进程内索引、不读盘；没有 live 定时时 payload 不变）：
     // 客户端据此在没有别的轮询理由时低频兜底刷新，定时唤醒的 run 才有机会被看见 / 通知
     const tasks = markLiveScheduleTasks(
-      withBackgroundSubagentCounts(listed.tasks),
+      withKeepAliveIdle(withBackgroundSubagentCounts(listed.tasks)),
       scheduleLiveTaskIds(),
     );
     // helper 与 Response 之间可插入删除——提交点再 filter

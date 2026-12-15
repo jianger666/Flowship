@@ -17,6 +17,7 @@ import { describe, expect, it } from "vitest";
 import { isStopButtonVisible } from "@/lib/task-display";
 import {
   AWAITING_ANSWER_LABEL,
+  deriveChatHeaderRunBadge,
   deriveTaskHeaderRunBadge,
   taskStopButtonView,
 } from "@/lib/task-header-status";
@@ -98,8 +99,10 @@ const stripComments = (s: string): string =>
 describe("task 详情页头部接线", () => {
   const page = stripComments(read("src/app/tasks/[id]/page.tsx"));
 
-  it("徽标走 deriveTaskHeaderRunBadge(task.runStatus, awaitingAskAnswer)，不再直接 RUN_STATUS_LABEL[task.runStatus]", () => {
-    expect(page).toContain("deriveTaskHeaderRunBadge(task.runStatus, awaitingAskAnswer)");
+  it("徽标走 deriveTaskHeaderRunBadge(task.runStatus, awaitingAskAnswer, keepAliveIdle)，不再直接 RUN_STATUS_LABEL[task.runStatus]", () => {
+    expect(page).toMatch(
+      /deriveTaskHeaderRunBadge\(\s*task\.runStatus,\s*awaitingAskAnswer,\s*keepAliveIdle,?\s*\)/,
+    );
     expect(page).not.toMatch(/RUN_STATUS_LABEL\[task\.runStatus\]/);
     expect(page).not.toMatch(/RUN_STATUS_VARIANT\[task\.runStatus\]/);
   });
@@ -114,5 +117,35 @@ describe("task 详情页头部接线", () => {
     expect(page).toContain("stopView.spinning");
     // 头部停止键那一段里不能再有无条件的 <Loader2 className=\"animate-spin\" /> + 停止
     expect(page).not.toMatch(/<Loader2 className="animate-spin" \/>\s*停止/);
+  });
+});
+
+describe("会话保持中（v1.10.8）：头部徽标 + 停止键", () => {
+  it("task 头部：running + keepAliveIdle → 徽标「会话保持中」（中性 secondary），不再写「运行中」", () => {
+    expect(deriveTaskHeaderRunBadge("running", false, true)).toEqual({
+      kind: "badge",
+      label: "会话保持中",
+      variant: "secondary",
+      awaitingAnswer: false,
+    });
+  });
+
+  it("chat 头部：running + keepAliveIdle → 同样写「会话保持中」", () => {
+    const b = deriveChatHeaderRunBadge("running", false, true);
+    expect(b.kind).toBe("badge");
+    expect((b as { label: string }).label).toBe("会话保持中");
+  });
+
+  it("提问优先于保活：两者同时成立仍写「待回答」", () => {
+    const b = deriveTaskHeaderRunBadge("running", true, true);
+    expect((b as { label: string }).label).toBe(AWAITING_ANSWER_LABEL);
+  });
+
+  it("保活时停止键不转圈 + 有说明（能力不变：点了照样停）", () => {
+    const v = taskStopButtonView(false, true);
+    expect(v.spinning).toBe(false);
+    expect(v.tooltip).toContain("会话保持中");
+    // 正常运行时仍转圈、无 tooltip
+    expect(taskStopButtonView(false)).toEqual({ spinning: true, tooltip: null });
   });
 });

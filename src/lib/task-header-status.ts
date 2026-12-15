@@ -19,6 +19,8 @@ import type { RunStatus } from "@/lib/types";
 
 /** 与侧栏 taskStageLine 同一个词（改词要两处一起改） */
 export const AWAITING_ANSWER_LABEL = "待回答";
+/** 「答完保持连接」挂着等你说话（v1.10.8）：徽标不写「运行中」、停止键不转圈 */
+export const KEEP_ALIVE_LABEL = "会话保持中";
 
 type BadgeVariant = (typeof RUN_STATUS_VARIANT)[RunStatus];
 
@@ -31,10 +33,12 @@ export type TaskHeaderRunBadge =
 /**
  * @param awaitingAsk 是否有未了结的 ask_user 提问（页面用 findPendingAskEvent(task.events)，
  *   与 canAdvance / 底部输入条同口径）
+ * @param keepAliveIdle 「答完保持连接」挂着等用户说话（runStatus 仍是 running，但没在干活）
  */
 export const deriveTaskHeaderRunBadge = (
   runStatus: RunStatus,
   awaitingAsk: boolean,
+  keepAliveIdle = false,
 ): TaskHeaderRunBadge => {
   // 失败：提问已经没人接，不能写成「待回答」
   if (runStatus === "error") {
@@ -49,6 +53,15 @@ export const deriveTaskHeaderRunBadge = (
       // 沿用 awaiting_user 的徽标样式（「等你」的中性 secondary），不新增色档
       variant: RUN_STATUS_VARIANT.awaiting_user,
       awaitingAnswer: true,
+    };
+  }
+  // 挂着等你说话：不是「运行中」（就写「会话保持中」，同侧栏词）
+  if (keepAliveIdle) {
+    return {
+      kind: "badge",
+      label: KEEP_ALIVE_LABEL,
+      variant: RUN_STATUS_VARIANT.awaiting_user,
+      awaitingAnswer: false,
     };
   }
   return {
@@ -73,10 +86,11 @@ export const deriveTaskHeaderRunBadge = (
 export const deriveChatHeaderRunBadge = (
   runStatus: RunStatus,
   awaitingAsk: boolean,
+  keepAliveIdle = false,
 ): TaskHeaderRunBadge => {
   if (runStatus === "idle" || runStatus === "awaiting_user") return { kind: "none" };
-  if (runStatus === "running" && awaitingAsk) {
-    return deriveTaskHeaderRunBadge(runStatus, true);
+  if (runStatus === "running" && (awaitingAsk || keepAliveIdle)) {
+    return deriveTaskHeaderRunBadge(runStatus, awaitingAsk, keepAliveIdle);
   }
   return {
     kind: "badge",
@@ -97,11 +111,20 @@ export interface TaskStopButtonView {
  * 头部停止键的外观。能力不变（点了照样弹确认、照样停），只换图标和说明。
  * 文案里「待答提问作废」有据：stop-task 会 supersedePendingAsks(id, "用户停止")。
  */
-export const taskStopButtonView = (awaitingAnswer: boolean): TaskStopButtonView =>
+export const taskStopButtonView = (
+  awaitingAnswer: boolean,
+  keepAliveIdle = false,
+): TaskStopButtonView =>
   awaitingAnswer
     ? {
         spinning: false,
         tooltip:
           "AI 在等你回答提问，先答题即可继续。仍要停止：会中断本次会话，待答提问作废",
       }
-    : { spinning: true, tooltip: null };
+    : keepAliveIdle
+      ? {
+          spinning: false,
+          tooltip:
+            "会话保持中，可以直接发消息继续。仍要停止：会中断本次会话",
+        }
+      : { spinning: true, tooltip: null };

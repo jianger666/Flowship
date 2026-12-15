@@ -1098,9 +1098,14 @@ const TaskDetailPage = () => {
   // runStatus=error（提问已没人接）不拦、推进是恢复手段。
   const awaitingAskAnswer = !!findPendingAskEvent(task.events);
   // 头部运行态徽标 / 停止键外观（V6-02）：等答案时徽标写「待回答」（与侧栏同词）、停止键不转圈
-  const headerRunBadge = deriveTaskHeaderRunBadge(task.runStatus, awaitingAskAnswer);
+  const headerRunBadge = deriveTaskHeaderRunBadge(
+    task.runStatus,
+    awaitingAskAnswer,
+    keepAliveIdle,
+  );
   const stopView = taskStopButtonView(
     headerRunBadge.kind === "badge" && headerRunBadge.awaitingAnswer,
+    keepAliveIdle,
   );
 
   // 推进按钮：任务非终结态 + agent 不在跑代码 + 不在等提问答案

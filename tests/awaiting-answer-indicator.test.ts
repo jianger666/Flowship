@@ -139,7 +139,9 @@ describe("接线（源码契约，仅钉位置与文案）", () => {
 
   it("chat 头部徽标走 deriveChatHeaderRunBadge，不再直接 RUN_STATUS_LABEL[task.runStatus]", () => {
     const src = read("src/components/tasks/chat-view.tsx");
-    expect(src).toContain("deriveChatHeaderRunBadge(task.runStatus, awaitingAsk)");
+    expect(src).toMatch(
+      /deriveChatHeaderRunBadge\(\s*task\.runStatus,\s*awaitingAsk,?\s*(?:keepAliveIdle,?\s*)?\)/,
+    );
     expect(src).not.toContain("{RUN_STATUS_LABEL[task.runStatus]}");
   });
 });
