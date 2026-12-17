@@ -91,7 +91,6 @@ import {
   getPendingAsk,
   setChatAwaitingNotifier,
   setChatTaskActionHandler,
-  setOneShotCallerToken,
   unsetChatAwaitingNotifierIf,
   unsetChatTaskActionHandlerIf,
   type AwaitingNotifier,
@@ -6251,11 +6250,11 @@ export const deliverTaskQuestion = async (
  *
  * 它是**属主自己的 agent**：用户在任务页说的话它都认真办——疑问就答、要改就改、
  * 要「之后再看」的事可以自己设定时。跟正式会话的区别只有「没有 action 这条链」（有意为之）：
- * - 不注入 action playbook；系统工具只挂不依赖 action 的（{@link oneShotSystemToolNames}：定时 / 等待 / 自动推进，
- *   定时到点那一轮没有自动推进；外加浏览器工具与子代理），交卷 / 提问 / 提 MR 这类要靠 action 与 notifier 的不挂
- *   （以前一个系统工具都不挂，于是「任务没推进过」就建不了定时）
- * - 运行期间登记一个 callerToken（只写期望 token、不注册 notifier / handler，见 setOneShotCallerToken），
- *   定时这类要验身份的工具才认它；收尾只摘自己的，被正式会话接管 / stop 摘了就不动
+ * - 不注入 action playbook；系统工具只挂不依赖 action 的（{@link oneShotSystemToolNames}：提问 / 定时 / 等待 / 自动推进 / 预览 /
+ *   所有者备注，定时到点那一轮只有定时 / 等待；外加浏览器工具与子代理），交卷 / 提 MR / 群分享这类要靠 action 容器的不挂
+ *   （以前一个系统工具都不挂，于是「任务没推进过」就建不了定时；提问也无从弹答题卡）
+ * - 运行期间登记一个 callerToken + 一个只处理 ask_user_request 的 awaiting notifier（写真实 ask_user_request 事件），
+ *   提问 / 定时这类要验身份的工具才认它；收尾只摘自己的，被正式会话接管 / stop 摘了就不动
  * - 不注册 agentSessions / 不落盘锚点——它不能被后续「续用推进」误当正式会话
  * - 答完照旧 close（不占内存、没有空闲计时器），但**干净答完**时记下它的 agentId（oneshot-session-memory.ts），
  *   下一条消息 `Agent.resume` 把同一段对话接回来——聊天不是一句一句冷启动。换了模型 / 提供方 / 工作目录、
@@ -6309,6 +6308,8 @@ export const startOneShotQuestion = (
     let oneshotInstanceId: number | undefined;
     // 本 one-shot 登记的 callerToken（受理段里分配，finally 只摘自己的）
     let oneshotCallerToken: string | undefined;
+    // 本 one-shot 登记的 awaiting notifier（受理段里分配，finally 条件摘除）
+    let oneshotNotifier: AwaitingNotifier | undefined;
     // 「别人的内容在驱动」时登记的标记 token（foreignContent；finally 按 token 摘，不误清后继）
     let oneshotForeignToken: string | undefined;
     /**
@@ -6454,20 +6455,64 @@ export const startOneShotQuestion = (
           await syncCompanyEnvFileFromSettings();
           // 解析提供方放在登记 token 之前：它抛错时还没有任何需要收的东西
           const oneshotProviderId = await resolveProviderIdForCreate(task);
-          // 登记本 one-shot 的 callerToken：本段在 per-task 串行链里，上面已验过没有正式 run / 活会话占位，
+          // 登记本 one-shot 的 callerToken + awaiting notifier：本段在 per-task 串行链里，上面已验过没有正式 run / 活会话占位，
           // 正式启动也要进同一条链，所以槽是空的、不会和它互相覆盖。失败路径统一由外层 finally 摘（只摘自己的）
           oneshotCallerToken = String(allocTaskRunInstanceId());
-          setOneShotCallerToken(task.id, oneshotCallerToken);
+          // 纯答疑（没有进行中的 action）也能用 ask_user 弹答题卡：notifier 只处理 ask_user_request、写真实
+          // ask_user_request 事件（与正式会话 / chat 同形）；submit_work 没挂，其它信号一律 stale。
+          // ask lease 含 caller 身份 + 未在收尾/删除 + pendingAsk 仍是本组 askId——
+          // 防 stop / 被正式会话接管 / 新提问顶替后迟到写入。
+          const oneShotAskNotifier: AwaitingNotifier = async (signal, ctx) => {
+            const { callerStillValid } = ctx;
+            if (!callerStillValid() || getChatLifecycle(task.id) !== null) {
+              return "stale";
+            }
+            if (signal.kind !== "ask_user_request") return "stale";
+            const askLease = (): boolean =>
+              callerStillValid() &&
+              getChatLifecycle(task.id) === null &&
+              getPendingAsk(task.id)?.askId === signal.askId;
+            await supersedePendingAsks(task.id, "被新提问顶替", askLease);
+            await failpoint("mcp.askUser.afterSupersede");
+            if (!askLease()) {
+              cancelPendingIf(task.id, signal.askId);
+              return "stale";
+            }
+            const previewText = signal.questions
+              .map((q, idx) => `Q${idx + 1}: ${q.question}`)
+              .join("\n");
+            await writeOwnedEventAndPublish(task.id, askLease, {
+              kind: "ask_user_request",
+              ...(signal.actionId ? { actionId: signal.actionId } : {}),
+              text: previewText,
+              meta: {
+                askId: signal.askId,
+                token: signal.token,
+                questions: signal.questions,
+              },
+            });
+            if (!askLease()) {
+              cancelPendingIf(task.id, signal.askId);
+              return "stale";
+            }
+            // 同一轮 curl 还挂着等答案：runStatus 保持 running（输入条可打字由前端看 pending ask）
+            const fresh = await getTaskMeta(task.id);
+            if (fresh && askLease()) publish(task.id, { kind: "task", task: fresh });
+            return "accepted";
+          };
+          oneshotNotifier = oneShotAskNotifier;
+          // 同时写 notifier + expectedCallerTokens（setOneShotCallerToken 只写 token，已不够 ask_user 用）
+          setChatAwaitingNotifier(task.id, oneShotAskNotifier, oneshotCallerToken);
           // 标记在 agent 起跑（send）之前登记；整轮 run 都在 consume 里 await，外层 finally 才摘
           if (foreignContent) oneshotForeignToken = beginNonOwnerTurn(task.id, Date.now(), "desktop");
-          // create / resume 共用同一份入参（resume 接回的也是这套工具面：定时 / 等待 / 推进 + 浏览器 + 子代理；
-          // 定时到点那一轮没有「推进」——清单每轮按 scheduled 现算，resume 也按本轮入参重建工具）
+          // create / resume 共用同一份入参（resume 接回的也是这套工具面：提问 / 定时 / 等待 / 推进 / 预览 / 所有者备注 + 浏览器 + 子代理；
+          // 定时到点那一轮没有「提问 / 推进 / 预览 / 所有者备注」——清单每轮按 scheduled 现算，resume 也按本轮入参重建工具）
           const agentInput = {
             apiKey: creds.apiKey,
             model: creds.model,
             // 与入口同口径：悬空提供方直接抛（受理段排队期间设置被改也不会静默落回 Cursor）
             providerId: oneshotProviderId,
-            // 系统工具只挂不依赖 action 的（定时 / 等待 / 推进），交卷 / 提问这类不挂——见 one-shot-tools.ts
+            // 系统工具只挂不依赖 action 的（提问 / 定时 / 等待 / 推进 / 预览 / 所有者备注），交卷 / 提 MR 这类不挂——见 one-shot-tools.ts
             callerToken: oneshotCallerToken,
             systemToolNames: oneShotSystemToolNames(scheduled === true),
             taskId: task.id,
@@ -6528,13 +6573,14 @@ export const startOneShotQuestion = (
           }
           const backgroundLines = [
             "# 任务背景（按需 read / grep、先查再答）",
+            `- 任务 ID（调 ask_user / set_owner_note 等 Flowship 工具要传的 task_id）：${task.id}`,
             `- 任务事件日志（完整历史）：${getEventsLogPath(task.id)}`,
             `- 产出文档目录（方案 / 实现 / 复核等 artifact）：${getActionsDir(task.id)}`,
             `- 工作目录：${effectiveCwd}`,
           ];
           // 答疑链路也有群能力（用户拍板：输入条喊一声就能往需求群@人）：
-          // one-shot 只挂 schedule / wait / advance_next / preview / set_owner_note（见 one-shot-tools 的清单），
-          // share_to_group / ask_user 都没挂，发群只走 shell lark-cli。
+          // one-shot 挂 ask_user / schedule / wait / advance_next / preview / set_owner_note（见 one-shot-tools 的清单），
+          // share_to_group 没挂，发群只走 shell lark-cli。
           // 这里只读取已绑群号（绝不建群），让模型知道往哪发、怎么发真@、卡住怎么问。
           let boundChatId: string | null = null;
           try {
@@ -6580,7 +6626,7 @@ export const startOneShotQuestion = (
                 "- `advance_next` 的规矩：你判断用户有这个意思才登记；提测（ship）/ 联调推送（dev）/ 往群里发消息这类对外动作，用户明说才登记，你自己觉得该做就先问；登记 ≠ 现在去做，登记后正常收尾",
                 "- 用户点名要跑某个 action（「上线审查一下」「提测」「复核一下」；自定义 action = skills 目录里带 `.flowship-action.json` 的 skill，json 里的 `label` 就是名字）→ 不在这里替它干活：这条消息本身在让你做就直接 `advance_next` 登记（`instruction` 把链接 / 要求原样带上；自定义的 `custom_action_id` 填 label 或 skill 名即可）。疑问 / 否定 / 顺嘴提到不算点名",
                 ...(customActionRosterLine ? [customActionRosterLine] : []),
-                "- 这个任务当前没有进行中的 action：交卷 / 提问 / 提 MR 这类工具这里没有；需要问用户就直接在回复里问。定时（schedule）、等待（wait）、推进（advance_next）、项目预览（preview，起 dev server 看页面效果；起服务只能走它、别用 shell 自己起）、所有者备注（set_owner_note）可以用",
+                "- 这个任务当前没有进行中的 action：交卷（submit_work）/ 提 MR（submit_mr）这类工具这里没有。但遇到不确定、要用户选方案 / 补信息时，用 `ask_user` 弹答题卡（task_id 填上方任务 ID；一次打包问完，每项带 options 让用户点选或直接回文字；别只在正文里列 A/B 让用户打字回）——返回 [ASK_SUBMITTED] 后按文案用前台 shell 挂 curl 等答案，拿到答案在同一轮继续。定时（schedule）、等待（wait）、推进（advance_next）、项目预览（preview，起 dev server 看页面效果；起服务只能走它、别用 shell 自己起）、所有者备注（set_owner_note）可以用",
                 "- 不要提交 commit / 提 MR、处理完自然结束回复",
               ];
           // 首轮 / 接不回新起的：完整背景 + 群能力 + 边界
@@ -6811,7 +6857,8 @@ export const startOneShotQuestion = (
       } catch {
         /* noop */
       }
-      // 摘掉自己登记的 callerToken（只摘自己的：期间被正式会话换了 / 被 stop 摘了都不动）
+      // 摘掉自己登记的 awaiting notifier + callerToken（只摘自己的：期间被正式会话换了 / 被 stop 摘了都不动）
+      if (oneshotNotifier) unsetChatAwaitingNotifierIf(task.id, oneshotNotifier, oneshotCallerToken);
       if (oneshotCallerToken) clearOneShotCallerTokenIf(task.id, oneshotCallerToken);
       endNonOwnerTurn(task.id, oneshotForeignToken);
       endTaskStarting(task.id);

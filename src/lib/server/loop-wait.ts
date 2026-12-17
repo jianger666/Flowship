@@ -66,6 +66,13 @@ interface LoopWaitSlot {
   createdAt: number;
   /** 最后一次有活动的时刻：开通道 / 新一轮来拼 prompt（用户回来了）/ 尽头领到用户消息时刷新 */
   lastActivityAt: number;
+  /**
+   * 这条保活是否仍在进行：`ensureLoopWaitCurl`（给模型拼保活 prompt）时置 true，
+   * loop-wait 输出 `[LOOP_END]`（空闲超限 / 开关关 / 停止）时置 false。
+   * 注入链用它区分「保活中的 run 暂时没挂在等待上（模型在回答 / 心跳间隙）」与真正的忙碌 run：
+   * 前者消息应入队等下一次 loop-wait 泵取，而不是当成假死 run 等 20s 后强杀。
+   */
+  active: boolean;
 }
 
 type LoopWaitState = {
@@ -108,8 +115,35 @@ export const openLoopWait = (taskId: string): { token: string; curl: string } =>
     token,
     createdAt: now,
     lastActivityAt: now,
+    active: false,
   });
   return { token, curl: buildLoopWaitCurl(taskId, token) };
+};
+
+/** 保活轮次开始（拼了保活 prompt）：标记为进行中 */
+export const markLoopWaitActive = (taskId: string): void => {
+  const slot = state().slots.get(taskId);
+  if (slot) slot.active = true;
+};
+
+/** 保活轮次结束（`[LOOP_END]` / 停止 / 收尾）：标记为非进行中 */
+export const endLoopWaitActive = (taskId: string): void => {
+  const slot = state().slots.get(taskId);
+  if (slot) slot.active = false;
+};
+
+/**
+ * 当前是否处在保活轮次中（见 LoopWaitSlot.active）。
+ * 兼看空闲时限：模型没照提示去挂 loop-wait 就直接收尾时不会有人输出 LOOP_END，
+ * 过了整段空闲上限就当不再保活，不会把后续普通忙碌轮的入队 / 等收尾判断带偏。
+ */
+export const isLoopWaitActive = (taskId: string): boolean => {
+  const slot = state().slots.get(taskId);
+  return (
+    !!slot &&
+    slot.active &&
+    Date.now() - slot.lastActivityAt < LOOP_WAIT_IDLE_MAX_MS
+  );
 };
 
 /**
@@ -144,9 +178,12 @@ export const ensureLoopWaitCurl = (taskId: string): string => {
   if (slot) {
     // 新一轮在拼 prompt = 用户刚露过面：空闲计时从零开始（否则人回来了也按上次的空闲收尾）
     markLoopWaitActivity(taskId);
+    slot.active = true;
     return buildLoopWaitCurl(taskId, slot.token);
   }
-  return openLoopWait(taskId).curl;
+  const opened = openLoopWait(taskId);
+  markLoopWaitActive(taskId);
+  return opened.curl;
 };
 
 /** 当前通道 token（没有 → null）：路由校验用 */

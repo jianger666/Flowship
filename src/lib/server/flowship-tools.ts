@@ -221,7 +221,7 @@ export const askSubmittedText = (askId: string, waitCurl?: string): string => {
     "- 不要 grep / read / 再调本工具，也不要自己编 URL",
     "- 这条 shell 的 timeout 填 86400000（毫秒，24 小时），不要用默认 120000",
     "- 以 `#` 开头的行是空闲输出，忽略；stdout 里出现 `[ASK_USER_REPLY]`（或 `[ASK_USER_REPLY deferred]`）才是答案",
-    "- 拿到答案后在同一轮继续干活。交卷仍然走 `submit_work`，不要为交卷挂 curl",
+    "- 拿到答案后在同一轮继续干活。若是带 action 的会话，交卷仍然走 `submit_work`，不要为交卷挂 curl",
   ];
   if (waitCurl) {
     lines.push("", waitCurl);

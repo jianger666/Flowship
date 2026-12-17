@@ -654,7 +654,11 @@ describe("tick 预过滤 / 重入保护 / 读失败节流（review 🟡）", () 
       notify: async () => {},
     });
     const ticking = runner.tick();
-    await new Promise((r) => setTimeout(r, 50));
+    // 等「b 送完」这个事实，而不是固定睡 50ms：CI 机器慢时 50ms 不够（实测报 expected ['start:a'] to include 'end:b'）
+    const deadline = Date.now() + 3_000;
+    while (!log.includes("end:b") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     expect(log).toContain("end:b"); // a 还卡着，b 已经送完
     expect(log).not.toContain("end:a");
     release();

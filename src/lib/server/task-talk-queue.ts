@@ -31,6 +31,7 @@ import {
   subscribeGroupQuestionQueue,
 } from "@/lib/server/feishu-bridge/group-shared";
 import { getChatLifecycle } from "@/lib/server/chat-gate";
+import { hasMessageWaiter } from "@/lib/server/session-wait";
 import { getTaskMeta } from "@/lib/server/task-fs";
 import {
   fingerprintTaskQuestionBody,
@@ -334,6 +335,89 @@ const putBackToHead = (taskId: string, item: TalkQueueStoredItem): void => {
  * 重放一条排队消息用的注入选项（drain 与「立即发送」共用同一份，免得两边的 meta 漂移）。
  * 必须清 queueIfBusy：否则重放遇到「刚好又忙」会再入队，形成死循环。
  */
+/**
+ * 这条排队消息能不能直接交给「答完保持连接」挂着的等待：属主的纯对话消息（app / group_owner）。
+ * 其它一律不行，得走常规 drain：
+ * - group_other / group_reply：非属主 / 别人的内容，不能绕过中途标记或状态机拦点直送；
+ * - foreignContentTurn / correlatedAnswer / scheduledTrigger / restrictToQuestion / forceModel：
+ *   与 task-question-inject 的 keepAliveDelivery 排除项同一张表（不能绕过标记 / 不是对话轮 / 要起新 agent）。
+ */
+const canDeliverTalkItemIntoKeepAlive = (item: TalkQueueStoredItem): boolean =>
+  item.source !== "group_other" &&
+  item.source !== "group_reply" &&
+  item.options.foreignContentTurn !== true &&
+  item.options.correlatedAnswer !== true &&
+  item.options.scheduledTrigger !== true &&
+  item.options.restrictToQuestion !== true &&
+  !bodyHasForceModel(item.rawBody);
+
+/**
+ * 保活（答完保持连接）刚挂上等待时，把「模型还在回答 / 两次心跳之间」按忙入队的队首消息交给它。
+ *
+ * 为什么必须要有：保活期间 run 一直是 running，普通投递只有「有人正挂在等待上」才走 keepalive 直送；
+ * 消息在模型思考 / 心跳间隙到达时会按忙入队（202），而队列只在本轮收尾后才 drain——
+ * 保活下本轮不会自己收尾，这条就永远躺在队里没人送（用户看到「保持会话收不到消息」）。
+ *
+ * 返回：
+ * - `delivered`：已交给等待（重放走完整注入链，它在保活分支里认领等待、把正文交出去）；
+ * - `defer_to_flush`：队首进不了保活等待（见 canDeliverTalkItemIntoKeepAlive）——调用方应结束保活，
+ *   让本轮收尾后的常规 drain 按序处理；
+ * - `empty`：没队列消息 / 没等待 / 重放没成功（条目已放回队首）。
+ */
+export const pumpTalkQueueForKeepAlive = async (
+  taskId: string,
+): Promise<"delivered" | "defer_to_flush" | "empty"> => {
+  const st = getState();
+  if (getChatLifecycle(taskId) !== null) return "empty";
+  if (!hasMessageWaiter(taskId)) return "empty";
+  sweepExpired(taskId);
+  const q = st.queues.get(taskId);
+  if (!q || q.length === 0) return "empty";
+  const pickIdx = q.findIndex((e) => e.source !== "group_other");
+  const head = q[pickIdx >= 0 ? pickIdx : 0]!;
+  if (!canDeliverTalkItemIntoKeepAlive(head)) return "defer_to_flush";
+  // 队列、快照、drain 锁都在同步段里动完（不把半路状态留给别的 tick）
+  q.splice(pickIdx >= 0 ? pickIdx : 0, 1);
+  if (q.length === 0) st.queues.delete(taskId);
+  publishSnapshot(taskId);
+  let delivered = false;
+  try {
+    const { handleTaskQuestionInject } = await import(
+      "@/lib/server/task-question-inject"
+    );
+    if (!hasMessageWaiter(taskId) || getChatLifecycle(taskId) !== null) {
+      return "empty";
+    }
+    const res = await handleTaskQuestionInject(
+      taskId,
+      head.rawBody,
+      {
+        ...buildReplayOptions(head),
+        keepAliveHeadReplay: true,
+      },
+    );
+    if (res.ok) {
+      delivered = true;
+      return "delivered";
+    }
+    try {
+      await res.body?.cancel();
+    } catch {
+      /* noop */
+    }
+    return "empty";
+  } catch (err) {
+    console.warn(
+      `[task-talk-queue] 保活队首重放失败、改走常规队列 task=${taskId}:`,
+      err,
+    );
+    return "empty";
+  } finally {
+    if (!delivered) putBackToHead(taskId, head);
+    else stopDrainTimerIfIdle(taskId);
+  }
+};
+
 export const buildReplayOptions = (
   item: Pick<TalkQueueStoredItem, "options" | "createdAt">,
 ): TaskQuestionInjectOptions => ({

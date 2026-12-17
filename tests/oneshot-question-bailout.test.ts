@@ -271,8 +271,8 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     expect(prompt).not.toContain("只读答疑");
     expect(prompt).not.toContain("禁止新建 / 修改 / 删除任何文件");
 
-    // 一次性 agent 不挂用户 MCP；系统工具只挂不依赖 action 的（定时 / 等待）：
-    // 交卷、提问、提 MR、推进这些要靠 action 与 notifier 的工具压根不该出现
+    // 一次性 agent 不挂用户 MCP；系统工具挂不依赖 action 容器的：
+    // 答题卡提问（ask_user）挂上了（纯答疑也能弹提问卡）；交卷、提 MR、推进这类要靠 action 容器的工具不该出现
     const createArg = mockCreate.mock.calls[0]?.[0] as {
       mcpServers?: unknown;
       callerToken?: string;
@@ -285,9 +285,9 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     const toolNames = Object.keys(createArg.local?.customTools ?? {});
     expect(toolNames).toContain("schedule");
     expect(toolNames).toContain("wait");
+    expect(toolNames).toContain("ask_user");
     for (const forbidden of [
       "submit_work",
-      "ask_user",
       "submit_mr",
       "set_feishu_testers",
       "create_custom_action",
@@ -295,6 +295,9 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     ]) {
       expect(toolNames, `一次性 agent 不该有 ${forbidden}`).not.toContain(forbidden);
     }
+    // 纯答疑也能用答题卡提问：提示词里写明 ask_user 怎么用（不推进也能问用户）
+    expect(prompt).toContain("`ask_user`");
+    expect(prompt).toContain("弹答题卡");
     // 聊天里的 AI 和正式会话里的 AI 一样握有推进的主导权：带 advance_next，提示词里写明怎么用
     expect(toolNames).toContain("advance_next");
     expect(prompt).toContain("主导权在你");
@@ -350,7 +353,7 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     };
     expect(resumeArg.local?.settingSources).toEqual([]);
     const tools = Object.keys(resumeArg.local?.customTools ?? {});
-    for (const name of ["schedule", "wait", "advance_next"]) expect(tools).toContain(name);
+    for (const name of ["ask_user", "schedule", "wait", "advance_next"]) expect(tools).toContain(name);
     expect(tools).not.toContain("submit_work");
 
     const follow = second.send.mock.calls[0]?.[0] as string;
@@ -365,6 +368,60 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     expect(peekOneShotMemory(id)).toMatchObject({ agentId: "agent_chat_a", turns: 2 });
     expect(lastDone()?.ok).toBe(true);
     expect((await readMetaV06(id))?.runStatus).toBe("awaiting_user");
+  });
+
+  it("纯答疑一次性 agent 也能 ask_user：真实写出 ask_user_request 事件（不再只能文字问）；收尾摘掉自己的 notifier / token", async () => {
+    const id = alloc();
+    await seedAckedTask(id);
+    let askResult: string | undefined;
+    const agent = makeFakeAgent("agent_ask_oneshot");
+    agent.send = vi.fn(async () => {
+      const createArg = mockCreate.mock.calls[0]?.[0] as {
+        local?: {
+          customTools?: Record<
+            string,
+            { execute: (a: unknown, c?: unknown) => Promise<{ content?: Array<{ text?: string }> }> }
+          >;
+        };
+      };
+      const askTool = createArg.local?.customTools?.ask_user;
+      const out = await askTool!.execute(
+        {
+          task_id: id,
+          questions: [
+            {
+              id: "q1",
+              question: "选 A 还是 B？",
+              options: [
+                { id: "a", label: "A" },
+                { id: "b", label: "B" },
+              ],
+            },
+          ],
+        },
+        undefined,
+      );
+      askResult = (out.content ?? []).map((c) => c.text ?? "").join("");
+      return {
+        stream: async function* () {
+          /* 空流 */
+        },
+        wait: vi.fn().mockResolvedValue({ status: "finished" as const }),
+        cancel: vi.fn().mockResolvedValue(undefined),
+      };
+    });
+    mockCreate.mockResolvedValue(agent);
+
+    await startLikeRoute(id);
+    await waitUntil(() => !isTaskStarting(id));
+
+    expect(askResult).toContain("[ASK_SUBMITTED]");
+    const events = await readEvents(id);
+    const askEv = events.find((e) => e.kind === "ask_user_request");
+    expect(askEv).toBeTruthy();
+    expect(askEv?.meta?.questions).toMatchObject([{ id: "q1", question: "选 A 还是 B？" }]);
+    // 收尾：自己的 notifier + callerToken 摘干净
+    expect(getExpectedCallerToken(id)).toBeNull();
   });
 
   it("接不回（resume 抛错：存储被清 / 会话文件没了）→ 新起一个、带完整背景；这条消息不丢、记忆换成新的", async () => {
@@ -578,6 +635,7 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     );
     expect(scheduledTools).toContain("schedule");
     expect(scheduledTools).toContain("wait");
+    expect(scheduledTools).not.toContain("ask_user");
     expect(scheduledTools).not.toContain("advance_next");
 
     // 定时轮次之后用户接着说话：同一段会话，advance_next 又回来了（不会被上一轮的清单带偏）
@@ -589,6 +647,7 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
       (mockResume.mock.calls[1]?.[1] as { local?: { customTools?: Record<string, unknown> } }).local
         ?.customTools ?? {},
     );
+    expect(userTools).toContain("ask_user");
     expect(userTools).toContain("advance_next");
   });
 
@@ -606,6 +665,7 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     );
     expect(tools).toContain("schedule");
     expect(tools).toContain("wait");
+    expect(tools).not.toContain("ask_user");
     expect(tools).not.toContain("advance_next");
     const prompt = fresh.send.mock.calls[0]?.[0] as string;
     expect(prompt).toContain("这里没有 `advance_next`");

@@ -74,7 +74,7 @@ export type AgentCreateInput = CursorCreateInput & {
   callerToken?: string;
   /**
    * 只挂这些名字的 Flowship 系统工具（不传 = 全挂）。属主一次性 agent（task 页还没有会话时的那条通道）传
-   * `ONE_SHOT_SYSTEM_TOOL_NAMES`（one-shot-tools.ts）：定时 / 等待这类不依赖 action 的才有，交卷 / 提问这类不挂。
+   * `ONE_SHOT_SYSTEM_TOOL_NAMES`（one-shot-tools.ts）：提问 / 定时 / 等待这类不依赖 action 的才有，交卷 / 提 MR 这类不挂。
    * 浏览器工具与子代理不受它影响。只在有 callerToken 时才起作用。
    */
   systemToolNames?: readonly string[];

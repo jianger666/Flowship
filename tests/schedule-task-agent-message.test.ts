@@ -252,10 +252,12 @@ describe("task 模式：定时消息最终发给 agent 的文本", () => {
     const boundary = prompt.slice(prompt.indexOf("# 边界"));
     expect(boundary).toContain("是疑问 → 直接回答；是小改动要求 → 直接改");
     expect(boundary).not.toContain("action=cancel");
-    // 不再自称「临时助手」；开头告诉它能用 schedule 设定时，边界里如实说没有 action 相关工具
+    // 不再自称「临时助手」；开头告诉它能用 schedule 设定时，边界里如实说没有 action 容器工具、但能用 ask_user 弹答题卡
     expect(prompt).not.toContain("临时助手");
     expect(prompt).toContain("用 schedule 工具设定时");
-    expect(boundary).toContain("交卷 / 提问 / 提 MR 这类工具这里没有");
+    expect(boundary).toContain("交卷（submit_work）/ 提 MR（submit_mr）这类工具这里没有");
+    expect(boundary).toContain("`ask_user`");
+    expect(boundary).toContain("弹答题卡");
   });
 });
 

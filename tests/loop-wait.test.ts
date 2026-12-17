@@ -11,8 +11,10 @@ import {
   LOOP_WAIT_IDLE_MAX_MS,
   __resetLoopWaitForTest,
   buildLoopWaitUrl,
+  endLoopWaitActive,
   ensureLoopWaitCurl,
   getLoopWaitToken,
+  isLoopWaitActive,
   loopWaitIdleMs,
   markLoopWaitActivity,
   openLoopWait,
@@ -60,6 +62,22 @@ describe("loop-wait 通道", () => {
 
   it("单次上限小于「保活空闲上限」：到点靠 [LOOP_TIMEOUT] 续，而不是一路挂到没有心跳", () => {
     expect(LOOP_WAIT_CAP_MS).toBe(10 * 60 * 1000);
+  });
+
+  it("保活进行中标记：ensureLoopWaitCurl 置 true（拼了保活 prompt 的轮次）、endLoopWaitActive 置 false；超过空闲上限视为不再进行中", () => {
+    expect(isLoopWaitActive(TASK)).toBe(false);
+    openLoopWait(TASK);
+    expect(isLoopWaitActive(TASK)).toBe(false);
+    ensureLoopWaitCurl(TASK);
+    expect(isLoopWaitActive(TASK)).toBe(true);
+    endLoopWaitActive(TASK);
+    expect(isLoopWaitActive(TASK)).toBe(false);
+
+    vi.useFakeTimers();
+    ensureLoopWaitCurl(TASK);
+    vi.setSystemTime(new Date(Date.now() + LOOP_WAIT_IDLE_MAX_MS + 1_000));
+    expect(isLoopWaitActive(TASK)).toBe(false);
+    vi.useRealTimers();
   });
 });
 

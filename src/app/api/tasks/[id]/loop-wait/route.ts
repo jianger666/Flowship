@@ -32,14 +32,50 @@ import {
   LOOP_WAIT_CAP_MS,
   LOOP_WAIT_HEARTBEAT_MS,
   LOOP_WAIT_IDLE_MAX_MS,
+  endLoopWaitActive,
   getLoopWaitToken,
   loopWaitIdleMs,
   markLoopWaitActivity,
 } from "@/lib/server/loop-wait";
-import { runWait } from "@/lib/server/session-wait";
+import { interruptWaits, runWait } from "@/lib/server/session-wait";
 
 /** 开关是否已被**明确**关掉（快照没读过 → null，不要据此提前断掉活着的会话） */
 const keepAliveExplicitlyOff = (): boolean => keepAliveSettingNow() === false;
+
+/**
+ * 保活等待刚挂上：把「模型还在回答 / 两次心跳之间」按忙入队的队首消息直接喂给这条等待。
+ *
+ * 那段时间没有 waiter 可认领，消息走的是普通「忙 → 入队（202）」；而队列只在本轮收尾后 drain，
+ * 保活下本轮不会自己收尾——不在这里取，这条消息就永远到不了模型面前
+ * （飞书群 / 输入条都可能是这个症状；尤其群消息回复得快、前一条回答还在跑时就发出去了）。
+ *
+ * 只动服务端队列：队首是别人的内容（不能绕过中途标记）时结束保活，让本轮收尾后的常规 flush / drain 按序送出。
+ */
+const drainQueuedForKeepAlive = async (
+  taskId: string,
+  mode: string | undefined,
+): Promise<void> => {
+  if (mode === "chat") {
+    const { takeQueuedTextForKeepAlive } = await import(
+      "@/lib/server/chat-runner"
+    );
+    const queued = await takeQueuedTextForKeepAlive(taskId);
+    if (!queued) return;
+    if (queued.kind === "defer_to_flush") {
+      interruptWaits(taskId, "skip");
+      return;
+    }
+    // steer 原因对 until-message 等待 = 「用户下一条消息到了」：runWait 以 message 收尾并带回正文
+    interruptWaits(taskId, "steer", { message: queued.text });
+    return;
+  }
+  if (mode !== "task") return;
+  const { pumpTalkQueueForKeepAlive } = await import(
+    "@/lib/server/task-talk-queue"
+  );
+  const outcome = await pumpTalkQueueForKeepAlive(taskId);
+  if (outcome === "defer_to_flush") interruptWaits(taskId, "skip");
+};
 
 interface Ctx {
   params: Promise<{ id: string }>;
@@ -74,6 +110,11 @@ export const GET = async (req: Request, { params }: Ctx) => {
       },
     );
   }
+
+  /** 本次连接对应的通道仍是当前通道时，把保活标记为非进行中（LOOP_END 的所有出口都调） */
+  const markEndedIfOurs = (): void => {
+    if (getLoopWaitToken(id) === token) endLoopWaitActive(id);
+  };
 
   const encoder = new TextEncoder();
   let closed = false;
@@ -161,10 +202,12 @@ export const GET = async (req: Request, { params }: Ctx) => {
               //   ③ 以上都不成立 → `[LOOP_TIMEOUT]` 让模型立刻重跑同一条命令。
               const idleMs = loopWaitIdleMs(id) ?? 0;
               if (keepAliveExplicitlyOff()) {
+                markEndedIfOurs();
                 write(
                   `${LOOP_END_MARK}\n「答完保持连接」已关。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`,
                 );
               } else if (idleMs >= LOOP_WAIT_IDLE_MAX_MS) {
+                markEndedIfOurs();
                 write(
                   `${LOOP_END_MARK}\n已经 ${Math.round(idleMs / 60_000)} 分钟没有新消息，保持连接到此结束。不要再运行任何命令，也不要输出任何文字；用户再发消息会开新的一轮。\n`,
                 );
@@ -176,17 +219,20 @@ export const GET = async (req: Request, { params }: Ctx) => {
               break;
             }
             case "skip":
+              markEndedIfOurs();
               write(
                 `${LOOP_END_MARK}\n用户点了「结束保持」（或本轮被提前收尾）。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`,
               );
               break;
             case "cancel":
+              markEndedIfOurs();
               write(
                 `${LOOP_END_MARK}\n本轮已停止 / 会话结束。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`,
               );
               break;
             case "steer":
               // 插话通道把正文写进了会话，让模型去读上下文
+              markEndedIfOurs();
               write(
                 `${LOOP_END_MARK}\n有新消息插进了这一轮（见会话里的用户消息）。处理完再决定是否继续等待。\n`,
               );
@@ -195,11 +241,17 @@ export const GET = async (req: Request, { params }: Ctx) => {
           close();
         })
         .catch(() => {
+          markEndedIfOurs();
           write(
             `${LOOP_END_MARK}\n等待出错。不要再运行任何命令，也不要输出任何文字，直接结束本回合。\n`,
           );
           close();
         });
+      // 等待已同步登记（runWait 的 Promise executor 同步把 waiter 放进表），紧接着把排队中的队首消息取出来。
+      // 放在 runWait 之后：取队列期间的 await 里新到达的消息能直接认领这条等待，不会反向丢掉。
+      void drainQueuedForKeepAlive(id, task.mode).catch((err) => {
+        console.warn(`[loop-wait] 取排队消息失败（忽略） task=${id}:`, err);
+      });
     },
     cancel() {
       closed = true;

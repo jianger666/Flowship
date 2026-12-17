@@ -55,6 +55,9 @@ const { STEER_OUTCOME_DELIVERED, STEER_OUTCOME_FOLLOWUP } = await import(
 
 const { agentSessions, runningTasks } = taskStream;
 const { interruptWaits, runWait } = await import("@/lib/server/session-wait");
+const { __resetLoopWaitForTest, ensureLoopWaitCurl } = await import(
+  "@/lib/server/loop-wait"
+);
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -842,6 +845,34 @@ describe("答完保持连接：不超车、pi 后端也能直达", () => {
     const outcome = await waiting;
     expect(outcome.status).toBe("message");
     expect(outcome.message).toContain("接着干");
+  });
+});
+
+describe("答完保持连接：保活轮次暂时没挂在等待上（模型在回答 / 心跳间隙）→ 入队，不假死强杀", () => {
+  it("keepAlive 进行中、没有 waiter：属主消息带 queueIfBusy → 202 入队，不等收尾 / 不 abortStuck", async () => {
+    const id = freshTaskId();
+    const order: string[] = [];
+    const { run, steer } = mkRun(order);
+    arrange(id, order, { run, actionStatus: "awaiting_ack", runStatus: "running" });
+    ensureLoopWaitCurl(id); // 拼过保活 prompt = 保活轮次进行中
+    const stopped = vi
+      .spyOn(taskStream, "waitForTaskToStop")
+      .mockResolvedValue(true);
+    try {
+      const res = await handleTaskQuestionInject(
+        id,
+        { text: "群里 / 输入条刚发的话" },
+        { queueIfBusy: { source: "group_owner", senderName: "陈禄江" } },
+      );
+      expect(res.status).toBe(202);
+      expect(await json(res)).toMatchObject({ ok: true, queued: true });
+      expect(stopped).not.toHaveBeenCalled();
+      expect(listTalkQueue(id)).toHaveLength(1);
+    } finally {
+      __resetLoopWaitForTest();
+      __resetTaskTalkQueueForTest();
+      steer.resolve(STEER_OUTCOME_DELIVERED);
+    }
   });
 });
 

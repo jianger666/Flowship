@@ -89,7 +89,7 @@ import {
 import { claimMessageWaiter, hasMessageWaiter, interruptWaits } from "@/lib/server/session-wait";
 import { formatAttachmentsBlock } from "@/lib/server/attachment-block";
 import { keepAliveEnabledNow, shouldKeepAliveTurn } from "@/lib/server/keep-alive";
-import { ensureLoopWaitCurl } from "@/lib/server/loop-wait";
+import { ensureLoopWaitCurl, isLoopWaitActive } from "@/lib/server/loop-wait";
 import { primeSettingsSnapshot } from "@/lib/server/settings-fs";
 import { keepAliveSection } from "@/lib/server/turn-discipline";
 import {
@@ -265,6 +265,12 @@ export interface TaskQuestionInjectOptions {
    * （纯数据，随排队条目一起存；`requeueSteeredTalkItem` 写进去）。
    */
   skipPersistUserReply?: boolean;
+  /**
+   * 内部专用（task-talk-queue 的保活队首重放，`pumpTalkQueueForKeepAlive`）：这条是刚从队首摘出的条目，
+   * 不再被「队列里后面还有人在排」挡住——保活等待刚挂上时要把队首交给它，多个排队就按 FIFO 一条一条给。
+   * 不进排队条目的 options；只在重放那一刻临时传入。
+   */
+  keepAliveHeadReplay?: boolean;
 }
 
 /**
@@ -1017,6 +1023,10 @@ const runTaskQuestionInject = async (
     // 队里已经有人在排时**不许超车**（评审 P2-C）：而保活期间 drain 根本不跑（runningTasks / runStatus 拦着），
     // 所以先把保持连接结束掉——本轮收尾后 runActive 释放，队列按序 drain（同时 30 分钟 TTL 也不会把别人熬死）。
     const hadKeepAlive = hasMessageWaiter(task.id);
+    // 队列里后面还有人排着：不许超车（评审 P2-C）——先结束保活、让本轮收尾后按序 drain。
+    // keepAliveHeadReplay = 本次注入本身就是刚从队首摘出的一条（保活泵），后面的人不算「插队」。
+    const keepAliveQueueAhead =
+      options.keepAliveHeadReplay !== true && hasTalkQueueAhead(task.id, "app");
     // 这一条本来**就进不了那个 wait** 的几种情形（与 keepAliveDelivery 的排除项同一张表）：
     // 外来内容不能绕过中途标记、回执 / 定时不是属主对话、forceModel 要起新 agent。
     // 它们也不能落到下面的「等收尾 20s」：模型正挂在 wait 里、不会自己收尾 → 20 秒后 abortStuckRunForSend
@@ -1028,7 +1038,7 @@ const runTaskQuestionInject = async (
       !!options.scheduledTrigger ||
       options.foreignContentTurn === true ||
       bodyHasForceModel(body);
-    if (hadKeepAlive && (hasTalkQueueAhead(task.id, "app") || cannotDeliverIntoWait)) {
+    if (hadKeepAlive && (keepAliveQueueAhead || cannotDeliverIntoWait)) {
       interruptWaits(task.id, "skip");
     }
     // 上一步刚刚结束了保活 + 队里有人排着：这条也排到队尾就走（不走下面「等收尾 20s」那一条——
@@ -1036,7 +1046,7 @@ const runTaskQuestionInject = async (
     // 其它「进不了 wait」的情形（forceModel / 外来内容 / 回执 / 定时）不在这里入队：它们要么必须起新 agent，
     // 要么本来就该回 409 让调用方重试——只把保活结束掉就够，下面的原有分支照常走。
     const keepAliveDeferred =
-      hadKeepAlive && !steerable && hasTalkQueueAhead(task.id, "app");
+      hadKeepAlive && !steerable && keepAliveQueueAhead;
     const keepAliveDelivery =
       !steerable &&
       !guarded &&
@@ -1046,7 +1056,7 @@ const runTaskQuestionInject = async (
       !bodyHasForceModel(body) &&
       // 不要求 run 可 steer（评审 P2-D）：这条路径根本不 steer、只叫醒已有的 wait，
       // pi / 自定义后端（没有 run.steer）同样有 wait，要求它只会让开关在那条后端上静默失效。
-      !hasTalkQueueAhead(task.id, "app") &&
+      !keepAliveQueueAhead &&
       hasMessageWaiter(task.id);
     if (steerable) {
       steerPlan = true;
@@ -1056,6 +1066,21 @@ const runTaskQuestionInject = async (
       return busyResponse("agent 正在跑、等它说完这轮再问");
     } else if (keepAliveDelivery) {
       keepAlivePlan = true;
+    } else if (
+      // 保活轮次里暂时没挂在等待上（模型还在答上一条 / 两次心跳之间）：按忙入队，
+      // 等 model 下次跑 loop-wait 挂上时由它把队首送进来（见 loop-wait 路由的 drainQueuedForKeepAlive）。
+      // 不能掉进下面的「等收尾 20s」：那会把仍在保活的 run 当假死强杀、写假的疑似假死告警。
+      isLoopWaitActive(task.id) &&
+      options.queueIfBusy &&
+      !questionOnly
+    ) {
+      const queued = tryQueueWhenBusy(opGen);
+      if (queued) return queued;
+      return busyResponse("agent 正在跑、等它说完这轮再问");
+    } else if (options.keepAliveHeadReplay === true) {
+      // 保活队首重放专用（见 pumpTalkQueueForKeepAlive）：这一瞬等待已经没了（被取消 / 被旁路抢走）——
+      // 不进下面的等收尾（会把仍在保活的 run 当假死强杀），回 busy 让重放方把条目放回队首、留给常规 drain。
+      return busyResponse("保活等待已收尾、这条排队消息改由常规队列投递");
     } else if (waitingForDrain && !nonOwner) {
       let stopped = await sendTimed("drainWait", waitForTaskToStop(task.id, 20_000));
       if (!stopped) {
@@ -1875,7 +1900,10 @@ const runTaskQuestionInject = async (
     });
     startOneShotQuestion(
       task,
-      agentText,
+      // 用 liveAgentText：里面带着「答完保持连接」段（keepAliveOn 时在 agentText 后拼的 curl 循环），
+      // 早先传的是 agentText——一次性答疑 agent（没 action / 没会话）永远接不到保活指令，
+      // 答完就收尾，后续飞书群 / 输入条消息进不了同一个保活会话。
+      liveAgentText,
       imageAbsPaths,
       { apiKey: apiKey!, model: fallbackModel! },
       attachmentPaths.length > 0 ? attachmentPaths : undefined,

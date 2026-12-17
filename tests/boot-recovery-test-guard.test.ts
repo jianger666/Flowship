@@ -16,6 +16,15 @@ import { isAppUserDataPath } from "@/lib/server/app-data-dir";
 const RECOVERY_FLAG = "__flowshipBootRecoveryPromiseV2__";
 const g = globalThis as unknown as Record<string, unknown>;
 
+// 整文件静音 console：这文件反复 resetModules + 重新 import task-fs，会带起后台的恢复 / 清扫日志；
+// 它们可能落到 worker 收尾窗口里——那时 vitest 的 onUserConsoleLog RPC 已经关了 →
+// EnvironmentTeardownError: Closing rpc while "onUserConsoleLog" was pending（CI 偶发整轮变红）。
+// 这里不靠 console 断言；要抓 warn 的用例用 vi.spyOn（spy 包在静音实现上，照样记录调用）。
+// 不还原：每个测试文件一个 worker（vitest isolate），影响不了别的文件。
+for (const k of ["log", "info", "warn", "error", "debug"] as const) {
+  console[k] = () => {};
+}
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "flowship-recovery-guard-"));
 const appLikeData = path.join(
   root,

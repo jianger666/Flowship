@@ -495,6 +495,9 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
       scopes: summary.scopes,
     });
     const prev = await readImportState();
+    // 先把「在解压」落下来再发终态：否则轮询方可能先看到 phase=ready、
+    // 立刻 cancelImport() 却撞上还活着的 extracting flag（CI 上偶发「正在解压，暂时不能取消」）
+    j.extracting = false;
     await writeImportState({
       phase: "ready",
       summary:
@@ -506,6 +509,8 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
   } catch (err) {
     await fs.rm(readyDir(), { recursive: true, force: true }).catch(() => {});
     const prev = await readImportState();
+    // 同理：先落 flag 再发 error 终态，别让轮询方看到 error 后还撞上「在解压」
+    j.extracting = false;
     await writeImportState({
       phase: "error",
       summary,

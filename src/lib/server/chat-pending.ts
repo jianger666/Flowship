@@ -467,7 +467,8 @@ export const isRegisteredCallerTokenRevoked = (
 
 /**
  * 属主一次性 agent（task 页还没有会话时，输入条 / 定时到点落到的那条通道，`startOneShotQuestion`）登记自己的身份：
- * **只写期望 token**，不注册 awaiting notifier / task action handler——它没有 action，交卷 / 提问这类工具也不会挂给它。
+ * **只写期望 token**，不注册 awaiting notifier / task action handler。`startOneShotQuestion` 现在另用
+ * `setChatAwaitingNotifier` 一并登记它自己的 ask_user notifier（同时写 token）；这个函数保留给只验 token 的场景 / 测试。
  * 有这个 token，`schedule` 这类要先验 callerToken 的工具才认它（没登记 = 一律 fail-closed 拒绝）。
  *
  * 调用方保证此刻没有活会话 / 在飞的正式 run（`startOneShotQuestion` 在受理段里先验过），所以这个槽是空的；
@@ -549,11 +550,21 @@ export const unsetChatTaskActionHandlerIf = (
 export const unsetChatAwaitingNotifierIf = (
   taskId: string,
   expected: AwaitingNotifier,
+  /**
+   * 给了就只在该 token 仍是自己时摘 expectedCallerTokens（一次性 agent 专用：
+   * 期间被正式会话接管时槽里是别人的 token，不能一并删掉）；不给保持旧语义（handler 也清才摘 token）。
+   */
+  expectedCallerToken?: string,
 ): void => {
-  if (awaitingNotifiers.get(taskId) === expected) {
-    awaitingNotifiers.delete(taskId);
-    if (!taskActionHandlers.has(taskId)) expectedCallerTokens.delete(taskId);
+  if (awaitingNotifiers.get(taskId) !== expected) return;
+  awaitingNotifiers.delete(taskId);
+  if (expectedCallerToken !== undefined) {
+    if (expectedCallerTokens.get(taskId) === expectedCallerToken) {
+      expectedCallerTokens.delete(taskId);
+    }
+    return;
   }
+  if (!taskActionHandlers.has(taskId)) expectedCallerTokens.delete(taskId);
 };
 
 /**
