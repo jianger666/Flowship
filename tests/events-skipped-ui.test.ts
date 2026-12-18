@@ -218,7 +218,7 @@ describe("D. event-stream 接线（源码契约）", () => {
   });
 
   it("Task 类型里声明了 eventsSkipped?: number（运行时字段）", () => {
-    expect(readSrc("lib/types.ts")).toMatch(/eventsSkipped\?: number;/);
+    expect(readSrc("lib/types/task.ts")).toMatch(/eventsSkipped\?: number;/);
   });
 });
 
@@ -247,7 +247,7 @@ describe("E. eventsSkipped 只是运行时派生字段（不落盘）", () => {
         "lib/events-skipped.ts", // 文案（注释里提到字段名）
         "lib/server/task-fs-core.ts", // hydrateTask / hydrateTaskWithTailEvents 派生
         "lib/task-store.ts", // mergeTaskEvents 沿用
-        "lib/types.ts", // Task 类型声明
+        "lib/types/task.ts", // Task 类型声明
       ].sort(),
     );
   });

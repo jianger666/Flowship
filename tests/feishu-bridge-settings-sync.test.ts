@@ -531,7 +531,7 @@ describe(
       const src = readSource("src/lib/server/settings-fs.ts");
       const locked = blockAfter(src, "const putSettingsFileLocked = async (");
       expect(locked).toMatch(
-        /await writePrivateFileAtomic\(\s*settingsFilePath\(\),[\s\S]*?\);\s*notifySettingsWritten\(settings\);/,
+        /await writePrivateFileAtomic\(\s*settingsFilePath\(\),[\s\S]*?\);[\s\S]*?getSettingsSnapshotSlot\(\)\.snapshot\s*=\s*settings;\s*notifySettingsWritten\(settings\);/,
       );
       // 不在任何块 if 里（enclosingIfConditions 找不到包着它的块 if 会抛错）
       expect(() =>

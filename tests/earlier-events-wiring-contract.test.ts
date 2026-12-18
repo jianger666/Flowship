@@ -16,6 +16,11 @@ const eventStream = readFileSync(
   "utf-8",
 );
 
+const streamStatusRows = readFileSync(
+  path.join(srcDir, "components", "tasks", "event-stream", "stream-status-rows.tsx"),
+  "utf-8",
+);
+
 /** 剥掉注释再查代码本身（注释里要解释「为什么不用 X」，不该因此误报） */
 const stripComments = (source: string): string =>
   source
@@ -39,6 +44,7 @@ const sliceFunction = (source: string, marker: string): string => {
 };
 
 const code = stripComments(eventStream);
+const statusRowsCode = stripComments(streamStatusRows);
 const loadEarlier = sliceFunction(code, "const loadEarlier = async (");
 
 describe("event-stream 上拉分页接线", () => {
@@ -95,7 +101,7 @@ describe("event-stream 上拉分页接线", () => {
   it("失败后顶部给手动重试入口（Virtuoso 不会再自动触发 startReached）", () => {
     expect(loadEarlier).toContain("setEarlierFailed(true)");
     expect(loadEarlier).toContain("setEarlierFailed(false)");
-    expect(code).toContain("加载更早失败，点击重试");
+    expect(statusRowsCode).toContain("加载更早失败，点击重试");
     expect(code).toMatch(/onRetryEarlier:\s*\(\)\s*=>\s*void loadEarlier\(\)/);
   });
 });

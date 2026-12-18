@@ -183,6 +183,7 @@ const NON_SHARED_BRANCH_FILES: ReadonlyArray<readonly [file: string, count: numb
  * 棘轮只往下走：文件删了 / 不在 globs 里了，就把那行删掉。
  */
 const PARITY_GLOB_NOT_SHARED: ReadonlyArray<readonly [file: string, why: string]> = [
+  ["src/app/tasks/[id]/error.tsx", "任务/对话详情页的 Next.js 路由级错误边界兜底，不含会话形态分叉逻辑"],
   ["src/components/tasks/chat-view.tsx", "chat 容器：只装配 ConversationPane、摆 chat 独有的头部与面板（容器本来就该按自己的形态写）"],
   ["src/components/tasks/chat-queue-banner.tsx", "chat 排队条的数据来源与动作（面板本体在共享的 queue-banner）"],
   ["src/components/tasks/talk-queue-banner.tsx", "task「待送达」队列条的数据来源与动作（面板本体在共享的 queue-banner）"],

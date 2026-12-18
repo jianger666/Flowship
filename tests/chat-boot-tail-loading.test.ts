@@ -218,6 +218,10 @@ describe("事件流接线（源码契约）", () => {
     path.resolve(import.meta.dirname, "..", "src", "components", "tasks", "event-stream.tsx"),
     "utf-8",
   );
+  const streamStatusRows = readFileSync(
+    path.resolve(import.meta.dirname, "..", "src", "components", "tasks", "event-stream", "stream-status-rows.tsx"),
+    "utf-8",
+  );
 
   const sliceBalanced = (source: string, marker: string, open: "(" | "{"): string => {
     const close = open === "(" ? ")" : "}";
@@ -252,9 +256,9 @@ describe("事件流接线（源码契约）", () => {
     expect(sinceCall).toContain("withPending");
     expect(sinceCall).toMatch(/,\s*hasInflight,?\s*\)$/);
     expect(eventStream).toContain("<PendingRow since={item.since} />");
-    const rowStart = eventStream.indexOf("const PendingRow = ({ since }");
+    const rowStart = streamStatusRows.indexOf("const PendingRow = ({ since }");
     expect(rowStart, "找不到 PendingRow").toBeGreaterThanOrEqual(0);
-    const row = eventStream.slice(rowStart, eventStream.indexOf("\n};\n", rowStart));
+    const row = streamStatusRows.slice(rowStart, streamStatusRows.indexOf("\n};\n", rowStart));
     // useState 的惰性初始值：只在首次挂载算一次；since 之后才到（占位 → 落盘交接）不会让计时往回跳
     expect(row).toContain("const [t0] = useState(() => resolveLoadingStart(since, Date.now()));");
     expect(row).toContain("Math.floor((Date.now() - t0) / 1000)");
