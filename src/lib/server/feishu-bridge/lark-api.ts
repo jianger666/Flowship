@@ -11,7 +11,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { getLarkCliBin } from "@/lib/server/feishu-cli";
+import {
+  getLarkCliBin,
+  registerLarkIdentityCacheInvalidator,
+} from "@/lib/server/feishu-cli";
 import { stripHostInjectedEnvAndGitToken } from "@/lib/server/host-env";
 import { nonLocalPathReason } from "@/lib/unc-path";
 
@@ -585,8 +588,14 @@ export const sendFileMessageToChat = async (
   filename: string,
   content: string,
 ): Promise<SendMessageResult> => {
-  // basename 兜底：文件名由业务层拼（需求名 + action 标题），这里再挡一道路径穿越
-  const safeName = path.basename(filename).trim() || "shared.md";
+  // basename 兜底：文件名由业务层拼（需求名 + action 标题），这里再挡一道路径穿越与参数注入（"." / ".." / 前导 "-"）
+  const rawBase = path.basename(filename).trim();
+  const stripped =
+    !rawBase || rawBase === "." || rawBase === ".."
+      ? "shared.md"
+      : rawBase.replace(/^-+/, "") || "shared.md";
+  const safeName =
+    stripped === "." || stripped === ".." ? "shared.md" : stripped;
   const dir = path.join(
     await getBridgeDataDir(),
     "share-doc",
@@ -1127,7 +1136,7 @@ export const downloadMessageResource = async (
 ): Promise<string> => {
   const dir = await getBridgeDataDir();
   const safeKey = fileKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
-  const outName = `dl-${Date.now()}-${safeKey}`;
+  const outName = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${safeKey}`;
   try {
     await runLark(
       [
@@ -1248,19 +1257,29 @@ export const fetchInboundMessageDetail = async (
 ): Promise<InboundMessageDetail | null> => {
   if (!messageId) return null;
   // 入向串行链上跑：总耗时封顶，超时/失败一律 null（调用方按原逻辑走，不抛）。
+  const deadline = Date.now() + timeoutMs;
+  let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<null>((r) => {
-    timer = setTimeout(() => r(null), timeoutMs);
+    timer = setTimeout(() => {
+      timedOut = true;
+      r(null);
+    }, timeoutMs);
+    timer.unref?.();
   });
   const work = (async () => {
     for (const as of ["bot", "user"] as const) {
+      if (timedOut) return null;
+      const remaining = deadline - Date.now();
+      if (remaining <= 200) return null;
       try {
         const rec = await runLark(
           ["im", "+messages-mget", "--message-ids", messageId],
-          { as },
+          { as, timeoutMs: remaining },
         );
         const first = parseMgetMessageDetails(rec)[0];
-        if (!first || !first.text) return null;
+        if (first?.deleted === true) return null;
+        if (!first || !first.text) continue;
         return first;
       } catch {
         // 换下一种身份再试；都失败由外层返回 null
@@ -1585,6 +1604,20 @@ export const getLarkLocalIdentity =
     };
     return localIdentityCache;
   };
+
+/** 飞书 CLI 登录态/安装态变更时清掉身份、bot 信息与二进制路径缓存 */
+export const resetLarkIdentityCaches = (): void => {
+  botInfoCache = null;
+  botSelfCache = null;
+  localIdentityCache = null;
+  botDisplayNameCache = null;
+  cachedBin = null;
+  appInfoNameRetryAt = 0;
+};
+
+if (typeof registerLarkIdentityCacheInvalidator === "function") {
+  registerLarkIdentityCacheInvalidator(resetLarkIdentityCaches);
+}
 
 /** 单测清 bot 信息缓存 */
 export const __resetBotAppInfoCacheForTest = (): void => {

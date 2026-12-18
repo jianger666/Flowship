@@ -23,6 +23,7 @@
  * token 经 env（TL_GIT_TOKEN）传给 helper——.git/config、FETCH_HEAD、ps 命令行里都无凭据。
  */
 
+import { LruTtlMap } from "./lru-ttl-map";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -333,11 +334,22 @@ export const parseGitLabRepoUrl = (
 };
 
 const SHARED_OWNER_FILE = ".flowship-owner.json";
+const GITLAB_IDENTITY_CACHE_KEY = "__flowshipTeamLibIdentityCacheV1__";
 const GITLAB_IDENTITY_CACHE_TTL_MS = 5 * 60 * 1000;
-const gitLabIdentityCache = new Map<
-  string,
-  { identity: GitLabUploadIdentity; expiresAt: number }
->();
+const GITLAB_IDENTITY_CACHE_MAX_ENTRIES = 200;
+const getGitLabIdentityCache = (): LruTtlMap<string, GitLabUploadIdentity> => {
+  const g = globalThis as unknown as Record<
+    string,
+    LruTtlMap<string, GitLabUploadIdentity> | undefined
+  >;
+  if (!g[GITLAB_IDENTITY_CACHE_KEY]) {
+    g[GITLAB_IDENTITY_CACHE_KEY] = new LruTtlMap<string, GitLabUploadIdentity>({
+      maxEntries: GITLAB_IDENTITY_CACHE_MAX_ENTRIES,
+      ttlMs: GITLAB_IDENTITY_CACHE_TTL_MS,
+    });
+  }
+  return g[GITLAB_IDENTITY_CACHE_KEY]!;
+};
 
 /** 用实际执行 push 的 GitLab Token 查询身份；operator/本地 git author 不作为新归属依据。 */
 const getGitLabUploadIdentity = async (
@@ -357,9 +369,9 @@ const getGitLabUploadIdentity = async (
     .slice(0, 12);
   // key 含端口（parsed.host 是 URL.host）：同机不同端口是不同的 GitLab 实例，身份不能串用
   const cacheKey = `${parsed.host}:${tokenDigest}`;
-  const cached = gitLabIdentityCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { ok: true, identity: cached.identity };
+  const cached = getGitLabIdentityCache().get(cacheKey);
+  if (cached) {
+    return { ok: true, identity: cached };
   }
   // PAT 只发往可信 host：构造请求之前校验，失败不发任何网络请求。
   // 校验的是下面 `https://${parsed.host}/api/v4/user` 这个实际目的地（含端口），而不是仓库 URL 的 git 端口
@@ -410,10 +422,7 @@ const getGitLabUploadIdentity = async (
       name: name || username,
       emails: [...new Set(emails)],
     };
-    gitLabIdentityCache.set(cacheKey, {
-      identity,
-      expiresAt: Date.now() + GITLAB_IDENTITY_CACHE_TTL_MS,
-    });
+    getGitLabIdentityCache().set(cacheKey, identity);
     return { ok: true, identity };
   } catch (err) {
     return {
@@ -1973,7 +1982,7 @@ const writeTeamLibraryBranchFileInternal = async (opts: {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowship-tl-"));
   const indexFile = path.join(tmpDir, "index");
   const blobFile = path.join(tmpDir, "blob");
-  const indexEnv = { ...process.env, GIT_INDEX_FILE: indexFile };
+  const indexEnv = gitEnv({ GIT_INDEX_FILE: indexFile });
 
   let lastError = "";
   try {
@@ -2292,14 +2301,20 @@ const uploadSkillsInternal = async (
               label: def.label,
               ...(def.output ? { output: def.output } : {}),
               ...(def.placeholder ? { placeholder: def.placeholder } : {}),
+              ...(typeof def.order === "number" && Number.isFinite(def.order)
+                ? { order: def.order }
+                : {}),
               ...(def.requiresKnowledge === true
                 ? { requiresKnowledge: true }
+                : {}),
+              ...(def.requiresCompanyEnv === true
+                ? { requiresCompanyEnv: true }
                 : {}),
               exportedAt: Date.now(),
             };
           }
         } else {
-          // 上传时间戳刷新；字段沿用现有 json（含 requiresKnowledge）
+          // 上传时间戳刷新；字段沿用现有 json（含 order / requiresKnowledge / requiresCompanyEnv）
           meta = { ...meta, exportedAt: Date.now() };
         }
         if (meta) {
@@ -2308,8 +2323,14 @@ const uploadSkillsInternal = async (
             exportedAt: meta.exportedAt,
             ...(meta.output ? { output: meta.output } : {}),
             ...(meta.placeholder ? { placeholder: meta.placeholder } : {}),
+            ...(typeof meta.order === "number" && Number.isFinite(meta.order)
+              ? { order: meta.order }
+              : {}),
             ...(meta.requiresKnowledge === true
               ? { requiresKnowledge: true }
+              : {}),
+            ...(meta.requiresCompanyEnv === true
+              ? { requiresCompanyEnv: true }
               : {}),
           };
           await fs.writeFile(
@@ -2351,6 +2372,9 @@ const uploadSkillsInternal = async (
       message,
       restage: async () => {
         results = await stageAll();
+        if (!results.some((r) => r.ok)) {
+          throw new Error("全部 skill 准备失败");
+        }
       },
       // main 受保护（developer 无直推权限）→ 推临时分支 + 开 MR
       mrFallback: {
@@ -2588,10 +2612,15 @@ export const listTeamActions = async (): Promise<TeamActionEntry[]> => {
     } catch {
       return;
     }
-    const names = new Set(entries.map((e) => e.name));
-    if (names.has(".flowship-action.json") && names.has("SKILL.md")) {
-      const metaPath = path.join(dir, ".flowship-action.json");
-      const skillMd = path.join(dir, "SKILL.md");
+    const actionFile = entries.find(
+      (e) => e.isFile() && e.name === ".flowship-action.json",
+    );
+    const skillFile = entries.find(
+      (e) => e.isFile() && e.name.toUpperCase() === "SKILL.MD",
+    );
+    if (actionFile && skillFile) {
+      const metaPath = path.join(dir, actionFile.name);
+      const skillMd = path.join(dir, skillFile.name);
       try {
         const raw = await fs.readFile(metaPath, "utf-8");
         const meta = parseFlowshipActionMeta(raw);

@@ -28,6 +28,7 @@ import {
   Square,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { usePolling } from "@/hooks/use-polling";
 import { toast } from "sonner";
 
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -113,18 +114,11 @@ export const PreviewControl = ({
   // 重启 / 停止请求在途（pending）时服务端有「旧槽已删、新槽未放」的空窗，此时的 idle 不算数，别把弹窗关掉
   if (phase === "idle" && logOpen && !pending) setLogOpen(false);
 
-  // 日志弹窗开着：加快刷新，输出滚动得跟得上。
-  // onRefresh 用 ref 取最新值、effect 只依赖 logOpen：父组件每次渲染（agent 的事件流会让任务页高频重渲染）
-  // 都可能换一个新的回调引用，依赖它会让定时器不停地被清掉重建、一次都触发不了
-  const onRefreshRef = useRef(onRefresh);
-  useEffect(() => {
-    onRefreshRef.current = onRefresh;
+  // 日志弹窗开着：加快刷新，输出滚动得跟得上（usePolling 内置最新回调 ref、后台暂停、防重入）
+  usePolling(onRefresh, {
+    enabled: logOpen,
+    intervalMs: PREVIEW_POLL_FAST_MS,
   });
-  useEffect(() => {
-    if (!logOpen) return;
-    const timer = setInterval(() => onRefreshRef.current(), PREVIEW_POLL_FAST_MS);
-    return () => clearInterval(timer);
-  }, [logOpen]);
 
   const copyUrl = async () => {
     if (!liveUrl) return;

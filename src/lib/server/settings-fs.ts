@@ -21,6 +21,7 @@ import {
   dataRoot,
   hardenPathMode,
   stripBom,
+  supportsUnixFileMode,
   writePrivateFileAtomic,
 } from "./data-root";
 import { emptyCompanyEnv, isBlankCompanyEnvRow, normalizeCompanyEnv } from "../company-env";
@@ -69,6 +70,8 @@ const KNOWN_SETTINGS_KEYS = [
   "apiKey",
   "defaultModel",
   "provider",
+  "antigravityDefaultModel",
+  "antigravityPath",
   "customProviders",
   "jumpIde",
   "submitShortcut",
@@ -305,7 +308,13 @@ const backupCorruptSettingsOnce = async (raw: string): Promise<void> => {
   }
   const backupPath = path.join(dir, `${prefix}${Date.now()}`);
   try {
-    await fs.writeFile(backupPath, raw, "utf-8");
+    await fs.writeFile(
+      backupPath,
+      raw,
+      supportsUnixFileMode()
+        ? { encoding: "utf-8", mode: 0o600 }
+        : { encoding: "utf-8" },
+    );
     await hardenPathMode(backupPath, 0o600);
     console.warn(`[settings-fs] config.json 损坏、已备份到 ${path.basename(backupPath)}`);
   } catch (err) {
@@ -347,12 +356,30 @@ export const settingsReadReasonKind = (reason: string): string =>
  * 快照在每次 `readSettingsFile` 成功 / 设置写入成功时刷新；没读过就为 null（调用方当「关」——
  * 宁可少挂一次保活，也不能让一个本来该正常结束的轮次挂住）。
  */
-let settingsSnapshot: Record<string, unknown> | null = null;
+// 快照与单飞标记挂 globalThis：Next.js 多 route chunk 隔离下共享同一份同步镜像，
+// 避免 /api/settings 写盘只刷新路由 chunk 而热路径 chunk 仍读旧值。
+const SETTINGS_SNAPSHOT_KEY = "__flowshipSettingsSnapshotV1__";
+interface SettingsSnapshotSlot {
+  snapshot: Record<string, unknown> | null;
+  primeInFlight: boolean;
+}
+const getSettingsSnapshotSlot = (): SettingsSnapshotSlot => {
+  const g = globalThis as unknown as Record<
+    string,
+    SettingsSnapshotSlot | undefined
+  >;
+  if (!g[SETTINGS_SNAPSHOT_KEY]) {
+    g[SETTINGS_SNAPSHOT_KEY] = { snapshot: null, primeInFlight: false };
+  }
+  return g[SETTINGS_SNAPSHOT_KEY]!;
+};
 
 /** 同步读最近一次的 settings（未读过 → null）。别拿它当唯一数据源，只用于不能 await 的热路径。 */
 // 只给同步热路径（sendChatMessage 的 keepAlive 判定）用；其它地方请直接 `await readSettingsFile()`
-export const readSettingsSnapshot = (): Record<string, unknown> | null =>
-  settingsSnapshot ? { ...settingsSnapshot } : null;
+export const readSettingsSnapshot = (): Record<string, unknown> | null => {
+  const snap = getSettingsSnapshotSlot().snapshot;
+  return snap ? { ...snap } : null;
+};
 
 /**
  * 快照还没读过时，**不阻塞地**补一次读盘（单飞：同一时刻只会有一个读在飞）。
@@ -362,14 +389,14 @@ export const readSettingsSnapshot = (): Record<string, unknown> | null =>
  * 多出几十个 tick、在慢机器（CI）上直接判失败（v1.10.5 发版就是被这个炸的）。
  * 代价：**首次**调用可能还拿不到值（按「关」处理一次），下一轮就有了——对一个开关来说完全可以接受。
  */
-let snapshotPrimeInFlight = false;
 export const primeSettingsSnapshot = (): void => {
-  if (settingsSnapshot || snapshotPrimeInFlight) return;
-  snapshotPrimeInFlight = true;
+  const slot = getSettingsSnapshotSlot();
+  if (slot.snapshot || slot.primeInFlight) return;
+  slot.primeInFlight = true;
   void readSettingsFile()
     .catch(() => {})
     .finally(() => {
-      snapshotPrimeInFlight = false;
+      slot.primeInFlight = false;
     });
 };
 
@@ -394,7 +421,7 @@ export const readSettingsFile = async (): Promise<SettingsReadResult> => {
     const parsed = JSON.parse(stripBom(raw)) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       // 同步快照跟着刷新：热路径（sendChatMessage）靠它读开关
-      settingsSnapshot = parsed as Record<string, unknown>;
+      getSettingsSnapshotSlot().snapshot = parsed as Record<string, unknown>;
       return { status: "ok", settings: parsed as Record<string, unknown> };
     }
     // 根节点不是对象（数组 / 原始类型）= 内容损坏
@@ -480,6 +507,7 @@ export const writeSettingsFileAtomic = async (
       settingsFilePath(),
       JSON.stringify(settings, null, 2),
     );
+    getSettingsSnapshotSlot().snapshot = settings;
     notifySettingsWritten(settings);
   });
 };
@@ -760,9 +788,9 @@ const putSettingsFileLocked = async (
   // 注意：**不是所有写 config.json 的路径都通知**——custom-action-fs 的 remapLayoutInSettingsLocked
   //（只改 actionLayout，与桥接开关无关）、用户手动编辑 config.json 都不会走到这里；
   // 这类写入若改到了桥接相关键，靠 inbound 的 30s 轮询 / outbound 缓存的 8s TTL 兜底，最坏晚到这两个时长。
-  notifySettingsWritten(settings);
   // 同步快照刷新（热路径 sendChatMessage 靠它读开关：写成功的 settings 就是最新那份）
-  settingsSnapshot = settings;
+  getSettingsSnapshotSlot().snapshot = settings;
+  notifySettingsWritten(settings);
   return { status: "ok" as const, settings, previous };
 };
 

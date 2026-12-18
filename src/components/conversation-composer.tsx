@@ -178,9 +178,11 @@ export const ConversationComposer = ({
   // 与发送键的转圈 / tooltip「发送中」同口径（D7-03）；提交一落地（submitting 变 false）提示立刻消失
   const [sendHint, setSendHint] = useState(false);
   const sendHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   useEffect(
     () => () => {
       if (sendHintTimerRef.current) clearTimeout(sendHintTimerRef.current);
+      dragCleanupRef.current?.();
     },
     [],
   );
@@ -295,8 +297,13 @@ export const ConversationComposer = ({
               className="group flex h-2.5 w-full shrink-0 cursor-ns-resize items-center justify-center"
               onPointerDown={(e) => {
               e.preventDefault();
+              dragCleanupRef.current?.();
               const handle = e.currentTarget;
-              handle.setPointerCapture(e.pointerId);
+              try {
+                handle.setPointerCapture(e.pointerId);
+              } catch {
+                /* 合成指针事件或已失效 pointerId 时降级不抛错 */
+              }
               const startY = e.clientY;
               const startH =
                 boxHeight ??
@@ -304,6 +311,7 @@ export const ConversationComposer = ({
                 MIN_BOX_HEIGHT;
               // 拖动过程中的最新高度（结束时落盘、避免每次 move 都写 localStorage）
               let latest: number | null = null;
+              let done = false;
               const onMove = (ev: PointerEvent) => {
                 const next = Math.min(
                   MAX_BOX_HEIGHT,
@@ -313,14 +321,20 @@ export const ConversationComposer = ({
                 setBoxHeight(next);
               };
               const finish = () => {
+                if (done) return;
+                done = true;
                 handle.removeEventListener("pointermove", onMove);
                 handle.removeEventListener("pointerup", finish);
                 handle.removeEventListener("pointercancel", finish);
+                handle.removeEventListener("lostpointercapture", finish);
+                if (dragCleanupRef.current === finish) dragCleanupRef.current = null;
                 if (latest != null) saveBoxHeight(latest);
               };
+              dragCleanupRef.current = finish;
               handle.addEventListener("pointermove", onMove);
               handle.addEventListener("pointerup", finish);
               handle.addEventListener("pointercancel", finish);
+              handle.addEventListener("lostpointercapture", finish);
             }}
             aria-label="拖动调整输入框高度"
           >

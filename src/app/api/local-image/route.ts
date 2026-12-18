@@ -67,6 +67,7 @@ export const GET = async (req: Request) => {
       status: 200,
       headers: {
         "Content-Type": mime,
+        "X-Content-Type-Options": "nosniff",
         // 本地文件可能被 AI 重新生成（同名覆盖）、不做强缓存
         "Cache-Control": "no-cache",
       },

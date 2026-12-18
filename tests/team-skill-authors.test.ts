@@ -100,7 +100,7 @@ describe("getTeamSkillAuthors inFlight 单飞", () => {
       args: string[],
     ): Promise<string | null> => {
       if (args[0] === "rev-parse") return "abc123deadbeef";
-      if (args[0] === "log") {
+      if (args.includes("log")) {
         logCalls += 1;
         await logGate;
         return [`${M}甲`, "skills/common/a/SKILL.md"].join("\n");

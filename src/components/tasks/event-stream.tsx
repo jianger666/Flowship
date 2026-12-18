@@ -28,6 +28,7 @@ import { toast } from "sonner";
 
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { SectionErrorBoundary } from "@/components/ui/section-error-boundary";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
   StreamFollowContext,
@@ -128,11 +129,17 @@ import { collectRunningBackgroundCallIds } from "@/lib/shell-background";
 import {
   hasInflightPending,
   loadingSinceTs,
-  resolveLoadingStart,
   shouldReserveStatusSlot,
   shouldShowSendLoading,
   type PendingBubbleMode,
 } from "@/lib/chat-pending-display";
+import {
+  BootStageRow,
+  EarlierLoadingHeader,
+  PendingRow,
+  type StreamListContext,
+  useStagedBootDisplay,
+} from "./event-stream/stream-status-rows";
 import type { LiveThinking } from "@/lib/thinking-live";
 import {
   capabilitiesOf,
@@ -251,126 +258,6 @@ const isBootStageItem = (it: RenderItem): it is BootStageItem =>
   it.kind === "__boot_stage__";
 
 /** 启动进度渐进单行：同一时刻只有最新阶段（正在检查 MCP → 创建会话 → 发送首包） */
-/** boot 阶段行最小停留时长——快阶段也能被看见（挨个切换、不闪跳） */
-const BOOT_STAGE_MIN_MS = 700;
-
-/**
- * boot 进度「最小停留」缓冲：新阶段到达时若上一阶段停留不足 BOOT_STAGE_MIN_MS
- * 则排队按序补播；latest=null（agent 真活动到达）立即清空、不拖住真内容。
- */
-const useStagedBootDisplay = (
-  latest: { id: string; text: string } | null,
-): { id: string; text: string } | null => {
-  // 当前展示的阶段（滞后于 latest、保证每阶段可见）
-  const [shown, setShown] = useState<{ id: string; text: string } | null>(null);
-  // 待播队列 / 当前展示起始时刻 / 播报定时器 / shown 的 ref 镜像（effect 内读最新值）
-  const queueRef = useRef<Array<{ id: string; text: string }>>([]);
-  const shownAtRef = useRef(0);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const shownRef = useRef<typeof shown>(null);
-  shownRef.current = shown;
-  const latestRef = useRef(latest);
-  latestRef.current = latest;
-
-  useEffect(() => {
-    const cur = latestRef.current;
-    if (cur === null) {
-      queueRef.current = [];
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = null;
-      setShown(null);
-      return;
-    }
-    if (shownRef.current?.id === cur.id) return;
-    if (!queueRef.current.some((q) => q.id === cur.id)) {
-      queueRef.current.push(cur);
-    }
-    const advance = () => {
-      timerRef.current = null;
-      const next = queueRef.current.shift();
-      if (!next) return;
-      shownAtRef.current = Date.now();
-      setShown(next);
-      // 播完当前后若队列还有排队阶段、按最小停留继续推进
-      timerRef.current = setTimeout(advance, BOOT_STAGE_MIN_MS);
-    };
-    if (!shownRef.current) {
-      advance();
-      return;
-    }
-    if (!timerRef.current) {
-      const elapsed = Date.now() - shownAtRef.current;
-      timerRef.current = setTimeout(
-        advance,
-        Math.max(0, BOOT_STAGE_MIN_MS - elapsed),
-      );
-    }
-  }, [latest?.id]);
-
-  // 卸载清定时器
-  useEffect(
-    () => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
-
-  return shown;
-};
-
-const BootStageRow = ({ text }: { text: string }) => (
-  <div className="flex items-center gap-2 py-0.5 text-xs text-muted-foreground">
-    <Loader2 className="size-3.5 animate-spin text-info" />
-    <span>{text}</span>
-  </div>
-);
-
-/**
- * 发出消息后、AI 开口前的空窗进度（没有服务端分阶段信息时的兜底）。
- *
- * 有真实阶段（新建会话 mcp / create / send、续聊恢复 resume / send）时由 BootStageRow 说真话、
- * 压制本行；走到这里 = 会话是热的（或阶段还没到），只剩「把消息交给模型 → 等首个 token」。
- * 所以不再按秒数编「创建会话…」「发送消息…」这类实际没发生的阶段（热会话续聊从没创建过会话）。
- *
- * 占位气泡（inflight）→ user_reply 落盘 → 等首 token 全程是同一个 `__loading__` 项（同 key），
- * 本组件不重挂载、「已等待 Ns」从按下回车起连续计时。
- * 切走再切回（组件重挂）时靠 `since`（落盘的 user_reply 的 ts）接着数——起算点只在首次挂载时定，
- * 交接过程中 since 才到也不会让计时往回跳（见 chat-pending-display 的 loadingSinceTs / resolveLoadingStart）。
- *
- * 模型一开始思考，这一行就会被工作过程流程里「进行中的那条 thinking 行」取代
- * （见 attachLiveThinking）——2026-10-10 实测模型第 6s 就在想了，
- * 这里却一直写「等待模型响应… 已等待 62s」。
- */
-const PendingRow = ({ since }: { since?: number }) => {
-  // 起算点只在首次挂载时定（之后 since 才到——占位 → 落盘交接——不能让计时往回跳）；
-  // 重挂载（回车后切走再切回）时 since 已经在、按真实起点接着数，阶段文案也不会退回「准备环境…」
-  const [t0] = useState(() => resolveLoadingStart(since, Date.now()));
-  // state 存「整秒数」而不是时间戳：500ms 一次的 tick 里同一秒内 setState 同值会被 React 跳过，
-  // 重渲染维持在每秒一次（存 Date.now() 每次都变、等于翻倍）
-  const [elapsed, setElapsed] = useState(() =>
-    Math.max(0, Math.floor((Date.now() - t0) / 1000)),
-  );
-  useEffect(() => {
-    const id = window.setInterval(
-      () => setElapsed(Math.max(0, Math.floor((Date.now() - t0) / 1000))),
-      500,
-    );
-    return () => window.clearInterval(id);
-  }, [t0]);
-  const phase = elapsed < 3 ? "准备环境…" : "等待模型响应…";
-  return (
-    <div className="flex items-center gap-2 py-0.5 text-xs text-muted-foreground">
-      <Loader2 className="size-3.5 animate-spin text-info" />
-      <span>
-        {phase}
-        {elapsed > 0 && (
-          <span className="ml-1.5 tabular-nums">已等待 {elapsed}s</span>
-        )}
-      </span>
-    </div>
-  );
-};
-
 interface Props {
   task: Task;
   // 流式 placeholder：chat-view 维护、SDK chunk 推到这里、收到正式 assistant_message 事件清空
@@ -498,39 +385,6 @@ interface EarlierJumpResult {
 }
 
 // Virtuoso context 形状（Header 靠它拿「正在拉更早」状态、组件本身保持模块级稳定引用）
-interface StreamListContext {
-  loadingEarlier: boolean;
-  /** 上一次上拉失败：Virtuoso 不会再自动触发，顶部给手动重试 */
-  earlierFailed: boolean;
-  onRetryEarlier: () => void;
-}
-
-// 顶部「加载更早…」细行：分页请求飞行中显示；失败后换成可点的重试
-const EarlierLoadingHeader = ({ context }: { context?: StreamListContext }) => {
-  if (context?.loadingEarlier) {
-    return (
-      <div className="flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground">
-        <Loader2 className="size-3.5 animate-spin" />
-        加载更早…
-      </div>
-    );
-  }
-  if (context?.earlierFailed) {
-    return (
-      <div className="flex items-center justify-center py-2 text-xs">
-        <button
-          type="button"
-          onClick={context.onRetryEarlier}
-          className="rounded-md px-2 py-1 text-muted-foreground underline-offset-2 hover:bg-muted hover:text-foreground hover:underline"
-        >
-          加载更早失败，点击重试
-        </button>
-      </div>
-    );
-  }
-  return null;
-};
-
 const VIRTUOSO_COMPONENTS = { Header: EarlierLoadingHeader };
 
 /**
@@ -1415,15 +1269,25 @@ const EventStreamImpl = ({
           match.ownerOccurrenceIndex === currentSearchOwnerOccurrenceIndex,
       );
     };
+    const SEARCH_MUTATION_DEBOUNCE_MS = 200;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleRefresh = () => {
       if (frame) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(refresh);
     };
+    const scheduleDebouncedRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        scheduleRefresh();
+      }, SEARCH_MUTATION_DEBOUNCE_MS);
+    };
     scheduleRefresh();
-    const observer = new MutationObserver(scheduleRefresh);
+    const observer = new MutationObserver(scheduleDebouncedRefresh);
     observer.observe(root, { childList: true, subtree: true, characterData: true });
     return () => {
       observer.disconnect();
+      if (debounceTimer) clearTimeout(debounceTimer);
       if (frame) cancelAnimationFrame(frame);
       clearDomSearchHighlights(
         "flowship-event-search",
@@ -2437,4 +2301,10 @@ const EventStreamImpl = ({
   );
 };
 
-export const EventStream = memo(EventStreamImpl);
+const EventStreamWithBoundary = (props: Props) => (
+  <SectionErrorBoundary title="事件流渲染异常" resetKey={props.task.id}>
+    <EventStreamImpl {...props} />
+  </SectionErrorBoundary>
+);
+
+export const EventStream = memo(EventStreamWithBoundary);

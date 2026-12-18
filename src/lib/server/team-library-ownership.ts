@@ -23,7 +23,7 @@ export type SharedSkillOwner = {
 };
 
 const normalized = (value: string | undefined): string =>
-  (value ?? "").trim().toLocaleLowerCase();
+  (value ?? "").trim().toLowerCase();
 
 export const ownerFromGitLabIdentity = (
   identity: GitLabUploadIdentity,

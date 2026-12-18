@@ -15,6 +15,7 @@ import path from "node:path";
 import { parseFrontmatter } from "./frontmatter";
 
 import { getAppRulesDir } from "./cursor-config";
+import { writePrivateFileAtomic } from "./data-root";
 
 export interface AppRuleEntry {
   /** 文件名（不含 .mdc）、开关 / 增删按它记 */
@@ -47,13 +48,21 @@ const scanRulesDir = async (dir: string): Promise<AppRuleEntry[]> => {
   }
   const out: AppRuleEntry[] = [];
   for (const ent of entries) {
-    if (!ent.isFile() || !ent.name.toLowerCase().endsWith(".mdc")) continue;
+    if (
+      !ent.isFile() ||
+      ent.name.startsWith(".") ||
+      !ent.name.endsWith(".mdc")
+    ) {
+      continue;
+    }
+    const name = ent.name.slice(0, -4);
+    if (!isSafeRuleName(name)) continue;
     const abs = path.join(dir, ent.name);
     try {
       // gray-matter 剥掉老文件可能残留的 frontmatter、预览只看正文
       const parsed = parseFrontmatter(await fs.readFile(abs, "utf-8"));
       out.push({
-        name: path.basename(ent.name, path.extname(ent.name)),
+        name,
         absPath: abs,
         bodyPreview: firstBodyLine(parsed.content),
       });
@@ -97,10 +106,9 @@ export const writeAppRule = async (
   if (!content.trim()) return "规则内容不能为空";
   try {
     await fs.mkdir(getAppRulesDir(), { recursive: true });
-    await fs.writeFile(
+    await writePrivateFileAtomic(
       path.join(getAppRulesDir(), `${name}.mdc`),
       content,
-      "utf-8",
     );
     return null;
   } catch (err) {

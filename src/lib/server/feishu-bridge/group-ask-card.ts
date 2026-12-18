@@ -30,6 +30,8 @@ export interface GroupAskCardInput {
   questions: CardStreamAskQuestion[];
   /** 本机用户名（footer 署名，说明这个提问来自谁的 Flowship） */
   senderName: string;
+  /** 群内 @bot 触发本次提问时的发起人（传入时卡片顶部 @ 其本人） */
+  mention?: { openId: string; name: string };
 }
 
 /**
@@ -44,6 +46,14 @@ export const buildGroupAskCardJson = (
   const elements: unknown[] = [];
   // 「渲不渲按钮」与结算「删哪些按钮」共用 askRendersOptionButtons（见其注释）
   const renderButtons = askRendersOptionButtons(input.questions);
+
+  if (input.mention?.openId) {
+    elements.push({
+      tag: "markdown",
+      element_id: "md_gask_mention",
+      content: `<at id=${input.mention.openId}></at> 有问题需要确认：`,
+    });
+  }
 
   for (const q of input.questions) {
     elements.push({
@@ -76,7 +86,9 @@ export const buildGroupAskCardJson = (
   elements.push({
     tag: "markdown",
     element_id: GROUP_ASK_HINT_ELEMENT_ID,
-    content: "也可以 @机器人 直接回复文字作答（先答的算数）",
+    content: renderButtons
+      ? "也可以 @机器人 直接回复文字作答（先答的算数）"
+      : `以上共 ${input.questions.length} 个问题，请 @机器人 直接回复文字作答（先答的算数）`,
   });
   elements.push({ tag: "hr", element_id: "hr_gask_foot" });
   elements.push({

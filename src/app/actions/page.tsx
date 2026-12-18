@@ -255,7 +255,8 @@ const ActionsPanel = () => {
   // skill 全集（含关闭的自管）+ 自管目录拉一次（目录给对话创建当 cwd）
   // 不用 fetchSkills（它只返 enabled）——关闭的自管要标「skill 已关闭」而不是「缺失」
   useEffect(() => {
-    void fetch("/api/skills", { cache: "no-store" })
+    const controller = new AbortController();
+    void fetch("/api/skills", { cache: "no-store", signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const body = (await r.json()) as {
@@ -268,16 +269,19 @@ const ActionsPanel = () => {
           all.add(s.name);
           if (s.source === "app") app.add(s.name);
         }
+        if (controller.signal.aborted) return;
         setKnownSkills(all);
         setAppSkillNames(app);
       })
       .catch(() => {
+        if (controller.signal.aborted) return;
         setKnownSkills(null);
         setAppSkillNames(null);
       });
     fetchAppSkillsDir()
       .then(setAppSkillsDir)
       .catch(() => setAppSkillsDir(""));
+    return () => controller.abort();
   }, []);
 
   const handleNew = () => {

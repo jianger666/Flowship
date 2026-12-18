@@ -36,10 +36,8 @@ ship action 的目标：把当前 task 所有仓的代码改动 push 到 origin�
 
 ### 1. 读上下文
 
-- 普通流程：读最新 build artifact（必读、commit message 的依据），并按下面“有效实现来源”规则追溯。
+- 普通流程：读最新 build artifact（必读，commit message 与 MR description 的依据）；若为无代码改动 build，按「跨 action 共享规范 §8」递归追溯**有效实现来源**（找不到有效来源时不要编 MR 描述，artifact 写明「缺少有效实现来源」、等待用户处理）。
 - WK 流程：不要求存在内置 build artifact；逐仓读取 `status.yaml`、`repo-completion-report.md`、`verification.md`，结合当前 git diff / commit 作为 commit message 和 MR description 的依据。
-- 如果最新 build artifact 写了「本轮无代码改动 / 有效实现来源：沿用 build #N（`actions/N-build.md`）」：必须继续 read `actions/N-build.md`，把它作为本次 MR description / commit message 的实际代码改动来源；最新 build 只用于记录“本轮评估后不改”的决策，不足以描述业务改动。
-- 如果 #N 也是无代码改动 build，沿「有效实现来源」继续递归追溯，直到找到真正有代码改动的 build；找不到有效来源时，不要编 MR 描述，artifact 写明「缺少有效实现来源」、等待用户处理。
 - 读最新 review artifact（如有、写进 MR description）
 - 读 task.mrs[]（判断是首次 ship 还是再次 push、`task.mrs[].version` 决定本次 v2/v3）
 
@@ -68,50 +66,14 @@ ship action 的目标：把当前 task 所有仓的代码改动 push 到 origin�
 
 > 多仓时**每个仓各用一次独立 shell 调用**（每次从该仓根目录重新 `cd`）、不要在一个 shell 里连续 `cd` 多个仓——上个仓没 `cd` 回、cwd 会残留串到下个仓。
 
-对 `task.repoPaths` 里每个仓：
+对 `task.repoPaths` 里每个仓，优先直接执行内置脚本：
 
 ```bash
-cd <repoPath>
-
-# 目标分支 = 该仓测试分支（没配则 test）、不探 origin/HEAD
-TARGET=<该仓测试分支、默认 test>
-
-# 探当前 branch（普通流程由 Flowship 检出；WK 流程已按「源分支」规则确认）
-BRANCH=$(git branch --show-current)   # 不用 rev-parse --abbrev-ref：分支与标签同名时它输出 heads/xxx
-[ -n "$BRANCH" ] || { echo "[error] 当前是 detached HEAD、不在任何分支上、停止本仓 ship"; exit 1; }
-
-# fail-fast：fetch 失败必须退出（否则 diff 拿空会被误判成「无改动跳过」、本仓提测静默漏做）
-if ! git fetch origin "$TARGET" 2>&1; then
-  echo "[error] git fetch origin/$TARGET 失败、停止本仓 ship（不要当成无改动跳过）"
-  exit 1
-fi
-# ⚠️ 顺序铁则：先 commit 工作区改动、再判「相对测试分支有无改动」。build 不碰 .git、改动全停在工作区；
-#   先判会漏掉未提交改动（feature 从 master 切、无新 commit 时 committed diff 为空 → 误判「无改动」、本仓提测静默漏做）。
-if [ -n "$(git status --porcelain)" ]; then
-  git add -A
-  git commit -m "<commit msg>"   # agent 自己写 commit message、conventional commit 风格
-fi
-
-# commit 完再判断「本仓相对 test 有没有要提测的改动」（此时已含刚 commit 的 build 产出）
-CHANGES=$(git diff "origin/$TARGET...$BRANCH" --name-only)
-if [ -z "$CHANGES" ]; then
-  echo "[skip] 本仓相对 origin/$TARGET 无改动、跳过 push + MR"
-  exit 0
-fi
-
-# push 到 origin（source 与本地同名）。fail-fast：被拒（如 non-fast-forward）就停、绝不 force push、绝不 pull/merge test 进 feature、交给用户处理
-if ! git push -u origin "$BRANCH" 2>&1; then
-  echo "[error] git push 失败、停止本仓 ship（绝不 force push、绝不把 test merge 进 feature、报给用户处理）"
-  exit 1
-fi
-
-# 当前 commit hash + GitLab project path（REMOTE_URL 形如 git@gitlab.wukongedu.net:wkid/crm-web.git → 解析出 wkid/crm-web 给 submit_mr 用）
-HEAD_SHA=$(git rev-parse HEAD)
-REMOTE_URL=$(git config --get remote.origin.url)
-PROJECT_PATH=$(echo "$REMOTE_URL" | sed -E 's#^[^@]+@[^:]+:##; s#^https?://[^/]+/##; s#\.git$##')
-
-echo "[ok] TARGET=$TARGET BRANCH=$BRANCH HEAD=$HEAD_SHA PROJECT=$PROJECT_PATH"
+scripts/ship-repo-push.sh <repoPath> <TARGET> "<commit msg>"
 ```
+
+- `TARGET` = 该仓测试分支（没配则 `test`，不探 `origin/HEAD`）；`<commit msg>` 用 conventional commit 风格。脚本输出 `[skip]` 跳过本仓，`[ok] TARGET=... BRANCH=... HEAD=... PROJECT=...` 供下方 `submit_mr` 使用，`[error]` 立即停止本仓。
+- 若脚本不可用再手工按同等步骤执行，严守 4 条红线：① 用 `git branch --show-current` 确认非 detached HEAD（不用 `rev-parse --abbrev-ref`，防与同名 tag 冲突）；② `git fetch origin "$TARGET"` fail-fast（失败不得当无改动跳过）；③ **先 `git add -A && git commit` 工作区改动，再判 `git diff origin/$TARGET...$BRANCH --name-only`**（避免未提交改动被误判无改动）；④ `git push -u origin "$BRANCH"` fail-fast，绝不 force push、绝不把测试分支 merge/pull 进 feature。
 
 push 成功后、对每仓调 `submit_mr`：
 
@@ -155,7 +117,7 @@ submit_mr({
 ```bash
 cd <repoPath>
 TARGET=<该仓测试分支、默认 test>
-FEATURE=$(git branch --show-current)         # 当前 feature 分支、下面全程不动它（不用 rev-parse --abbrev-ref：分支与标签同名时它输出 heads/xxx）
+FEATURE=$(git branch --show-current)         # 当前 feature 分支、下面全程不动它
 [ -n "$FEATURE" ] || { echo "[error] 当前是 detached HEAD、不在任何分支上、停止本仓智能解冲突"; exit 1; }
 CONFLICT="${FEATURE}__conflict"
 

@@ -327,7 +327,10 @@ export const SearchDialog = ({
     el?.scrollIntoView({ block: "nearest" });
   }, [safeActiveIndex]);
 
-  const showEmpty = !loading && trimmed.length > 0 && items.length === 0;
+  // 防抖窗口（300ms）内 query 已变但 debouncedQuery 尚未追上时视为等待态，避免闪现「没有匹配结果」
+  const isPending =
+    loading || (trimmed.length > 0 && trimmed !== debouncedQuery.trim());
+  const showEmpty = !isPending && trimmed.length > 0 && items.length === 0;
 
   return (
     <>
@@ -419,7 +422,7 @@ export const SearchDialog = ({
                     </button>
                   ),
                 )}
-                {loading && (
+                {isPending && trimmed.length > 0 && (
                   <LoadingState variant="inline" className="block px-3 py-2" />
                 )}
               </>

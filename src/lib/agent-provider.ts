@@ -14,10 +14,13 @@ import type {
   ModelSelection,
 } from "@/lib/types";
 import {
+  ANTIGRAVITY_PROVIDER_ID,
+  ANTIGRAVITY_PROVIDER_LABEL,
   CURSOR_PROVIDER_ID,
   CURSOR_PROVIDER_LABEL,
   LEGACY_CUSTOM_PROVIDER_ID,
   defaultModelForProvider,
+  isAntigravityProvider,
   isCursorProvider,
 } from "@/lib/types";
 import { validateCustomBaseUrl } from "@/lib/custom-provider-url";
@@ -28,6 +31,7 @@ export interface ActiveModelCreds {
   apiKey: string;
   baseUrl?: string;
   format?: CustomProviderFormat;
+  antigravityPath?: string;
 }
 
 export const newCustomProviderId = (): string =>
@@ -84,6 +88,7 @@ export const providerDisplayName = (
   id: string,
 ): string => {
   if (isCursorProvider(id)) return CURSOR_PROVIDER_LABEL;
+  if (isAntigravityProvider(id)) return ANTIGRAVITY_PROVIDER_LABEL;
   const row = settings?.customProviders?.find((p) => p.id === id);
   return row ? customProviderDisplayName(row) : "自定义提供方";
 };
@@ -95,7 +100,7 @@ const parseOneCustom = (
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   let id = typeof o.id === "string" ? o.id.trim() : "";
-  if (!id || id === CURSOR_PROVIDER_ID || id === "custom") {
+  if (!id || id === CURSOR_PROVIDER_ID || id === ANTIGRAVITY_PROVIDER_ID || id === "custom") {
     id = fallbackId ?? newCustomProviderId();
   }
   const name = typeof o.name === "string" ? o.name.trim() : "";
@@ -152,6 +157,7 @@ export const migrateProviderSettings = (parsed: {
   }
   if (
     provider !== CURSOR_PROVIDER_ID &&
+    provider !== ANTIGRAVITY_PROVIDER_ID &&
     !list.some((p) => p.id === provider && isProviderKeepableAsDefault(p))
   ) {
     provider = CURSOR_PROVIDER_ID;
@@ -168,14 +174,14 @@ const isProviderKeepableAsDefault = (p: CustomProviderConfig): boolean =>
   isCustomProviderReady(p) || p.baseUrl.trim() !== "";
 
 /**
- * 自定义提供方「不能发请求」的具体原因（给 toast / 错误文案用）；能发（或是 Cursor / 条目不存在）→ null。
+ * 自定义提供方「不能发请求」的具体原因（给 toast / 错误文案用）；能发（或是 Cursor / Antigravity / 条目不存在）→ null。
  * 地址为空 → 「缺少自定义 Provider 接口地址」；地址写了但无效 → validateCustomBaseUrl 的原因（别说「缺少地址」，用户明明填了）。
  */
 export const customProviderNotReadyReason = (
   settings: Pick<FeAiFlowSettings, "customProviders"> | null | undefined,
   providerId: string,
 ): string | null => {
-  if (isCursorProvider(providerId)) return null;
+  if (isCursorProvider(providerId) || isAntigravityProvider(providerId)) return null;
   const cp = findCustomProvider(settings, providerId);
   if (!cp) return null;
   if (!cp.baseUrl.trim()) return "缺少自定义 Provider 接口地址";
@@ -240,12 +246,29 @@ export const isProviderSwitchLocked = (task: ProviderSwitchTaskLike): boolean =>
  */
 export const isSameProvider = (a: string, b: string): boolean => {
   if (isCursorProvider(a) && isCursorProvider(b)) return true;
+  if (isAntigravityProvider(a) && isAntigravityProvider(b)) return true;
   return a === b;
 };
 
-/** pi 会话落在 dataRoot/pi-sessions，Cursor 的 agentId 是 UUID */
+/** Antigravity 会话锚点前缀（与 Cursor 裸 UUID、pi-sessions 路径严格区分） */
+export const ANTIGRAVITY_SESSION_PREFIX = "agy:";
+/** Antigravity 尚未拿到真实 conversation_id 时的内存占位前缀（禁止落盘到 meta.json） */
+export const ANTIGRAVITY_PENDING_SESSION_PREFIX = `${ANTIGRAVITY_SESSION_PREFIX}pending-`;
+
+export const ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE =
+  "Antigravity 当前仅支持自由对话（Chat）模式：暂未桥接任务工作流所需的系统工具（submit_work / submit_mr 等），请先在任务栏切换为 Cursor 或自定义提供方后再推进";
+
+/** pi 会话落在 dataRoot/pi-sessions，Cursor 的 agentId 是裸 UUID */
 export const sessionAgentIdLooksCustom = (id: string): boolean =>
   id.includes("pi-sessions");
+
+/** Antigravity 的 agentId 统一带 `agy:` 前缀 */
+export const sessionAgentIdLooksAntigravity = (id: string): boolean =>
+  id.startsWith(ANTIGRAVITY_SESSION_PREFIX);
+
+/** 是否为尚未拿到真实 conversation_id 的 Antigravity 临时占位 ID */
+export const isPendingAntigravityAgentId = (id: string | undefined): boolean =>
+  typeof id === "string" && id.startsWith(ANTIGRAVITY_PENDING_SESSION_PREFIX);
 
 /**
  * 老任务没有 `provider` 字段时，「它用的是自定义提供方」**只剩锚点这一份证据**（pi-sessions 形态；
@@ -258,9 +281,10 @@ export const providerRestsOnAnchorOnly = (task: {
 }): boolean =>
   !task.provider?.trim() &&
   !!task.sessionAgentId &&
-  sessionAgentIdLooksCustom(task.sessionAgentId);
+  (sessionAgentIdLooksCustom(task.sessionAgentId) ||
+    sessionAgentIdLooksAntigravity(task.sessionAgentId));
 
-/** 落盘锚点能不能用这个 provider resume（跨 Cursor / 自定义必开新会话）。
+/** 落盘锚点能不能用这个 provider resume（跨 Cursor / Antigravity / 自定义必开新会话）。
  * 两条自定义之间锚点形态一样（都是 pi-sessions），分不开——切提供方时由
  * setTaskProvider 清掉 sessionAgentId，禁止拿 B 的凭据 resume A 的会话。
  */
@@ -269,15 +293,22 @@ export const sessionMatchesProvider = (
   providerId: string,
 ): boolean => {
   if (!sessionAgentId) return true;
-  return (
-    sessionAgentIdLooksCustom(sessionAgentId) === !isCursorProvider(providerId)
-  );
+  if (isAntigravityProvider(providerId)) {
+    return sessionAgentIdLooksAntigravity(sessionAgentId);
+  }
+  if (isCursorProvider(providerId)) {
+    return (
+      !sessionAgentIdLooksCustom(sessionAgentId) &&
+      !sessionAgentIdLooksAntigravity(sessionAgentId)
+    );
+  }
+  return sessionAgentIdLooksCustom(sessionAgentId);
 };
 
 /**
  * 切提供方时落到 task.model 的值。
  * 有合法 id 就换成新提供方的默认模型；没有就清空——两套模型 id 空间不同，
- * 绝不能把 Cursor 的 composer-2.5 留到 DeepSeek 上（对话里切过去会看起来像「沿用上一家」）。
+ * 绝不能把 Cursor 的 composer-2.5 留到 DeepSeek / Antigravity 上。
  */
 export const modelForProviderSwitch = (
   incoming?: ModelSelection | null,
@@ -292,7 +323,7 @@ export const modelForProviderSwitch = (
 /**
  * 本窗口该用哪个 provider：
  * - 有合法 task.provider → 用它（设置页默认改了也不劫持）
- * - 老任务没字段：pi 锚点 → 迁后的自定义，否则 cursor
+ * - 老任务没字段：agy 锚点 → antigravity；pi 锚点 → 迁后的自定义；否则 cursor
  */
 export const resolveTaskProvider = (
   task: { provider?: string; sessionAgentId?: string },
@@ -302,6 +333,7 @@ export const resolveTaskProvider = (
   const known = (id: string | undefined): AgentProviderId | null => {
     if (!id) return null;
     if (id === CURSOR_PROVIDER_ID) return CURSOR_PROVIDER_ID;
+    if (id === ANTIGRAVITY_PROVIDER_ID) return ANTIGRAVITY_PROVIDER_ID;
     if (id === "custom") {
       const legacy = list.find((p) => p.id === LEGACY_CUSTOM_PROVIDER_ID);
       if (legacy) return legacy.id;
@@ -314,6 +346,9 @@ export const resolveTaskProvider = (
   if (fromTask) return fromTask;
   // 窗口绑过、但条目已删 / 地址被清空 → 不偷列表里别的自定义
   if (task.provider) return CURSOR_PROVIDER_ID;
+  if (task.sessionAgentId && sessionAgentIdLooksAntigravity(task.sessionAgentId)) {
+    return ANTIGRAVITY_PROVIDER_ID;
+  }
   if (task.sessionAgentId && sessionAgentIdLooksCustom(task.sessionAgentId)) {
     return (
       known(LEGACY_CUSTOM_PROVIDER_ID) ??
@@ -335,7 +370,7 @@ export const isTaskProviderDangling = (
   settings: Pick<FeAiFlowSettings, "customProviders"> | null | undefined,
 ): boolean => {
   const id = task.provider;
-  if (!id || isCursorProvider(id)) return false;
+  if (!id || isCursorProvider(id) || isAntigravityProvider(id)) return false;
   const list = settings?.customProviders ?? [];
   if (id === "custom") {
     return !list.find((p) => p.id === LEGACY_CUSTOM_PROVIDER_ID) && !list.some(isCustomProviderReady);
@@ -367,11 +402,19 @@ export const countTasksBoundToProvider = (
 ): number => tasks.filter((t) => t.provider === providerId).length;
 
 export const getModelCredsForProvider = (
-  settings: Pick<FeAiFlowSettings, "apiKey" | "customProviders">,
+  settings: Pick<FeAiFlowSettings, "apiKey" | "customProviders" | "antigravityPath">,
   providerId: string,
 ): ActiveModelCreds => {
   if (isCursorProvider(providerId)) {
     return { apiKey: settings.apiKey ?? "" };
+  }
+  if (isAntigravityProvider(providerId)) {
+    return {
+      apiKey: "",
+      ...(settings.antigravityPath
+        ? { antigravityPath: settings.antigravityPath }
+        : {}),
+    };
   }
   const cp = findCustomProvider(settings, providerId);
   if (!cp?.baseUrl.trim()) return { apiKey: "" };
@@ -387,6 +430,7 @@ export const hasModelCredsForProvider = (
   providerId: string,
 ): boolean => {
   if (isCursorProvider(providerId)) return !!settings.apiKey?.trim();
+  if (isAntigravityProvider(providerId)) return true;
   const cp = findCustomProvider(settings, providerId);
   return !!cp && isCustomProviderReady(cp);
 };
@@ -448,15 +492,24 @@ export const bootArgsForTask = (
 
 export type ProviderOption = { value: string; label: string };
 
-/** 设置页 / composer 共用：Cursor SDK + 已配好的自定义（没填地址的草稿不进下拉） */
+/** 设置页 / composer 共用：Cursor SDK + Antigravity + 已配好的自定义（没填地址的草稿不进下拉） */
 export const listProviderOptions = (
   settings: Pick<FeAiFlowSettings, "customProviders">,
-): ProviderOption[] => [
-  { value: CURSOR_PROVIDER_ID, label: CURSOR_PROVIDER_LABEL },
-  ...(settings.customProviders ?? [])
-    .filter(isCustomProviderReady)
-    .map((p) => ({
-      value: p.id,
-      label: customProviderDisplayName(p),
-    })),
-];
+  opts?: { excludeAntigravity?: boolean; keepProviderId?: string },
+): ProviderOption[] => {
+  const includeAntigravity =
+    !opts?.excludeAntigravity ||
+    isAntigravityProvider(opts.keepProviderId ?? "");
+  return [
+    { value: CURSOR_PROVIDER_ID, label: CURSOR_PROVIDER_LABEL },
+    ...(includeAntigravity
+      ? [{ value: ANTIGRAVITY_PROVIDER_ID, label: ANTIGRAVITY_PROVIDER_LABEL }]
+      : []),
+    ...(settings.customProviders ?? [])
+      .filter(isCustomProviderReady)
+      .map((p) => ({
+        value: p.id,
+        label: customProviderDisplayName(p),
+      })),
+  ];
+};

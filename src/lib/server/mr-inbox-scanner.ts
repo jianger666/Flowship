@@ -242,6 +242,10 @@ const getGlobalState = (): MrInboxGlobalState => {
   return state;
 };
 
+/** 统一 MR URL 归一化口径（优先使用 canonicalUrl，无法解析时回退原值） */
+const normalizeMrUrl = (url: string): string =>
+  parseGitlabMrUrl(url)?.canonicalUrl ?? url;
+
 /** 清掉 Map 里超过 TTL 的旧条目（写入 / 套用前各跑一次） */
 const pruneOldMutations = (map: Map<string, number>, now: number): void => {
   for (const [key, at] of map) {
@@ -264,15 +268,17 @@ const applyRecentMutations = (
   const { mergedMrUrls, removedBugUrls } = state.recentMutations;
   if (mergedMrUrls.size === 0 && removedBugUrls.size === 0) return result;
 
+  const isMrMerged = (url: string): boolean =>
+    mergedMrUrls.has(normalizeMrUrl(url)) || mergedMrUrls.has(url);
   const stripMergedMr = (it: BugInboxItem): BugInboxItem => {
-    if (!it.mrUrl || !mergedMrUrls.has(it.mrUrl)) return it;
+    if (!it.mrUrl || !isMrMerged(it.mrUrl)) return it;
     return stripBugMrFields(it);
   };
   const keepBug = (it: BugInboxItem): boolean => !removedBugUrls.has(it.bugUrl);
 
   return {
     ...result,
-    pendingMr: result.pendingMr.filter((it) => !mergedMrUrls.has(it.mrUrl)),
+    pendingMr: result.pendingMr.filter((it) => !isMrMerged(it.mrUrl)),
     myBugs: result.myBugs.filter(keepBug).map(stripMergedMr),
     pendingRegression: result.pendingRegression
       .filter(keepBug)
@@ -320,9 +326,10 @@ export const getMrInbox = async (
 export const removeMrFromInboxCache = (mrUrl: string): void => {
   const state = getGlobalState();
   const now = Date.now();
+  const normalized = normalizeMrUrl(mrUrl);
   pruneOldMutations(state.recentMutations.mergedMrUrls, now);
   pruneOldMutations(state.recentMutations.removedBugUrls, now);
-  state.recentMutations.mergedMrUrls.set(mrUrl, now);
+  state.recentMutations.mergedMrUrls.set(normalized, now);
 
   if (!state.cache || state.cache.result.status !== "ok") return;
   const r = state.cache.result;
@@ -330,7 +337,9 @@ export const removeMrFromInboxCache = (mrUrl: string): void => {
     at: state.cache.at,
     result: {
       ...r,
-      pendingMr: r.pendingMr.filter((it) => it.mrUrl !== mrUrl),
+      pendingMr: r.pendingMr.filter(
+        (it) => normalizeMrUrl(it.mrUrl) !== normalized,
+      ),
     },
   };
 };
@@ -343,14 +352,15 @@ export const removeMrFromInboxCache = (mrUrl: string): void => {
 export const markBugMrMergedInCache = (mrUrl: string): void => {
   const state = getGlobalState();
   const now = Date.now();
+  const normalized = normalizeMrUrl(mrUrl);
   pruneOldMutations(state.recentMutations.mergedMrUrls, now);
   pruneOldMutations(state.recentMutations.removedBugUrls, now);
-  state.recentMutations.mergedMrUrls.set(mrUrl, now);
+  state.recentMutations.mergedMrUrls.set(normalized, now);
 
   if (!state.cache || state.cache.result.status !== "ok") return;
   const r = state.cache.result;
   const clearMr = (it: BugInboxItem): BugInboxItem => {
-    if (it.mrUrl !== mrUrl) return it;
+    if (!it.mrUrl || normalizeMrUrl(it.mrUrl) !== normalized) return it;
     return stripBugMrFields(it);
   };
   state.cache = {
@@ -390,6 +400,7 @@ export const removeBugFromInboxCache = (bugUrl: string): void => {
  */
 export const clearRecentMutation = (url: string): void => {
   const state = getGlobalState();
+  state.recentMutations.mergedMrUrls.delete(normalizeMrUrl(url));
   state.recentMutations.mergedMrUrls.delete(url);
   state.recentMutations.removedBugUrls.delete(url);
 };
@@ -749,28 +760,30 @@ const enrichPendingRegressionWithMr = async (
         const mrUrl = pickLatestMrUrlFromComments(comments);
         if (!mrUrl) return bug;
 
+        const parsed = parseGitlabMrUrl(mrUrl);
+        const normalizedUrl = parsed?.canonicalUrl ?? mrUrl;
+
         if (!gitToken) {
-          return { ...bug, mrUrl, mr: null };
+          return { ...bug, mrUrl: normalizedUrl, mr: null };
         }
 
-        const parsed = parseGitlabMrUrl(mrUrl);
         if (!parsed) {
-          return { ...bug, mrUrl, mr: null, mrError: "MR URL 无法解析" };
+          return { ...bug, mrUrl: normalizedUrl, mr: null, mrError: "MR URL 无法解析" };
         }
         // host 不在 allowlist：仅展示纯链接，绝不带 PAT 出站
         if (!shouldAttachGitlabToken(parsed.host, allowedHosts)) {
-          return { ...bug, mrUrl, mr: null };
+          return { ...bug, mrUrl: normalizedUrl, mr: null };
         }
         const r = await getMRWithHostAllowlist({
-          mrUrl,
+          mrUrl: normalizedUrl,
           gitToken,
           allowedHosts,
         });
         if (!r.ok) {
           if ("skipped" in r && r.skipped) {
-            return { ...bug, mrUrl, mr: null };
+            return { ...bug, mrUrl: normalizedUrl, mr: null };
           }
-          return { ...bug, mrUrl, mr: null, mrError: r.error };
+          return { ...bug, mrUrl: normalizedUrl, mr: null, mrError: r.error };
         }
         // 已合 / 已关：当作无关联（按钮不出现），与 scanPendingMr 滤法一致
         if (r.state === "merged" || r.state === "closed") return bug;
@@ -785,8 +798,10 @@ const enrichPendingRegressionWithMr = async (
           mergeable: r.mergeable,
           ...(r.headSha ? { headSha: r.headSha } : {}),
         };
-        return { ...bug, mrUrl: parsed.canonicalUrl, mr };
+        return { ...bug, mrUrl: normalizedUrl, mr };
       } catch (err) {
+        recordFailure(ctx, "comments", `bug ${bug.workItemId} 关联 MR 评论拉取失败`);
+        ctx.workItemIds.add(bug.workItemId);
         console.warn(
           `[mr-inbox] bug ${bug.workItemId} 关联 MR 失败、跳过:`,
           err instanceof Error ? err.message : err,

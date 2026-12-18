@@ -30,10 +30,11 @@ import {
   resolveTaskProvider,
 } from "@/lib/agent-provider";
 import { withoutHiddenModelSelection } from "@/lib/model-params";
-import { isCursorProvider } from "@/lib/types";
+import { isAntigravityProvider, isCursorProvider } from "@/lib/types";
 
 import { CURSOR_SUBAGENT_TOOL_NAME } from "@/lib/cursor-subagent-display";
 
+import type { AntigravityAgentInput } from "./antigravity-agent-backend";
 import {
   createCursorSubagentLinkForSession,
   withNativeTaskDisabled,
@@ -56,6 +57,7 @@ export type CustomProviderFormat = "auto" | "openai" | "anthropic";
 
 export type BackendCreds =
   | { kind: "cursor"; apiKey: string }
+  | { kind: "antigravity"; binaryPath?: string }
   | {
       kind: "custom";
       apiKey: string;
@@ -99,6 +101,8 @@ export type AgentCreateInput = CursorCreateInput & {
    * 不下发给 SDK（见 git-token-env.ts 头部）。
    */
   omitGitToken?: boolean;
+  /** 异步分配真实会话 ID 的后端（如 Antigravity）在拿到真实 ID 后回调 */
+  onAgentIdResolved?: (agentId: string) => void;
 };
 export type AgentResumeInput = NonNullable<CursorResumeInput> & {
   providerId?: string;
@@ -125,6 +129,7 @@ type FacadeExtras = {
   taskId?: string;
   backgroundSubagents?: boolean;
   omitGitToken?: boolean;
+  onAgentIdResolved?: (agentId: string) => void;
 };
 
 /**
@@ -146,6 +151,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
   taskId?: string;
   backgroundSubagents?: boolean;
   omitGitToken?: boolean;
+  onAgentIdResolved?: (agentId: string) => void;
   rest: Omit<
     T,
     | "providerId"
@@ -155,6 +161,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
     | "taskId"
     | "backgroundSubagents"
     | "omitGitToken"
+    | "onAgentIdResolved"
   >;
 } => {
   const {
@@ -165,6 +172,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
     taskId,
     backgroundSubagents,
     omitGitToken,
+    onAgentIdResolved,
     ...rest
   } = input;
   return {
@@ -175,6 +183,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
     taskId,
     backgroundSubagents,
     omitGitToken,
+    onAgentIdResolved,
     rest,
   };
 };
@@ -262,9 +271,12 @@ const stripHiddenModelParams = <
 
 /** pi 只在自定义分支动态加载，cursor 路径不拖进 webpack server bundle */
 const loadCustomBackend = () => import("./custom-agent-backend");
+/** Antigravity CLI 后端按需加载，不用不占启动开销 */
+const loadAntigravityBackend = () => import("./antigravity-agent-backend");
 
 /**
  * 解析本窗口的 agent 后端凭据：
+ * - providerId 指向 antigravity → antigravity（本地 agy CLI + Google 登录态）
  * - providerId 指向一条自定义（含地址被清空）→ custom，空地址让后面失败
  * - 已删的 id / cursor → cursor（用调用方传的 apiKey）
  */
@@ -285,6 +297,16 @@ export const resolveBackendCreds = async (
     { provider: providerId, sessionAgentId },
     settings,
   );
+  if (isAntigravityProvider(id)) {
+    const binaryPath =
+      typeof raw?.antigravityPath === "string" && raw.antigravityPath.trim()
+        ? raw.antigravityPath.trim()
+        : undefined;
+    return {
+      kind: "antigravity",
+      ...(binaryPath ? { binaryPath } : {}),
+    };
+  }
   if (!isCursorProvider(id)) {
     const cp = findCustomProvider(settings, id);
     // 明确是自定义就不要 silently 掉回 Cursor（空地址让后面失败，避免跑错后端）
@@ -347,6 +369,7 @@ export const Agent = {
       taskId,
       backgroundSubagents,
       omitGitToken,
+      onAgentIdResolved,
       rest,
     } = stripFacadeExtras(input);
     const creds = await resolveBackendCreds(rest.apiKey ?? "", providerId);
@@ -356,6 +379,16 @@ export const Agent = {
     // readOnly 时不挂系统 customTools（submit_work 等能落盘）：Cursor 的 tools 白名单
     // 只管内置工具，customTools 走 "mcp" 族——默认按管不住处理，和 pi 对齐（双收敛）。
     const effectiveCallerToken = readOnly ? undefined : callerToken;
+    if (creds.kind === "antigravity") {
+      const { createAntigravityAgent } = await loadAntigravityBackend();
+      return createAntigravityAgent({
+        ...sanitized,
+        ...(creds.binaryPath ? { binaryPath: creds.binaryPath } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(omitGitToken ? { omitGitToken: true } : {}),
+        ...(onAgentIdResolved ? { onAgentIdResolved } : {}),
+      } as AntigravityAgentInput) as unknown as AgentInstance;
+    }
     if (creds.kind === "custom") {
       const { createCustomAgent } = await loadCustomBackend();
       return createCustomAgent({
@@ -407,6 +440,15 @@ export const Agent = {
     );
     // 同 create：readOnly 不挂系统 customTools（双收敛）。
     const effectiveCallerToken = readOnly ? undefined : callerToken;
+    if (creds.kind === "antigravity") {
+      const { resumeAntigravityAgent } = await loadAntigravityBackend();
+      return resumeAntigravityAgent(agentId, {
+        ...sanitized,
+        ...(creds.binaryPath ? { binaryPath: creds.binaryPath } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(omitGitToken ? { omitGitToken: true } : {}),
+      } as AntigravityAgentInput) as unknown as AgentInstance;
+    }
     if (creds.kind === "custom") {
       const { resumeCustomAgent } = await loadCustomBackend();
       return resumeCustomAgent(agentId, {
@@ -442,6 +484,15 @@ export const Agent = {
     const { providerId, rest } = stripFacadeExtras(input);
     const creds = await resolveBackendCreds(rest.apiKey ?? "", providerId);
     const sanitized = stripHiddenModelParams(rest);
+    if (creds.kind === "antigravity") {
+      const { promptOnceAntigravity } = await loadAntigravityBackend();
+      return promptOnceAntigravity(prompt, {
+        ...sanitized,
+        ...(creds.binaryPath ? { binaryPath: creds.binaryPath } : {}),
+      } as AntigravityAgentInput) as unknown as Awaited<
+        ReturnType<typeof CursorAgent.prompt>
+      >;
+    }
     if (creds.kind === "custom") {
       const { promptOnceCustom } = await loadCustomBackend();
       return promptOnceCustom(prompt, {

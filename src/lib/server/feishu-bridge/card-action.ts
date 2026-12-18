@@ -129,24 +129,22 @@ export const normalizeCardActionEvent = (
       ? (nested.context as Record<string, unknown>)
       : null;
 
-  // operator
-  let operatorOpenId = "";
-  if (typeof o.operator_id === "string") operatorOpenId = o.operator_id;
-  else if (typeof o.operatorOpenId === "string") operatorOpenId = o.operatorOpenId;
-  else {
-    const op =
-      (o.operator && typeof o.operator === "object"
-        ? (o.operator as Record<string, unknown>)
-        : null) ||
-      (nested?.operator && typeof nested.operator === "object"
-        ? (nested.operator as Record<string, unknown>)
-        : null);
-    if (op) {
-      if (typeof op.open_id === "string") operatorOpenId = op.open_id;
-      else if (typeof op.operator_id === "string") operatorOpenId = op.operator_id;
-      else if (typeof op.user_id === "string") operatorOpenId = op.user_id;
-    }
-  }
+  // operator（与下方 messageId/chatId 同口径走 firstString，防空串 operator_id 短路跳过嵌套 operator.open_id）
+  const op =
+    (o.operator && typeof o.operator === "object"
+      ? (o.operator as Record<string, unknown>)
+      : null) ||
+    (nested?.operator && typeof nested.operator === "object"
+      ? (nested.operator as Record<string, unknown>)
+      : null);
+  const operatorOpenId =
+    firstString(
+      o.operator_id,
+      o.operatorOpenId,
+      op?.open_id,
+      op?.operator_id,
+      op?.user_id,
+    ) ?? "";
 
   // message_id
   const messageId =
@@ -680,13 +678,21 @@ const handleAskAction = async (
  * 认领放在 handleRetryAction 入口、同步完成（JS 单线程：检查 + 登记之间没有 await），不依赖 patch 成不成功。
  * 进程内内存态足够：这是秒级的连点 / 重投竞态，跨重启的老卡再点一次本就该能重试。
  */
-const retryClaims = new Map<string, number>();
+const CARD_ACTION_RETRY_CLAIMS_KEY = "__flowshipFeishuCardActionRetryClaimsV1__";
+const getRetryClaims = (): Map<string, number> => {
+  const g = globalThis as unknown as Record<string, Map<string, number> | undefined>;
+  if (!g[CARD_ACTION_RETRY_CLAIMS_KEY]) {
+    g[CARD_ACTION_RETRY_CLAIMS_KEY] = new Map<string, number>();
+  }
+  return g[CARD_ACTION_RETRY_CLAIMS_KEY]!;
+};
 /** 认领时效：窗内同一张卡的重复点击一律吞掉；过期放行（按钮 patch 失败仍留着时用户能再点，不会永久锁死） */
 const RETRY_CLAIM_TTL_MS = 5 * 60_000;
 const RETRY_CLAIMS_MAX = 500;
 
 /** 认领；已被认领（且未过期）返回 false */
 const claimRetry = (key: string): boolean => {
+  const retryClaims = getRetryClaims();
   const now = Date.now();
   const at = retryClaims.get(key);
   if (at !== undefined && now - at <= RETRY_CLAIM_TTL_MS) return false;
@@ -758,7 +764,7 @@ const handleRetryAction = async (
       }
       console.warn(`${LOG} retry inject 失败 task=${value.taskId}: ${errText}`);
       // 没发出去：释放认领，用户再点一次还能重试（别让一次失败的尝试把这张卡永久锁死）
-      retryClaims.delete(claimKey);
+      getRetryClaims().delete(claimKey);
       try {
         const bot = await getBotAppInfo();
         await sendTextMessage(
@@ -770,7 +776,7 @@ const handleRetryAction = async (
       }
     }
   } catch (err) {
-    retryClaims.delete(claimKey);
+    getRetryClaims().delete(claimKey);
     warnLark("handleChatReplyInject(retry)", err);
   }
 };
@@ -816,6 +822,7 @@ const handleEndChatAction = async (
   value: EndChatValue,
   messageId: string,
 ): Promise<void> => {
+  if (!claimRetry(`end_chat:${messageId}:${value.taskId}`)) return;
   const title = await endOneChat(value.taskId);
   // 清理卡出卡时以 taskId 空串记了 card-map——按 messageId 反查 cardId
   const cardId = await resolveCardId(messageId);
@@ -850,6 +857,7 @@ const handleEndChatAction = async (
 
 /** 「全部结束」：点击时重算活跃集合逐个出局，整卡换成「已全部结束（N 个）」 */
 const handleEndAllAction = async (messageId: string): Promise<void> => {
+  if (messageId && !claimRetry(`end_all:${messageId}`)) return;
   // 不吃卡片快照：出卡后可能又有新对话活跃，以点击时口径为准
   const active = await listActiveChatTasks();
   for (const t of active) {
@@ -982,13 +990,19 @@ const handleGroupAskAction = async (
     kind: "question",
     channel: "owner",
   });
-  const result = await injectPendingAskText(
-    value.taskId,
-    opt.label,
-    bootArgs,
-    undefined,
-    { answeredBy, ...(operatorIsOwner ? {} : { foreignContent: true as const }) },
-  );
+  let result: Awaited<ReturnType<typeof injectPendingAskText>>;
+  try {
+    result = await injectPendingAskText(
+      value.taskId,
+      opt.label,
+      bootArgs,
+      undefined,
+      { answeredBy, ...(operatorIsOwner ? {} : { foreignContent: true as const }) },
+    );
+  } catch (err) {
+    restoreGroupReply(value.taskId, replyHandle);
+    throw err;
+  }
   if (!result.ok) {
     // 没送进去就别挂着登记——否则下一轮无关的 done 会把结果误发进群
     restoreGroupReply(value.taskId, replyHandle);
@@ -1177,5 +1191,5 @@ export const __resetCardActionRegistrationForTest = (): void => {
   const g = globalThis as unknown as Record<string, boolean | undefined>;
   g[CARD_ACTION_REG_KEY] = false;
   registerCardActionHandler(null);
-  retryClaims.clear();
+  getRetryClaims().clear();
 };

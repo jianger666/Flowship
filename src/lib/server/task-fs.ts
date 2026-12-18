@@ -37,6 +37,9 @@
  * - 本文件保留：boot recovery + 公开 CRUD（list / get / create / delete）+ 各类 meta patch API
  */
 
+import { LruTtlMap } from "./lru-ttl-map";
+import { createLogger } from "./logger";
+import { invokeCloseTaskSession } from "./runner-shared";
 import { accessSync, readFileSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
@@ -66,11 +69,14 @@ import { settleActiveTime } from "@/lib/action-active-time";
 import { normalizeReqId } from "@/lib/req-id";
 import { mrTargetBranchOf } from "@/lib/task-display";
 import {
+  ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE,
   modelForProviderSwitch,
   isProviderSwitchLocked,
   providerRestsOnAnchorOnly,
+  sessionAgentIdLooksAntigravity,
   sessionAgentIdLooksCustom,
 } from "@/lib/agent-provider";
+import { ANTIGRAVITY_PROVIDER_ID, isAntigravityProvider } from "@/lib/types";
 import { stampActionsProviderForSwitch, LEGACY_UNKNOWN_PROVIDER } from "@/lib/task-model";
 import {
   cleanupOrphanTaskWorktrees,
@@ -148,6 +154,8 @@ import {
 } from "./task-fs-core";
 import { failpoint } from "./failpoints";
 import { readEventsOutline, type OutlineResult } from "./events-outline";
+
+const log = createLogger("task-fs");
 
 /** 终态 task 上任何旧链的 action/runStatus 条件写都非法（finalize 走裸 set） */
 const isTerminalRepoStatus = (repoStatus: RepoStatus): boolean =>
@@ -841,7 +849,7 @@ const recoverDeletionJournals = async (): Promise<void> => {
           `[task-fs] journal 清扫: refs/manifest 仍 pending、下次再试 id=${taskId}`,
         );
       } else {
-        console.log(`[task-fs] journal 清扫: 已完成 id=${taskId}`);
+        log.info(`journal 清扫: 已完成 id=${taskId}`);
       }
     } catch (err) {
       console.warn(
@@ -910,7 +918,7 @@ const cleanupTombstonedTaskDirs = async (): Promise<void> => {
       if (tomb.kind === "absent") continue;
       // journal 路径已在 recoverDeletionJournals 处理过则目录应已消失；残留 = 无 journal 遗留
       await recoverDeletedTaskArtifacts(name);
-      console.log(`[task-fs] tombstone 清扫: 已删 id=${name}`);
+      log.info(`tombstone 清扫: 已删 id=${name}`);
     } catch (err) {
       console.warn(
         `[task-fs] tombstone 清扫失败（下次启动再试）id=${name}`,
@@ -1081,7 +1089,7 @@ const retryRecoverOneTask = (id: string, bootAt: number): Promise<boolean> =>
     // 本进程 boot 之后又被写过 = run 已在本进程里启动，不是上个进程留下的僵尸，别误杀
     if (raw.updatedAt >= bootAt) return true;
     const ok = await markZombieTaskError(id, raw);
-    if (ok) console.log(`[task-fs] boot recovery 重试：已把僵尸 task 标为 error id=${id}`);
+    if (ok) log.info(`boot recovery 重试：已把僵尸 task 标为 error id=${id}`);
     return ok;
   });
 
@@ -1146,7 +1154,7 @@ const scheduleLegacyToolOutputMigration = (ids: string[]): void => {
     .then((m) => m.migrateLegacyToolOutputs(ids))
     .then((r) => {
       if (r.filesRewritten > 0) {
-        console.log(`[task-fs] 旧 tool-output 脱敏迁移：检查 ${r.filesChecked} 个文件、改写 ${r.filesRewritten} 个${r.budgetExhausted ? "（预算用完、其余下次启动继续）" : ""}`);
+        log.info(`旧 tool-output 脱敏迁移：检查 ${r.filesChecked} 个文件、改写 ${r.filesRewritten} 个${r.budgetExhausted ? "（预算用完、其余下次启动继续）" : ""}`);
       }
     })
     .catch((err) => console.warn("[task-fs] 旧 tool-output 脱敏迁移失败（已吞）：", err));
@@ -1192,9 +1200,7 @@ const runBootRecovery = async (): Promise<void> => {
   }
 
   if (recovered > 0) {
-    console.log(
-      `[task-fs] boot recovery: 标记 ${recovered} 个僵尸 task 的 runStatus 为 error`,
-    );
+    log.info(`boot recovery: 标记 ${recovered} 个僵尸 task 的 runStatus 为 error`);
   }
 
   // V0.10：清孤儿 worktree（task 被删 / 终结但清理没跑成的残留）、best-effort 不抛
@@ -1900,6 +1906,7 @@ export const deleteTask = async (id: string, report?: DeleteWorktreeReport): Pro
     await failpoint("deleteTask.beforeRm");
     // maxRetries：防「迟到的 events.jsonl 写入」跟递归删除撞车（ENOTEMPTY/EBUSY 短暂重试即过）
     try {
+      lastMetaTouchAt.delete(id);
       await fs.rm(dir, {
         recursive: true,
         force: true,
@@ -1941,7 +1948,10 @@ export const deleteTask = async (id: string, report?: DeleteWorktreeReport): Pro
 // 都整写 meta.json + hydrateTask（全量重读 events.jsonl）是 O(N²) 写放大。updatedAt
 // 只影响列表排序、5s 粒度足够。
 const META_TOUCH_INTERVAL_MS = 5_000;
-const lastMetaTouchAt = new Map<string, number>();
+const LAST_META_TOUCH_MAX_ENTRIES = 2_000;
+const lastMetaTouchAt = new LruTtlMap<string, number>({
+  maxEntries: LAST_META_TOUCH_MAX_ENTRIES,
+});
 
 /**
  * 追加一条事件（V0.6.27 重写：轻量路径、返回写入的 event 而不是整个 Task）
@@ -2927,6 +2937,9 @@ export const setTaskProvider = async (
   withTaskLock(id, async () => {
     const meta = await readMetaV06(id);
     if (!meta) return null;
+    if (meta.mode === "task" && isAntigravityProvider(provider)) {
+      throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
+    }
     // 硬约束 1：running 中禁止切（前端 disabled/latch 只是体验，后端必须再判）。
     if (meta.runStatus === "running") {
       throw new Error("正在运行中，不能切换提供方");
@@ -2949,14 +2962,20 @@ export const setTaskProvider = async (
     // prev 缺省 cursor：从没定过提供方的老任务按旧口径（展示层 resolveTaskProvider 同口径）。
     // 补戳的 prev 则分三种（见 LEGACY_UNKNOWN_PROVIDER）：已知旧家用旧家；
     // 未知旧家看会话锚点——pi-sessions 形态说明跑过自定义，猜 cursor 会在切回时反向 400，
-    // 改打哨兵（任何新家都跳过、回退新家默认）；无锚点则是 cursor 时代的老任务，猜 cursor 是事实。
+    // 改打哨兵（任何新家都跳过、回退新家默认）；agy: 形态归 Antigravity；无锚点则是 cursor 时代的老任务。
     const prevKnown = meta.provider?.trim() || null;
-    const prev = prevKnown ?? "cursor";
+    const prev =
+      prevKnown ??
+      (meta.sessionAgentId && sessionAgentIdLooksAntigravity(meta.sessionAgentId)
+        ? ANTIGRAVITY_PROVIDER_ID
+        : "cursor");
     const stampPrev =
       prevKnown ??
-      (meta.sessionAgentId && sessionAgentIdLooksCustom(meta.sessionAgentId)
-        ? LEGACY_UNKNOWN_PROVIDER
-        : "cursor");
+      (meta.sessionAgentId && sessionAgentIdLooksAntigravity(meta.sessionAgentId)
+        ? ANTIGRAVITY_PROVIDER_ID
+        : meta.sessionAgentId && sessionAgentIdLooksCustom(meta.sessionAgentId)
+          ? LEGACY_UNKNOWN_PROVIDER
+          : "cursor");
     meta.provider = provider;
     const nextModel = modelForProviderSwitch(model);
     if (prev !== provider) {
@@ -2968,16 +2987,11 @@ export const setTaskProvider = async (
       // 切提供方必须丢掉旧会话，下一轮 Agent.create，禁止 resume 到别人的 HTTP 上。
       meta.sessionAgentId = undefined;
       // 内存旧会话也在（空闲常驻），光清落盘锚点不够：下轮勾着「续用」会直接往旧会话 send。
-      // 这里同步关掉（动态 import 避开 task-fs↔task-runner 静态循环）；
+      // 通过 runner-shared 的注册表同步关掉（打破 task-fs ↔ task-runner 循环依赖）；
       // 用默认 reap（带孤儿进程二次扫）：切家后没有马上 fork，新会话是用户下次推进/发消息才起，
       // 不存在“误杀新 shell”的窗口；旧会话的子 shell 孤儿必须现在收，否则漏到 boot 孤儿扫描才清。
       // advance 的复用防线（比对会话 providerId）是第二道，专防没走这里的老会话。
-      try {
-        const { closeTaskSession } = await import("./task-runner");
-        closeTaskSession(id, undefined);
-      } catch {
-        /* 内存本就没会话时啥也不干，下轮本来就是 fresh */
-      }
+      invokeCloseTaskSession(id, undefined);
       // 模型跟新提供方走：没配默认就清空，不能留上一家的 id
       meta.model = nextModel;
     } else if (nextModel) {

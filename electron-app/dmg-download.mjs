@@ -10,8 +10,8 @@
  * pipeline 把「响应体 → 进度统计 → 目的流」串成一条链：任一端出错（写盘失败 / 网络断流 / 进度回调抛错）都会 reject，
  * 并销毁链上所有流（含目的流、取消响应体），背压也由它负责。
  *
- * 取消路径：目前没有（UI 没有取消按钮；退出 App = 进程终止，半截 dmg 由启动清扫兜底，见 main.js「启动清扫」）。
- * 将来要加取消按钮时，给 pipeline 传 `{ signal }` 即可，不用改下面的结构。
+ * 取消与超时路径：支持通过 `signal`（外部中止）及 `idleTimeoutMs`（流式读取空闲超时，每收到一块数据自动重置）
+ * 中止 `pipeline`，并通过 `onIdleTimeout` 联动中止外层 fetch 的 `AbortController`，避免半死连接长期挂死单飞锁。
  */
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -36,9 +36,24 @@ const cancelBody = async (body) => {
  * @param {(dest: string) => import("node:stream").Writable} p.createWriteStream 可注入（主进程传 node:fs 的）
  * @param {(received: number) => void} [p.onProgress] 每收到一块之后调用，参数是**累计**字节数。
  *   它抛出的异常算下载失败（与改前 for-await 里抛出同语义）——进度回调该自己兜好展示层的异常。
+ * @param {AbortSignal} [p.signal] 可选外部中止信号（如调用方 AbortController）
+ * @param {number} [p.idleTimeoutMs] 可选空闲超时（毫秒）：超过该时长未收到任何 chunk 时中止流并 reject；每收到一块重置
+ * @param {(err: Error) => void} [p.onIdleTimeout] 空闲超时触发时的回调（用于联动 abort 外层 fetch）
  * @returns {Promise<number>} 实际写出的字节数（完整性校验——对比 content-length——由调用方做）
  */
-export const streamResponseToFile = async ({ body, dest, createWriteStream, onProgress }) => {
+export const streamResponseToFile = async ({
+  body,
+  dest,
+  createWriteStream,
+  onProgress,
+  signal,
+  idleTimeoutMs,
+  onIdleTimeout,
+}) => {
+  if (signal?.aborted) {
+    await cancelBody(body);
+    throw signal.reason instanceof Error ? signal.reason : new Error("下载已中止");
+  }
   let ws;
   try {
     ws = createWriteStream(dest);
@@ -46,9 +61,47 @@ export const streamResponseToFile = async ({ body, dest, createWriteStream, onPr
     await cancelBody(body);
     throw err;
   }
+
+  const hasIdleTimeout = typeof idleTimeoutMs === "number" && idleTimeoutMs > 0;
+  const idleController = hasIdleTimeout ? new AbortController() : null;
+  let idleTimer = null;
+  let idleErr = null;
+
+  const onExternalAbort = () => {
+    idleController?.abort(signal.reason);
+  };
+  if (idleController && signal) {
+    if (signal.aborted) {
+      idleController.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const armIdleTimer = () => {
+    if (!idleController) return;
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      idleErr = new Error(`下载空闲超时（超过 ${idleTimeoutMs}ms 无数据）`);
+      try {
+        onIdleTimeout?.(idleErr);
+      } catch {
+        /* 回调异常不能阻断中止 */
+      }
+      idleController.abort(idleErr);
+    }, idleTimeoutMs);
+  };
+
   let received = 0;
   const counter = new Transform({
     transform(chunk, _enc, cb) {
+      armIdleTimer();
       received += chunk.length;
       try {
         onProgress?.(received);
@@ -60,6 +113,23 @@ export const streamResponseToFile = async ({ body, dest, createWriteStream, onPr
     },
   });
   const source = isWebStream(body) ? Readable.fromWeb(body) : Readable.from(body);
-  await pipeline(source, counter, ws);
-  return received;
+  const effectiveSignal = idleController ? idleController.signal : signal;
+  armIdleTimer();
+  try {
+    if (effectiveSignal) {
+      await pipeline(source, counter, ws, { signal: effectiveSignal });
+    } else {
+      await pipeline(source, counter, ws);
+    }
+    return received;
+  } catch (err) {
+    if (idleErr) throw idleErr;
+    if (signal?.aborted && signal.reason instanceof Error) throw signal.reason;
+    throw err;
+  } finally {
+    clearIdleTimer();
+    if (idleController && signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 };

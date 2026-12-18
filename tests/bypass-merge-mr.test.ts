@@ -26,6 +26,7 @@ vi.mock("@/lib/server/gitlab-client", () => ({
 vi.mock("@/lib/server/submit-mr-guard", async (importOriginal) => ({
   ...((await importOriginal()) as Record<string, unknown>),
   deriveHostFromRepo: vi.fn(async () => "gitlab.corp.com"),
+  deriveProjectPathFromRepo: vi.fn(async () => "fe/shop"),
 }));
 
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-bypass-merge-"));

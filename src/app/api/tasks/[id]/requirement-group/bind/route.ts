@@ -115,7 +115,11 @@ export const POST = async (req: Request, { params }: Ctx) => {
 
   let body: PostBody;
   try {
-    body = (await req.json()) as PostBody;
+    const raw: unknown = await req.json();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return errorResponse("请求体必须是 JSON 对象", 400);
+    }
+    body = raw as PostBody;
   } catch {
     return errorResponse("body 不是合法 JSON");
   }

@@ -16,10 +16,12 @@ import {
   patchSettingsFile,
   putSettingsFile,
   readSettingsFile,
+  readSettingsSnapshot,
   validateCustomProvidersInput,
   validateNewRepoPaths,
   validateSettingsPatch,
   validateSettingsPayload,
+  withSettingsWriteLock,
 } from "@/lib/server/settings-fs";
 import { DEFAULT_MEEGLE_PROJECT } from "@/lib/types";
 
@@ -54,11 +56,13 @@ type WriteOutcome = Awaited<ReturnType<typeof putSettingsFile>>;
 
 /**
  * 这次要写的 repos 里「新加的」UNC / WSL / 非本机磁盘路径 → 400 文案（第五轮 Q4-01 服务端兜底；盘上已有的旧条目放行）。
- * 读盘失败 / 没有配置文件时按「全是新增」处理——反正后面的写入也会因 unreadable 被拒。
+ * 盘上损坏（status === "error"）时放行给后续 putSettingsFile / patchSettingsFile 统一返回 500 settings_unreadable，
+ * 避免因无法读出旧 repos 而误把遗留 UNC 路径当新增拦截成 400。
  */
 const rejectNewNonLocalRepos = async (incomingRepos: unknown): Promise<string | null> => {
   if (!Array.isArray(incomingRepos)) return null;
   const current = await readSettingsFile();
+  if (current.status === "error") return null;
   return validateNewRepoPaths(
     incomingRepos,
     current.status === "ok" ? current.settings.repos : undefined,
@@ -120,12 +124,18 @@ const finishWrite = async (
       err instanceof Error ? err.message : err,
     );
   }
-  // 公司环境：同步到 company-env.json（skill 固定路径读取；SDK local 无 env 透传）
+  // 公司环境：同步到 company-env.json（skill 固定路径读取；SDK local 无 env 透传）。
+  // 在 settings 写锁内取最新快照，防止并发 PUT/PATCH 因前置异步步骤乱序而用旧值覆盖新落盘的 company-env.json。
   try {
     const { syncCompanyEnvFileFromObject } = await import(
       "@/lib/server/company-env-fs"
     );
-    await syncCompanyEnvFileFromObject(guarded.companyEnv);
+    await withSettingsWriteLock(async () => {
+      const latest = readSettingsSnapshot();
+      await syncCompanyEnvFileFromObject(
+        latest ? latest.companyEnv : guarded.companyEnv,
+      );
+    });
   } catch (err) {
     console.warn(
       "[/api/settings] 同步 company-env.json 失败（配置已保存）:",

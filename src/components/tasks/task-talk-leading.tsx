@@ -80,7 +80,10 @@ export const TaskTalkLeading = memo(function TaskTalkLeading({
           <Picker
             value={providerId || CURSOR_PROVIDER_ID}
             onChange={(id) => void handleProviderChange(id)}
-            options={listProviderOptions(getSettings())}
+            options={listProviderOptions(getSettings(), {
+              excludeAntigravity: true,
+              keepProviderId: providerId,
+            })}
             disabled={busy || savingProvider || providerLocked}
             className="h-7 min-w-0 w-auto max-w-24 text-xs"
             wrapperClassName="w-auto min-w-0 max-w-full"

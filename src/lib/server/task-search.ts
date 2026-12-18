@@ -12,6 +12,7 @@ import { createInterface } from "node:readline";
 import { summarizePickBlocks } from "@/lib/pick-blocks";
 import { listTasks } from "@/lib/server/task-fs";
 import { getEventsLogPath } from "@/lib/server/task-fs-core";
+import { findOccurrenceRanges } from "@/lib/text-search-highlight";
 import type { TaskMode } from "@/lib/types";
 
 /** 单条搜索结果（API / UI 共用） */
@@ -71,15 +72,14 @@ export const buildSnippet = (
   query: string,
   radius = SNIPPET_RADIUS,
 ): string => {
-  const lowerText = text.toLowerCase();
-  const lowerQuery = query.toLowerCase();
-  const idx = lowerText.indexOf(lowerQuery);
-  if (idx < 0) {
+  // 复用 findOccurrenceRanges：与前端高亮同口径，规避 Unicode 大小写折叠改变长度（如 İ）导致的下标偏移
+  const first = findOccurrenceRanges(text, query)[0];
+  if (!first) {
     const cut = text.slice(0, radius * 2);
     return cut.length < text.length ? `${cut}…` : cut;
   }
-  const start = Math.max(0, idx - radius);
-  const end = Math.min(text.length, idx + query.length + radius);
+  const start = Math.max(0, first.start - radius);
+  const end = Math.min(text.length, first.end + radius);
   const prefix = start > 0 ? "…" : "";
   const suffix = end < text.length ? "…" : "";
   return `${prefix}${text.slice(start, end)}${suffix}`;
@@ -87,17 +87,26 @@ export const buildSnippet = (
 
 /**
  * 流式读 events.jsonl，遇到首个 user_reply / assistant_message 正文命中即停。
- * 文件不存在 / 读失败 → null（该任务无内容命中）。
+ * 支持 signal 中止（立即关闭 readline 并销毁文件流）；文件不存在 / 读失败 → null。
  */
 export const findFirstContentMatch = async (
   eventsPath: string,
   query: string,
+  signal?: AbortSignal,
 ): Promise<string | null> => {
+  if (signal?.aborted) return null;
   let stream: ReturnType<typeof createReadStream> | undefined;
+  let rl: ReturnType<typeof createInterface> | undefined;
+  const onAbort = () => {
+    rl?.close();
+    stream?.destroy();
+  };
   try {
     stream = createReadStream(eventsPath, { encoding: "utf-8" });
-    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    rl = createInterface({ input: stream, crlfDelay: Infinity });
+    signal?.addEventListener("abort", onAbort, { once: true });
     for await (const line of rl) {
+      if (signal?.aborted) return null;
       const trimmed = line.trim();
       if (!trimmed) continue;
       let parsed: unknown;
@@ -115,36 +124,49 @@ export const findFirstContentMatch = async (
       // 搜用户自己写的话时摘要（命中词前 40 字）也会带出块的末尾样板——用户对那段样板没有感知
       const shown = ev.kind === "user_reply" ? summarizePickBlocks(ev.text) : ev.text;
       if (includesIgnoreCase(shown, query)) {
-        rl.close();
-        stream.destroy();
         return buildSnippet(shown, query);
       }
     }
     return null;
   } catch {
-    // ENOENT 等：无 events 文件或不可读 → 当无内容命中
-    stream?.destroy();
+    // ENOENT / abort 销毁等：无 events 文件、不可读或已中止 → 当无内容命中
     return null;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    rl?.close();
+    stream?.destroy();
   }
 };
 
 /**
  * 全文检索入口。
  * q 空/全空白 → []；标题命中优先于内容命中，同组内按 updatedAt 倒序；上限 30。
+ * 先按 updatedAt 降序排 summaries：第一遍只收标题命中，满 limit 直接返回不扫盘；
+ * 未满再扫剩余任务的 events.jsonl，总命中凑满 limit 或收到 signal 中止即提前停止。
  */
 export const searchTasks = async (
   q: string,
   deps: TaskSearchDeps = defaultDeps(),
   limit = DEFAULT_LIMIT,
+  signal?: AbortSignal,
 ): Promise<TaskSearchResult[]> => {
   const query = q.trim();
-  if (!query) return [];
+  if (!query || limit <= 0 || signal?.aborted) return [];
 
   const summaries = await deps.listSummaries();
-  const titleHits: TaskSearchResult[] = [];
-  const contentHits: TaskSearchResult[] = [];
+  if (signal?.aborted) return [];
 
-  for (const t of summaries) {
+  const sorted = [...summaries].sort((a, b) => b.updatedAt - a.updatedAt);
+  const titleHits: TaskSearchResult[] = [];
+  const contentCandidates: Array<{
+    id: string;
+    title: string;
+    mode: TaskMode;
+    ts: number;
+  }> = [];
+
+  for (const t of sorted) {
+    if (signal?.aborted) return [];
     const title = t.title ?? "";
     const mode: TaskMode = t.mode === "chat" ? "chat" : "task";
     const ts = t.updatedAt;
@@ -157,30 +179,35 @@ export const searchTasks = async (
         matchedIn: "title",
         ts,
       });
-      continue;
-    }
-
-    const snippet = await findFirstContentMatch(
-      deps.getEventsPath(t.id),
-      query,
-    );
-    if (snippet != null) {
-      contentHits.push({
-        taskId: t.id,
-        title,
-        mode,
-        snippet,
-        matchedIn: "content",
-        ts,
-      });
+      if (titleHits.length >= limit) return titleHits;
+    } else {
+      contentCandidates.push({ id: t.id, title, mode, ts });
     }
   }
 
-  const byMtimeDesc = (a: TaskSearchResult, b: TaskSearchResult) =>
-    b.ts - a.ts;
+  const remaining = limit - titleHits.length;
+  const contentHits: TaskSearchResult[] = [];
 
-  titleHits.sort(byMtimeDesc);
-  contentHits.sort(byMtimeDesc);
+  for (const c of contentCandidates) {
+    if (signal?.aborted) return [];
+    if (contentHits.length >= remaining) break;
+    const snippet = await findFirstContentMatch(
+      deps.getEventsPath(c.id),
+      query,
+      signal,
+    );
+    if (signal?.aborted) return [];
+    if (snippet != null) {
+      contentHits.push({
+        taskId: c.id,
+        title: c.title,
+        mode: c.mode,
+        snippet,
+        matchedIn: "content",
+        ts: c.ts,
+      });
+    }
+  }
 
   return [...titleHits, ...contentHits].slice(0, limit);
 };

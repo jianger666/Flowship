@@ -16,7 +16,6 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { useTitleBarOverlayDim } from "@/hooks/use-titlebar-overlay-dim";
 import { cn } from "@/lib/utils";
 
 function Sheet({
@@ -42,12 +41,11 @@ function SheetOverlay({
   className,
   ...props
 }: DialogPrimitive.Backdrop.Props) {
-  useTitleBarOverlayDim();
   return (
     <DialogPrimitive.Backdrop
       data-slot="sheet-overlay"
       className={cn(
-        "fixed inset-0 z-50 bg-black/20 duration-200 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 supports-backdrop-filter:backdrop-blur-xs",
+        "fixed inset-x-0 top-14 bottom-0 z-50 bg-black/20 duration-200 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 supports-backdrop-filter:backdrop-blur-xs",
         className,
       )}
       {...props}
@@ -66,7 +64,10 @@ function SheetContent({
       <DialogPrimitive.Popup
         data-slot="sheet-content"
         className={cn(
-          "fixed inset-y-0 right-0 z-50 flex w-full max-w-lg flex-col border-l border-border bg-background text-foreground shadow-sm duration-200 outline-none data-open:animate-in data-open:slide-in-from-right data-closed:animate-out data-closed:slide-out-to-right *:min-w-0 [-webkit-app-region:no-drag]",
+          // top-14（56px）严格落在 AppHeader / Windows 原生 titleBarOverlay（高 56px）下方：
+          // 既避免抽屉顶栏右侧操作键（文件夹 / IDE / 加宽）被 Windows 系统窗口控制按钮遮挡，
+          // 也让标题栏与右侧预览抽屉清晰分层，杜绝误点右上角窗口关闭键。
+          "fixed top-14 bottom-0 right-0 z-50 flex w-full max-w-lg flex-col border-t border-l border-border bg-background text-foreground shadow-sm duration-200 outline-none data-open:animate-in data-open:slide-in-from-right data-closed:animate-out data-closed:slide-out-to-right *:min-w-0 [-webkit-app-region:no-drag]",
           className,
         )}
         {...props}

@@ -3646,7 +3646,7 @@ describe("main.js 接线契约（补充：函数体之外的约束）", () => {
   it("F1-01：mac 暂存里清单请求先于 dmg 下载；下载后的最终裁决复用同一份清单上下文", () => {
     const fn = sliceMainFn("downloadAndStageMacUpdateInner");
     const manifest = fn.indexOf("await loadSignedManifest(version, assetName)");
-    const download = fn.indexOf("await fetch(dmgUrl)");
+    const download = fn.indexOf("await fetch(dmgUrl");
     const verify = fn.indexOf("await verifyDownloadedUpdate(version, dmgPath, assetName, manifestCtx)");
     for (const [name, i] of Object.entries({ manifest, download, verify })) {
       expect(i, `downloadAndStageMacUpdateInner 缺少 ${name}`).toBeGreaterThanOrEqual(0);

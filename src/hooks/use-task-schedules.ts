@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { usePolling } from "@/hooks/use-polling";
 import { fetchTaskSchedules } from "@/lib/schedule-client";
 import type { ScheduleRecord } from "@/lib/schedule";
 
@@ -33,9 +34,12 @@ export const useTaskSchedules = (
     }
   }, [taskId]);
 
-  // 切会话：先清掉上一个会话的列表，别让旧的闪一下
+  // 切会话：先清掉上一个会话的列表，别让旧的闪一下；卸载时递增序号屏蔽迟到响应
   useEffect(() => {
     setSchedules([]);
+    return () => {
+      seqRef.current += 1;
+    };
   }, [taskId]);
 
   useEffect(() => {
@@ -43,11 +47,7 @@ export const useTaskSchedules = (
   }, [reload, refreshSignal]);
 
   const hasLive = schedules.some((r) => r.status === "active" || r.pending !== undefined);
-  useEffect(() => {
-    if (!hasLive) return;
-    const id = window.setInterval(() => void reload(), POLL_MS);
-    return () => window.clearInterval(id);
-  }, [hasLive, reload]);
+  usePolling(reload, { enabled: hasLive, intervalMs: POLL_MS });
 
   return { schedules, reload };
 };

@@ -636,6 +636,7 @@ export const AdvanceDialog = ({
     setGitHostError(null);
     // UNC / WSL 仓先过滤掉（Q4-01）：repo-remote-meta 对任一路径是 UNC 都整体 400，
     // 不过滤的话同任务里的本地仓会被连坐、host 推导整体失败
+    const remoteMetaAbort = new AbortController();
     const probeRepoPaths = filterProbeableRepoPaths(repoPathsRef.current);
     if (probeRepoPaths.length > 0) {
       // 脚本仓排除出 host 推导（与 server resolveEffectiveGitHost 同口径、防误报多实例）
@@ -644,9 +645,12 @@ export const AdvanceDialog = ({
       );
       const q = encodeURIComponent(probeRepoPaths.join(","));
       const sq = encodeURIComponent(scriptPaths.join(","));
-      void fetch(`/api/repo-remote-meta?paths=${q}&scriptPaths=${sq}`)
+      void fetch(`/api/repo-remote-meta?paths=${q}&scriptPaths=${sq}`, {
+        signal: remoteMetaAbort.signal,
+      })
         .then((r) => r.json())
         .then((d: { host?: string | null; error?: string }) => {
+          if (remoteMetaAbort.signal.aborted) return;
           if (d.error?.trim()) {
             setGitHostError(d.error.trim());
             setResolvedGitHost(null);
@@ -655,7 +659,10 @@ export const AdvanceDialog = ({
           // null = 推导完成但没推出来（真警告）；飞行中保持 undefined 不警告
           setResolvedGitHost(d.host?.trim() || null);
         })
-        .catch(() => setResolvedGitHost(null));
+        .catch(() => {
+          if (remoteMetaAbort.signal.aborted) return;
+          setResolvedGitHost(null);
+        });
     } else {
       // 没仓库可推：直接定格「推不出」
       setResolvedGitHost(null);
@@ -729,6 +736,9 @@ export const AdvanceDialog = ({
       resolveFlowLock(taskActionsRef.current, customMap),
       customMap,
     );
+    return () => {
+      remoteMetaAbort.abort();
+    };
     // setInstruction / forceAdvancedExpand 引用稳定（弹窗不带草稿 scope、hook 内 useCallback）、进 deps 不会让本 effect 多跑
   }, [open, defaultRemoveSourceBranch, setInstruction, forceAdvancedExpand]);
 
@@ -755,6 +765,7 @@ export const AdvanceDialog = ({
       setPickedModel(
         defaultModelForProvider(getSettings(), nextId) ?? { id: "" },
       );
+      setReuseSession(false);
     },
     [pickedProvider],
   );
@@ -767,7 +778,8 @@ export const AdvanceDialog = ({
     if (!open) return;
     // 并行拉 custom actions + skills 元数据（knowledge 名集合 + 已关闭自管名）
     // knowledge: null = 没拿到数据（!ok / catch）；空 Set = 加载成功且真没有 knowledge skill
-    const skillsP = fetch("/api/skills", { cache: "no-store" })
+    const controller = new AbortController();
+    const skillsP = fetch("/api/skills", { cache: "no-store", signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) {
           return {
@@ -809,6 +821,7 @@ export const AdvanceDialog = ({
 
     void Promise.all([fetchCustomActions(), skillsP])
       .then(([defs, { knowledge: knowledgeNames, disabledApp }]) => {
+        if (controller.signal.aborted) return;
         teamKnowledgeSkillNamesRef.current = knowledgeNames;
         const usable = filterAdvanceByDisabledAppSkills(
           usableCustomActions(defs),
@@ -901,6 +914,7 @@ export const AdvanceDialog = ({
         }
       })
       .catch(() => {
+        if (controller.signal.aborted) return;
         setCustomActions([]);
         pendingPrefillCustomIdRef.current = null;
         // 列表拉失败清空后，若仍挂着 custom 选中 → 同样重置，避免幽灵提交
@@ -926,6 +940,9 @@ export const AdvanceDialog = ({
           );
         }
       });
+    return () => {
+      controller.abort();
+    };
   }, [open]);
 
   // dialog 关闭时清空正文 + 附件 + slash 菜单态，下次打开不残留上一轮的图 / 路径
@@ -1245,14 +1262,16 @@ export const AdvanceDialog = ({
     });
   };
 
+  const busy = submitting || switchingProvider;
+
   return (
     // disablePointerDismissal：带草稿表单（指令 + 附件）、点外误关丢草稿；
-    // 提交中 Esc / X 也不可关（V6-03，裁决见 resolveAdvanceDialogOpenChange）；其余时候 Esc / X / 取消仍可关
+    // 提交中或切换提供方中 Esc / X 也不可关（V6-03，裁决见 resolveAdvanceDialogOpenChange）；其余时候 Esc / X / 取消仍可关
     <Dialog
       open={open}
       onOpenChange={(next, details) => {
-        // 提交中不可关：以前「取消」被 disabled、但 Esc / X 仍能关，关闭即 rich.reset() 清掉指令 + 附件，
-        // 失败 toast 还指向一个已不在的弹窗。口径同 ShareToGroupDialog（`if (sharing) return`）。
+        // 提交中 / 切换提供方中不可关：防止关闭触发 rich.reset() 清掉指令 + 附件，
+        // 或在 switchProvider PATCH 在途时放行关窗。口径同 ShareToGroupDialog（`if (sharing) return`）。
         // 失败后弹窗本来就不关（planAdvanceUi：失败不关、不清预填），所以失败态草稿自然保住。
         //
         // 其次：slash / `@` 菜单开着时的 Esc 归菜单——不然一按 Esc 连指令草稿一起关没。
@@ -1262,7 +1281,7 @@ export const AdvanceDialog = ({
         const decision = resolveAdvanceDialogOpenChange({
           next,
           reason: details.reason,
-          submitting,
+          submitting: busy,
           menuOpen: menuOpenRef.current,
         });
         if (decision === "block") return;
@@ -1481,10 +1500,11 @@ export const AdvanceDialog = ({
                       models={availableModels}
                       selection={pickedModel}
                       onModelChange={setPickedModel}
-                      disabled={submitting || switchingProvider}
+                      disabled={busy}
+                      excludeAntigravity
                       emptyPlaceholder="选择模型"
                     />
-                    {/* v1.10.7：本次推进续不续用同一个 AI（默认跟设置页一致，只影响这一次） */}
+                    {/* v1.10.7：本次推进续不续用同一个 AI（默认跟设置页一致，只影响这一次；换提供方时强制关闭并置灰） */}
                     <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/50 pt-2">
                       <label
                         htmlFor="advance-reuse-session"
@@ -1494,9 +1514,9 @@ export const AdvanceDialog = ({
                       </label>
                       <Switch
                         id="advance-reuse-session"
-                        checked={reuseSession}
+                        checked={providerChanged ? false : reuseSession}
                         onCheckedChange={setReuseSession}
-                        disabled={submitting}
+                        disabled={busy || providerChanged}
                       />
                     </div>
                   </div>
@@ -1527,7 +1547,7 @@ export const AdvanceDialog = ({
           <Button
             variant="ghost"
             onClick={() => onOpenChange(false)}
-            disabled={submitting}
+            disabled={busy}
           >
             取消
           </Button>

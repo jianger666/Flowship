@@ -48,6 +48,7 @@ import {
   isConversationHalted,
   type ComposerView,
 } from "@/lib/conversation-composer";
+import { isImeComposing } from "@/lib/ime";
 import { getModShortcutLabel, isInsideSheet, isModCombo } from "@/lib/keyboard-shortcuts";
 import { runOptimisticSubmit } from "@/lib/optimistic-submit";
 import { restoreDraftMerged } from "@/lib/talk-draft-merge";
@@ -205,6 +206,7 @@ export const useConversationComposer = (
   useEffect(() => {
     if (!visible) return;
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || isImeComposing(e)) return;
       if (!isModCombo(e, "j")) return;
       e.preventDefault();
       focusInput();

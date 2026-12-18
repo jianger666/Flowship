@@ -551,7 +551,13 @@ export const createBrowserManager = (deps) => {
       height: PARKING_BOUNDS.height,
       frame: false,
       focusable: false,
-      webPreferences: { backgroundThrottling: false, sandbox: true },
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        backgroundThrottling: false,
+      },
     });
     parkingWindow.on("closed", () => {
       parkingWindow = null;

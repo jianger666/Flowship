@@ -9,6 +9,7 @@
 
 import { NextResponse } from "next/server";
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import {
   readSkillContentByName,
   type SkillSource,
@@ -26,7 +27,7 @@ const VALID_SOURCES = new Set<SkillSource>([
   "team",
 ]);
 
-export const GET = async (req: Request) => {
+export const GET = withApiErrorHandler(async (req: Request) => {
   const url = new URL(req.url);
   const name = url.searchParams.get("name")?.trim() ?? "";
   if (!name) return errorResponse("name 必填", 400);
@@ -49,4 +50,4 @@ export const GET = async (req: Request) => {
     );
   }
   return NextResponse.json({ ok: true, content });
-};
+}, "skills/content");

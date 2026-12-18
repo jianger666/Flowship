@@ -20,15 +20,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { keyHashOf as apiKeyHashOf } from "@/lib/api-key-cache";
-import type { AgentProviderId, CustomProviderFormat, ModelOption } from "@/lib/types";
+import {
+  isAntigravityProvider,
+  type AgentProviderId,
+  type CustomProviderFormat,
+  type ModelOption,
+} from "@/lib/types";
 
 export interface ModelsFetchInput {
   apiKey: string;
   /** 自定义 provider 的 baseUrl；有值走 /v1/models、无值走 Cursor SDK */
   baseUrl?: string;
   format?: CustomProviderFormat;
-  /** 当前 Agent 后端，参与缓存 key 区分（cursor / custom） */
+  /** 当前 Agent 后端，参与缓存 key 区分（cursor / antigravity / custom） */
   provider?: AgentProviderId;
+  /** Antigravity 自定义 agy 二进制路径，参与缓存 key 避免切换路径后命中旧缓存 */
+  antigravityPath?: string;
 }
 
 export interface ModelsFetchOptions {
@@ -54,7 +61,8 @@ const keyHashOf = (input: ModelsFetchInput): string => {
   const fmt = input.format ?? "";
   const baseUrl = input.baseUrl ?? "";
   const provider = input.provider ?? "";
-  return `${provider}|${apiKeyHashOf(apiKey)}|${baseUrl}|${fmt}`;
+  const agyPath = input.antigravityPath?.trim() ?? "";
+  return `${provider}|${apiKeyHashOf(apiKey)}|${baseUrl}|${fmt}|${agyPath}`;
 };
 
 interface ModelsCache {
@@ -107,8 +115,9 @@ export const useModels = (): UseModelsResult => {
 
     const trimmedKey = input.apiKey?.trim() ?? "";
     const trimmedBaseUrl = input.baseUrl?.trim() ?? "";
-    // 无有效凭据（cursor 无 key / custom 无 baseUrl）→ 清空、不请求
-    if (!trimmedKey && !trimmedBaseUrl) {
+    const isAntigravity = isAntigravityProvider(input.provider);
+    // 无有效凭据（cursor 无 key / custom 无 baseUrl）→ 清空、不请求；Antigravity 走本地 CLI 无需 key
+    if (!isAntigravity && !trimmedKey && !trimmedBaseUrl) {
       setModels([]);
       setError("");
       setLoading(false);
@@ -122,6 +131,7 @@ export const useModels = (): UseModelsResult => {
       apiKey: trimmedKey,
       baseUrl: trimmedBaseUrl || undefined,
       format: input.format,
+      antigravityPath: input.antigravityPath?.trim() || undefined,
     };
     const cached = readCache(normalized);
     const silent = cached !== null && !manual;

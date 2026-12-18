@@ -34,6 +34,9 @@ export const POST = async (req: Request) => {
   } catch {
     return errorResponse("请求体不是合法 JSON");
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse("请求体必须是 JSON 对象");
+  }
   const mrUrl = typeof body.mrUrl === "string" ? body.mrUrl.trim() : "";
   if (!mrUrl) return errorResponse("缺少 mrUrl");
 

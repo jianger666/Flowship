@@ -18,6 +18,7 @@ import { isLightweightDailyTask } from "@/lib/lightweight-task";
 import type { ShareToGroupInput } from "@/lib/server/feishu-group";
 import type { ActionRecord, Task } from "@/lib/types";
 
+import { LruTtlMap } from "../lru-ttl-map";
 import { buildActionMrLinks, buildAllActionMrLinks } from "./group-broadcast";
 
 const LOG = "[feishu-bridge/group-tester-notify]";
@@ -168,13 +169,22 @@ export const actionHasShipConflicts = (action: ActionRecord): boolean =>
 
 // ----------------- 防重（同一 action 交卷只 @ 一次） -----------------
 
-const DEDUP_KEY = "__flowshipGroupTesterNotifyDedupV1__";
+const DEDUP_KEY = "__flowshipGroupTesterNotifyDedupV2__";
+const DEDUP_MAX_ENTRIES = 1_000;
+const DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
 
-type DedupState = { claimed: Set<string> };
+type DedupState = { claimed: LruTtlMap<string, true> };
 
 const getDedup = (): DedupState => {
   const g = globalThis as unknown as Record<string, DedupState | undefined>;
-  if (!g[DEDUP_KEY]) g[DEDUP_KEY] = { claimed: new Set() };
+  if (!g[DEDUP_KEY]) {
+    g[DEDUP_KEY] = {
+      claimed: new LruTtlMap<string, true>({
+        maxEntries: DEDUP_MAX_ENTRIES,
+        ttlMs: DEDUP_TTL_MS,
+      }),
+    };
+  }
   return g[DEDUP_KEY]!;
 };
 
@@ -182,7 +192,7 @@ const claimNotify = (taskId: string, actionId: string): boolean => {
   const key = `${taskId}:${actionId}`;
   const state = getDedup();
   if (state.claimed.has(key)) return false;
-  state.claimed.add(key);
+  state.claimed.set(key, true);
   return true;
 };
 

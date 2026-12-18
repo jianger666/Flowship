@@ -636,10 +636,12 @@ const stopChildGracefully = async (child: ChildProcess): Promise<void> => {
     const finish = (ok: boolean) => {
       if (done) return;
       done = true;
+      clearTimeout(timer);
       resolve(ok);
     };
+    const timer = setTimeout(() => finish(false), stopGraceMs);
+    timer.unref?.();
     child.once("exit", () => finish(true));
-    setTimeout(() => finish(false), stopGraceMs).unref?.();
   });
   if (!exited && child.exitCode === null) {
     try {
@@ -649,8 +651,16 @@ const stopChildGracefully = async (child: ChildProcess): Promise<void> => {
     }
     // 再等一会；仍不 kill -9（漏退订）
     const exitedAfterTerm = await new Promise<boolean>((resolve) => {
-      child.once("exit", () => resolve(true));
-      setTimeout(() => resolve(false), stopGraceMs).unref?.();
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), stopGraceMs);
+      timer.unref?.();
+      child.once("exit", () => finish(true));
     });
     // 两档（stdin EOF + SIGTERM）都等满了它还活着：**刻意不强杀**（上面的取舍，R20-16 复核后维持），代价是这个进程被放弃、
     // 仍可能占着事件订阅，下次开启时 `event status` 会把它报成「被 pid=… 占用」的冲突。放弃不能是静默的——记一条带 pid 的日志，
@@ -891,6 +901,8 @@ type RuntimeSingleton = {
   settingsUnsub?: (() => void) | null;
   /** 上一次见到的桥接开关取值摘要（见 bridgeSettingsKey）；取值没变的写盘不触发对账 */
   settingsKey?: string;
+  /** 安装 hold：suspend 后 resume 前为 true，30s 轮询见此直接返回（防多 chunk 中途重拉锁住 exe） */
+  upgradeHoldForInstall?: boolean;
 };
 
 const RUNTIME_KEY = "__flowshipFeishuBridgeRuntimeV1__";
@@ -907,6 +919,7 @@ const getRuntime = (): RuntimeSingleton => {
       pollTimer: null,
       syncing: false,
       exitHooked: false,
+      upgradeHoldForInstall: false,
     };
   }
   return g[RUNTIME_KEY]!;
@@ -1226,9 +1239,6 @@ const syncKeepAwake = async (bridgeOn: boolean): Promise<void> => {
   else rt.keepAwake.stop();
 };
 
-/** 安装 hold：suspend 后 resume 前为 true，30s 轮询见此直接返回（防中途重拉锁住 exe） */
-let upgradeHoldForInstall = false;
-
 /**
  * 单次对账：读开关 → 开则确保 consumers + keep-awake，关则全停。
  * 升级 hold 期间（安装链 suspend 后、resume 前）直接返回——防 30s 轮询中途重拉
@@ -1244,7 +1254,7 @@ let upgradeHoldForInstall = false;
  * 会把正在跑的 consumer 误停（用户看到的是「没动设置桥接却断了」）。
  */
 const syncBridgeRuntimeOnce = async (): Promise<void> => {
-  if (upgradeHoldForInstall) return;
+  if (getRuntime().upgradeHoldForInstall) return;
   ensureExitHook();
   const enabled = await readFeishuChatBridgeEnabledState();
   if (enabled === null) {
@@ -1334,7 +1344,7 @@ export const syncBridgeRuntime = async (): Promise<void> => {
         rt.resyncRequested = false;
         await syncBridgeRuntimeOnce();
         // 升级 hold 期间每轮都是直接返回，补跑只会空转（安装链 resume 时会自己再 sync 一次）
-        if (upgradeHoldForInstall) break;
+        if (rt.upgradeHoldForInstall) break;
         // 收尾检查与下面 finally 释放 syncing 之间没有 await：不会有请求夹在中间被漏掉
         if (!rt.resyncRequested) break;
       }
@@ -1572,9 +1582,7 @@ export const stopBridgeRuntime = async (): Promise<void> => {
   rt.settingsUnsub = null;
   rt.settingsKey = undefined;
   rt.keepAwake.stop();
-  for (const h of rt.consumers.values()) {
-    await stopConsumer(h);
-  }
+  await Promise.allSettled([...rt.consumers.values()].map(stopConsumer));
 };
 
 /**
@@ -1671,9 +1679,9 @@ export const ensureBridgeRuntimePolling = (): void => {
 
 /** 单测重置 runtime（不停 keep-awake 外部） */
 export const __resetBridgeRuntimeForTest = async (): Promise<void> => {
-  upgradeHoldForInstall = false;
-  await stopBridgeRuntime();
   const rt = getRuntime();
+  rt.upgradeHoldForInstall = false;
+  await stopBridgeRuntime();
   rt.consumers.clear();
   rt.lastOverallError = undefined;
   rt.syncing = false;
@@ -1687,7 +1695,8 @@ export const __resetBridgeRuntimeForTest = async (): Promise<void> => {
  * 返回已停 eventKey（供安装日志）。失败时先复位 hold 再抛——否则 30s 轮询
  * 永久直接返回、桥接直到重启都是死的（P0 教训）。 */
 const suspendConsumersForInstall = async (): Promise<string[]> => {
-  upgradeHoldForInstall = true;
+  const rt = getRuntime();
+  rt.upgradeHoldForInstall = true;
   try {
     const stopped: string[] = [];
     for (const spec of CONSUMER_SPECS) {
@@ -1696,14 +1705,14 @@ const suspendConsumersForInstall = async (): Promise<string[]> => {
     }
     return stopped;
   } catch (err) {
-    upgradeHoldForInstall = false;
+    rt.upgradeHoldForInstall = false;
     throw err;
   }
 };
 
 /** 安装后：放开 hold 并重拉（新二进制生效；失败抛给 resumeBinaryUsers 兜） */
 const resumeConsumersAfterInstall = async (): Promise<void> => {
-  upgradeHoldForInstall = false;
+  getRuntime().upgradeHoldForInstall = false;
   await syncBridgeRuntime();
 };
 

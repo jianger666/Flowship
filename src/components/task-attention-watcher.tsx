@@ -62,7 +62,12 @@ export const TaskAttentionWatcher = () => {
 
   // 点通知 → 跳对应任务详情页（壳侧已负责聚焦窗口、这里只管路由）
   useEffect(
-    () => onTaskNotifyClick((taskId) => router.push(`/tasks/${taskId}`)),
+    () =>
+      onTaskNotifyClick((taskId) => {
+        const id = typeof taskId === "string" ? taskId.trim() : "";
+        if (!id) return;
+        router.push(`/tasks/${encodeURIComponent(id)}`);
+      }),
     [router],
   );
 

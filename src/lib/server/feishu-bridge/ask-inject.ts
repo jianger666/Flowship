@@ -128,7 +128,13 @@ export const injectPendingAskText = async (
     return { ok: false, reason: "no_pending", error: "无 pending ask" };
   }
 
-  const task = await getTask(taskId);
+  let task: Awaited<ReturnType<typeof getTask>>;
+  try {
+    task = await getTask(taskId);
+  } catch (err) {
+    restorePendingAskIf(taskId, pending);
+    throw err;
+  }
   if (!task) {
     restorePendingAskIf(taskId, pending);
     return { ok: false, reason: "not_found", error: "任务不存在" };
@@ -261,6 +267,12 @@ export const injectPendingAskText = async (
   } catch (err) {
     // 没送达就别留着标记挡属主的下一轮（成功送达的由 run 收尾清；被别路沿用过的让位，见上）
     rollbackForeignContentMidRun(taskId, foreignToken);
+    const sessionAlive = isChat
+      ? hasChatSession(taskId)
+      : agentSessions.has(taskId);
+    if (sessionAlive) {
+      restorePendingAskIf(taskId, pending);
+    }
     throw err;
   }
   if (!ok) {

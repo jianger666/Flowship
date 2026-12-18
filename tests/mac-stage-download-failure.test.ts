@@ -372,7 +372,7 @@ describe("E. 源码契约（防回退）", () => {
     const mkdir = fn.indexOf("mkdirSync(updatesDir");
     const check = fn.indexOf("assertMacStageSpace(updatesDir, statfsSync)");
     const downloading = fn.indexOf('phase: "downloading"');
-    const fetchAt = fn.indexOf("await fetch(dmgUrl)");
+    const fetchAt = fn.indexOf("await fetch(dmgUrl");
     for (const [name, i] of Object.entries({ tryAt, mkdir, check, downloading, fetchAt })) {
       expect(i, `downloadAndStageMacUpdateInner 缺少 ${name}`).toBeGreaterThanOrEqual(0);
     }

@@ -96,27 +96,42 @@ export const normalizeMemberEmail = (raw: unknown): string => {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v : "";
 };
 
+const stripBom = (raw: string): string => raw.replace(/^\uFEFF/, "");
+
+type StrictRegistryParseResult =
+  | { ok: true; registry: GroupMemberRegistry }
+  | { ok: false; error: string };
+
 /**
- * 解析注册表文件原文（不存在 / 坏 JSON / 结构不对 → 空表）。
- * 坏一条不牵连整表：单条缺 openId（建群拉不了人）直接跳过。
+ * 严格解析注册表文件原文：
+ * - 文件不存在或仅含空白（含 UTF-8 BOM）→ 视为合法空表
+ * - 非空但 JSON 语法损坏，或顶层 / members 非纯对象 → 返回解析失败，避免写回路径覆盖全组数据
+ * - 坏一条不牵连整表：单条缺 openId（建群拉不了人）直接跳过
  */
-export const parseGroupMemberRegistry = (
+const parseGroupMemberRegistryStrict = (
   raw: string | null | undefined,
-): GroupMemberRegistry => {
-  if (typeof raw !== "string" || !raw.trim()) return emptyGroupMemberRegistry();
+): StrictRegistryParseResult => {
+  if (raw == null) return { ok: true, registry: emptyGroupMemberRegistry() };
+  if (typeof raw !== "string") {
+    return { ok: false, error: "注册表内容不是字符串" };
+  }
+  const cleaned = stripBom(raw);
+  if (!cleaned.trim()) {
+    return { ok: true, registry: emptyGroupMemberRegistry() };
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(cleaned);
   } catch {
-    return emptyGroupMemberRegistry();
+    return { ok: false, error: "JSON 语法损坏" };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return emptyGroupMemberRegistry();
+    return { ok: false, error: "顶层结构不是 JSON 对象" };
   }
   const root = parsed as Record<string, unknown>;
   const membersRaw = root.members;
   if (!membersRaw || typeof membersRaw !== "object" || Array.isArray(membersRaw)) {
-    return emptyGroupMemberRegistry();
+    return { ok: false, error: "members 字段缺失或不是 JSON 对象" };
   }
 
   const members: Record<string, GroupMemberEntry> = {};
@@ -152,7 +167,18 @@ export const parseGroupMemberRegistry = (
     typeof root.version === "number" && Number.isFinite(root.version)
       ? root.version
       : GROUP_MEMBERS_VERSION;
-  return { version, members };
+  return { ok: true, registry: { version, members } };
+};
+
+/**
+ * 解析注册表文件原文（不存在 / 坏 JSON / 结构不对 → 空表；自动剥离 UTF-8 BOM）。
+ * 坏一条不牵连整表：单条缺 openId（建群拉不了人）直接跳过。
+ */
+export const parseGroupMemberRegistry = (
+  raw: string | null | undefined,
+): GroupMemberRegistry => {
+  const res = parseGroupMemberRegistryStrict(raw);
+  return res.ok ? res.registry : emptyGroupMemberRegistry();
 };
 
 /**
@@ -384,6 +410,36 @@ export type SelfRegistrationResult =
   | { status: "skipped"; reason: "no_email" | "no_lark_identity" }
   | { status: "failed"; error: string };
 
+type LocalIdentityResolveResult =
+  | { ok: true; identity: LocalGroupIdentity }
+  | { ok: false; reason: "no_email" | "no_lark_identity" };
+
+const resolveLocalGroupIdentityWithReason =
+  async (): Promise<LocalIdentityResolveResult> => {
+    const deps = getDeps();
+    const [email, lark] = await Promise.all([
+      deps.fetchLocalEmail().catch(() => null),
+      deps.fetchLocalLarkIdentity().catch(() => null),
+    ]);
+    const normalizedEmail = normalizeMemberEmail(email);
+    if (!normalizedEmail) return { ok: false, reason: "no_email" };
+    const openId = lark?.openId?.trim() ?? "";
+    const botAppId = lark?.appId?.trim() ?? "";
+    if (!openId || !botAppId) return { ok: false, reason: "no_lark_identity" };
+
+    let name = lark?.userName?.trim() ?? "";
+    if (!name) name = (await deps.fetchLocalName().catch(() => null))?.trim() ?? "";
+    return {
+      ok: true,
+      identity: {
+        email: normalizedEmail,
+        openId,
+        botAppId,
+        ...(name ? { name } : {}),
+      },
+    };
+  };
+
 /**
  * 解析本机身份：email 来自 **meegle**（必须与工作项角色成员同源）、
  * open_id / bot app_id / 姓名来自 **lark-cli `auth status`**（免审、纯本地凭据读取）。
@@ -392,25 +448,8 @@ export type SelfRegistrationResult =
  */
 export const resolveLocalGroupIdentity =
   async (): Promise<LocalGroupIdentity | null> => {
-    const deps = getDeps();
-    const [email, lark] = await Promise.all([
-      deps.fetchLocalEmail().catch(() => null),
-      deps.fetchLocalLarkIdentity().catch(() => null),
-    ]);
-    const normalizedEmail = normalizeMemberEmail(email);
-    if (!normalizedEmail) return null;
-    const openId = lark?.openId?.trim() ?? "";
-    const botAppId = lark?.appId?.trim() ?? "";
-    if (!openId || !botAppId) return null;
-
-    let name = lark?.userName?.trim() ?? "";
-    if (!name) name = (await deps.fetchLocalName().catch(() => null))?.trim() ?? "";
-    return {
-      email: normalizedEmail,
-      openId,
-      botAppId,
-      ...(name ? { name } : {}),
-    };
+    const resolved = await resolveLocalGroupIdentityWithReason();
+    return resolved.ok ? resolved.identity : null;
   };
 
 /**
@@ -427,17 +466,11 @@ export const registerSelfToGroupRegistry =
   async (): Promise<SelfRegistrationResult> => {
     const deps = getDeps();
     try {
-      const identity = await resolveLocalGroupIdentity();
-      if (!identity) {
-        // 分不清是缺 email 还是缺 lark 身份时按 email 归类；两者都只是「还没登录齐」
-        const email = normalizeMemberEmail(
-          await deps.fetchLocalEmail().catch(() => null),
-        );
-        return {
-          status: "skipped",
-          reason: email ? "no_lark_identity" : "no_email",
-        };
+      const resolved = await resolveLocalGroupIdentityWithReason();
+      if (!resolved.ok) {
+        return { status: "skipped", reason: resolved.reason };
       }
+      const { identity } = resolved;
 
       // 闸一：读上次 fetch 下来的分支内容快查（绝大多数调用停在这里、零 git 网络）
       const local = parseGroupMemberRegistry(await deps.readRegistryRaw());
@@ -445,8 +478,15 @@ export const registerSelfToGroupRegistry =
         return { status: "unchanged" };
       }
 
+      let remoteParseError: string | null = null;
       const write = await deps.writeRegistry((currentRaw) => {
-        const remote = parseGroupMemberRegistry(currentRaw);
+        remoteParseError = null;
+        const parsed = parseGroupMemberRegistryStrict(currentRaw);
+        if (!parsed.ok) {
+          remoteParseError = parsed.error;
+          return null;
+        }
+        const remote = parsed.registry;
         // 闸二：fetch 到最新分支内容后再判一次幂等（关死空提交窗口）
         if (isSameGroupMemberIdentity(remote.members[identity.email], identity)) {
           return null;
@@ -467,6 +507,12 @@ export const registerSelfToGroupRegistry =
           mergeGroupMemberRegistries(remote, mine),
         );
       }, `chore(group-members): 注册 ${identity.email} from Flowship`);
+
+      if (remoteParseError) {
+        const msg = `远端 ${GROUP_MEMBERS_FILE} 解析失败（${remoteParseError}），已中止自动注册以避免覆盖全组记录`;
+        deps.warn(msg);
+        return { status: "failed", error: msg };
+      }
 
       if (!write.ok) {
         // 静默失败：members 分支被开了保护 / 没推送权限 / 网络挂 → 只留日志，

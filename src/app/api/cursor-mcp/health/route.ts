@@ -14,13 +14,14 @@
  * 返回：{ ok: true, health: Record<serverName, McpHealth> }
  */
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { readEffectiveMcpServers } from "@/lib/server/cursor-config";
 import { enrichMcpServersWithOAuth } from "@/lib/server/mcp-oauth";
 import { probeMcpHealthAll } from "@/lib/server/mcp-probe";
 
 export const runtime = "nodejs";
 
-export const GET = async (req: Request) => {
+export const GET = withApiErrorHandler(async (req: Request) => {
   const all = await readEffectiveMcpServers();
   const enriched = await enrichMcpServersWithOAuth(all);
 
@@ -45,4 +46,4 @@ export const GET = async (req: Request) => {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
-};
+}, "cursor-mcp/health");

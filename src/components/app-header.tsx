@@ -88,6 +88,7 @@ const ModeSwitch = ({ mode }: { mode: AppMode | null }) => {
         return (
           <button
             key={s.key}
+            type="button"
             role="tab"
             aria-selected={active}
             onClick={() => {
@@ -107,12 +108,12 @@ const ModeSwitch = ({ mode }: { mode: AppMode | null }) => {
                   if (lastId) {
                     if (!loaded) {
                       // 列表还没回来先信记忆、详情页自己会兜底（无效 id 显示空态回工作台）
-                      router.push(`/tasks/${lastId}`);
+                      router.push(`/tasks/${encodeURIComponent(lastId)}`);
                       return;
                     }
                     const t = tasks.find((x) => x.id === lastId);
                     if (t && !t.archived && (t.mode ?? "task") === "task") {
-                      router.push(`/tasks/${lastId}`);
+                      router.push(`/tasks/${encodeURIComponent(lastId)}`);
                       return;
                     }
                   }

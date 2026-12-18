@@ -9,6 +9,7 @@
  * 不脱敏（用户拍板）：本地单机工具、用户看自己的配置、token/env 原样展示。
  */
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import {
   getGlobalCursorDirs,
   readEffectiveMcpServers,
@@ -17,7 +18,7 @@ import {
 
 export const runtime = "nodejs";
 
-export const GET = async () => {
+export const GET = withApiErrorHandler(async () => {
   const [cursor, effective] = await Promise.all([
     readGlobalCursorMcpServers(),
     readEffectiveMcpServers(),
@@ -31,4 +32,4 @@ export const GET = async () => {
     }),
     { status: 200, headers: { "Content-Type": "application/json" } },
   );
-};
+}, "cursor-mcp");

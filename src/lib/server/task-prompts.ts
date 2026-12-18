@@ -137,9 +137,6 @@ export const buildGitlabAccessDirective = (
   // 内置 CLI 安装位置写进 prompt：agent shell 是登录壳、PATH 可能被 rc / 沙箱重置——
   // `meegle` 报 command not found 时 agent 没有回退信息、会去 app bundle 里瞎翻浪费几轮
   //（2026-07-16 用户实测）。跨平台统一此目录、Windows 下带 .exe 后缀。
-  // 内置 CLI 安装位置写进 prompt：agent shell 是登录壳、PATH 可能被 rc / 沙箱重置——
-  // `meegle` 报 command not found 时 agent 没有回退信息、会去 app bundle 里瞎翻浪费几轮
-  //（2026-07-16 用户实测）。跨平台统一此目录、Windows 下带 .exe 后缀。
   const toolsBin = path.join(dataRootPath, "tools", "bin");
   return [
     "## GitLab 访问",
@@ -148,15 +145,13 @@ export const buildGitlabAccessDirective = (
   ].join("\n");
 };
 
+import { LARK_CLI_AUTH_MISSING_SECTION } from "./prompts/lark-cli-rules";
+
 /**
  * lark-cli 遇身份缺失时的产品规则（精炼、不写教程；split-flow 细节见注入的 lark-shared skill）。
  * task / chat 常驻注入——不依赖 gitToken。
  */
-export const buildLarkCliAuthMissingRule = (): string =>
-  [
-    "## 飞书 CLI（lark-cli）登录兜底",
-    `- **身份缺失**（auth status / 业务命令报 identity missing / token_missing / 未登录）：主动告知用户，并询问是否代为执行登录；用户同意后再走 split-flow（\`auth login --no-wait --json\` → 把 verification_url + 二维码图贴进回复 → 等用户说完成后再 \`--device-code\` 收尾）。`,
-  ].join("\n");
+export const buildLarkCliAuthMissingRule = (): string => LARK_CLI_AUTH_MISSING_SECTION;
 
 // ----------------- prompt 预算裁剪（B2 分级版） -----------------
 // 分级（删除 vs 压缩二分）：L0 永不碰（不压缩不删除）；L1 永不整段删、

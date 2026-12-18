@@ -72,11 +72,17 @@ const PROBE_STALE_GRACE_MS = 300;
 /** 缓存条目上限：超出删最旧（Map 插入序） */
 const PROBE_CACHE_MAX_ENTRIES = 200;
 
+/** 内部探测结果：在不污染对外 McpHealth 契约的前提下携带探测推导出的 transport */
+interface ProbeOutcome {
+  health: McpHealth;
+  inferredTransport?: "sse";
+}
+
 // 挂 globalThis：各 route 是不同 chunk、module-level Map 会各持一份（同 runningTasks 老坑）
 const G = globalThis as unknown as {
-  __feMcpProbeCache?: Map<string, { health: McpHealth; at: number }>;
+  __feMcpProbeCache?: Map<string, { health: McpHealth; inferredTransport?: "sse"; at: number }>;
   /** 在飞的探测（single-flight）：同一 server 的并发 filter / warm 共用一次探测 */
-  __feMcpProbeInflight?: Map<string, Promise<McpHealth>>;
+  __feMcpProbeInflight?: Map<string, Promise<ProbeOutcome>>;
   /** invalidate 的代数：在它之前发出的探测，结果不得回写缓存 */
   __feMcpProbeGen?: number;
 };
@@ -99,26 +105,34 @@ type CacheState = "fresh" | "stale";
  */
 const peekProbeCache = (
   key: string | null,
-): { health: McpHealth; state: CacheState } | null => {
+): { outcome: ProbeOutcome; state: CacheState } | null => {
   if (!key) return null;
   const hit = probeCache.get(key);
   if (!hit) return null;
   const age = Date.now() - hit.at;
   const ok = hit.health.status === "ok";
+  const outcome: ProbeOutcome = {
+    health: hit.health,
+    ...(hit.inferredTransport ? { inferredTransport: hit.inferredTransport } : {}),
+  };
   if (age < (ok ? PROBE_CACHE_OK_MS : PROBE_CACHE_FAIL_MS)) {
-    return { health: hit.health, state: "fresh" };
+    return { outcome, state: "fresh" };
   }
   if (ok && age < PROBE_STALE_OK_MS) {
-    return { health: hit.health, state: "stale" };
+    return { outcome, state: "stale" };
   }
   return null;
 };
 
-const writeProbeCache = (key: string | null, health: McpHealth): void => {
+const writeProbeCache = (key: string | null, outcome: ProbeOutcome): void => {
   if (!key) return;
   // 刷新插入序：先删再设，命中续期后仍算「较新」
   if (probeCache.has(key)) probeCache.delete(key);
-  probeCache.set(key, { health, at: Date.now() });
+  probeCache.set(key, {
+    health: outcome.health,
+    ...(outcome.inferredTransport ? { inferredTransport: outcome.inferredTransport } : {}),
+    at: Date.now(),
+  });
   while (probeCache.size > PROBE_CACHE_MAX_ENTRIES) {
     const oldest = probeCache.keys().next().value;
     if (oldest === undefined) break;
@@ -291,37 +305,46 @@ const classifyAttempt = (
 const probeMcpHealth = async (
   name: string,
   cfg: McpServerConfig,
-): Promise<McpHealth> => {
+): Promise<ProbeOutcome> => {
   // stdio 本地进程：没 url、没法 HTTP 探测、乐观标 ok（交给 SDK 启动时拉起）
   if (!("url" in cfg)) {
     return {
-      name,
-      status: "ok",
-      detail: "本地 stdio 进程、由 SDK 启动时拉起（未做 HTTP 探测）",
+      health: {
+        name,
+        status: "ok",
+        detail: "本地 stdio 进程、由 SDK 启动时拉起（未做 HTTP 探测）",
+      },
     };
   }
   const headers = cfg.headers as Record<string, string> | undefined;
 
   // 认得出是 SSE：直接 GET 建流（POST 过去必吃 404、白付一轮超时）
   if (isSseTransport(cfg)) {
-    return classifyAttempt(name, cfg.url, await sendSseHandshake(cfg.url, headers));
+    return { health: classifyAttempt(name, cfg.url, await sendSseHandshake(cfg.url, headers)) };
   }
 
   const r = await sendInitialize(cfg.url, headers);
 
   // POST 吃 404/405 未必是服务坏了——也可能是没标 type、端点名也不带 /sse 的老式 SSE server，
   // 对它来说 GET 才是入口。显式 type: "http" 的不兜底：那是 Streamable HTTP 的承诺、404 就是真坏。
-  // GET 通了按 GET 判；GET 也连不上则退回 POST 的结论（别拿兜底的错遮住原始症状）。
+  // GET 通了按 GET 判并记下 inferredTransport: "sse" 供 filterHealthyMcp 透传给 SDK；
+  // GET 也连不上则退回 POST 的结论（别拿兜底的错遮住原始症状）。
   const worthSseRetry =
     cfg.type !== "http" &&
     !("error" in r) &&
     (r.httpCode === 404 || r.httpCode === 405);
   if (worthSseRetry) {
     const sse = await sendSseHandshake(cfg.url, headers);
-    if (!("error" in sse)) return classifyAttempt(name, cfg.url, sse);
+    if (!("error" in sse)) {
+      const health = classifyAttempt(name, cfg.url, sse);
+      return {
+        health,
+        ...(health.status === "ok" ? { inferredTransport: "sse" as const } : {}),
+      };
+    }
   }
 
-  return classifyAttempt(name, cfg.url, r);
+  return { health: classifyAttempt(name, cfg.url, r) };
 };
 
 /**
@@ -335,16 +358,16 @@ const probeWithCache = (
   name: string,
   cfg: McpServerConfig,
   key: string | null,
-): Promise<McpHealth> => {
+): Promise<ProbeOutcome> => {
   if (!key) return probeMcpHealth(name, cfg);
   const running = probeInflight.get(key);
   if (running) return running;
   const gen = currentGen();
-  const p: Promise<McpHealth> = probeMcpHealth(name, cfg)
-    .then((health) => {
+  const p: Promise<ProbeOutcome> = probeMcpHealth(name, cfg)
+    .then((outcome) => {
       // invalidate 之后才回来的旧探测：结果只给等它的人、不进缓存
-      if (gen === currentGen()) writeProbeCache(key, health);
-      return health;
+      if (gen === currentGen()) writeProbeCache(key, outcome);
+      return outcome;
     })
     .finally(() => {
       if (probeInflight.get(key) === p) probeInflight.delete(key);
@@ -371,15 +394,17 @@ const settleWithin = async <T>(p: Promise<T>, ms: number): Promise<T | null> => 
 /**
  * 并发探测所有 MCP server（key=server 名）——**真探不读缓存**（设置页要真值）、
  * 结果写穿缓存（授权完刷新设置页、下次起 agent 立刻拿到新状态）。
+ * 探测前捕获代数，若期间触发了 invalidateMcpProbeCache 则不回写旧结果。
  */
 export const probeMcpHealthAll = async (
   servers: Record<string, McpServerConfig>,
 ): Promise<Record<string, McpHealth>> => {
+  const gen = currentGen();
   const entries = await Promise.all(
     Object.entries(servers).map(async ([name, cfg]) => {
-      const health = await probeMcpHealth(name, cfg);
-      writeProbeCache(probeCacheKey(name, cfg), health);
-      return [name, health] as const;
+      const outcome = await probeMcpHealth(name, cfg);
+      if (gen === currentGen()) writeProbeCache(probeCacheKey(name, cfg), outcome);
+      return [name, outcome.health] as const;
     }),
   );
   return Object.fromEntries(entries);
@@ -472,7 +497,7 @@ export const filterHealthyMcp = async (
       const hit = peekProbeCache(key);
       if (hit?.state === "fresh") {
         fresh++;
-        return [name, cfg, hit.health] as const;
+        return [name, cfg, hit.outcome] as const;
       }
       if (hit?.state === "stale") {
         stale++;
@@ -484,7 +509,7 @@ export const filterHealthyMcp = async (
           staleRefreshedInGrace++;
           return [name, cfg, fast] as const;
         }
-        return [name, cfg, hit.health] as const;
+        return [name, cfg, hit.outcome] as const;
       }
       probedSync++;
       return [name, cfg, await probeWithCache(name, cfg, key)] as const;
@@ -510,11 +535,15 @@ export const filterHealthyMcp = async (
   }
   const kept: Record<string, McpServerConfig> = {};
   const dropped: McpHealth[] = [];
-  for (const [name, cfg, h] of entries) {
-    if (h.status === "ok") {
-      kept[name] = withInferredTransport(cfg);
+  for (const [name, cfg, outcome] of entries) {
+    if (outcome.health.status === "ok") {
+      let resolved = withInferredTransport(cfg);
+      if ("url" in resolved && !resolved.type && outcome.inferredTransport === "sse") {
+        resolved = { ...resolved, type: "sse" };
+      }
+      kept[name] = resolved;
     } else {
-      dropped.push(h);
+      dropped.push(outcome.health);
     }
   }
   return { servers: kept, dropped, stats };

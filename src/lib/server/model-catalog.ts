@@ -22,10 +22,12 @@ import { classifyErrorText } from "@/lib/error-classify";
 import { visibleModelParameters } from "@/lib/model-params";
 import type { CustomProviderFormat, ModelOption } from "@/lib/types";
 
+import { listAntigravityModels } from "./antigravity-cli";
 import { listCustomModels } from "./custom-provider";
 
 export type ModelCatalogSource =
   | { kind: "cursor"; apiKey: string }
+  | { kind: "antigravity"; binaryPath?: string }
   | {
       kind: "custom";
       apiKey: string;
@@ -69,11 +71,13 @@ export const resetModelCatalogForTest = (): void => {
 export const parseFormatParam = (v: unknown): CustomProviderFormat =>
   v === "anthropic" || v === "auto" ? v : "openai";
 
-/** 缓存 key：自定义 provider 按 baseUrl+apiKey+format 区分、cursor 按 apiKey */
+/** 缓存 key：自定义 provider 按 baseUrl+apiKey+format 区分、antigravity 按 binaryPath、cursor 按 apiKey */
 export const cacheKeyOf = (source: ModelCatalogSource): string =>
   source.kind === "cursor"
     ? `cursor-v3:${source.apiKey}`
-    : `custom-v5:${source.baseUrl}:${source.format}:${source.apiKey}`;
+    : source.kind === "antigravity"
+      ? `antigravity-v1:${source.binaryPath ?? ""}`
+      : `custom-v5:${source.baseUrl}:${source.format}:${source.apiKey}`;
 
 /**
  * SDK 返回的 ModelListItem schema 比较杂、只挑前端实际要用的字段透传
@@ -117,10 +121,13 @@ export const getCachedModelOptions = (
   return null;
 };
 
-/** 真正去拉（不碰缓存）：custom 走 /v1/models，cursor 走 SDK `models.list` */
+/** 真正去拉（不碰缓存）：antigravity 走 `agy models`，custom 走 /v1/models，cursor 走 SDK `models.list` */
 const fetchModelOptions = async (
   source: ModelCatalogSource,
 ): Promise<ModelOption[]> => {
+  if (source.kind === "antigravity") {
+    return listAntigravityModels({ binaryPath: source.binaryPath });
+  }
   if (source.kind === "custom") {
     return listCustomModels({
       baseUrl: source.baseUrl,

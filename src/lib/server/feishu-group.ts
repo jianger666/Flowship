@@ -727,6 +727,30 @@ export const __resetUnpersistedGroupsForTest = (): void => {
   getUnpersistedMap().clear();
 };
 
+// ----------------- 按 task.id 索引的在途建群互斥表 -----------------
+
+interface InFlightEnsureGroup {
+  recreateFrom: string | undefined;
+  verifyOwnerMembership: boolean;
+  promise: Promise<EnsureGroupResult>;
+}
+
+const ENSURE_IN_FLIGHT_KEY = "__flowshipEnsureGroupInFlightV1__";
+
+const getEnsureInFlightMap = (): Map<string, InFlightEnsureGroup> => {
+  const g = globalThis as unknown as Record<
+    string,
+    Map<string, InFlightEnsureGroup> | undefined
+  >;
+  if (!g[ENSURE_IN_FLIGHT_KEY]) g[ENSURE_IN_FLIGHT_KEY] = new Map();
+  return g[ENSURE_IN_FLIGHT_KEY]!;
+};
+
+/** 单测重置按 task.id 索引的在途建群表 */
+export const __resetEnsureGroupInFlightForTest = (): void => {
+  getEnsureInFlightMap().clear();
+};
+
 /**
  * 把刚建（或上次已建未落盘）的群落盘到本任务。
  * 成功 → 清补偿表；失败 → 记补偿表 + 日志 + 抛带 chat_id 的错误（重试会复用该群）。
@@ -753,22 +777,10 @@ const persistCreatedGroup = async (
   getUnpersistedMap().delete(taskId);
 };
 
-/**
- * 幂等取/建本任务关联的群。
- * 1) 本任务自带的关联优先：过一道可用性校验（`verifyOwnerMembership`），
- *    本人已不在群 / 群没了就抛结构化错误让前端引导重建，否则直接返回
- * 2) 无本地关联 → 回落读工作项 `group_type` 的项目群（**只读**，从不写；日常任务没有工作项、无此步）
- * 3) 都没有（或用户确认重建）→ bot 建群（带发起人 + 注册表命中的角色成员和他们的 bot；日常任务只带发起人本人 + 本机 bot，群名用任务标题）
- *    并经 `persistLocalGroup` 存到本任务（`allowCreate: false` 时到此为止、抛 `no_group`）
- *
- * 项目群绑定永远不动：新建的群只记在任务本地，别人的机器、别人的任务不受影响。
- */
-export const ensureRequirementGroup = async (
+const runEnsureRequirementGroup = async (
   task: Task,
-  opts: EnsureGroupOptions = {},
+  opts: EnsureGroupOptions,
 ): Promise<EnsureGroupResult> => {
-  // 用到群协作 = 本机身份该进注册表（后台跑、静默失败、不阻塞本次建群）
-  getDeps().scheduleSelfRegister();
   try {
     const story = await resolveOptionalTaskStory(task);
     // 用户已在引导弹窗里确认「我不在这个群、重建一个」——只对**当前仍是这一条**的
@@ -912,6 +924,73 @@ export const ensureRequirementGroup = async (
     };
   } catch (err) {
     throw await mapExternalError(err);
+  }
+};
+
+/**
+ * 幂等取/建本任务关联的群。
+ * 1) 本任务自带的关联优先：过一道可用性校验（`verifyOwnerMembership`），
+ *    本人已不在群 / 群没了就抛结构化错误让前端引导重建，否则直接返回
+ * 2) 无本地关联 → 回落读工作项 `group_type` 的项目群（**只读**，从不写；日常任务没有工作项、无此步）
+ * 3) 都没有（或用户确认重建）→ bot 建群（带发起人 + 注册表命中的角色成员和他们的 bot；日常任务只带发起人本人 + 本机 bot，群名用任务标题）
+ *    并经 `persistLocalGroup` 存到本任务（`allowCreate: false` 时到此为止、抛 `no_group`）
+ *
+ * 项目群绑定永远不动：新建的群只记在任务本地，别人的机器、别人的任务不受影响。
+ */
+export const ensureRequirementGroup = async (
+  task: Task,
+  opts: EnsureGroupOptions = {},
+): Promise<EnsureGroupResult> => {
+  // 用到群协作 = 本机身份该进注册表（后台跑、静默失败、不阻塞本次建群）
+  getDeps().scheduleSelfRegister();
+
+  const staleId = opts.recreateFrom?.trim() || undefined;
+  const local = getTaskLocalGroup(task);
+  const mayCreate =
+    !(local && local.chatId !== staleId) &&
+    opts.allowCreate !== false &&
+    Boolean(opts.persistLocalGroup);
+
+  if (!mayCreate) {
+    return runEnsureRequirementGroup(task, opts);
+  }
+
+  const inFlightMap = getEnsureInFlightMap();
+  while (true) {
+    const existing = inFlightMap.get(task.id);
+    if (!existing) break;
+    if (existing.recreateFrom === staleId) {
+      const res = await existing.promise;
+      if (!res.created && opts.verifyOwnerMembership && !existing.verifyOwnerMembership) {
+        const health = await inspectBoundGroup(res.chatId);
+        if (health.dead) throw health.dead;
+        return {
+          ...res,
+          created: false,
+          ...((health.chatName ?? res.chatName)
+            ? { chatName: (health.chatName ?? res.chatName)! }
+            : {}),
+          ...(health.membershipUnknown ? { membershipUnknown: true } : {}),
+        };
+      }
+      return { ...res, created: false };
+    }
+    await existing.promise.catch(() => {});
+  }
+
+  const promise = runEnsureRequirementGroup(task, opts);
+  const entry: InFlightEnsureGroup = {
+    recreateFrom: staleId,
+    verifyOwnerMembership: Boolean(opts.verifyOwnerMembership),
+    promise,
+  };
+  inFlightMap.set(task.id, entry);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightMap.get(task.id) === entry) {
+      inFlightMap.delete(task.id);
+    }
   }
 };
 
@@ -1106,18 +1185,15 @@ export const bindExistingRequirementGroup = async (
       if (err instanceof FeishuGroupError) throw err;
       // 鉴权/权限失败直接抛（401/403 引导补登录/补权限），不吞成“照常绑”：
       // user 身份没登录、缺 scope 时绑过去就是新的死绑定，用户主动操作拦一下是对的。
-      // 口径与 `mapExternalError` 对齐：permission 看结构化字段，未登录看报错措辞
-      // （与 `NOT_AUTHED_MESSAGE` 同步，改一处同步另一处）。网络抖动等未知错误才 fail-open。
+      // probeSelfInChat 用的是 user 身份，不能绕经按 botAvailable 判定的 mapExternalError。
       if (err instanceof LarkApiError && (err.permissionViolations || err.consoleUrl)) {
         throw await mapExternalError(err);
       }
-      if (
-        err instanceof LarkApiError &&
-        /not logged|auth login|unauthorized|identity missing|no local token|未登录/i.test(
-          err.message ?? "",
-        )
-      ) {
-        throw await mapExternalError(err);
+      if (err instanceof LarkApiError && NOT_AUTHED_MESSAGE.test(err.message ?? "")) {
+        throw new FeishuGroupError(
+          "lark_not_authed",
+          "飞书用户身份未登录，请先在设置页完成 lark-cli 授权（user 身份）",
+        );
       }
       getDeps().warn(`没查出本人在不在目标群、本次照常绑 chat=${chatId}：${errText(err)}`);
       membershipUnknown = true;
@@ -1218,6 +1294,18 @@ const CONTENT_MAX = 2000;
 /** 调用方链接按钮上限（2026-09-03 用户拍板放到 10：多仓一次提 10 个也全列） */
 const LINK_BUTTON_MAX = 10;
 
+/** 仅允许合法的 http:// / https:// 外链（过滤 javascript:、相对路径、畸形 URL 等） */
+export const isSafeHttpUrl = (raw: string): boolean => {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+};
+
 /** 正文截断（飞书卡片 markdown 不宜过长） */
 export const truncateShareContent = (
   content: string,
@@ -1269,7 +1357,8 @@ export const buildShareCardJson = (opts: {
   const buttons: unknown[] = [];
   let btnIdx = 0;
   const pushLink = (label: string, url: string) => {
-    if (!url.trim()) return;
+    const trimmed = url.trim();
+    if (!isSafeHttpUrl(trimmed)) return;
     btnIdx += 1;
     buttons.push({
       tag: "button",
@@ -1279,13 +1368,14 @@ export const buildShareCardJson = (opts: {
       size: "medium",
       // 只给 default_url：pc/ios/android 是「分端覆盖」可选项，
       // 没有分端差异就省略，别塞空串（语义是「该端跳空链接」）
-      behaviors: [{ type: "open_url", default_url: url }],
+      behaviors: [{ type: "open_url", default_url: trimmed }],
     });
   };
 
   // 调用方给的链接按钮封顶：产物正文里可能挖出十几条 MR，全挂上卡片会糊成一片。
   // 2026-09-03 用户拍板：需求群内分享不再带「查看工作项」（群里人都知道是哪个需求）。
-  for (const link of (opts.links ?? []).slice(0, LINK_BUTTON_MAX)) {
+  for (const link of opts.links ?? []) {
+    if (buttons.length >= LINK_BUTTON_MAX) break;
     pushLink(link.label || "链接", link.url);
   }
   if (buttons.length > 0) {

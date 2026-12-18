@@ -218,9 +218,10 @@ describe("动效收敛 + prefers-reduced-motion", () => {
 
   it("running = info：输入栏 / 等待行 / 启动阶段行的 spinner 都是 text-info", () => {
     expect(composer).toContain("animate-spin text-info");
-    // BootStageRow + PendingRow 两处
+    // BootStageRow + PendingRow 两处（已抽离到 event-stream/stream-status-rows.tsx）
+    const statusRows = readBare("components", "tasks", "event-stream", "stream-status-rows.tsx");
     expect(
-      countOf(eventStream, 'Loader2 className="size-3.5 animate-spin text-info"'),
+      countOf(eventStream + statusRows, 'Loader2 className="size-3.5 animate-spin text-info"'),
     ).toBeGreaterThanOrEqual(2);
   });
 

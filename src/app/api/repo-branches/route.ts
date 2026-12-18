@@ -14,13 +14,14 @@
 
 import { NextResponse } from "next/server";
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { listRepoBranches } from "@/lib/server/git-branches";
 import { isAbsolutePathLike } from "@/lib/path-utils";
 import { nonLocalPathReason } from "@/lib/unc-path";
 
 export const runtime = "nodejs";
 
-export const GET = async (req: Request) => {
+export const GET = withApiErrorHandler(async (req: Request) => {
   const path = new URL(req.url).searchParams.get("path")?.trim() ?? "";
   // 先挡 UNC / 非本机磁盘形态（R12-01）：这个 GET 渲染层一行 `![](/api/repo-branches?path=//host/share)` 就能触发，
   // Windows 上 `git -C <UNC>` 的 cwd / `fs.stat` 会让系统连 SMB 并带 NTLM 凭据。必须在任何 git / fs 调用之前
@@ -40,4 +41,4 @@ export const GET = async (req: Request) => {
     refresh: new URL(req.url).searchParams.get("refresh") === "1",
   });
   return NextResponse.json(result);
-};
+}, "repo-branches");

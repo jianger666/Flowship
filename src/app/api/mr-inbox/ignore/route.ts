@@ -48,6 +48,9 @@ export const POST = async (req: Request) => {
   } catch {
     return errorResponse("请求体不是合法 JSON");
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse("请求体必须是 JSON 对象");
+  }
   const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
   if (!rawUrl) return errorResponse("缺少 url");
   // MR URL 走 canonical；bug URL 原样（parseGitlabMrUrl 认不出就回落 raw）
@@ -74,6 +77,9 @@ export const DELETE = async (req: Request) => {
     body = await req.json();
   } catch {
     return errorResponse("请求体不是合法 JSON");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse("请求体必须是 JSON 对象");
   }
   const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
   if (!rawUrl) return errorResponse("缺少 url");

@@ -29,6 +29,9 @@ export const POST = async (req: Request) => {
   } catch {
     return errorResponse("请求体不是合法 JSON");
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse("请求体必须是 JSON 对象");
+  }
   const seen = body.seen !== false;
 
   // 批量优先：有 urls 数组就走一次写盘（忽略同包里的 url 单字段）

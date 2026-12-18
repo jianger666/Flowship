@@ -64,7 +64,7 @@
  *   会被误杀。调用方应传 `{ delayedRescan: false }` 只做即时扫；真正停止 / 自然结束 / 报错保持默认二次扫
  *   （见 task-runner resume 路径 + stop / finally）。
  */
-import { exec } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { promisify } from "node:util";
 import path from "node:path";
@@ -75,7 +75,7 @@ import path from "node:path";
 import { dataRoot } from "./data-root";
 import { withHardDeadline } from "./hard-deadline";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /** `lsof` 的超时：它遇到失联的网络卷 / 卡住的 FUSE 挂载会无限期阻塞（评审 R16-01） */
 export const LSOF_TIMEOUT_MS = 5000;
@@ -101,9 +101,15 @@ interface ProcInfo {
 /** 列出全部进程（pid / ppid / 完整命令行） */
 const listProcesses = async (): Promise<ProcInfo[]> => {
   // -axww：全进程 + 不截断命令行；-o ...= ：去表头
-  const { stdout } = await execAsync("ps -axww -o pid=,ppid=,command=", {
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  const { stdout } = await withHardDeadline(
+    execFileAsync("ps", ["-axww", "-o", "pid=,ppid=,command="], {
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: LSOF_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    }),
+    LSOF_TIMEOUT_MS + 1000,
+    "ps",
+  );
   const procs: ProcInfo[] = [];
   for (const line of stdout.split("\n")) {
     const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
@@ -139,15 +145,20 @@ const parseLsofCwds = (
  */
 export const getProcessCwds = async (pids: number[]): Promise<Map<number, string>> => {
   const result = new Map<number, string>();
-  if (pids.length === 0) return result;
+  const validPids = pids.filter((p) => Number.isInteger(p) && p > 0);
+  if (validPids.length === 0) return result;
   try {
-    // -a -d cwd 只看 cwd 这个 fd；-Fpn 机读格式：p<pid> 行 + n<path> 行
+    // -n -P 禁 DNS/端口反查；-a -d cwd 只看 cwd 这个 fd；-Fpn 机读格式：p<pid> 行 + n<path> 行
     const { stdout } = await withHardDeadline(
-      execAsync(`lsof -a -d cwd -Fpn -p ${pids.join(",")}`, {
-        maxBuffer: 8 * 1024 * 1024,
-        timeout: LSOF_TIMEOUT_MS,
-        killSignal: "SIGKILL",
-      }),
+      execFileAsync(
+        "lsof",
+        ["-n", "-P", "-a", "-d", "cwd", "-Fpn", "-p", validPids.join(",")],
+        {
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: LSOF_TIMEOUT_MS,
+          killSignal: "SIGKILL",
+        },
+      ),
       LSOF_TIMEOUT_MS + 1000,
       "lsof",
     );
@@ -215,17 +226,22 @@ const hasAncestor = (
   return false;
 };
 
-/** 从 root 收集整棵子树的 pid（含 root 本身） */
-const collectSubtree = (
+/** 从 root 收集整棵子树的 pid（含 root 本身；visited 防环，避免 PID 复用异常快照死循环） */
+export const collectSubtree = (
   root: number,
   childrenMap: Map<number, number[]>,
 ): number[] => {
   const out: number[] = [];
+  const visited = new Set<number>([root]);
   const stack = [root];
   while (stack.length > 0) {
     const pid = stack.pop()!;
     out.push(pid);
-    for (const c of childrenMap.get(pid) ?? []) stack.push(c);
+    for (const c of childrenMap.get(pid) ?? []) {
+      if (visited.has(c)) continue;
+      visited.add(c);
+      stack.push(c);
+    }
   }
   return out;
 };

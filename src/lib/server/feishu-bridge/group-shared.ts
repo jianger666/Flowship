@@ -38,6 +38,7 @@
  * 一条事件都没有），别把它当保活的主手段。
  */
 
+import { LruTtlMap } from "../lru-ttl-map";
 import { clipByCodePoints } from "@/lib/clip-text";
 import { redactSecretsInText } from "@/lib/server/event-secret-redact";
 import { isSilentGroupReply, judgeGroupReply } from "./group-silent-reply";
@@ -535,9 +536,21 @@ const pruneTask = (taskId: string, now = Date.now()): PendingGroupReply[] => {
     dropped.push(entry);
   }
   if (list.length === 0) byTask.delete(taskId);
-  // 钩子会回调进本模块（peek / renew / take）——等这张表稳定了再叫
-  for (const token of toReview) onAdvanceExpiry?.(taskId, token);
-  for (const entry of dropped) onQuestionDropped?.(taskId, entry, "expired");
+  // 钩子会回调进本模块（peek / renew / take）——等这张表稳定了再叫；单次异常隔离不阻断其它条目与状态返回
+  for (const token of toReview) {
+    try {
+      onAdvanceExpiry?.(taskId, token);
+    } catch (err) {
+      console.warn("[feishu-bridge/group-shared] advance 过期钩子抛错：", err);
+    }
+  }
+  for (const entry of dropped) {
+    try {
+      onQuestionDropped?.(taskId, entry, "expired");
+    } catch (err) {
+      console.warn("[feishu-bridge/group-shared] question 掉落钩子抛错：", err);
+    }
+  }
   return byTask.get(taskId) ?? [];
 };
 
@@ -637,7 +650,13 @@ export const rememberGroupReply = (
     const [evicted] = list.splice(idx, 1);
     // 挤掉也别静默吞：这轮的回答此后无处投递，没有汇总就是一轮永远没有下文的提问——
     // 推给出向钩子写 ok:false 汇总（十六轮 P3，和到期摘同口径）
-    if (evicted) state.onQuestionDropped?.(taskId, evicted, "evicted");
+    if (evicted) {
+      try {
+        state.onQuestionDropped?.(taskId, evicted, "evicted");
+      } catch (err) {
+        console.warn("[feishu-bridge/group-shared] question 挤出钩子抛错：", err);
+      }
+    }
   }
   return { token, previous, runTag };
 };
@@ -734,9 +753,23 @@ export const retagGroupReplyToRestricted = (
   handle: GroupReplyHandle | null,
 ): string | null => {
   if (!handle) return null;
-  const entry = peekGroupReplyByToken(taskId, handle.token);
+  const list = pruneTask(taskId);
+  const entry = list.find((e) => e.token === handle.token);
   if (!entry) return null;
   entry.runTag = entry.token;
+  handle.runTag = entry.runTag;
+  // 改挂旁路后属主单格空出：若登记时曾顶掉过旧的属主条目且当前单格仍为空，立即归还并清空 handle.previous
+  if (handle.previous) {
+    const prev = handle.previous;
+    handle.previous = null;
+    const hasOwnerOccupant = list.some((e) => e.runTag === null);
+    if (
+      !hasOwnerOccupant &&
+      (prev.kind === "advance" || Date.now() <= prev.expiresAt)
+    ) {
+      list.push(prev);
+    }
+  }
   return entry.runTag;
 };
 
@@ -900,23 +933,36 @@ export const __resetGroupReplyStateForTest = (): void => {
  * per-key 节流：同一 key 一分钟内只放行一次（身份服务抖时 warn / 提示不刷屏）。
  * now 参数只给单测用。
  */
-const throttleMarks = new Map<string, number>();
 /** 节流窗口（和下面的懒清扫共用，别 hardcode 两处） */
 export const THROTTLE_WINDOW_MS = 60_000;
+const THROTTLE_MAX_ENTRIES = 1_000;
+const THROTTLE_MARKS_KEY = "__flowshipGroupThrottleMarksV1__";
+const getThrottleMarks = (): LruTtlMap<string, number> => {
+  const g = globalThis as unknown as Record<
+    string,
+    LruTtlMap<string, number> | undefined
+  >;
+  if (!g[THROTTLE_MARKS_KEY]) {
+    g[THROTTLE_MARKS_KEY] = new LruTtlMap({
+      maxEntries: THROTTLE_MAX_ENTRIES,
+      ttlMs: THROTTLE_WINDOW_MS,
+    });
+  }
+  return g[THROTTLE_MARKS_KEY]!;
+};
 export const throttleOncePerMinute = (key: string, now: number = Date.now()): boolean => {
-  const last = throttleMarks.get(key);
+  const marks = getThrottleMarks();
+  const last = marks.get(key, now);
   if (last !== undefined && now - last < THROTTLE_WINDOW_MS) return false;
-  throttleMarks.set(key, now);
+  marks.set(key, now, now);
   return true;
 };
 /** 节流表清扫（过期 marks 删）：调用方在低频路径上搭车触发，不另起定时器 */
 export const sweepThrottleMarks = (now: number = Date.now()): void => {
-  for (const [key, ts] of throttleMarks) {
-    if (now - ts >= THROTTLE_WINDOW_MS) throttleMarks.delete(key);
-  }
+  getThrottleMarks().pruneExpired(now);
 };
 export const __resetThrottleForTest = (): void => {
-  throttleMarks.clear();
+  getThrottleMarks().clear();
 };
 
 // ----------------- 产物卡防重（自动播报 / 群内推进出向共用一张表） -----------------
@@ -930,29 +976,27 @@ export const __resetThrottleForTest = (): void => {
 
 /** 防重记录保留时长——只为「同一 action 别发两次」，无需长期留存 */
 const ARTIFACT_CARD_TTL_MS = 24 * 60 * 60 * 1000;
+const ARTIFACT_CARD_MAX_ENTRIES = 1_000;
 
 /** 状态挂 globalThis：dev route-chunk / HMR 分裂时也只有一份（对齐 bridge 其它单例） */
-const ARTIFACT_CARD_KEY = "__flowshipGroupArtifactCardSentV1__";
+const ARTIFACT_CARD_KEY = "__flowshipGroupArtifactCardSentV2__";
 
-const getArtifactCardMap = (): Map<string, number> => {
+const getArtifactCardMap = (): LruTtlMap<string, true> => {
   const g = globalThis as unknown as Record<
     string,
-    Map<string, number> | undefined
+    LruTtlMap<string, true> | undefined
   >;
-  if (!g[ARTIFACT_CARD_KEY]) g[ARTIFACT_CARD_KEY] = new Map();
+  if (!g[ARTIFACT_CARD_KEY]) {
+    g[ARTIFACT_CARD_KEY] = new LruTtlMap({
+      maxEntries: ARTIFACT_CARD_MAX_ENTRIES,
+      ttlMs: ARTIFACT_CARD_TTL_MS,
+    });
+  }
   return g[ARTIFACT_CARD_KEY]!;
 };
 
 const artifactCardKey = (taskId: string, actionId: string): string =>
   `${taskId}\0${actionId}`;
-
-/** 顺手清过期条目——发卡是低频动作，随调随清足够，不另起定时器 */
-const pruneArtifactCardMap = (now: number): void => {
-  const m = getArtifactCardMap();
-  for (const [k, at] of m) {
-    if (now - at > ARTIFACT_CARD_TTL_MS) m.delete(k);
-  }
-};
 
 /**
  * 同步原子占坑：这个 action 的产物卡还没人发过才占上、返 true。
@@ -964,11 +1008,10 @@ export const claimGroupArtifactCard = (
 ): boolean => {
   if (!taskId || !actionId) return true;
   const now = Date.now();
-  pruneArtifactCardMap(now);
   const m = getArtifactCardMap();
   const k = artifactCardKey(taskId, actionId);
-  if (m.has(k)) return false;
-  m.set(k, now);
+  if (m.has(k, now)) return false;
+  m.set(k, true, now);
   return true;
 };
 
@@ -994,27 +1037,31 @@ export const __resetGroupArtifactCardDedupForTest = (): void => {
 
 /** 占坑记录保留时长——卡片在群里能被翻很久，但防重只需覆盖「正在跑的那一轮」 */
 const ADVANCE_PICK_TTL_MS = 24 * 60 * 60 * 1000;
+const ADVANCE_PICK_MAX_ENTRIES = 1_000;
 
 /** 状态挂 globalThis：dev route-chunk / HMR 分裂时也只有一份（对齐 bridge 其它单例） */
-const ADVANCE_PICK_KEY = "__flowshipGroupAdvancePickV1__";
+const ADVANCE_PICK_KEY = "__flowshipGroupAdvancePickV2__";
 
-type AdvancePickMap = Map<
-  string,
-  {
-    label: string;
-    at: number;
-    /** 出卡时的 task（收口按 task+action 放坑、顺带防跨任务串坑） */
-    taskId?: string;
-    /** 按钮带的 actionKey（builtin type 或自定义定义 id，展示/排查用） */
-    actionKey?: string;
-    /** advanceTask 返回后补记的记录 id（收口按它找坑，见 bind） */
-    actionId?: string;
-  }
->;
+type AdvancePickEntry = {
+  label: string;
+  /** 出卡时的 task（收口按 task+action 放坑、顺带防跨任务串坑） */
+  taskId?: string;
+  /** 按钮带的 actionKey（builtin type 或自定义定义 id，展示/排查用） */
+  actionKey?: string;
+  /** advanceTask 返回后补记的记录 id（收口按它找坑，见 bind） */
+  actionId?: string;
+};
+
+type AdvancePickMap = LruTtlMap<string, AdvancePickEntry>;
 
 const getAdvancePickMap = (): AdvancePickMap => {
   const g = globalThis as unknown as Record<string, AdvancePickMap | undefined>;
-  if (!g[ADVANCE_PICK_KEY]) g[ADVANCE_PICK_KEY] = new Map();
+  if (!g[ADVANCE_PICK_KEY]) {
+    g[ADVANCE_PICK_KEY] = new LruTtlMap({
+      maxEntries: ADVANCE_PICK_MAX_ENTRIES,
+      ttlMs: ADVANCE_PICK_TTL_MS,
+    });
+  }
   return g[ADVANCE_PICK_KEY]!;
 };
 
@@ -1037,18 +1084,17 @@ export const claimGroupAdvancePick = (
   if (!pickId) return { ok: true };
   const now = Date.now();
   const m = getAdvancePickMap();
-  // 顺手清过期条目——点卡是低频动作，随调随清足够
-  for (const [k, v] of m) {
-    if (now - v.at > ADVANCE_PICK_TTL_MS) m.delete(k);
-  }
-  const existing = m.get(pickId);
+  const existing = m.get(pickId, now);
   if (existing) return { ok: false, startedLabel: existing.label };
-  m.set(pickId, {
-    label,
-    at: now,
-    ...(opts?.taskId ? { taskId: opts.taskId } : {}),
-    ...(opts?.actionKey ? { actionKey: opts.actionKey } : {}),
-  });
+  m.set(
+    pickId,
+    {
+      label,
+      ...(opts?.taskId ? { taskId: opts.taskId } : {}),
+      ...(opts?.actionKey ? { actionKey: opts.actionKey } : {}),
+    },
+    now,
+  );
   return { ok: true };
 };
 
@@ -1084,7 +1130,7 @@ export const releaseGroupAdvancePickByAction = (
 ): void => {
   if (!actionId) return;
   const m = getAdvancePickMap();
-  for (const [k, v] of m) {
+  for (const [k, v] of m.entries()) {
     if (v.actionId !== actionId) continue;
     if (v.taskId && taskId && v.taskId !== taskId) continue;
     m.delete(k);
@@ -1170,7 +1216,7 @@ export const GROUP_MEMBER_NAME_MAX = 32;
  */
 export const sanitizeGroupMemberName = (raw: unknown): string => {
   if (typeof raw !== "string") return "";
-  return raw
+  const cleaned = raw
     // 换行 / tab 先压成空格（要放在丢控制字符之前，否则「张三\n李四」会粘成一个词）
     .replace(/\s+/g, " ")
     .replace(/\p{C}/gu, "")
@@ -1180,9 +1226,8 @@ export const sanitizeGroupMemberName = (raw: unknown): string => {
     // 包着名字的括号 → 空格（再压一次连续空格，免得「张三（（产品））」变成一串空格）
     .replace(/[「」『』（）【】｢｣]/g, " ")
     .replace(/ {2,}/g, " ")
-    .trim()
-    .slice(0, GROUP_MEMBER_NAME_MAX)
     .trim();
+  return clipByCodePoints(cleaned, GROUP_MEMBER_NAME_MAX).trim();
 };
 
 /**
@@ -1206,6 +1251,7 @@ export const truncateForGroup = (
   max = GROUP_TEXT_MAX,
 ): string => {
   const t = text.trim();
-  if (t.length <= max) return t;
-  return `${t.slice(0, max)}…（内容较长，后半已省略）`;
+  const clipped = clipByCodePoints(t, max);
+  if (clipped === t) return t;
+  return `${clipped}…（内容较长，后半已省略）`;
 };

@@ -84,8 +84,11 @@ describe("B. 主文件不足 300KB + 有 .1：从 .1 的尾部补足", () => {
     const olderPart = text.slice(`${MARK_OLD}\n`.length, text.length - `\n${MARK_NEW}\n${main}`.length);
     // .1 尾部的最后一行紧挨着新标记（轮转前最后发生的事、就是轮转后第一行的前一句）
     expect(olderPart.endsWith("[old] LAST-BEFORE-ROTATE")).toBe(true);
-    // 补读 300KB − 主文件字节数；拼接时去掉了 .1 末尾的 1 个换行
-    expect(Buffer.byteLength(olderPart)).toBe(TAIL - Buffer.byteLength(main) - 1);
+    // 补读 300KB − 主文件字节数；拼接时去掉了 .1 末尾的 1 个换行，且裁掉首个残缺半行（每行 9 字节）
+    const budget = TAIL - Buffer.byteLength(main) - 1;
+    expect(Buffer.byteLength(olderPart)).toBeLessThanOrEqual(budget);
+    expect(Buffer.byteLength(olderPart)).toBeGreaterThan(budget - 16);
+    expect(olderPart.startsWith("OLD-LINE\n")).toBe(true);
     // 主文件的字符数 ≠ 字节数：若误按字符数算补读量，上面的精确字节断言会红
     expect(main.length).not.toBe(Buffer.byteLength(main));
   });
@@ -124,7 +127,10 @@ describe("C. 主文件已够 300KB：不碰 .1", () => {
     const text = await readMainLogTail();
     expect(text).not.toContain("SHOULD-NOT-APPEAR");
     expect(text).not.toContain("main.log.1");
-    expect(Buffer.byteLength(text)).toBe(TAIL);
+    // 裁掉首个残缺半行（每行 9 字节）后仍在 300KB 以内且首行完整
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(TAIL);
+    expect(Buffer.byteLength(text)).toBeGreaterThan(TAIL - 16);
+    expect(text.startsWith("NEW-LINE\n")).toBe(true);
     expect(text.endsWith("[new] LAST\n")).toBe(true);
   });
 

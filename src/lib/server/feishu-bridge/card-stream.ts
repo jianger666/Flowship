@@ -284,12 +284,51 @@ export const applyPrefixGuard = (lastFlushed: string, next: string): string => {
   return next;
 };
 
-/** 超长截断（坑 #13） */
-export const truncateForCard = (text: string): string => {
-  if (text.length <= CONTENT_SOFT_LIMIT) return text;
-  const budget = CONTENT_SOFT_LIMIT - TRUNCATE_HINT.length;
-  return text.slice(0, Math.max(0, budget)) + TRUNCATE_HINT;
+/** UTF-16 安全截断：切点落在高代理项（0xD800–0xDBFF）时回退 1，避免劈出半个 emoji */
+const safeSlicePrefix = (text: string, maxLen: number): string => {
+  if (maxLen <= 0) return "";
+  if (text.length <= maxLen) return text;
+  const code = text.charCodeAt(maxLen - 1);
+  const end = code >= 0xd800 && code <= 0xdbff ? maxLen - 1 : maxLen;
+  return text.slice(0, end);
 };
+
+/**
+ * 在预算内截断文本；closeFence=true 时把「预留闭合围栏与截断提示 → 截断 → 补闭未闭合围栏 → 拼提示」
+ * 收拢为单次计算，保证最终长度严格 <= budget、围栏成对闭合且不重复拼接 TRUNCATE_HINT。
+ */
+const truncateWithinBudget = (
+  text: string,
+  budget: number,
+  closeFence = false,
+): { text: string; truncated: boolean } => {
+  if (closeFence) {
+    const closed = closeUnclosedCodeFence(text);
+    if (closed.length <= budget) return { text: closed, truncated: false };
+    const maxBodyWithHint = Math.max(0, budget - TRUNCATE_HINT.length);
+    let prefix = safeSlicePrefix(text, maxBodyWithHint);
+    let closedPrefix = closeUnclosedCodeFence(prefix);
+    if (closedPrefix.length > maxBodyWithHint) {
+      const overflow = closedPrefix.length - maxBodyWithHint;
+      prefix = safeSlicePrefix(text, Math.max(0, maxBodyWithHint - overflow));
+      closedPrefix = closeUnclosedCodeFence(prefix);
+      if (closedPrefix.length > maxBodyWithHint) {
+        prefix = safeSlicePrefix(text, Math.max(0, maxBodyWithHint - overflow - 4));
+        closedPrefix = closeUnclosedCodeFence(prefix);
+      }
+    }
+    return { text: closedPrefix + TRUNCATE_HINT, truncated: true };
+  }
+  if (text.length <= budget) return { text, truncated: false };
+  return {
+    text: safeSlicePrefix(text, Math.max(0, budget - TRUNCATE_HINT.length)) + TRUNCATE_HINT,
+    truncated: true,
+  };
+};
+
+/** 超长截断（坑 #13） */
+export const truncateForCard = (text: string, closeFence = false): string =>
+  truncateWithinBudget(text, CONTENT_SOFT_LIMIT, closeFence).text;
 
 /** Hermes `_format_duration`：h/m/s 三段、分档始终带秒（2m0s 而非 2m）；outbound 完成追发也复用 */
 export const formatDuration = (ms: number): string => {
@@ -845,18 +884,32 @@ export const createCardStream = (
    * flushed 未同步、或节流窗内 finalize 抢跑，全量 PUT 会用旧空串把思考区抹掉（P0 真机）。
    */
   /** 内容超限后的收紧：超过当前档位预算就截头 + 提示（不是超限就原样；shrinkLevel < 0 不收紧） */
-  const shrinkTo = (text: string, budget: number): string => {
-    if (text.length <= budget) return text;
-    shrinkApplied = true;
-    return text.slice(0, Math.max(0, budget - TRUNCATE_HINT.length)) + TRUNCATE_HINT;
+  const shrinkTo = (text: string, budget: number, closeFence = false): string => {
+    const res = truncateWithinBudget(text, budget, closeFence);
+    if (res.truncated) shrinkApplied = true;
+    return res.text;
   };
-  const canonicalProcess = (): string => {
-    const text = truncateForCard(applyPrefixGuard(processFlushed, processDesired));
-    return shrinkLevel < 0 ? text : shrinkTo(text, SHRINK_ANSWER_BUDGETS[shrinkLevel] / 2);
+  const canonicalProcess = (closeFence = false): string => {
+    const base = applyPrefixGuard(processFlushed, processDesired);
+    if (shrinkLevel >= 0) {
+      return shrinkTo(
+        base,
+        Math.min(CONTENT_SOFT_LIMIT, SHRINK_ANSWER_BUDGETS[shrinkLevel] / 2),
+        closeFence,
+      );
+    }
+    return truncateForCard(base, closeFence);
   };
-  const canonicalAnswer = (): string => {
-    const text = truncateForCard(applyPrefixGuard(answerFlushed, answerDesired));
-    return shrinkLevel < 0 ? text : shrinkTo(text, SHRINK_ANSWER_BUDGETS[shrinkLevel]);
+  const canonicalAnswer = (closeFence = false): string => {
+    const base = applyPrefixGuard(answerFlushed, answerDesired);
+    if (shrinkLevel >= 0) {
+      return shrinkTo(
+        base,
+        Math.min(CONTENT_SOFT_LIMIT, SHRINK_ANSWER_BUDGETS[shrinkLevel]),
+        closeFence,
+      );
+    }
+    return truncateForCard(base, closeFence);
   };
 
   /** 把 desired 同步进 flushed（全量 PUT / finalize 前必调，保证写出去 = 内部态） */
@@ -1507,8 +1560,8 @@ export const createCardStream = (
         try {
           beginFinalBudget();
           const created = await putFinal(async (timeoutMs) => {
-            answerDesired = closeUnclosedCodeFence(canonicalAnswer());
-            processDesired = closeUnclosedCodeFence(canonicalProcess());
+            answerDesired = canonicalAnswer(true);
+            processDesired = canonicalProcess(true);
             syncFlushedFromDesired();
             return createCardEntity(rebuildCardJson(false), { timeoutMs });
           });
@@ -1568,9 +1621,9 @@ export const createCardStream = (
         beginFinalBudget();
         await putFinal(async (timeoutMs) => {
           // review P2#6：终态才补未闭合围栏（流式期间不补，避免破坏前缀守卫打字机）
-          // 先写回 desired，再 sync——保证 finalize 全量 PUT / batch 回写同源
-          answerDesired = closeUnclosedCodeFence(canonicalAnswer());
-          processDesired = closeUnclosedCodeFence(canonicalProcess());
+          // 在单次预算截断中完成补闭围栏与拼提示，避免先补闭后被 syncFlushedFromDesired 切掉
+          answerDesired = canonicalAnswer(true);
+          processDesired = canonicalProcess(true);
           syncFlushedFromDesired();
           await putEntityOnly(timeoutMs);
         });
@@ -1587,18 +1640,28 @@ export const createCardStream = (
           }
         }
         // 关 streaming_mode：失败只意味着卡片在飞书侧继续显示「生成中」直到自动结束，内容已完整，不改 finalizeOk
-        await patchCardSettings(
-          cardId,
-          { config: { streaming_mode: false, ...CARD_BASE_CONFIG } },
-          nextSeq(),
-          { timeoutMs: finalStepTimeout() },
-        );
-        // R1-3：finalize 后立即刷 seq，避免进程随后退出丢高水位
-        await flushCardSeqToDisk();
+        try {
+          await patchCardSettings(
+            cardId,
+            { config: { streaming_mode: false, ...CARD_BASE_CONFIG } },
+            nextSeq(),
+            { timeoutMs: finalStepTimeout() },
+          );
+        } catch (err) {
+          warnFail("finalize(close streaming)", err);
+        }
+        // R1-3：无论关流式是否成功都立即刷盘，避免重启后 300317 冲突
+        try {
+          await flushCardSeqToDisk();
+        } catch (err) {
+          warnFail("flushCardSeqToDisk(finalize)", err);
+        }
       } catch (err) {
         noteFinalizeFailure("finalize", err);
         // 终稿没落成：卡片还挂在 streaming_mode，best-effort 关一次（失败吞掉）
         if (finalizeOk !== true) await closeStreamingBestEffort(err);
+        // 终稿异常路径同样立即触发刷盘（非阻塞，避免拖慢 outbound 立即补发文字）
+        if (cardId) void flushCardSeqToDisk();
       } finally {
         finalized = true;
         headerDirty = false;

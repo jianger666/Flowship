@@ -29,7 +29,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { dataRoot } from "./data-root";
+import { dataRoot, writePrivateFileAtomic } from "./data-root";
 import { getChatLifecycle } from "./chat-gate";
 import { failpoint } from "./failpoints";
 import { GITLAB_TOKEN_ENV_NAME } from "./git-token-env";
@@ -236,7 +236,7 @@ const writePidFileAll = async (recs: PidFileRecord[]): Promise<void> => {
       await fs.rm(pidFilePath(), { force: true });
       return;
     }
-    await fs.writeFile(pidFilePath(), JSON.stringify(recs));
+    await writePrivateFileAtomic(pidFilePath(), JSON.stringify(recs));
   } catch {
     // 写不进去只是失去崩溃兜底、不挡启动
   }

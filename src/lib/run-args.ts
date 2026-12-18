@@ -33,7 +33,7 @@ import {
 } from "@/lib/agent-provider";
 import { getSettings, isSettingsLoaded } from "@/lib/local-store";
 import { settingsUrl } from "@/lib/settings-link";
-import { isCursorProvider, type Task } from "@/lib/types";
+import { isAntigravityProvider, isCursorProvider, type Task } from "@/lib/types";
 
 export interface RunArgs {
   apiKey: string;
@@ -48,7 +48,7 @@ export const prepareRunArgs = (task: Task): RunArgs | null => {
     return null;
   }
   const providerId = resolveTaskProvider(task, settings);
-  const isCustom = !isCursorProvider(providerId);
+  const isCustom = !isCursorProvider(providerId) && !isAntigravityProvider(providerId);
 
   if (!hasModelCredsForProvider(settings, providerId)) {
     // 自定义条目「地址写了但无效」（含 userinfo / 缺协议头）时说真原因，别说「缺少接口地址」（第四轮 Q2-07）

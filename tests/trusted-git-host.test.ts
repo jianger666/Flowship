@@ -432,7 +432,7 @@ describe("C · resolveGitHostForPrompt", () => {
     });
     pinTrustedGitHostIfAbsent("gitlab.corp.com", "settings");
     expect(resolveGitHostForPrompt("GitLab.corp.com:443")).toEqual({
-      host: "GitLab.corp.com:443",
+      host: "gitlab.corp.com",
     });
   });
 

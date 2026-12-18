@@ -35,7 +35,7 @@ import { toLoadableImageSrc } from "@/lib/local-image-src";
 import { parseMediaRefToken, resolveMediaRef } from "@/lib/media/media-ref";
 import { isUncLikePath } from "@/lib/unc-path";
 
-const CLICKABLE = /^https?:\/\//;
+const CLICKABLE = /^https?:\/\//i;
 // 本地绝对路径（POSIX / Windows 盘符、含 file:// 前缀）+ 图片扩展名
 const LOCAL_IMAGE = /^(file:\/\/)?(\/|[a-zA-Z]:[\\/]).*\.(png|jpe?g|webp|gif|bmp)$/i;
 // 本地绝对路径（POSIX / Windows 盘符、含 file:// 前缀）：音视频判定交给 parseMediaRefToken（含 #t= 片段）
@@ -76,17 +76,19 @@ export const MarkdownLink = ({
   // 不进可点的灯箱按钮（点开是空白全屏），落到下面的纯文本分支，路径仍可见 / 可复制（R12-03）
   if (href && LOCAL_IMAGE.test(href) && !isUncLikePath(href)) {
     const src = toLoadableImageSrc(href);
-    return (
-      <Tooltip content={`预览图片：${href}`}>
-        <button
-          type="button"
-          onClick={() => open([{ src, alt: href }])}
-          className="cursor-zoom-in font-mono text-[0.9em] text-primary underline-offset-2 hover:underline"
-        >
-          <InsideInteractive>{children}</InsideInteractive>
-        </button>
-      </Tooltip>
-    );
+    if (src) {
+      return (
+        <Tooltip content={`预览图片：${href}`}>
+          <button
+            type="button"
+            onClick={() => open([{ src, alt: href }])}
+            className="cursor-zoom-in font-mono text-[0.9em] text-primary underline-offset-2 hover:underline"
+          >
+            <InsideInteractive>{children}</InsideInteractive>
+          </button>
+        </Tooltip>
+      );
+    }
   }
   if (!href || !CLICKABLE.test(href)) {
     return (

@@ -25,12 +25,13 @@ import { promises as fs, createReadStream, createWriteStream } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import { buildOpenUrlSpec } from "@/lib/local-file-os";
 
-import { dataRoot, renameWithRetry } from "./data-root";
+import { dataRoot, renameWithRetry, writePrivateFileAtomic } from "./data-root";
 import { stripHostInjectedEnvAndGitToken } from "./host-env";
 import { enqueueMeegle } from "./meegle-queue";
 import {
@@ -439,6 +440,34 @@ const findSingleTopDir = async (staging: string): Promise<string | null> => {
   return dirs.length === 1 ? path.join(staging, dirs[0].name) : null;
 };
 
+/**
+ * 原子替换单个 skill 目录：若 dest 已存在，先将其暂移至临时备份名再就位新目录；
+ * 成功删备份、失败回滚，全程走 renameWithRetry 扛 Windows 瞬态文件锁。
+ * （export 仅供回归测试验证重试与回滚）
+ */
+export const replaceSkillDirAtomic = async (
+  staged: string,
+  dest: string,
+): Promise<void> => {
+  const destExists = await fs.lstat(dest).then(
+    () => true,
+    () => false,
+  );
+  if (!destExists) {
+    await renameWithRetry(staged, dest);
+    return;
+  }
+  const backup = `${dest}.bak-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  await renameWithRetry(dest, backup);
+  try {
+    await renameWithRetry(staged, dest);
+  } catch (err) {
+    await renameWithRetry(backup, dest).catch(() => {});
+    throw err;
+  }
+  await fs.rm(backup, { recursive: true, force: true }).catch(() => {});
+};
+
 const installSkills = async (log: (line: string) => void): Promise<void> => {
   // 供应链加固（CR-05 收尾）：钉 commit SHA 拉（不可变）+ 私有 mkdtemp 下载解包 +
   // staging 后原子替换（不会装半截）。官方开始发 tag 后可改为跟版本 tag。
@@ -466,8 +495,7 @@ const installSkills = async (log: (line: string) => void): Promise<void> => {
         const staged = `${dest}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
         try {
           await fs.cp(path.join(skillsSrc, ent.name), staged, { recursive: true });
-          await fs.rm(dest, { recursive: true, force: true });
-          await fs.rename(staged, dest);
+          await replaceSkillDirAtomic(staged, dest);
           count += 1;
         } catch (err) {
           await fs.rm(staged, { recursive: true, force: true }).catch(() => {});
@@ -515,9 +543,12 @@ interface InstallState {
 
 const G = globalThis as unknown as {
   __feishuCliInstall?: InstallState;
+  __feishuCliUninstalling?: boolean;
   __feishuCliLogins?: Map<string, LoginState>;
   // 在跑的登录子进程（独立于 LoginState：LoginState 会被 GET 接口整个序列化给前端、不能带进程对象）
   __feishuCliLoginChildren?: Map<string, LoginChild>;
+  // spawn 前置异步阶段等待句柄（lark-cli 查配置 / meegle config set 排队）：cancelLogin 靠它等前置收口
+  __feishuCliLoginPrep?: Map<string, Promise<void>>;
   // 状态快照缓存 + 后台刷新 single-flight（v1.1.x 启动提速、见「状态探测」节）
   __feishuStatusCache?: StatusSnapshot | null;
   __feishuStatusRefreshing?: Promise<StatusSnapshot> | null;
@@ -532,19 +563,45 @@ const G = globalThis as unknown as {
  * 配置一并删是用户拍板（2026-07-10）：同事踩过「半截坏配置卸载重装也修不好」
  *（卸载保留配置 → 重装后 auth login 仍拿坏配置直接退 code=3）——卸载语义就该彻底。
  */
-export const uninstallFeishuTools = async (): Promise<void> => {
+export const uninstallFeishuTools = async (
+  opts: { win?: boolean } = {},
+): Promise<void> => {
   if (getInstallState().running) {
     throw new Error("安装进行中、等安装完成后再卸载");
   }
-  // 登录子进程还在跑就先终止、并等它真的退出：unix 上删了 bin 它也照跑、授权一完成会把 ~/.lark-cli 重建出来；
-  // Windows 上 exe 被占着、下面的 rm 会 EBUSY
-  await cancelAllLogins();
-  await fs.rm(getToolsBinDir(), { recursive: true, force: true });
-  await fs.rm(getToolsSkillsDir(), { recursive: true, force: true });
-  await fs.rm(path.join(os.homedir(), ".lark-cli"), { recursive: true, force: true });
-  await fs.rm(path.join(os.homedir(), ".meegle"), { recursive: true, force: true });
-  invalidateStatusCache();
-  console.log("[feishu-cli] 已卸载（bin + skills + 配置/登录态 全部删除）");
+  if (G.__feishuCliUninstalling) {
+    throw new Error("卸载进行中、请勿重复操作");
+  }
+  G.__feishuCliUninstalling = true;
+  try {
+    const win = opts.win ?? isWin;
+    // 登录子进程还在跑（或处于 spawn 前置准备窗口）就先终止并等待收口：避免在途命令把刚删掉的 ~/.meegle 或 ~/.lark-cli 重建出来
+    await cancelAllLogins();
+    await withBinarySuspended(
+      LARK_CLI_BINARY_USER,
+      async () => {
+        try {
+          await fs.rm(getToolsBinDir(), { recursive: true, force: true });
+        } catch (err) {
+          if (win && isFileLockError(err)) {
+            await killImageBestEffort("lark-cli.exe");
+            await killImageBestEffort("meegle.exe");
+            await fs.rm(getToolsBinDir(), { recursive: true, force: true });
+          } else {
+            throw err;
+          }
+        }
+      },
+      { win },
+    );
+    await fs.rm(getToolsSkillsDir(), { recursive: true, force: true });
+    await fs.rm(path.join(os.homedir(), ".lark-cli"), { recursive: true, force: true });
+    await fs.rm(path.join(os.homedir(), ".meegle"), { recursive: true, force: true });
+    invalidateStatusCache();
+    console.log("[feishu-cli] 已卸载（bin + skills + 配置/登录态 全部删除）");
+  } finally {
+    G.__feishuCliUninstalling = false;
+  }
 };
 
 export const getInstallState = (): InstallState =>
@@ -553,7 +610,7 @@ export const getInstallState = (): InstallState =>
 /** 一键安装 / 更新两个 CLI + 官方 skills（后台跑、UI 轮询 getInstallState） */
 export const startInstall = (): boolean => {
   const state = getInstallState();
-  if (state.running) return false;
+  if (state.running || G.__feishuCliUninstalling) return false;
   state.running = true;
   state.log = [];
   state.error = undefined;
@@ -647,6 +704,8 @@ const LOGIN_UNRESPONSIVE_NOTE = "登录进程没有响应终止信号，已放�
 const getLogins = (): Map<string, LoginState> => (G.__feishuCliLogins ??= new Map());
 const getLoginChildren = (): Map<string, LoginChild> =>
   (G.__feishuCliLoginChildren ??= new Map());
+const getLoginPreps = (): Map<string, Promise<void>> =>
+  (G.__feishuCliLoginPrep ??= new Map());
 
 export const getLoginState = (tool: string): LoginState | null =>
   getLogins().get(tool) ?? null;
@@ -733,7 +792,14 @@ export const cancelLogin = async (tool: string): Promise<{ cancelled: boolean }>
   const state = getLogins().get(tool);
   if (!state?.running) return { cancelled: false };
   state.cancelRequested = true;
-  const entry = getLoginChildren().get(tool);
+  let entry = getLoginChildren().get(tool);
+  if (!entry) {
+    // 尚在 spawn 前置异步窗口（例如 meegle config set/init 排队）：先等待前置阶段收口，
+    // 避免卸载先删 ~/.meegle 而随后被在途命令重建；若期间刚起出子进程则继续终止它
+    const prep = getLoginPreps().get(tool);
+    if (prep) await prep;
+    entry = getLoginChildren().get(tool);
+  }
   if (entry) await terminateLoginChild(tool, entry, state);
   return { cancelled: state.exitCode !== 0 };
 };
@@ -788,106 +854,114 @@ export const startLogin = async (
   const state: LoginState = { running: true, tail: [] };
   logins.set(tool, state);
 
-  let cmd: string;
-  let args: string[];
-  if (tool === "lark-cli") {
-    cmd = larkCliBin();
-    const hasConfig = await fs
-      .access(path.join(os.homedir(), ".lark-cli", "config.json"))
-      .then(() => true)
-      .catch(() => false);
-    // --new：官方引导式建应用 + 授权（阻塞到用户在浏览器完成）；已有配置直接登录
-    args = hasConfig ? ["auth", "login", "--recommend"] : ["config", "init", "--new"];
-  } else {
-    cmd = meegleBin();
-    const host = meegleHost ?? DEFAULT_MEEGLE_HOST;
-    // config set/init 是短命调用 → 入 meegle 串行队列（防与看板探测并发撞凭据）
-    try {
-      await enqueueMeegle(() =>
-        execFileAsync(meegleBin(), ["config", "set", "host", host], {
-          timeout: 15_000,
-        }),
-      );
-    } catch (err) {
-      // 用户在第一次 config set 期间取消、它又失败了：不再起 config init + config set 这一轮重试
-      // （取消之后不该再起新的 CLI 子进程；卸载时它还可能把刚删掉的 ~/.meegle 又写出来）
-      if (state.cancelRequested) {
-        settleLogin(state);
-        return { ok: false, error: "登录已取消" };
-      }
-      // config.json 不存在时 set 可能失败、先 init 再 set（整段仍在队列内串行）
+  // 登记 spawn 前置准备窗口等待句柄：cancelLogin 命中前置阶段时等待此处收口，
+  // 直到放弃启动或已将子进程登记进 getLoginChildren() 后再释放
+  const preps = getLoginPreps();
+  let resolvePrep!: () => void;
+  const prepDone = new Promise<void>((resolve) => {
+    resolvePrep = resolve;
+  });
+  preps.set(tool, prepDone);
+
+  try {
+    let cmd: string;
+    let args: string[];
+    if (tool === "lark-cli") {
+      cmd = larkCliBin();
+      const hasConfig = await fs
+        .access(path.join(os.homedir(), ".lark-cli", "config.json"))
+        .then(() => true)
+        .catch(() => false);
+      // --new：官方引导式建应用 + 授权（阻塞到用户在浏览器完成）；已有配置直接登录
+      args = hasConfig ? ["auth", "login", "--recommend"] : ["config", "init", "--new"];
+    } else {
+      cmd = meegleBin();
+      const host = meegleHost ?? DEFAULT_MEEGLE_HOST;
+      // config set/init 是短命调用 → 入 meegle 串行队列（防与看板探测并发撞凭据）
       try {
-        await enqueueMeegle(async () => {
-          await execFileAsync(meegleBin(), ["config", "init"], {
+        await enqueueMeegle(() =>
+          execFileAsync(meegleBin(), ["config", "set", "host", host], {
             timeout: 15_000,
-          });
-          await execFileAsync(meegleBin(), ["config", "set", "host", host], {
-            timeout: 15_000,
-          });
-        });
-      } catch {
-        // 用户在重试（config init + config set）期间取消、重试又失败：按「用户取消」收口，不显示「host 配置失败」红字
+          }),
+        );
+      } catch (err) {
+        // 用户在第一次 config set 期间取消、它又失败了：不再起 config init + config set 这一轮重试
+        // （取消之后不该再起新的 CLI 子进程；卸载时它还可能把刚删掉的 ~/.meegle 又写出来）
         if (state.cancelRequested) {
           settleLogin(state);
           return { ok: false, error: "登录已取消" };
         }
-        state.running = false;
-        state.error = `meegle host 配置失败：${err instanceof Error ? err.message : String(err)}`;
-        return { ok: false, error: state.error };
+        // config.json 不存在时 set 可能失败、先 init 再 set（整段仍在队列内串行）
+        try {
+          await enqueueMeegle(async () => {
+            await execFileAsync(meegleBin(), ["config", "init"], {
+              timeout: 15_000,
+            });
+            await execFileAsync(meegleBin(), ["config", "set", "host", host], {
+              timeout: 15_000,
+            });
+          });
+        } catch {
+          // 用户在重试（config init + config set）期间取消、重试又失败：按「用户取消」收口，不显示「host 配置失败」红字
+          if (state.cancelRequested) {
+            settleLogin(state);
+            return { ok: false, error: "登录已取消" };
+          }
+          state.running = false;
+          state.error = `meegle host 配置失败：${err instanceof Error ? err.message : String(err)}`;
+          return { ok: false, error: state.error };
+        }
       }
+      // 裸 auth login 走 Authorization Code flow、需要交互式浏览器回调——spawn 子进程
+      // 环境跑不了（实测退出提示改用 device-code）。device-code flow 打印 verification
+      // URL、正好接我们的「抓 URL 自动开浏览器」逻辑。
+      // ⚠️ auth login 长驻交互进程不占队列槽：用户显式低频操作、会挂很久；
+      // 占槽会阻塞看板 / auth status 探测。短命调用（config / status / version）已入队。
+      args = ["auth", "login", "--device-code", "--host", host];
     }
-    // 裸 auth login 走 Authorization Code flow、需要交互式浏览器回调——spawn 子进程
-    // 环境跑不了（实测退出提示改用 device-code）。device-code flow 打印 verification
-    // URL、正好接我们的「抓 URL 自动开浏览器」逻辑。
-    // ⚠️ auth login 长驻交互进程不占队列槽：用户显式低频操作、会挂很久；
-    // 占槽会阻塞看板 / auth status 探测。短命调用（config / status / version）已入队。
-    args = ["auth", "login", "--device-code", "--host", host];
-  }
 
-  // 取消若发生在 spawn 之前的异步窗口（lark-cli 查配置 / meegle 的 config set 排队）：不再起子进程
-  if (state.cancelRequested) {
-    settleLogin(state);
-    return { ok: false, error: "登录已取消" };
-  }
+    // 取消若发生在 spawn 之前的异步窗口（lark-cli 查配置 / meegle 的 config set 排队）：不再起子进程
+    if (state.cancelRequested) {
+      settleLogin(state);
+      return { ok: false, error: "登录已取消" };
+    }
 
-  try {
-    const child = spawn(cmd, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      // 不带 GitLab PAT / 宿主注入变量（ELECTRON_RUN_AS_NODE 等）：登录进程会再派生浏览器 / 回调服务，
-      // PAT 与它无关；PATH / HOME / 代理等照常保留（stripHostInjectedEnvAndGitToken 只摘这两类）
-      env: stripHostInjectedEnvAndGitToken(),
-    });
-    // 登记子进程 + 总时限：超时 / 取消靠这两样才杀得到、也等得到它
-    const children = getLoginChildren();
-    let markExited!: () => void;
-    const entry: LoginChild = {
-      child,
-      exited: new Promise<void>((resolve) => {
-        markExited = resolve;
-      }),
-      release: () => {
-        if (children.get(tool) === entry) children.delete(tool);
-        markExited();
-      },
-    };
-    children.set(tool, entry);
-    const timeoutTimer = setTimeout(() => {
-      if (!state.running) return;
-      state.timedOut = true;
-      console.warn(
-        `[feishu-cli] ${tool} 登录超过 ${LOGIN_TIMEOUT_MS / 60_000} 分钟未完成、终止子进程`,
-      );
-      void terminateLoginChild(tool, entry, state);
-    }, LOGIN_TIMEOUT_MS);
-    timeoutTimer.unref?.();
-    const onChunk = (buf: Buffer) => {
-      // 已收口（退出 / 取消 / 超时）后到达的残余输出不再处理：否则取消之后还可能再弹一次浏览器
-      if (!state.running) return;
-      const text = buf.toString("utf8");
-      for (const line of text.split("\n")) {
+    try {
+      const child = spawn(cmd, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        // 不带 GitLab PAT / 宿主注入变量（ELECTRON_RUN_AS_NODE 等）：登录进程会再派生浏览器 / 回调服务，
+        // PAT 与它无关；PATH / HOME / 代理等照常保留（stripHostInjectedEnvAndGitToken 只摘这两类）
+        env: stripHostInjectedEnvAndGitToken(),
+      });
+      // 登记子进程 + 总时限：超时 / 取消靠这两样才杀得到、也等得到它
+      const children = getLoginChildren();
+      let markExited!: () => void;
+      const entry: LoginChild = {
+        child,
+        exited: new Promise<void>((resolve) => {
+          markExited = resolve;
+        }),
+        release: () => {
+          if (children.get(tool) === entry) children.delete(tool);
+          markExited();
+        },
+      };
+      children.set(tool, entry);
+      const timeoutTimer = setTimeout(() => {
+        if (!state.running) return;
+        state.timedOut = true;
+        console.warn(
+          `[feishu-cli] ${tool} 登录超过 ${LOGIN_TIMEOUT_MS / 60_000} 分钟未完成、终止子进程`,
+        );
+        void terminateLoginChild(tool, entry, state);
+      }, LOGIN_TIMEOUT_MS);
+      timeoutTimer.unref?.();
+      const processLine = (line: string) => {
+        // 已收口（退出 / 取消 / 超时）后到达的残余输出不再处理：否则取消之后还可能再弹一次浏览器
+        if (!state.running) return;
         const trimmed = line.trim();
-        if (!trimmed) continue;
+        if (!trimmed) return;
         state.tail.push(trimmed);
         if (state.tail.length > 50) state.tail.shift();
         // 抓授权 URL（CLI 会打印）。用户实测 CLI 不一定自动开浏览器（spawn 子进程环境）——
@@ -929,47 +1003,95 @@ export const startLogin = async (
             );
           }
         }
-      }
-    };
-    child.stdout?.on("data", onChunk);
-    child.stderr?.on("data", onChunk);
-    child.on("exit", (code) => {
-      clearTimeout(timeoutTimer);
-      entry.release();
-      // 已被超时 / 取消的「放弃等待」收口过：迟到的 exit 只清理引用、不再改状态
-      if (!state.running) return;
-      // 授权恰好在取消 / 超时的同一刻成功：以 CLI 的退出码为准、按成功收口
-      if (code === 0) {
-        settleLogin(state, { exitCode: code });
-        return;
-      }
-      // 超时 / 用户取消是我们自己杀的、不是 CLI 失败：超时给专门文案；用户取消不算错误、不显示红字
-      let error: string | undefined;
-      if (state.timedOut) {
-        error = LOGIN_TIMEOUT_MESSAGE;
-      } else if (!state.cancelRequested) {
-        // 带上 CLI 输出尾部（真实报错在这）——只给 code 用户和维护者都没法排查
-        //（同事实测「code=3」猜不出原因）；完整 tail 落 main.log、诊断包可取
-        const tailText = state.tail.slice(-3).join(" | ");
-        error = `登录进程退出 code=${code}${tailText ? `：${tailText}` : ""}`;
-        console.warn(
-          `[feishu-cli] ${tool} 登录失败 code=${code}、CLI 输出尾部：\n${state.tail.join("\n")}`,
-        );
-      }
-      // 登录态可能变了（成功 / 失效 / 被取消都算）：settleLogin 一并失效状态缓存、下一次 GET 拿真值
-      settleLogin(state, { exitCode: code, error });
-    });
-    child.on("error", (err) => {
-      clearTimeout(timeoutTimer);
-      entry.release();
-      // spawn 失败也可能是环境变了（bin 被删等）：settleLogin 一并失效状态缓存（蓝军 P2）
-      settleLogin(state, { error: err.message });
-    });
-    return { ok: true };
-  } catch (err) {
-    state.running = false;
-    state.error = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: state.error };
+      };
+      // stdout / stderr 各自独立行缓冲（StringDecoder + 残余行拼接），避免长 OAuth URL 或多字节 UTF-8 跨 chunk 被截断
+      const createLineReader = () => {
+        const decoder = new StringDecoder("utf8");
+        let pending = "";
+        const push = (buf: Buffer) => {
+          if (!state.running) return;
+          pending += decoder.write(buf);
+          let nl = pending.indexOf("\n");
+          while (nl !== -1) {
+            const line = pending.slice(0, nl);
+            pending = pending.slice(nl + 1);
+            processLine(line);
+            if (!state.running) {
+              pending = "";
+              return;
+            }
+            nl = pending.indexOf("\n");
+          }
+        };
+        const flush = () => {
+          if (!state.running) {
+            pending = "";
+            return;
+          }
+          pending += decoder.end();
+          if (pending.length > 0) {
+            const rest = pending;
+            pending = "";
+            processLine(rest);
+          }
+        };
+        return { push, flush };
+      };
+      const stdoutReader = createLineReader();
+      const stderrReader = createLineReader();
+      child.stdout?.on("data", stdoutReader.push);
+      child.stdout?.on("end", stdoutReader.flush);
+      child.stderr?.on("data", stderrReader.push);
+      child.stderr?.on("end", stderrReader.flush);
+      child.on("close", () => {
+        stdoutReader.flush();
+        stderrReader.flush();
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timeoutTimer);
+        entry.release();
+        // 已被超时 / 取消的「放弃等待」收口过：迟到的 exit 只清理引用、不再改状态
+        if (!state.running) return;
+        if (!state.cancelRequested && !state.timedOut) {
+          stdoutReader.flush();
+          stderrReader.flush();
+        }
+        // 授权恰好在取消 / 超时的同一刻成功：以 CLI 的退出码为准、按成功收口
+        if (code === 0) {
+          settleLogin(state, { exitCode: code });
+          return;
+        }
+        // 超时 / 用户取消是我们自己杀的、不是 CLI 失败：超时给专门文案；用户取消不算错误、不显示红字
+        let error: string | undefined;
+        if (state.timedOut) {
+          error = LOGIN_TIMEOUT_MESSAGE;
+        } else if (!state.cancelRequested) {
+          // 带上 CLI 输出尾部（真实报错在这）——只给 code 用户和维护者都没法排查
+          //（同事实测「code=3」猜不出原因）；完整 tail 落 main.log、诊断包可取
+          const tailText = state.tail.slice(-3).join(" | ");
+          error = `登录进程退出 code=${code}${tailText ? `：${tailText}` : ""}`;
+          console.warn(
+            `[feishu-cli] ${tool} 登录失败 code=${code}、CLI 输出尾部：\n${state.tail.join("\n")}`,
+          );
+        }
+        // 登录态可能变了（成功 / 失效 / 被取消都算）：settleLogin 一并失效状态缓存、下一次 GET 拿真值
+        settleLogin(state, { exitCode: code, error });
+      });
+      child.on("error", (err) => {
+        clearTimeout(timeoutTimer);
+        entry.release();
+        // spawn 失败也可能是环境变了（bin 被删等）：settleLogin 一并失效状态缓存（蓝军 P2）
+        settleLogin(state, { error: err.message });
+      });
+      return { ok: true };
+    } catch (err) {
+      state.running = false;
+      state.error = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: state.error };
+    }
+  } finally {
+    if (preps.get(tool) === prepDone) preps.delete(tool);
+    resolvePrep();
   }
 };
 
@@ -1183,7 +1305,7 @@ const refreshStatusCache = (): Promise<StatusSnapshot> => {
         G.__feishuStatusCache = snap;
         try {
           await fs.mkdir(getToolsDir(), { recursive: true });
-          await fs.writeFile(statusCacheFile(), JSON.stringify(snap));
+          await writePrivateFileAtomic(statusCacheFile(), JSON.stringify(snap));
         } catch {
           /* 缓存写不进不影响功能 */
         }
@@ -1209,6 +1331,16 @@ export const registerMeegleIdentityCacheInvalidator = (
   meegleIdentityCacheInvalidator = fn;
 };
 
+// lark-api 身份/bot/二进制缓存失效回调（lark-api 模块加载时注册）
+let larkIdentityCacheInvalidator: (() => void) | null = null;
+
+/** 供 lark-api 注册：登录/登出/卸载清状态缓存时一并清 bot 与本地身份缓存 */
+export const registerLarkIdentityCacheInvalidator = (
+  fn: () => void,
+): void => {
+  larkIdentityCacheInvalidator = fn;
+};
+
 // 安装 / 登录 / 卸载后调：下一次 GET 走真探测（用户正守着设置页、等真值可接受）
 const invalidateStatusCache = (): void => {
   G.__feishuStatusGen = (G.__feishuStatusGen ?? 0) + 1;
@@ -1218,6 +1350,7 @@ const invalidateStatusCache = (): void => {
   void fs.rm(statusCacheFile(), { force: true }).catch(() => {});
   // 换账号后旧 user_key / 姓名不能继续用（审查发现：只清状态缓存会扫错人）
   meegleIdentityCacheInvalidator?.();
+  larkIdentityCacheInvalidator?.();
 };
 
 export const getFeishuCliStatus = async (): Promise<StatusSnapshot> => {

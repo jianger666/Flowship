@@ -34,6 +34,7 @@ import { Clock, Flag, ListTree, Loader2 } from "lucide-react";
 
 import { Switch } from "@/components/ui/switch";
 import { useTodayStart } from "@/hooks/use-today-start";
+import { isImeComposing } from "@/lib/ime";
 import {
   bucketOutlineTicks,
   formatOutlineTime,
@@ -221,6 +222,7 @@ export const StreamOutlineRail = memo(function StreamOutlineRail({
         }
       }}
       onKeyDown={(e) => {
+        if (isImeComposing(e)) return;
         if (e.key !== "Escape" || !open) return;
         e.stopPropagation();
         close();

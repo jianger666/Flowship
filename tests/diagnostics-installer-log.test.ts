@@ -54,7 +54,11 @@ describe("readInstallerLogTail", () => {
     writeFileSync(path.join(logsDir, "installer.log"), old + latest);
     const tail = await readInstallerLogTail();
     expect(tail).not.toBeNull();
-    expect(Buffer.byteLength(tail ?? "")).toBe(64 * 1024);
+    // 超过 64KB 截取尾部并裁掉首个残缺半行（10 字节以内）
+    const bytes = Buffer.byteLength(tail ?? "");
+    expect(bytes).toBeLessThanOrEqual(64 * 1024);
+    expect(bytes).toBeGreaterThan(64 * 1024 - 16);
+    expect(tail?.startsWith("OLD-LINE\r\n")).toBe(true);
     expect(tail?.endsWith(latest)).toBe(true);
   });
 });

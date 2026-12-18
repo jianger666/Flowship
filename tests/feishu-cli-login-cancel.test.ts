@@ -107,6 +107,7 @@ import {
 const G = globalThis as unknown as {
   __feishuCliLogins?: Map<string, unknown>;
   __feishuCliLoginChildren?: Map<string, unknown>;
+  __feishuCliLoginPrep?: Map<string, unknown>;
   __feishuCliInstall?: unknown;
 };
 
@@ -149,6 +150,7 @@ beforeEach(() => {
   // 登录 / 安装状态都是 globalThis 上的单例：上一用例的 running=true 会让下一用例直接被拒
   G.__feishuCliLogins = new Map();
   G.__feishuCliLoginChildren = new Map();
+  G.__feishuCliLoginPrep = new Map();
   G.__feishuCliInstall = undefined;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 });
@@ -504,7 +506,7 @@ describe("取消登录", () => {
     expect(oldChild.signals).toEqual(["SIGTERM", "SIGKILL"]);
   });
 
-  it("meegle：取消发生在 config set 排队期间（还没有子进程）→ 之后不再 spawn，也不报错", async () => {
+  it("meegle：取消发生在 config set 排队期间（还没有子进程）→ 等待前置收口、不再 spawn，也不报错", async () => {
     let release!: () => void;
     h.meegleGate = new Promise<void>((resolve) => {
       release = resolve;
@@ -514,12 +516,14 @@ describe("取消登录", () => {
     expect(getLoginState("meegle")?.running).toBe(true);
     expect(loginSpawns()).toHaveLength(0);
 
-    // 没有子进程可杀：立即返回，只留下取消标记
-    expect(await cancelLogin("meegle")).toEqual({ cancelled: true });
+    // 前置排队中取消：先标 cancelRequested 并等待前置收口，放行后两侧同步收口
+    const cancelling = cancelLogin("meegle");
+    await settle();
     expect(getLoginState("meegle")?.cancelRequested).toBe(true);
     expect(getLoginState("meegle")?.running).toBe(true);
 
     release();
+    expect(await cancelling).toEqual({ cancelled: true });
     expect(await started).toEqual({ ok: false, error: "登录已取消" });
     expect(loginSpawns()).toHaveLength(0);
     const st = getLoginState("meegle")!;
@@ -535,9 +539,11 @@ describe("取消登录", () => {
     h.execFail = true;
     const started = startLogin("meegle");
     await settle();
-    expect(await cancelLogin("meegle")).toEqual({ cancelled: true });
+    const cancelling = cancelLogin("meegle");
+    await settle();
 
     release();
+    expect(await cancelling).toEqual({ cancelled: true });
     expect(await started).toEqual({ ok: false, error: "登录已取消" });
     // 只有取消时已经在队列里的第一次 config set；取消之后没有再起 config init / 第二次 config set
     expect(h.execCalls).toEqual([MEEGLE_SET_HOST]);
@@ -563,9 +569,11 @@ describe("取消登录", () => {
     // 这时没人取消，所以第一次失败后确实进了重试，并卡在队列里（重试的 config init 还没起）
     expect(h.execCalls).toEqual([MEEGLE_SET_HOST]);
     expect(getLoginState("meegle")?.running).toBe(true);
-    expect(await cancelLogin("meegle")).toEqual({ cancelled: true });
+    const cancelling = cancelLogin("meegle");
+    await settle();
 
     release();
+    expect(await cancelling).toEqual({ cancelled: true });
     expect(await started).toEqual({ ok: false, error: "登录已取消" });
     // 重试在取消之前就已经决定要跑、也已入队：config init 照跑（失败），第二次 config set 没有机会了
     expect(h.execCalls).toEqual([MEEGLE_SET_HOST, MEEGLE_INIT]);

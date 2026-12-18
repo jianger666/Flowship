@@ -98,7 +98,13 @@ export const POST = async (req: Request, { params }: Ctx) => {
   try {
     // 允许空 body（只点按钮、不重建）
     const text = await req.text();
-    if (text.trim()) body = JSON.parse(text) as PostBody;
+    if (text.trim()) {
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return errorResponse("请求体必须是 JSON 对象", 400);
+      }
+      body = parsed as PostBody;
+    }
   } catch {
     return errorResponse("body 不是合法 JSON");
   }

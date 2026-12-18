@@ -27,7 +27,6 @@
   "dependencies": {
     "@aiden0z/pptx-renderer": "1.4.0",
     "@base-ui/react": "^1.4.1",
-    "@connectrpc/connect-node": "1.7.0",
     "@cursor/sdk": "^1.0.37",
     "@earendil-works/pi-agent-core": "0.84.2",
     "@earendil-works/pi-ai": "0.84.2",
@@ -104,7 +103,6 @@
       "electron"
     ],
     "overrides": {
-      "@connectrpc/connect-node>undici": "^6.27.0",
       "gray-matter>js-yaml": "^3.15.0",
       "fast-uri": ">=3.1.2 <5",
       "hono": "^4.12.25",

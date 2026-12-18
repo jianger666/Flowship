@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { dataRoot } from "@/lib/server/data-root";
 import { readDiskReading } from "@/lib/server/disk-free";
 
@@ -16,7 +17,10 @@ export const runtime = "nodejs";
  * - 响应里没有路径等任何环境信息，只有两个数；
  * - 阈值 / 分级在 `lib/low-disk.ts`，与壳侧 `electron-app/disk-watch.mjs` 的同一组数由契约测试对账。
  */
-export const GET = async () =>
-  NextResponse.json(await readDiskReading(dataRoot()), {
-    headers: { "Cache-Control": "no-store" },
-  });
+export const GET = withApiErrorHandler(
+  async () =>
+    NextResponse.json(await readDiskReading(dataRoot()), {
+      headers: { "Cache-Control": "no-store" },
+    }),
+  "system/disk",
+);

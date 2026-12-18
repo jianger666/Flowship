@@ -39,33 +39,31 @@ let psRows: PsRow[] = [];
 let cwdByPid: Record<number, string> = {};
 
 vi.mock("node:child_process", () => {
-  const exec = (
-    cmd: string,
+  const execFile = (
+    file: string,
+    args: readonly string[],
     _opts: unknown,
-    cb: (err: Error | null, res: { stdout: string; stderr: string }) => void,
+    cb: (err: Error | null, res?: { stdout: string; stderr: string }) => void,
   ) => {
     let stdout = "";
-    if (cmd.startsWith("ps ")) {
+    if (file === "ps") {
       stdout = psRows
         .map((r) => `${r.pid} ${r.ppid} ${r.command}`)
         .join("\n");
-    } else if (cmd.startsWith("lsof ")) {
-      const pids = (cmd.split("-p ")[1] ?? "").split(",").map(Number);
+    } else if (file === "lsof") {
+      const pIdx = args.indexOf("-p");
+      const pids = (pIdx >= 0 ? (args[pIdx + 1] ?? "") : "").split(",").map(Number);
       stdout = pids
         .filter((p) => cwdByPid[p])
         .map((p) => `p${p}\nn${cwdByPid[p]}`)
         .join("\n");
+    } else {
+      cb(new Error(`execFile(${file}) 在本测试里不应被调用`));
+      return;
     }
     cb(null, { stdout, stderr: "" });
   };
-  // task-worktrees 在模块加载时 promisify(execFile)——mock 里必须有这个导出（本测试不会真调它）
-  const execFile = (
-    _file: string,
-    _args: unknown,
-    _opts: unknown,
-    cb: (err: Error | null) => void,
-  ) => cb(new Error("execFile 在本测试里不应被调用"));
-  return { exec, execFile, default: { exec, execFile } };
+  return { execFile, default: { execFile } };
 });
 
 import { __killOrphansInReposForTest } from "@/lib/server/kill-orphans";

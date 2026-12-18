@@ -73,6 +73,7 @@ export const GET = async (_req: Request, { params }: Ctx) => {
     status: 200,
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
       // 全量输出按 callId 唯一、可短缓存
       "Cache-Control": "private, max-age=60",
     },

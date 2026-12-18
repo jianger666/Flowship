@@ -75,9 +75,9 @@ describe("外壳（local-file-preview.tsx）", () => {
     expect(provider).toContain("onSelectSheet={handleSelectSheet}");
   });
 
-  it("侧栏高度 = 视口高度（虚拟列表 / 编辑器要确定高度的容器）+ 标准 / 加宽两档（都不超视口）；正文区仍是 min-h-0 flex-1 且不横向溢出", () => {
-    // 高度来自 SheetContent 基类的 inset-y-0；这里不能再手写 90vh 之类的居中弹窗高度
-    expect(sheet).toContain("fixed inset-y-0 right-0");
+  it("侧栏高度 = 顶栏下方满高（避开 Windows 56px 标题栏按钮区，同时给虚拟列表 / 编辑器确定高度的容器）+ 标准 / 加宽两档（都不超视口）；正文区仍是 min-h-0 flex-1 且不横向溢出", () => {
+    // 高度来自 SheetContent 基类的 top-14 bottom-0；这里不能再手写 90vh 之类的居中弹窗高度
+    expect(sheet).toContain("fixed top-14 bottom-0 right-0");
     expect(provider).not.toContain("90vh");
     expect(provider).toContain("<SheetContent");
     expect(provider).toContain('"max-w-none gap-0 overflow-hidden bg-background p-0 text-foreground"');

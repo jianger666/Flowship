@@ -17,7 +17,7 @@
  * CR-04 起哈希命名防碰撞、记录内 serverName/serverUrl 读取时强校验、旧文件一次性迁移）。
  */
 
-import { promises as fs } from "node:fs";
+import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -54,6 +54,8 @@ const getRedirectUri = (): string => `${getBaseUrl()}/api/mcp-oauth/callback`;
 
 // access token 过期前多久就提前续期（避免临界过期、起 agent 时刚好失效）
 const EXPIRY_BUFFER_MS = 60_000;
+// OAuth state 有效期（15 分钟）：超时失效，防重放
+export const OAUTH_STATE_TTL_MS = 15 * 60_000;
 
 // ---- 按 server 串行：同进程内同一 server 的读-改-写互斥 ----
 // 挂 globalThis：dev HMR / 多 chunk 各持一份 module 变量会让串行化失效
@@ -77,13 +79,15 @@ const withServerLock = <T>(
   const locks = getOAuthLocks();
   const prev = locks.get(serverName) ?? Promise.resolve();
   const result = prev.then(run, run);
-  locks.set(
-    serverName,
-    result.then(
+  const tail: Promise<void> = result
+    .then(
       () => undefined,
       () => undefined,
-    ),
-  );
+    )
+    .finally(() => {
+      if (locks.get(serverName) === tail) locks.delete(serverName);
+    });
+  locks.set(serverName, tail);
   return result;
 };
 
@@ -103,8 +107,10 @@ interface OAuthRecord {
   obtainedAt?: number;
   /** PKCE code verifier（授权流转中临时、换完 token 清掉） */
   codeVerifier?: string;
-  /** CSRF state（发起授权时存、回调校验一致后清掉） */
+  /** CSRF state（发起授权时存、回调校验一致后立即原子消费） */
   state?: string;
+  /** CSRF state 生成时间戳（ms，配合 OAUTH_STATE_TTL_MS 校验过期） */
+  stateCreatedAt?: number;
   /** redirectToAuthorization 拿到的授权 URL（start 请求内同步读回给前端） */
   authorizationUrl?: string;
   /** 发现结果缓存（避免每次起 agent 都重新打发现请求） */
@@ -195,9 +201,9 @@ const patchRecord = async (
 export const hardenMcpOAuthPerms = async (): Promise<void> => {
   const dir = oauthDir();
   await hardenPathMode(dir, 0o700);
-  let names: string[];
+  let entries: Dirent[];
   try {
-    names = await fs.readdir(dir);
+    entries = await fs.readdir(dir, { withFileTypes: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return;
@@ -207,9 +213,10 @@ export const hardenMcpOAuthPerms = async (): Promise<void> => {
     );
     return;
   }
-  for (const name of names) {
+  for (const ent of entries) {
     // 只收紧普通文件；跳过意外子目录 / 隐藏 tmp（tmp 写完应已清）
-    await hardenPathMode(path.join(dir, name), 0o600);
+    if (!ent.isFile() || ent.name.startsWith(".")) continue;
+    await hardenPathMode(path.join(dir, ent.name), 0o600);
   }
 };
 
@@ -251,7 +258,10 @@ class FileOAuthClientProvider implements OAuthClientProvider {
     const s = Buffer.from(
       JSON.stringify({ s: this.serverName, n: nonce }),
     ).toString("base64url");
-    await patchRecord(this.serverName, this.serverUrl, { state: s });
+    await patchRecord(this.serverName, this.serverUrl, {
+      state: s,
+      stateCreatedAt: Date.now(),
+    });
     return s;
   }
 
@@ -397,28 +407,48 @@ export const completeMcpOAuth = async (
   code: string,
   state: string,
 ): Promise<void> => {
-  const rec = await readRecord(serverName);
-  if (!rec) {
-    throw new Error(`[mcp-oauth] ${serverName} 无授权记录、请重新发起`);
-  }
-  if (!rec.state || rec.state !== state) {
-    throw new Error(`[mcp-oauth] ${serverName} state 校验失败（疑似 CSRF / 已过期）`);
-  }
+  // 在锁内原子校验并立即消费 state（含 TTL 校验），避免并发回调同时拿一次性 code 换 token 互相踩踏；
+  // 切勿把 auth() 包进不可重入的 withServerLock（provider 内部 saveTokens/invalidateCredentials 也会取同一把锁）
+  const serverUrl = await withServerLock(serverName, async () => {
+    const rec = await readRecord(serverName);
+    if (!rec) {
+      throw new Error(`[mcp-oauth] ${serverName} 无授权记录、请重新发起`);
+    }
+    if (!rec.state || rec.state !== state) {
+      throw new Error(`[mcp-oauth] ${serverName} state 校验失败（疑似 CSRF / 已过期）`);
+    }
+    if (
+      typeof rec.stateCreatedAt === "number" &&
+      Date.now() - rec.stateCreatedAt > OAUTH_STATE_TTL_MS
+    ) {
+      await writeRecord(serverName, {
+        ...rec,
+        state: undefined,
+        stateCreatedAt: undefined,
+      });
+      throw new Error(`[mcp-oauth] ${serverName} state 已过期，请重新发起授权`);
+    }
+    await writeRecord(serverName, {
+      ...rec,
+      state: undefined,
+      stateCreatedAt: undefined,
+    });
+    return rec.serverUrl;
+  });
 
-  const provider = new FileOAuthClientProvider(serverName, rec.serverUrl);
+  const provider = new FileOAuthClientProvider(serverName, serverUrl);
   // 带 authorizationCode 调 auth() → 用已存的 client + codeVerifier 换 token、saveTokens
   const result = await auth(provider, {
-    serverUrl: rec.serverUrl,
+    serverUrl,
     authorizationCode: code,
   });
   if (result !== "AUTHORIZED") {
     throw new Error(`[mcp-oauth] ${serverName} 换 token 失败（${result}）`);
   }
 
-  // 清掉一次性的 verifier / state / authUrl
+  // 清掉一次性的 verifier / authUrl（state 已在进入 auth() 前原子消费）
   await provider.invalidateCredentials("verifier");
-  await patchRecord(serverName, rec.serverUrl, {
-    state: undefined,
+  await patchRecord(serverName, serverUrl, {
     authorizationUrl: undefined,
   });
 };

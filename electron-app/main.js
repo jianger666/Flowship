@@ -1426,6 +1426,14 @@ const splashUrl = (dark) => {
 // 主窗 ready-to-show（页面真渲出来）后 show 主窗 → 关它（先开后关、不触发 window-all-closed）。
 // v1.1.x 用户拍板「首屏就和打开后一样大」：尺寸 / 位置 / 最大化都取主窗记忆值——
 // splash → 主窗在同一位置同一大小接力、视觉上只是窗内内容替换、没有窗口跳变
+// 显式锁定窗口安全选项，不依赖 Electron 隐式默认值
+const SECURE_WEB_PREFERENCES = {
+  sandbox: true,
+  contextIsolation: true,
+  nodeIntegration: false,
+  webSecurity: true,
+};
+
 let splashWindow = null;
 const createSplashWindow = (dark, st) => {
   splashWindow = new BrowserWindow({
@@ -1438,6 +1446,9 @@ const createSplashWindow = (dark, st) => {
     // 不给关闭手段（frameless 本来没按钮）；alwaysOnTop 不设、别挡用户干别的
     backgroundColor: dark ? LOADING_BG_DARK : LOADING_BG_LIGHT,
     show: true,
+    webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
+    },
   });
   if (st?.maximized) splashWindow.maximize();
   splashWindow.on("closed", () => {
@@ -1566,22 +1577,23 @@ const findProtocolUrlInArgv = (argv) => {
 
 /**
  * 解析 flowship://tasks/<taskId>（hostname=tasks、pathname=/<id>）。
- * 只认本实例 scheme、只带 taskId、不带敏感信息（坑 #15）。
+ * 只认本实例 scheme、只带白名单字符集内的 taskId、不带敏感信息（坑 #15）。
  */
 const parseDeepLinkTaskId = (url) => {
   if (typeof url !== "string" || !url) return null;
   try {
     const u = new URL(url);
     if (u.protocol !== `${PROTOCOL_SCHEME}:`) return null;
+    let id = "";
     // flowship://tasks/abc → hostname=tasks、pathname=/abc
     if (u.hostname === "tasks") {
-      const id = u.pathname.replace(/^\//, "").split("/")[0];
-      return id || null;
+      id = u.pathname.replace(/^\//, "").split("/")[0] || "";
+    } else {
+      // 兼容 flowship:///tasks/abc（空 host）
+      const parts = `${u.hostname}${u.pathname}`.split("/").filter(Boolean);
+      if (parts[0] === "tasks" && parts[1]) id = parts[1];
     }
-    // 兼容 flowship:///tasks/abc（空 host）
-    const parts = `${u.hostname}${u.pathname}`.split("/").filter(Boolean);
-    if (parts[0] === "tasks" && parts[1]) return parts[1];
-    return null;
+    return /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : null;
   } catch {
     return null;
   }
@@ -1837,6 +1849,7 @@ const createWindow = async () => {
           },
         }),
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       // 原生文件选择器 IPC 通道（v0.7.14）——页面附文件 / 附目录走主进程
       // dialog.showOpenDialog、秒弹 + 自动聚焦、替代 osascript ~1s 冷启动
       preload: path.join(__dirname, "preload.cjs"),
@@ -1872,25 +1885,30 @@ const createWindow = async () => {
     event.preventDefault();
     if (closeConfirmShowing) return;
     closeConfirmShowing = true;
-    // 30s 无响应自动解锁（renderer 卡死时允许再点 X 重试）
-    const unlockTimer = setTimeout(() => {
-      closeConfirmShowing = false;
-    }, 30_000);
+    let unlockTimer = null;
     // 不用 once：once 会被一个不可信发送方的调用先消费掉、真正的页面回复就丢了；可信的回复来了才摘掉监听
     const onCloseConfirmResult = (e, confirmed) => {
       if (!isTrustedIpcSender(e, "app-close-confirm-result")) return;
-      ipcMain.removeListener("app-close-confirm-result", onCloseConfirmResult);
+      cleanupCloseConfirm();
       log(`[close] renderer 回复 confirmed=${confirmed}`);
-      clearTimeout(unlockTimer);
-      closeConfirmShowing = false;
       if (confirmed === true) quitAppForReal();
     };
-    ipcMain.on("app-close-confirm-result", onCloseConfirmResult);
-    // 页面没就绪（白屏/崩溃）时 renderer 弹不了——原生弹窗兜底（不再直接退出）
+    const cleanupCloseConfirm = () => {
+      if (unlockTimer) {
+        clearTimeout(unlockTimer);
+        unlockTimer = null;
+      }
+      ipcMain.removeListener("app-close-confirm-result", onCloseConfirmResult);
+      closeConfirmShowing = false;
+    };
+    // 30s 无响应自动解锁（renderer 卡死时允许再点 X 重试，并同步摘除监听防泄漏）
+    unlockTimer = setTimeout(cleanupCloseConfirm, 30_000);
+    // 页面没就绪（白屏/崩溃）时 renderer 弹不了——原生弹窗兜底，且绝不注册 app-close-confirm-result 监听
     if (!pageLoaded) {
       log("[close] 页面未就绪 → 原生确认兜底");
+      const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
       void dialog
-        .showMessageBox(mainWindow, {
+        .showMessageBox(parent, {
           type: "question",
           buttons: ["关闭", "取消"],
           defaultId: 1,
@@ -1899,15 +1917,15 @@ const createWindow = async () => {
           detail: "后台任务与飞书桥接会一并退出",
         })
         .then(({ response }) => {
-          clearTimeout(unlockTimer);
-          closeConfirmShowing = false;
+          cleanupCloseConfirm();
           if (response === 0) quitAppForReal();
         })
         .catch(() => {
-          closeConfirmShowing = false;
+          cleanupCloseConfirm();
         });
       return;
     }
+    ipcMain.on("app-close-confirm-result", onCloseConfirmResult);
     mainWindow.webContents.send("app-close-confirm", {
       appName: IS_TEST ? "FlowshipTest" : "Flowship",
     });
@@ -1946,7 +1964,6 @@ const createWindow = async () => {
   });
   // 同 frame 导航离开本应用（cursor:// deep link 跳 IDE、或意外的外部 http 链接）
   // → 拦下来交系统处理、窗口永远停在 Flowship 页面上
-  // 特例：app-update://install 是页面「新版本」标识发起的装更新指令、壳自己消费
   // 主窗不放行 data:——splash 是独立 BrowserWindow 自己 loadURL(data:)，不经此 handler
   //
   // ⚠️ 交给系统（shell.openExternal）前必须过白名单：这里承载 IDE deep link（页面里裸
@@ -1958,11 +1975,6 @@ const createWindow = async () => {
   // 只放这里、不进 setWindowOpenHandler / IPC——前端没有走那两条路开 mailto 的调用方）；
   // 其余一律拦下、不打开、只记一行日志。
   mainWindow.webContents.on("will-navigate", (e, url) => {
-    if (url.startsWith("app-update://")) {
-      e.preventDefault();
-      void installUpdateNow();
-      return;
-    }
     if (isAppUrl(url)) {
       // 本应用 origin → 放行；localhost / [::1] 等回环别名也是「站内」、但与主窗不同源：放行会把主窗带去别的 origin
       // （跨站、被中间件 403），交系统浏览器又是 Sec-Fetch-Site: none 绕过 Fetch Metadata 闸——两头都不要，拦下
@@ -2036,7 +2048,8 @@ ipcMain.handle("native-pick", async (e, opts) => {
     mode === "folder" ? "openDirectory" : "openFile",
     ...(multiple ? ["multiSelections"] : []),
   ];
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  const { canceled, filePaths } = await dialog.showOpenDialog(parent, {
     title: typeof opts?.prompt === "string" ? opts.prompt.slice(0, 100) : undefined,
     properties,
   });
@@ -2067,7 +2080,9 @@ ipcMain.on("inbox:set-badge", (e, payload) => {
       return;
     }
     const dataUrl =
-      typeof payload?.dataUrl === "string" && payload.dataUrl.startsWith("data:image/")
+      typeof payload?.dataUrl === "string" &&
+      payload.dataUrl.startsWith("data:image/png;base64,") &&
+      payload.dataUrl.length <= 64 * 1024
         ? payload.dataUrl
         : null;
     if (!dataUrl) {
@@ -2567,7 +2582,17 @@ const downloadAndStageMacUpdateInner = async (version) => {
     log(`[updater] 暂存预检 free=${stageSpace.freeMB ?? "?"}MB min=${stageSpace.minMB}MB`);
     log(`[updater] 下载 ${dmgUrl}`);
     setUpdateState({ phase: "downloading", version, percent: 0, error: null });
-    const res = await fetch(dmgUrl);
+    const dmgController = new AbortController();
+    const dmgTimeoutMs = 120_000;
+    const headerTimer = setTimeout(() => {
+      dmgController.abort(new Error("dmg 下载响应头超时（超过 120s）"));
+    }, dmgTimeoutMs);
+    let res;
+    try {
+      res = await fetch(dmgUrl, { signal: dmgController.signal });
+    } finally {
+      clearTimeout(headerTimer);
+    }
     if (!res.ok || !res.body) throw new Error(`下载失败 HTTP ${res.status}`);
     // 流式落盘 + Dock 图标进度条 + 页面徽标进度（整数百分点变化才推、别刷爆 IPC）
     const total = Number(res.headers.get("content-length")) || 0;
@@ -2575,10 +2600,14 @@ const downloadAndStageMacUpdateInner = async (version) => {
     // R14 B2-4 / Q15-01：落盘走 stream.pipeline（见 dmg-download.mjs）。写盘失败（磁盘满 / 权限 / 目录被删）= reject 并销毁整条链，
     // 落到下面既有的 finally 清理 + downloadAndStageMacUpdate 的 catch 登记；改前手写 for-await + drain：目的流没有 error 监听、
     // 流销毁后 drain 永不触发 → 这个函数永不 settle、stagingPromise（单飞锁）永不释放、徽标停在「下载中」直到重启。
+    // 同时配合 dmgController + idleTimeoutMs：响应头或流式读取空闲超过 120s 自动 abort，防止半死连接长期锁死 stagingPromise。
     const got = await streamResponseToFile({
       body: res.body,
       dest: dmgPath,
       createWriteStream,
+      signal: dmgController.signal,
+      idleTimeoutMs: dmgTimeoutMs,
+      onIdleTimeout: (err) => dmgController.abort(err),
       onProgress: (received) => {
         if (!total) return;
         mainWindow?.setProgressBar(received / total);
@@ -2909,6 +2938,7 @@ const fetchLatestVersion = async () => {
 // 每 2 小时轮询一次更新——app 长期开着不关（同事习惯）也能收到新版提醒、
 // 不止在启动时查一次（v0.7.22）。发现新版只静默点亮徽标、不弹窗（2026-07-15）。
 const UPDATE_POLL_MS = 2 * 60 * 60 * 1000;
+let updatePollTimer = null;
 
 // win electron-updater 单例：首次用到时初始化、轮询 / 手动检查 / 下载复用同一个、不重复注册监听器
 let winAutoUpdater = null;
@@ -3478,7 +3508,9 @@ const setupAutoUpdate = async () => {
   }
   // 启动先查一次、之后每 2h 轮询一次（app 长期不关也能收到新版提醒）
   await runUpdateCheck();
-  setInterval(() => void runUpdateCheck(), UPDATE_POLL_MS);
+  if (updatePollTimer) clearInterval(updatePollTimer);
+  updatePollTimer = setInterval(() => void runUpdateCheck(), UPDATE_POLL_MS);
+  updatePollTimer.unref();
 };
 
 // 手动「检查更新」（设置页按钮触发）——按需查一次、返回结构化结果给页面 toast。
@@ -3558,8 +3590,8 @@ ipcMain.handle("get-update-state", (e) => {
   return updateState;
 });
 
-// 页面点「新版本」徽标 → preload window.__appUpdater.install()（正规 IPC、
-// 替代 app-update:// 伪协议导航；will-navigate 拦截仍保留兜底旧缓存页面）
+// 页面点「新版本」徽标 → preload window.__appUpdater.install()（正规 IPC，
+// 已完全替代旧 app-update:// 伪协议导航）
 ipcMain.on("install-update", (e) => {
   if (!isTrustedIpcSender(e, "install-update")) return;
   void installUpdateNow();
@@ -3886,7 +3918,9 @@ if (!app.requestSingleInstanceLock()) {
       // R1-14：兜底触发飞书桥接 bootstrap（依赖 route 模块加载副作用）。
       // 壳 ready 后主动 GET 一次 status；首页未请求 /api/tasks 的 headless/Tray
       // 静默场景也能起 consumer。失败静默——桥接探测失败不影响开窗。
-      void fetch(`${BASE_URL}/api/feishu-bridge/status`).catch(() => {});
+      void fetch(`${BASE_URL}/api/feishu-bridge/status`, {
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => {});
       // 等待期间用户可能已手动关窗（关 splash = 全窗关闭 = 走退出流程）
       if (mainWindow) {
         // loadURL 前显式复位；did-start-loading 也会再置 false（双保险）
@@ -4003,6 +4037,10 @@ if (!app.requestSingleInstanceLock()) {
   // 也先置 quitting，同一门控不会误拦。
   app.on("before-quit", (event) => {
     quitting = true;
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }
     // 内置浏览器：退出进入最终通过——此后不再新建停车场窗口 / tab（评审 R1-32）。下面任何一条 preventDefault（退出被推迟）都会复位它，
     // 推迟后的 app.quit() 再次进到这里时重新置位
     browserManager.setQuitting(true);

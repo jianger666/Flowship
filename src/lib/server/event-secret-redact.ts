@@ -251,6 +251,7 @@ const collectCompanyEnvSecrets = (
   for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
     if (typeof val === "string") {
       if (CREDENTIAL_KEY_RE.test(key)) pushSecret(out, val, REDACTED_COMPANY_ENV);
+      pushUrlCredentials(out, val, REDACTED_COMPANY_ENV);
     } else {
       collectCompanyEnvSecrets(val, out, depth + 1);
     }
@@ -318,15 +319,23 @@ const USERINFO_PLACEHOLDER_PASSWORDS: ReadonlySet<string> = new Set([
   "x",
 ]);
 
-const pushUrlPart = (out: RedactionSecret[], raw: string): void => {
+const pushUrlPart = (
+  out: RedactionSecret[],
+  raw: string,
+  placeholder: string = REDACTED_MCP_SECRET,
+): void => {
   if (!raw || isEnvReference(raw)) return;
-  pushSecret(out, raw, REDACTED_MCP_SECRET);
+  pushSecret(out, raw, placeholder);
   const decoded = safeDecodeURIComponent(raw);
-  if (decoded !== raw) pushSecret(out, decoded, REDACTED_MCP_SECRET);
+  if (decoded !== raw) pushSecret(out, decoded, placeholder);
 };
 
 /** URL 形态的值：只抽 userinfo 密码 + 凭据名 query 参数的值，绝不整条收 */
-const pushUrlCredentials = (out: RedactionSecret[], raw: string): void => {
+const pushUrlCredentials = (
+  out: RedactionSecret[],
+  raw: string,
+  placeholder: string = REDACTED_MCP_SECRET,
+): void => {
   const value = raw.trim();
   if (!URL_VALUE_RE.test(value)) return;
   let url: URL;
@@ -335,7 +344,7 @@ const pushUrlCredentials = (out: RedactionSecret[], raw: string): void => {
   } catch {
     return;
   }
-  pushUrlPart(out, url.password);
+  pushUrlPart(out, url.password, placeholder);
   // `https://<令牌>@host/…`（GitHub / GitLab 的 PAT 常这么写）：没有密码段时 userinfo 里唯一的那段可能就是凭据。
   // 有密码时用户名只是账号名（`postgres://app_user:<密码>@h`）；没有密码但用户名像账号名（`ssh://deploy_user@h`）也不收：
   // 只收「≥ 16 位、字母数字混合」的（PAT / API key 的形态），避免把 `deploy_user` 之类到处涂掉。
@@ -346,7 +355,7 @@ const pushUrlCredentials = (out: RedactionSecret[], raw: string): void => {
     /\d/.test(url.username) &&
     /[A-Za-z]/.test(url.username)
   ) {
-    pushUrlPart(out, url.username);
+    pushUrlPart(out, url.username, placeholder);
   }
   const q = value.indexOf("?");
   if (q < 0) return;
@@ -356,7 +365,7 @@ const pushUrlCredentials = (out: RedactionSecret[], raw: string): void => {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
     if (!isMcpQueryCredentialKey(safeDecodeURIComponent(part.slice(0, eq)))) continue;
-    pushUrlPart(out, part.slice(eq + 1));
+    pushUrlPart(out, part.slice(eq + 1), placeholder);
   }
 };
 
@@ -534,6 +543,14 @@ const collectMcpArgSecrets = (args: unknown, out: RedactionSecret[], opts: { bas
         continue;
       }
     }
+    // `-u` / `--user` / `--proxy-user` 的下一项整条就是 `user:password`（密码可含空白），不能先切词
+    if (pendingBasic) {
+      pendingBasic = false;
+      if (!MCP_FLAG_LIKE_RE.test(text)) {
+        pushMcpBasicAuth(out, text);
+        continue;
+      }
+    }
     if (!/\s/.test(text)) {
       handle(text);
       continue;
@@ -611,7 +628,11 @@ const extractConfigSecrets = (parsed: unknown): RedactionSecret[] => {
   if (Array.isArray(cfg.customProviders)) {
     for (const p of cfg.customProviders) {
       if (p && typeof p === "object") {
-        pushSecret(out, (p as Record<string, unknown>).apiKey, REDACTED_API_KEY);
+        const row = p as Record<string, unknown>;
+        pushSecret(out, row.apiKey, REDACTED_API_KEY);
+        if (typeof row.baseUrl === "string") {
+          pushUrlCredentials(out, row.baseUrl, REDACTED_API_KEY);
+        }
       }
     }
   }

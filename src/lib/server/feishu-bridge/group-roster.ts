@@ -16,6 +16,7 @@
  * - 所有 lark 调用都经 runLark → enqueueLark 的进程级单飞队列，这里不再额外排队。
  */
 
+import { LruTtlMap } from "../lru-ttl-map";
 import { runLark } from "./lark-api";
 import type {
   GroupHistoryMessage,
@@ -42,19 +43,30 @@ interface RosterEntry {
   expiresAt: number;
 }
 
-/** chatId → 最近一次成功的 api 成员（不随 TTL 清掉：lookup 同步查名字时过期数据也比没有强） */
-const apiMembers = new Map<string, Map<string, GroupMember>>();
-/** chatId → 入向见过的成员 */
-const learned = new Map<string, Map<string, GroupMember>>();
-/** chatId → 缓存的 roster（成功或负缓存） */
-const rosterCache = new Map<string, RosterEntry>();
+const MAX_CACHED_CHATS = 200;
+const MAX_LEARNED_MEMBERS_PER_CHAT = 500;
+
+/** chatId → 最近一次成功的 api 成员（LRU 有界 200 群，不随 TTL 清掉：lookup 同步查名字时过期数据也比没有强） */
+const apiMembers = new LruTtlMap<string, Map<string, GroupMember>>({
+  maxEntries: MAX_CACHED_CHATS,
+});
+/** chatId → 入向见过的成员（LRU 有界 200 群，单群最多 500 成员） */
+const learned = new LruTtlMap<string, Map<string, GroupMember>>({
+  maxEntries: MAX_CACHED_CHATS,
+});
+/** chatId → 缓存的 roster（成功或负缓存，LRU 有界 200 群） */
+const rosterCache = new LruTtlMap<string, RosterEntry>({
+  maxEntries: MAX_CACHED_CHATS,
+});
 const rosterInflight = new Map<string, Promise<GroupRoster>>();
 
 interface HistoryEntry {
   messages: GroupHistoryMessage[];
   expiresAt: number;
 }
-const historyCache = new Map<string, HistoryEntry>();
+const historyCache = new LruTtlMap<string, HistoryEntry>({
+  maxEntries: MAX_CACHED_CHATS,
+});
 const historyInflight = new Map<string, Promise<GroupHistoryMessage[]>>();
 
 export const __resetGroupRosterForTest = (): void => {
@@ -225,6 +237,11 @@ export const learnGroupMember = (chatId: string, m: GroupMember): void => {
   if (!map) {
     map = new Map();
     learned.set(chatId, map);
+  }
+  while (map.size >= MAX_LEARNED_MEMBERS_PER_CHAT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
   }
   const prev = map.get(openId);
   if (!prev) {

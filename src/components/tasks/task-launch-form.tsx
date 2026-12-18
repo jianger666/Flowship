@@ -75,6 +75,7 @@ import { createTask } from "@/lib/task-store";
 import {
   CURSOR_PROVIDER_ID,
   defaultModelForProvider,
+  isAntigravityProvider,
   type ModelSelection,
   type RepoConfig,
   type Task,
@@ -140,6 +141,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
   // 轻量调用（不 fetch）：所有角色都要——给「不是 git 仓根」提示用（D2a-03）
   const lightBranchMap = useRepoBranches(repoPaths);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   // 点启动后才出现的字段校验（Field.error，warning 色）
   const [fieldErrors, setFieldErrors] = useState<
     Partial<Record<LaunchFieldErrorKey, string>>
@@ -185,7 +187,10 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
     // 不拿它预填（否则默认值被当成用户配置），也不据此说「还没配置仓库」；等用户点「重试」
     if (!loaded) return;
     const s = getSettings();
-    const providerId = s.provider ?? CURSOR_PROVIDER_ID;
+    const rawProviderId = s.provider ?? CURSOR_PROVIDER_ID;
+    const providerId = isAntigravityProvider(rawProviderId)
+      ? CURSOR_PROVIDER_ID
+      : rawProviderId;
     const defaultModel = defaultModelForProvider(s, providerId);
     setPickedProvider(providerId);
     setUserRole(s.userRole);
@@ -205,12 +210,11 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
       .catch(() => {
         /* 读不到就当没配 Hub，不挡启动 */
       });
-    if (hasModelCredsForProvider(s, providerId)) {
-      void fetchModels({
-        ...getModelCredsForProvider(s, providerId),
-        provider: providerId,
-      });
-    }
+    void fetchModels(
+      hasModelCredsForProvider(s, providerId)
+        ? { ...getModelCredsForProvider(s, providerId), provider: providerId }
+        : { apiKey: "", provider: providerId },
+    );
   };
 
   // mount：await initSettings 后再读 cache 预填（冷启动同步 getSettings 会拿到 DEFAULT_SETTINGS）
@@ -306,7 +310,8 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
   };
 
   const handleLaunch = async () => {
-    if (submitting) return;
+    if (submittingRef.current || submitting) return;
+    if (settingsPhase === "loading") return;
     // 设置没读到：仓库 / 角色 / 提供方 / worktree 偏好全是默认值占位，不拿它去校验或建任务——指路到「重试」
     if (settingsPhase === "failed") {
       toast.error("设置读取失败，先点「目标仓库」处的「重试」", {
@@ -329,6 +334,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
       forceOriginalRepo,
       runInRepo,
     });
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const settings = getSettings();
@@ -374,6 +380,8 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
           techOwnerName: ownerOpt?.label,
         });
         launchedReqId = activated.reqId;
+        setReqId(activated.reqId);
+        setWantActivate(false);
         toast.success(
           activated.alreadyActivated
             ? `该工作项已激活，使用 ${activated.reqId}`
@@ -416,6 +424,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
       onCreated(task);
     } catch (err) {
       toast.error(`启动失败：${(err as Error).message}`);
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -682,16 +691,16 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
             const nextModel = defaultModelForProvider(s, nextId);
             setDefaultModelId(nextModel?.id ?? "");
             setPickedModel(nextModel?.id?.trim() ? nextModel : { id: "" });
-            if (hasModelCredsForProvider(s, nextId)) {
-              void fetchModels({
-                ...getModelCredsForProvider(s, nextId),
-                provider: nextId,
-              });
-            }
+            void fetchModels(
+              hasModelCredsForProvider(s, nextId)
+                ? { ...getModelCredsForProvider(s, nextId), provider: nextId }
+                : { apiKey: "", provider: nextId },
+            );
           }}
           models={availableModels}
           selection={pickedModel}
           onModelChange={setPickedModel}
+          excludeAntigravity
           emptyPlaceholder={
             defaultModelId
               ? `默认: ${defaultModelId}（API Key 没填、改不了）`
@@ -754,7 +763,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
 
       {/* 启动：缺项点下去对应 Field 闪红圈，不在按钮旁跟黄字 */}
       <div className="flex items-center gap-3">
-        <Button onClick={handleLaunch} disabled={submitting} className="gap-1.5">
+        <Button onClick={handleLaunch} disabled={submitting || settingsPhase === "loading"} className="gap-1.5">
           <Rocket className="size-4" />
           {submitting
             ? activateEnabled

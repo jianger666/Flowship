@@ -70,7 +70,9 @@ function DialogContent({
   return (
     <DialogPortal>
       <DialogOverlay />
-      <div className="fixed inset-0 z-50 grid place-items-center overflow-x-hidden overflow-y-auto p-4">
+      {/* pt-16（64px > Windows titleBarOverlay 56px）：即使超高弹窗滚到顶部，关闭按钮也远离系统窗口关闭键；
+          底部保持 pb-4，与 DialogFooter 的 sticky -bottom-4 精确对齐 */}
+      <div className="fixed inset-0 z-50 grid place-items-center overflow-x-hidden overflow-y-auto px-4 pt-16 pb-4">
         <DialogPrimitive.Popup
           data-slot="dialog-content"
           className={cn(

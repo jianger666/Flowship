@@ -605,7 +605,7 @@ describe("打包与接线", () => {
     expect(main).not.toContain("createPublicKey");
     // mac 暂存链路：先取清单（下 dmg 之前）→ 下 dmg → attach 之前再验签（复用先取到的清单）
     const prefetch = main.indexOf("const manifestCtx = await loadSignedManifest(version, assetName);");
-    const download = main.indexOf("await fetch(dmgUrl)", prefetch);
+    const download = main.indexOf("await fetch(dmgUrl", prefetch);
     const mac = main.indexOf("await verifyDownloadedUpdate(version, dmgPath, assetName, manifestCtx);");
     const attach = main.indexOf('await execFileStrict("hdiutil", [', mac);
     expect(prefetch).toBeGreaterThanOrEqual(0);

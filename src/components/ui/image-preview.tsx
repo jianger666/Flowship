@@ -36,7 +36,6 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useTitleBarOverlayDim } from "@/hooks/use-titlebar-overlay-dim";
 import { copyImageToClipboard } from "@/lib/copy-image";
 import { toLoadableImageSrc } from "@/lib/local-image-src";
 import {
@@ -132,30 +131,30 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
   };
 
   return (
-    // z 取高于 Dialog（base-ui dialog 约 z-50）、保证从弹窗里点图也能盖住
-    // [-webkit-app-region:no-drag]：灯箱盖在 header 的拖拽区上，而 Electron 的拖拽区按像素矩形算、不看 z-index，
-    // 不显式 no-drag 的话顶部那一条（含关闭键）点不动、只会拖窗口
+    // z 取高于 Dialog（base-ui dialog 约 z-50）、保证从弹窗里点图也能盖住；
+    // top-14（56px）严格落在 AppHeader / Windows 原生 titleBarOverlay（高 56px）下方：
+    // 顶部标题栏保持独立可见，避免 Windows 用户把窗口右上角原生 × 误当成图片预览遮罩的关闭按钮。
+    // [-webkit-app-region:no-drag]：防止 Electron 拖拽区吞掉遮罩内点击。
     <div
       ref={rootRef}
-      className="fixed inset-0 z-200 flex items-center justify-center bg-black/80 backdrop-blur-sm outline-none [-webkit-app-region:no-drag]"
+      className="fixed inset-x-0 top-14 bottom-0 z-200 flex items-center justify-center border-t border-white/15 bg-black/85 px-14 pt-6 pb-20 backdrop-blur-sm outline-none [-webkit-app-region:no-drag]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="图片预览"
       tabIndex={-1}
     >
-      {/* 关闭（右上角）：top-16 = 64px，落在 Windows 系统窗口按钮条（titleBarOverlay，高 56px）下面——
-          原来的 top-4 正好被那条盖住，点不到 */}
-      <button
-        type="button"
-        onClick={onClose}
-        className="absolute right-4 top-16 flex size-9 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
-        aria-label="关闭"
-      >
-        <X className="size-5" />
-      </button>
+      {/* 顶部左上角文件名 / 关闭提示（远离 Windows 右上角窗口关闭键） */}
+      {(current.title || current.alt) && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute top-4 left-4 max-w-[60%] truncate rounded-full bg-black/50 px-3 py-1 text-xs text-white/85 backdrop-blur-sm"
+        >
+          {current.title ?? current.alt}
+        </div>
+      )}
 
-      {/* 多图：左右切换（垂直居中、不跟右上关闭冲突）+ 底部计数 */}
+      {/* 多图：左右切换（垂直居中） */}
       {multi && (
         <>
           <button
@@ -164,7 +163,7 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
               e.stopPropagation();
               onGo(-1);
             }}
-            className="absolute left-4 top-1/2 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
+            className="absolute left-4 top-1/2 flex size-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
             aria-label="上一张"
           >
             <ChevronLeft className="size-6" />
@@ -175,14 +174,11 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
               e.stopPropagation();
               onGo(1);
             }}
-            className="absolute right-4 top-1/2 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
+            className="absolute right-4 top-1/2 flex size-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
             aria-label="下一张"
           >
             <ChevronRight className="size-6" />
           </button>
-          <div className="absolute bottom-5 left-1/2 -translate-x-1/2 rounded-full bg-black/50 px-3 py-1 text-xs text-white">
-            {index + 1} / {images.length}
-          </div>
         </>
       )}
 
@@ -190,13 +186,13 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
           菜单弹层在 portal 里、但 React 事件仍会沿组件树冒泡到根的 onClick（= 关灯箱）——Content 上显式拦住；
           positionerClassName 把菜单抬到灯箱（z-200）之上，不然会被盖在灯箱底下 */}
       <ContextMenu>
-        <ContextMenuTrigger render={<div className="flex" />}>
+        <ContextMenuTrigger render={<div className="flex max-h-full max-w-full items-center justify-center" />}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={current.src}
             alt={current.alt ?? ""}
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[90vh] max-w-[90vw] rounded-md object-contain shadow-2xl"
+            className="max-h-full max-w-full rounded-md object-contain shadow-2xl"
           />
         </ContextMenuTrigger>
         <ContextMenuContent
@@ -210,6 +206,43 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
+
+      {/* 底部居中悬浮操作条：把关闭按钮放在视觉中心下方并明确标注「关闭预览 · Esc」，
+          彻底避开右上角与 Windows 窗口原生关闭按钮的视觉混淆 */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="absolute bottom-5 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/15 bg-neutral-900/85 px-2.5 py-1.5 text-white shadow-xl backdrop-blur-md"
+      >
+        {multi && (
+          <>
+            <span className="px-2 text-xs tabular-nums text-white/85">
+              {index + 1} / {images.length}
+            </span>
+            <span aria-hidden className="h-4 w-px bg-white/15" />
+          </>
+        )}
+        <button
+          type="button"
+          onClick={copyCurrent}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs text-white/90 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+        >
+          <Copy className="size-3.5" />
+          <span>复制图片</span>
+        </button>
+        <span aria-hidden className="h-4 w-px bg-white/15" />
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-white/15 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+          aria-label="关闭"
+        >
+          <X className="size-3.5" />
+          <span>关闭预览</span>
+          <kbd className="rounded bg-white/15 px-1 py-0.5 font-mono text-[10px] leading-none text-white/80">
+            Esc
+          </kbd>
+        </button>
+      </div>
     </div>
   );
 };
@@ -217,8 +250,6 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
 export const ImagePreviewProvider = ({ children }: { children: ReactNode }) => {
   // 当前预览态：null = 关闭；非 null = 展示 images[index]
   const [state, setState] = useState<PreviewState | null>(null);
-  // Windows：全屏 lightbox 同样盖不住原生 titleBarOverlay，打开时压暗按钮条
-  useTitleBarOverlayDim(!!state);
 
   const open = useCallback((images: PreviewImage[], index = 0) => {
     if (images.length === 0) return;

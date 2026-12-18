@@ -11,12 +11,13 @@
  * 输入 / 点选控件、编辑入口统一在设置页；完成状态靠 gate 响应式判定 + CLI 轮询实时刷新。
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, CheckCircle2, Circle } from "lucide-react";
 
 import { Card, CardContent } from "@/components/ui/card";
 import { buttonVariants } from "@/components/ui/button";
+import { usePolling } from "@/hooks/use-polling";
 import { useSettings } from "@/hooks/use-settings";
 import { hasActiveModelCreds } from "@/lib/agent-provider";
 import { settingsUrl } from "@/lib/settings-link";
@@ -93,30 +94,31 @@ export const useSetupGate = (): SetupGate => {
     }
   }, [liveReady]);
 
-  // sticky 已就绪：跳过 CLI 轮询（看板自己有飞书降级态）；否则 3s 轮询到飞书打勾
+  const mountedRef = useRef(true);
   useEffect(() => {
-    if (stickyReady) return;
-    let stop = false;
-    const pull = async () => {
-      try {
-        const res = await fetch("/api/system/feishu-cli", { cache: "no-store" });
-        if (res.ok && !stop) setCli((await res.json()) as FeishuCliStatus);
-      } catch {
-        /* 下轮再试 */
-      } finally {
-        if (!stop) setCliLoaded(true);
-      }
-    };
-    void pull();
-    // 已就绪：只拉一次、不轮询；但仍要统一返回 cleanup，否则 in-flight pull 卸载后仍 setState
-    const timer = feishuReady
-      ? undefined
-      : window.setInterval(() => void pull(), 3000);
+    mountedRef.current = true;
     return () => {
-      stop = true;
-      if (timer !== undefined) window.clearInterval(timer);
+      mountedRef.current = false;
     };
-  }, [stickyReady, feishuReady]);
+  }, []);
+
+  const pullCli = useCallback(async () => {
+    try {
+      const res = await fetch("/api/system/feishu-cli", { cache: "no-store" });
+      if (res.ok && mountedRef.current) setCli((await res.json()) as FeishuCliStatus);
+    } catch {
+      /* 下轮再试 */
+    } finally {
+      if (mountedRef.current) setCliLoaded(true);
+    }
+  }, []);
+
+  // sticky 已就绪：跳过 CLI 探测（看板自己有飞书降级态）；否则通过 usePolling immediate 统一首拉 + 3s 轮询（共享 inFlight 锁）
+  usePolling(pullCli, {
+    enabled: !stickyReady && !feishuReady,
+    intervalMs: 3000,
+    immediate: true,
+  });
 
   return {
     // sticky 时只等 settings；否则还要等 CLI 至少拉过一次

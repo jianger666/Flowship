@@ -86,7 +86,7 @@ describe("advance-dialog 接线", () => {
     expect(start).toBeGreaterThan(-1);
     const block = src.slice(start, src.indexOf("disablePointerDismissal", start));
     expect(block).toContain("resolveAdvanceDialogOpenChange({");
-    expect(block).toMatch(/submitting,/);
+    expect(block).toMatch(/submitting:\s*busy,/);
     // 三个分支都有，且 block 在 close-menu 之前、onOpenChange(next) 之前
     const iBlock = block.indexOf('=== "block"');
     const iMenu = block.indexOf('=== "close-menu"');

@@ -12,6 +12,7 @@
 import { NextResponse } from "next/server";
 
 import { isAbsolutePathLike } from "@/lib/path-utils";
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { errorResponse } from "@/lib/server/route-helpers";
 import {
   normalizeRepoRoot,
@@ -24,7 +25,7 @@ export const runtime = "nodejs";
 
 const isSafeId = (id: string): boolean => /^[a-zA-Z0-9_-]+$/.test(id);
 
-export const GET = async (req: Request) => {
+export const GET = withApiErrorHandler(async (req: Request) => {
   const sp = new URL(req.url).searchParams;
   const taskId = sp.get("taskId")?.trim() ?? "";
   const q = sp.get("q")?.trim() ?? "";
@@ -64,4 +65,4 @@ export const GET = async (req: Request) => {
 
   const { files, truncated } = await searchTaskRepoFiles(task.repoPaths, q, { root });
   return NextResponse.json(truncated ? { files, truncated: true } : { files });
-};
+}, "repo-files");

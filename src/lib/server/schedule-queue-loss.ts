@@ -62,6 +62,7 @@ export const handleQueueFailedFrame = async (
       // null = 任务已经不在了（appendEvent 不会替它重建目录）：没写出去就不计数
       if (ev) written += 1;
     } catch (err) {
+      seen.delete(key);
       warn(`写提示失败 task=${taskId} item=${itemId}`, err);
     }
   }

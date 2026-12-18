@@ -11,7 +11,7 @@ import { searchTasks } from "@/lib/server/task-search";
 export const GET = async (req: Request) => {
   try {
     const q = new URL(req.url).searchParams.get("q") ?? "";
-    const results = await searchTasks(q);
+    const results = await searchTasks(q, undefined, undefined, req.signal);
     return NextResponse.json({ ok: true, results });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

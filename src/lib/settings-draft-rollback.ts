@@ -36,6 +36,7 @@ export const CHOICE_RESTORED_NOTE = "已恢复为保存前的值";
 export const CHOICE_FIELDS: ReadonlySet<string> = new Set([
   "provider",
   "defaultModel",
+  "antigravityDefaultModel",
   "jumpIde",
   "linkOpenMode",
   "userRole",
@@ -45,8 +46,11 @@ export const CHOICE_FIELDS: ReadonlySet<string> = new Set([
   "meegleProject",
 ]);
 
-/** 缺省是合法状态的单选字段（没选过角色）：已保存值是 undefined 时回滚目标就是 undefined；其余单选字段已保存值取不到 = 没有可信的回滚目标，不回滚 */
-const OPTIONAL_CHOICE_FIELDS: ReadonlySet<string> = new Set(["userRole"]);
+/** 缺省是合法状态的单选字段（没选过角色 / Antigravity 默认模型）：已保存值是 undefined 时回滚目标就是 undefined；其余单选字段已保存值取不到 = 没有可信的回滚目标，不回滚 */
+const OPTIONAL_CHOICE_FIELDS: ReadonlySet<string> = new Set([
+  "userRole",
+  "antigravityDefaultModel",
+]);
 
 export type DraftRollback<T> = { rollback: false } | { rollback: true; value: T };
 

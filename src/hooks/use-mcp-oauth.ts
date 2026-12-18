@@ -26,6 +26,7 @@ export const useMcpOAuth = () => {
   const [statuses, setStatuses] = useState<Record<string, McpOAuthStatus>>({});
   // 正在授权 / 撤销中的 server 名（禁用按钮、避免重复点）
   const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
   const lastFocusRefreshAtRef = useRef(0);
 
   const refresh = useCallback(() => {
@@ -40,6 +41,7 @@ export const useMcpOAuth = () => {
     refresh();
     // 回调页授权成功会 postMessage、或用户切回本窗口 → 刷新状态
     const onMessage = (e: MessageEvent) => {
+      if (e.origin !== window.location.origin) return;
       if (
         e.data &&
         typeof e.data === "object" &&
@@ -69,6 +71,8 @@ export const useMcpOAuth = () => {
    */
   const authorize = useCallback(
     async (serverName: string) => {
+      if (busyRef.current) return;
+      busyRef.current = serverName;
       setBusy(serverName);
       try {
         const res = await startMcpOAuth(serverName);
@@ -86,6 +90,7 @@ export const useMcpOAuth = () => {
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "发起授权失败");
       } finally {
+        busyRef.current = null;
         setBusy(null);
       }
     },
@@ -94,6 +99,8 @@ export const useMcpOAuth = () => {
 
   const revoke = useCallback(
     async (serverName: string) => {
+      if (busyRef.current) return;
+      busyRef.current = serverName;
       setBusy(serverName);
       try {
         await revokeMcpOAuth(serverName);
@@ -102,6 +109,7 @@ export const useMcpOAuth = () => {
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "撤销失败");
       } finally {
+        busyRef.current = null;
         setBusy(null);
       }
     },

@@ -11,6 +11,7 @@
  * 含密钥的目录 / 文件统一 0700 / 0600；win32 上 mode/chmod 是 no-op 或近似，
  * 统一跳过避免抛错。
  */
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -166,9 +167,7 @@ export const writePrivateFileAtomic = async (
   content: string,
 ): Promise<void> => {
   await ensurePrivateDir(path.dirname(finalPath));
-  const tmpPath = `${finalPath}.tmp.${process.pid}.${Math.random()
-    .toString(36)
-    .slice(2)}`;
+  const tmpPath = `${finalPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
   try {
     // fsync(tmp) 之后才允许 rename：防断电后目标文件变空 / 半截（Q9-04，见 writeFileFsynced）
     await writeFileFsynced(

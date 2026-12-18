@@ -10,10 +10,11 @@
  * - `state.json`：给设置页看的阶段 / 上次生效结果。
  */
 
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-import { dataRoot } from "./data-root";
+import { dataRoot, ensurePrivateDir, hardenPathMode, renameWithRetry } from "./data-root";
 
 /** 数据包内的清单文件名（导入靠它认「这是 Flowship 导出的数据包」） */
 export const DATA_PACKAGE_MANIFEST = "flowship-data.json";
@@ -52,10 +53,15 @@ export const stamp = (d = new Date()): string => {
 
 /** 原子写小文件（tmp + rename）：状态 / 标记写一半被杀也不会留下半截 JSON */
 export const writeJsonAtomic = async (p: string, value: unknown): Promise<void> => {
-  await fs.mkdir(path.dirname(p), { recursive: true });
-  const tmp = `${p}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, JSON.stringify(value, null, 2), "utf8");
-  await fs.rename(tmp, p);
+  await ensurePrivateDir(path.dirname(p));
+  const tmp = `${p}.tmp-${process.pid}-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(value, null, 2), "utf8");
+    await renameWithRetry(tmp, p);
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 };
 
 export const readJsonFile = async <T>(p: string): Promise<T | null> => {
@@ -109,8 +115,12 @@ export const applyPendingImportOnBoot = async (): Promise<{ applied: boolean; ba
   const rootManifest = await readJsonFile<{ kind?: string; exportedAt?: string }>(
     path.join(root, DATA_PACKAGE_MANIFEST),
   );
+  const hasExportedAt = typeof pending.exportedAt === "string" && pending.exportedAt.length > 0;
   const alreadyApplied =
-    !(await pathExists(ready)) && rootManifest?.kind === "flowship-data" && rootManifest.exportedAt === pending.exportedAt;
+    hasExportedAt &&
+    !(await pathExists(ready)) &&
+    rootManifest?.kind === "flowship-data" &&
+    rootManifest.exportedAt === pending.exportedAt;
   if (alreadyApplied) {
     await fs.rm(pendingPath(), { force: true }).catch(() => {});
     await fs.rm(incomingZipPath(), { force: true }).catch(() => {});
@@ -121,17 +131,22 @@ export const applyPendingImportOnBoot = async (): Promise<{ applied: boolean; ba
     return { applied: true };
   }
 
-  const backupPath = path.join(parent, "data-backups", `before-import-${stamp()}`);
+  const backupRoot = path.join(parent, "data-backups");
+  let backupPath = path.join(backupRoot, `before-import-${stamp()}`);
+  if (await pathExists(backupPath)) {
+    backupPath = `${backupPath}-${randomBytes(4).toString("hex")}`;
+  }
   try {
     if (!(await pathExists(ready))) throw new Error("待导入的数据目录不见了");
-    await fs.mkdir(path.join(parent, "data-backups"), { recursive: true });
-    if (await pathExists(root)) await fs.rename(root, backupPath);
-    await fs.rename(ready, root);
+    await ensurePrivateDir(backupRoot);
+    if (await pathExists(root)) await renameWithRetry(root, backupPath);
+    await renameWithRetry(ready, root);
+    await hardenPathMode(root, 0o700);
   } catch (err) {
     // 换到一半失败：原数据已改名走、新数据没就位 → 把备份搬回来，保住能启动
     try {
       if (!(await pathExists(root)) && (await pathExists(backupPath))) {
-        await fs.rename(backupPath, root);
+        await renameWithRetry(backupPath, root);
       }
     } catch {
       // 恢复也失败只能靠日志了（概率极低：同盘改名）

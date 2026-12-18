@@ -93,7 +93,7 @@ const heightAfter = (marker: string): number => {
   return Number(m?.[1]);
 };
 
-describe("关闭键落在 Windows 系统窗口按钮条下面（Q19-02 ①）", () => {
+describe("灯箱遮罩与关闭键避开 Windows 系统窗口按钮条（Q19-02 ① + 防误触优化）", () => {
   it("main.js 里创建窗口时的 titleBarOverlay 高度与运行时 IPC 同步的高度一致（否则下面的比较没有意义）", () => {
     const created = heightAfter("titleBarOverlay: {");
     const runtime = heightAfter('ipcMain.on("set-titlebar-overlay"');
@@ -101,12 +101,22 @@ describe("关闭键落在 Windows 系统窗口按钮条下面（Q19-02 ①）", 
     expect(runtime).toBe(created);
   });
 
-  it("关闭键的 top-N：N × 4px ≥ 系统按钮条高度（Tailwind 间距刻度 = 0.25rem，根字号 16px）", () => {
+  it("灯箱根从 top-N 开始：N × 4px ≥ 系统按钮条高度，让顶部标题栏与暗色遮罩清晰分层", () => {
     const overlay = heightAfter("titleBarOverlay: {");
-    const cls = /class="([^"]*)"/.exec(buttonTag(lightboxHtml(), "关闭"))?.[1] ?? "";
+    const cls = /class="([^"]*)"/.exec(rootTag(lightboxHtml()))?.[1] ?? "";
     const m = /(?:^|\s)top-(\d+)(?:\s|$)/.exec(cls);
-    expect(m, `关闭键应写成 top-N（N 为 Tailwind 间距刻度），实际 class：${cls}`).not.toBeNull();
+    expect(m, `灯箱根应写成 top-N（N 为 Tailwind 间距刻度），实际 class：${cls}`).not.toBeNull();
     expect(Number(m?.[1]) * 4).toBeGreaterThanOrEqual(overlay);
+  });
+
+  it("关闭键不再放在右上角（彻底避免与 Windows 窗口原生 × 混淆），而是带明确文案「关闭预览」", () => {
+    const html = lightboxHtml();
+    const btn = buttonTag(html, "关闭");
+    const cls = /class="([^"]*)"/.exec(btn)?.[1] ?? "";
+    expect(cls).not.toMatch(/(?:^|\s)right-\d+(?:\s|$)/);
+    expect(cls).not.toMatch(/(?:^|\s)top-\d+(?:\s|$)/);
+    expect(html).toContain("关闭预览");
+    expect(html).toContain("Esc");
   });
 });
 

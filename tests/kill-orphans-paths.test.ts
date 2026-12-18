@@ -38,37 +38,37 @@ let psRows: PsRow[] = [];
 let lsofImpl: (pids: number[]) => LsofResult = () => ({ stdout: "", fail: false });
 
 vi.mock("node:child_process", () => {
-  const exec = (
-    cmd: string,
+  const execFile = (
+    file: string,
+    args: readonly string[],
     _opts: unknown,
     cb: (
       err: (Error & { stdout?: string; stderr?: string }) | null,
       res?: { stdout: string; stderr: string },
     ) => void,
   ) => {
-    if (cmd.startsWith("ps ")) {
+    if (file === "ps") {
       cb(null, {
         stdout: psRows.map((r) => `${r.pid} ${r.ppid} ${r.command}`).join("\n"),
         stderr: "",
       });
       return;
     }
-    const pids = (cmd.split("-p ")[1] ?? "").split(",").map(Number);
-    const { stdout, fail } = lsofImpl(pids);
-    if (fail) {
-      // 跟 promisify(exec) 对非零退出的行为一致：reject 的 Error 上挂着 stdout / stderr
-      cb(Object.assign(new Error("Command failed: lsof (exit 1)"), { code: 1, stdout, stderr: "" }));
+    if (file === "lsof") {
+      const pIdx = args.indexOf("-p");
+      const pids = (pIdx >= 0 ? (args[pIdx + 1] ?? "") : "").split(",").map(Number);
+      const { stdout, fail } = lsofImpl(pids);
+      if (fail) {
+        // 跟 promisify(execFile) 对非零退出的行为一致：reject 的 Error 上挂着 stdout / stderr
+        cb(Object.assign(new Error("Command failed: lsof (exit 1)"), { code: 1, stdout, stderr: "" }));
+        return;
+      }
+      cb(null, { stdout, stderr: "" });
       return;
     }
-    cb(null, { stdout, stderr: "" });
+    cb(new Error(`execFile(${file}) 在本测试里不应被调用`));
   };
-  const execFile = (
-    _file: string,
-    _args: unknown,
-    _opts: unknown,
-    cb: (err: Error | null) => void,
-  ) => cb(new Error("execFile 在本测试里不应被调用"));
-  return { exec, execFile, default: { exec, execFile } };
+  return { execFile, default: { execFile } };
 });
 
 import { __killOrphansInReposForTest } from "@/lib/server/kill-orphans";

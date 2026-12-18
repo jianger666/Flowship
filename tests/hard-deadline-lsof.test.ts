@@ -18,12 +18,13 @@ let execImpl: (cmd: string, opts: ExecOpts, cb: ExecCb) => void = () => {};
 const execCalls: Array<{ cmd: string; opts: ExecOpts }> = [];
 
 vi.mock("node:child_process", () => {
-  const exec = (cmd: string, opts: ExecOpts, cb: ExecCb) => {
+  const execFile = (file: string, args: string[], opts: ExecOpts, cb: ExecCb) => {
+    const cmd = [file, ...args].join(" ");
     execCalls.push({ cmd, opts });
     execImpl(cmd, opts, cb);
   };
-  const execFile = (_f: string, _a: unknown, _o: unknown, cb: (err: Error | null) => void) =>
-    cb(new Error("execFile 在本测试里不应被调用"));
+  const exec = (_c: string, _o: unknown, cb: (err: Error | null) => void) =>
+    cb(new Error("exec 在本测试里不应被调用"));
   return { exec, execFile, default: { exec, execFile } };
 });
 

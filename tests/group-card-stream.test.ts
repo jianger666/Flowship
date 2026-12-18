@@ -594,7 +594,7 @@ describe("失败与兜底（没有熔断）", () => {
     expect(calls.some((c) => c.op === "patchSettings")).toBe(true);
   });
 
-  it("终稿 PUT 重试用尽：全部块另发文本卡兜底（半截卡留着，但群里有完整答案）；不再碰过程区 / 关流式", async () => {
+  it("终稿 PUT 重试用尽：best-effort 关流式 + 全部块另发文本卡兜底（半截卡不永久转圈，群里有完整答案）；不再碰过程区", async () => {
     const { deps, calls } = makeDeps({
       putCard: async (...args) => {
         calls.push({ op: "putCard", args });
@@ -616,7 +616,8 @@ describe("失败与兜底（没有熔断）", () => {
       "块2",
     ]);
     expect(res).toMatchObject({ delivered: true, streamed: true });
-    expect(calls.some((c) => c.op === "patchSettings")).toBe(false);
+    expect(calls.some((c) => c.op === "batchUpdate")).toBe(false);
+    expect(calls.some((c) => c.op === "patchSettings")).toBe(true);
   });
 
   it("终稿 PUT 用尽、兜底也发不出去：delivered:false，带上错误", async () => {

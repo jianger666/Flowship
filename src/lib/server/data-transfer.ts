@@ -15,6 +15,7 @@
  * 不认的文件名在确认框先告知、解压时跳过（单个文件失败不废整包）；脚本类文件保留可执行位。
  */
 
+import { randomBytes } from "node:crypto";
 import { createWriteStream, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +24,7 @@ import type { Readable } from "node:stream";
 import { ZipArchive } from "archiver";
 import { Open as openZipDirectory } from "unzipper";
 
-import { dataRoot } from "./data-root";
+import { dataRoot, ensurePrivateDir, hardenPathMode, renameWithRetry, supportsUnixFileMode } from "./data-root";
 import {
   DATA_PACKAGE_MANIFEST,
   dataTransferDir,
@@ -223,17 +224,24 @@ export const exportDataPackage = async (
     scopes: scopes.map((s) => s.id),
   };
 
+  const includesSecrets = scopes.some((s) => s.containsSecrets);
   const downloads = path.join(os.homedir(), "Downloads");
   const outDir = (await fs.mkdir(downloads, { recursive: true }).then(() => downloads).catch(() => null)) ?? path.dirname(root);
   const fileName = `Flowship数据-${stamp()}.zip`;
   const finalPath = path.join(outDir, fileName);
   // 先写临时名、完成再改名：打包几个 GB 要几分钟，中途被关不能留下一个看起来完整的半截 zip
-  const tmpPath = path.join(outDir, `.${fileName}.tmp-${process.pid}`);
+  const tmpPath = path.join(
+    outDir,
+    `.${fileName}.tmp-${process.pid}-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
+  );
 
   const skipped: string[] = [];
   let entryCount = 0;
   await new Promise<void>((resolve, reject) => {
-    const output = createWriteStream(tmpPath);
+    const output = createWriteStream(
+      tmpPath,
+      includesSecrets && supportsUnixFileMode() ? { mode: 0o600 } : undefined,
+    );
     const archive = new ZipArchive({ zlib: { level: 1 } });
     let failure: Error | null = null;
     archive.on("warning", (err: Error & { code?: string }) => {
@@ -265,21 +273,23 @@ export const exportDataPackage = async (
     throw err;
   });
 
-  await fs.rename(tmpPath, finalPath);
+  await renameWithRetry(tmpPath, finalPath);
+  if (includesSecrets) await hardenPathMode(finalPath, 0o600);
   const bytes = (await fs.stat(finalPath)).size;
   return { path: finalPath, bytes, fileCount: entryCount, scopeIds: scopes.map((s) => s.id), skipped };
 };
 
 // ───────────────────────── 导入 ─────────────────────────
 
-/** 解压任务的进程内状态（落盘只有阶段，进度走内存；挂 globalThis 防 route 分块出现两份） */
+/** 解压与上传任务的进程内状态（落盘只有阶段，进度走内存；挂 globalThis 防 route 分块出现两份） */
 interface TransferJob {
   extracting: boolean;
+  uploading: boolean;
   extractedBytes: number;
 }
 const job = (): TransferJob => {
   const g = globalThis as typeof globalThis & { __flowshipDataTransferJob?: TransferJob };
-  g.__flowshipDataTransferJob ??= { extracting: false, extractedBytes: 0 };
+  g.__flowshipDataTransferJob ??= { extracting: false, uploading: false, extractedBytes: 0 };
   return g.__flowshipDataTransferJob;
 };
 
@@ -295,10 +305,23 @@ const normalizeZipEntryPath = (p: string): string | null => {
   return parts.join("/");
 };
 
-/** 只收属于某个范围的条目：单文件范围必须全等、目录范围看第一段 */
-const isAllowedEntry = (rel: string): boolean => {
+/** 仅允许在能力脚本或工作区目录内恢复可执行位，绝不对顶层配置 JSON 赋 +x */
+const EXEC_ALLOWED_TOP_DIRS = new Set(["skills", "custom-actions", "worktrees"]);
+const isExecutableAllowedEntry = (rel: string): boolean => {
+  const idx = rel.indexOf("/");
+  return idx > 0 && EXEC_ALLOWED_TOP_DIRS.has(rel.slice(0, idx));
+};
+
+/** 含凭据的顶层配置 JSON 集合：解压后收紧为仅属主可读写的 0o600 */
+const SETTINGS_SECRET_FILES = new Set(
+  DATA_EXPORT_SCOPES.find((s) => s.id === "settings")?.paths ?? [],
+);
+
+/** 只收属于清单声明范围（allowedScopeIds）的条目：单文件范围必须全等、目录范围看第一段 */
+const isAllowedEntry = (rel: string, allowedScopeIds: readonly string[]): boolean => {
   const top = rel.split("/")[0]!;
   for (const scope of DATA_EXPORT_SCOPES) {
+    if (!allowedScopeIds.includes(scope.id)) continue;
     for (const p of scope.paths) {
       if (p.endsWith(".json")) {
         if (rel === p) return true;
@@ -345,11 +368,9 @@ export const validateImportPackage = async (
   } catch {
     throw new Error("打不开这个文件（不是有效的 zip 压缩包）");
   }
+  // 第一遍先做全包路径安全检查并定位清单，确保后续范围统计严格基于 manifest.scopes
   let manifestEntry: (typeof directory.files)[number] | undefined;
-  let fileCount = 0;
-  let totalBytes = 0;
-  let ignoredCount = 0;
-  let unsupportedNameCount = 0;
+  const fileEntries: Array<{ rel: string; uncompressedSize: number }> = [];
   for (const entry of directory.files) {
     const rel = normalizeZipEntryPath(entry.path);
     if (rel === null) {
@@ -360,10 +381,7 @@ export const validateImportPackage = async (
       manifestEntry = entry;
       continue;
     }
-    fileCount += 1;
-    totalBytes += entry.uncompressedSize;
-    if (!isAllowedEntry(rel)) ignoredCount += 1;
-    else if (platform === "win32" && isWindowsUnsupportedEntry(rel)) unsupportedNameCount += 1;
+    fileEntries.push({ rel, uncompressedSize: entry.uncompressedSize });
   }
   if (!manifestEntry) throw new Error("这不是 Flowship 导出的数据包（缺少清单文件）");
   let manifest: DataPackageManifest;
@@ -378,6 +396,16 @@ export const validateImportPackage = async (
   const scopes = Array.isArray(manifest.scopes) ? manifest.scopes.filter((s) => typeof s === "string") : [];
   for (const id of scopes) {
     if (!scopeById(id)) throw new Error(`数据包里有不认识的内容范围（${id}），请先升级 Flowship`);
+  }
+  let fileCount = 0;
+  let totalBytes = 0;
+  let ignoredCount = 0;
+  let unsupportedNameCount = 0;
+  for (const entry of fileEntries) {
+    fileCount += 1;
+    totalBytes += entry.uncompressedSize;
+    if (!isAllowedEntry(entry.rel, scopes)) ignoredCount += 1;
+    else if (platform === "win32" && isWindowsUnsupportedEntry(entry.rel)) unsupportedNameCount += 1;
   }
   return {
     exportedAt: typeof manifest.exportedAt === "string" ? manifest.exportedAt : undefined,
@@ -396,29 +424,43 @@ export const validateImportPackage = async (
  * 新上传会清掉上一个还没生效的导入安排，避免新旧两份在磁盘上混着。
  */
 export const saveImportUpload = async (body: Readable): Promise<ImportPackageSummary> => {
-  if (job().extracting) throw new Error("正在解压上一个数据包，请稍候");
-  const dir = dataTransferDir();
-  await fs.mkdir(dir, { recursive: true });
-  const prev = await readImportState();
-  await fs.rm(incomingZipPath(), { force: true });
-  await fs.rm(readyDir(), { recursive: true, force: true });
-  await fs.rm(pendingPath(), { force: true });
-  const tmpPath = path.join(dir, `incoming.zip.tmp-${process.pid}`);
+  const j = job();
+  if (j.extracting) throw new Error("正在解压上一个数据包，请稍候");
+  if (j.uploading) throw new Error("正在上传上一个数据包，请稍候");
+  j.uploading = true;
   try {
-    await pipeline(body, createWriteStream(tmpPath));
-    await fs.rename(tmpPath, incomingZipPath());
-  } catch (err) {
-    await fs.rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
-  }
-  try {
-    const summary = await validateImportPackage(incomingZipPath());
-    await writeImportState({ phase: "staged", summary, lastResult: prev.lastResult });
-    return summary;
-  } catch (err) {
-    await fs.rm(incomingZipPath(), { force: true }).catch(() => {});
-    await writeImportState({ phase: "idle", lastResult: prev.lastResult });
-    throw err;
+    const dir = dataTransferDir();
+    await ensurePrivateDir(dir);
+    const prev = await readImportState();
+    await fs.rm(incomingZipPath(), { force: true });
+    await fs.rm(readyDir(), { recursive: true, force: true });
+    await fs.rm(pendingPath(), { force: true });
+    const tmpPath = path.join(
+      dir,
+      `incoming.zip.tmp-${process.pid}-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
+    );
+    try {
+      await pipeline(
+        body,
+        createWriteStream(tmpPath, supportsUnixFileMode() ? { mode: 0o600 } : undefined),
+      );
+      await renameWithRetry(tmpPath, incomingZipPath());
+      await hardenPathMode(incomingZipPath(), 0o600);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+    try {
+      const summary = await validateImportPackage(incomingZipPath());
+      await writeImportState({ phase: "staged", summary, lastResult: prev.lastResult });
+      return summary;
+    } catch (err) {
+      await fs.rm(incomingZipPath(), { force: true }).catch(() => {});
+      await writeImportState({ phase: "idle", lastResult: prev.lastResult });
+      throw err;
+    }
+  } finally {
+    j.uploading = false;
   }
 };
 
@@ -450,7 +492,7 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
   const j = job();
   try {
     await fs.rm(readyDir(), { recursive: true, force: true });
-    await fs.mkdir(readyDir(), { recursive: true });
+    await ensurePrivateDir(readyDir());
     const directory = await openZipDirectory.file(incomingZipPath());
     const skippedFiles: string[] = [];
     const noteSkipped = (rel: string) => {
@@ -462,7 +504,7 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
       if (entry.type !== "File") continue;
       const rel = normalizeZipEntryPath(entry.path);
       if (rel === null) continue; // validate 时已整包拒绝过不安全路径，这里只是兜底
-      if (rel !== DATA_PACKAGE_MANIFEST && !isAllowedEntry(rel)) continue;
+      if (rel !== DATA_PACKAGE_MANIFEST && !isAllowedEntry(rel, summary.scopes)) continue;
       if (isSymlinkEntry(entry.externalFileAttributes)) continue;
       if (process.platform === "win32" && isWindowsUnsupportedEntry(rel)) {
         skippedCount += 1;
@@ -470,9 +512,13 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
         continue;
       }
       const dest = path.join(readyDir(), ...rel.split("/"));
+      const isSecretFile = SETTINGS_SECRET_FILES.has(rel);
       try {
         await fs.mkdir(path.dirname(dest), { recursive: true });
-        await pipeline(entry.stream(), createWriteStream(dest));
+        await pipeline(
+          entry.stream(),
+          createWriteStream(dest, isSecretFile && supportsUnixFileMode() ? { mode: 0o600 } : undefined),
+        );
       } catch (err) {
         // 半截文件别留（下次启动替换会把整个 ready 当新数据用）
         await fs.rm(dest, { force: true }).catch(() => {});
@@ -481,10 +527,13 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
         noteSkipped(rel);
         continue;
       }
-      // 保留可执行位（技能 / 动作里的脚本）：zip 里带 unix mode 的按原样给回执行权限，
-      // Windows 导出的包没有 mode 信息、天然不触发；chmod 失败不值得让文件变「跳过」
-      const unixMode = entry.externalFileAttributes >>> 16;
-      if (unixMode & 0o111) await fs.chmod(dest, 0o755).catch(() => {});
+      if (isSecretFile) {
+        await hardenPathMode(dest, 0o600);
+      } else if (isExecutableAllowedEntry(rel)) {
+        // 仅对技能 / 自定义动作 / 工作区目录保留可执行位，绝不对顶层配置 JSON 赋 +x
+        const unixMode = entry.externalFileAttributes >>> 16;
+        if (unixMode & 0o111) await fs.chmod(dest, 0o755).catch(() => {});
+      }
       done += entry.uncompressedSize;
       j.extractedBytes = done;
     }
@@ -525,6 +574,7 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
 /** 用户在确认框点了「安排导入」：开始后台解压（立即返回、进度走状态轮询） */
 export const beginImportExtract = async (): Promise<void> => {
   if (job().extracting) throw new Error("正在解压，请稍候");
+  if (job().uploading) throw new Error("正在上传数据包，请稍候");
   const state = await readImportState();
   const summary = state.summary as ImportPackageSummary | undefined;
   if (state.phase !== "staged" || !summary) throw new Error("还没有可导入的数据包");
@@ -535,9 +585,10 @@ export const beginImportExtract = async (): Promise<void> => {
   void runExtractJob(summary);
 };
 
-/** 取消还没生效的导入（staged / ready 都清；正在解压时不让取消，避免和写盘竞态） */
+/** 取消还没生效的导入（staged / ready 都清；正在上传/解压时不让取消，避免和写盘竞态） */
 export const cancelImport = async (): Promise<void> => {
   if (job().extracting) throw new Error("正在解压，暂时不能取消");
+  if (job().uploading) throw new Error("正在上传数据包，暂时不能取消");
   const prev = await readImportState();
   await fs.rm(incomingZipPath(), { force: true });
   await fs.rm(readyDir(), { recursive: true, force: true });

@@ -30,6 +30,7 @@ import {
   seedModelsDevCatalogForTest,
 } from "@/lib/server/models-dev-catalog";
 import {
+  ANTIGRAVITY_PROVIDER_ID,
   CURSOR_PROVIDER_ID,
   LEGACY_CUSTOM_PROVIDER_ID,
   defaultModelForProvider,
@@ -383,6 +384,7 @@ describe("listProviderOptions", () => {
     });
     expect(options.map((o) => o.value)).toEqual([
       CURSOR_PROVIDER_ID,
+      ANTIGRAVITY_PROVIDER_ID,
       LEGACY_CUSTOM_PROVIDER_ID,
     ]);
   });

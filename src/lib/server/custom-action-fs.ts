@@ -17,7 +17,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { parseFrontmatter } from "./frontmatter";
 
-import { dataRoot, writePrivateFileAtomic } from "./data-root";
+import { dataRoot, stripBom, writePrivateFileAtomic } from "./data-root";
 import { getAppSkillsDir, scanSkillsDir } from "./skills-loader";
 import { readSettingsFile, withSettingsWriteLock } from "./settings-fs";
 // 路径 + 白名单零依赖（不 import team-library、防循环）
@@ -169,7 +169,7 @@ export const parseFlowshipActionMeta = (
 ): ExportedActionMeta | null => {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(stripBom(raw));
   } catch {
     return null;
   }
@@ -301,7 +301,7 @@ const migrateLegacyFile = async (id: string, raw: string): Promise<void> => {
     }
     if (!dirVersionExists) {
       await fs.mkdir(dirOf(id), { recursive: true });
-      await fs.writeFile(fileOf(id), raw, "utf-8");
+      await writePrivateFileAtomic(fileOf(id), raw);
     }
     await fs.rm(legacyFileOf(id), { force: true });
     console.log(`[custom-action-fs] 已迁移到目录布局：${id}`);
@@ -481,6 +481,42 @@ export const listCustomActions = async (): Promise<CustomActionDef[]> => {
   });
 };
 
+/**
+ * 按 frontmatter skillName 定位自管 skill 的真实目录：
+ * 优先检查直属目录 `<appSkillsDir>/<skillName>` 是否含 `.flowship-action.json`；
+ * 否则扫描 `getAppSkillsDir()` 查找 `e.name === skillName` 且落在根目录内的唯一真实目录。
+ */
+const resolveAppSkillDir = async (skillName: string): Promise<string | null> => {
+  const root = getAppSkillsDir();
+  const direct = path.join(root, skillName);
+  if (
+    isPathInside(root, direct) &&
+    (await pathExists(path.join(direct, FLOWSHIP_ACTION_JSON)))
+  ) {
+    return direct;
+  }
+  const entries = await scanSkillsDir(root);
+  const uniqueDirs = [
+    ...new Set(
+      entries
+        .filter((e) => e.name === skillName)
+        .map((e) => path.resolve(path.dirname(e.absPath)))
+        .filter((dir) => isPathInside(root, dir)),
+    ),
+  ];
+  if (uniqueDirs.length === 1) return uniqueDirs[0]!;
+  if (uniqueDirs.length > 1) {
+    const withJson: string[] = [];
+    for (const dir of uniqueDirs) {
+      if (await pathExists(path.join(dir, FLOWSHIP_ACTION_JSON))) {
+        withJson.push(dir);
+      }
+    }
+    if (withJson.length === 1) return withJson[0]!;
+  }
+  return null;
+};
+
 /** 读单个自定义 action；app:/team: 走派生；旧 safe id 只读 custom-actions（legacy / 未迁残留） */
 export const getCustomAction = async (
   id: string,
@@ -488,7 +524,8 @@ export const getCustomAction = async (
   if (isAppActionId(id)) {
     const name = skillNameFromAppActionId(id);
     if (!name) return null;
-    const skillDir = path.join(getAppSkillsDir(), name);
+    const skillDir = await resolveAppSkillDir(name);
+    if (!skillDir) return null;
     try {
       const meta = parseFlowshipActionMeta(
         await fs.readFile(path.join(skillDir, FLOWSHIP_ACTION_JSON), "utf-8"),
@@ -505,7 +542,8 @@ export const getCustomAction = async (
     const name = skillNameFromTeamActionId(id);
     if (!name) return null;
     // 与 list 一致：同名 app 壳存在时 team: id 视为不可见（返 null）
-    if (await pathExists(path.join(getAppSkillsDir(), name, FLOWSHIP_ACTION_JSON))) {
+    const appDir = await resolveAppSkillDir(name);
+    if (appDir && (await pathExists(path.join(appDir, FLOWSHIP_ACTION_JSON)))) {
       return null;
     }
     const all = await deriveTeamActions();
@@ -594,7 +632,8 @@ export const updateCustomAction = async (
     const name = skillNameFromAppActionId(id);
     if (!name) throw new Error(`非法 app action id：${id}`);
     const existing = await getCustomAction(id);
-    if (!existing) throw new Error(`custom action 不存在：${id}`);
+    const skillDir = await resolveAppSkillDir(name);
+    if (!existing || !skillDir) throw new Error(`custom action 不存在：${id}`);
     // skill 字段不可变：patch 带了不同 skill → 抛；同名 / 未传 → 忽略
     if (patch.skill !== undefined) {
       const nextSkill = sanitizeSkillName(patch.skill);
@@ -642,7 +681,7 @@ export const updateCustomAction = async (
         : {}),
     };
     if (!meta.label) throw new Error("label 不能为空");
-    await writeFlowshipActionJson(path.join(getAppSkillsDir(), name), meta);
+    await writeFlowshipActionJson(skillDir, meta);
     return defFromMeta(id, name, meta, { origin: "app-skill" });
   }
   // 旧目录 id：legacy 不可编辑；未迁残留也不再走 ACTION.md 写口
@@ -678,11 +717,15 @@ export const removeCustomAction = async (id: string): Promise<void> => {
   await fs.rm(legacyFileOf(id), { force: true });
 };
 
-/** 只删 skills/<name>/.flowship-action.json（挂载壳）；skill 名须合法 */
+/** 只删自管 skill 真实目录下的 .flowship-action.json（挂载壳）；skill 名须合法 */
 export const removeActionShell = async (skillName: string): Promise<void> => {
   const name = sanitizeSkillName(skillName);
   if (!name) throw new Error(`非法 skill 名：${skillName}`);
-  await fs.rm(path.join(getAppSkillsDir(), name, FLOWSHIP_ACTION_JSON), {
+  const skillDir = (await resolveAppSkillDir(name)) ?? path.join(getAppSkillsDir(), name);
+  if (!isPathInside(getAppSkillsDir(), skillDir)) {
+    throw new Error(`skill 路径越界：${skillName}`);
+  }
+  await fs.rm(path.join(skillDir, FLOWSHIP_ACTION_JSON), {
     force: true,
   });
 };

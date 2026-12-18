@@ -401,10 +401,10 @@ describe("main.js 接线契约：放行判定必须挡在 shell.openExternal 前
   const handlerStart = main.indexOf('mainWindow.webContents.on("will-navigate"');
   const handler = main.slice(handlerStart, main.indexOf("\n  });", handlerStart));
 
-  it("will-navigate 处理器存在，且 app-update:// 兜底、站内放行仍在", () => {
+  it("will-navigate 处理器存在，不再放行废弃 app-update://，站内放行仍在", () => {
     expect(handlerStart).toBeGreaterThanOrEqual(0);
-    expect(handler).toContain('url.startsWith("app-update://")');
-    expect(handler).toContain("void installUpdateNow()");
+    expect(handler).not.toContain('url.startsWith("app-update://")');
+    expect(handler).not.toContain("installUpdateNow");
     expect(handler).toContain("if (isAppUrl(url)) {");
     // 站内分支里：本应用 origin 放行，回环别名（localhost / [::1] …）拦下，且分支内绝不 openExternal
     const siteBlock = handler.slice(
@@ -600,7 +600,7 @@ describe("will-navigate 处理器真实执行（切出 main.js 源码、注入�
     expect(String(s.log.mock.calls[0]![0])).toContain("回环别名");
   });
 
-  it("站内导航不拦；app-update:// 仍由壳自己消费", () => {
+  it("站内导航不拦；废弃的 app-update:// 按非白名单协议拦截且不触发更新", () => {
     const s = setup();
     const inApp = s.navigate("http://127.0.0.1:8876/tasks/1");
     expect(inApp.preventDefault).not.toHaveBeenCalled();
@@ -608,7 +608,9 @@ describe("will-navigate 处理器真实执行（切出 main.js 源码、注入�
 
     const upd = s.navigate("app-update://install");
     expect(upd.preventDefault).toHaveBeenCalledTimes(1);
-    expect(s.installUpdateNow).toHaveBeenCalledTimes(1);
+    expect(s.installUpdateNow).not.toHaveBeenCalled();
     expect(s.shell.openExternal).not.toHaveBeenCalled();
+    expect(s.log).toHaveBeenCalledTimes(1);
+    expect(String(s.log.mock.calls[0]![0])).toContain("拒绝非白名单 URL");
   });
 });

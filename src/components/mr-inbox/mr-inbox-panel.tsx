@@ -7,7 +7,7 @@
  * 两处复用：顶栏 Popover + 任务详情提醒条（filterWorkItemId 只滤待测 MR）。
  */
 
-import { useMemo, useRef, useState, useEffect, type ReactNode } from "react";
+import { useRef, useState, useEffect, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -194,11 +194,18 @@ const SeenToggle = ({
 );
 
 /** 忽略按钮（与标已读同排同款 ghost；二次确认在调用方） */
-const IgnoreButton = ({ onIgnore }: { onIgnore: () => void }) => (
+const IgnoreButton = ({
+  onIgnore,
+  disabled = false,
+}: {
+  onIgnore: () => void;
+  disabled?: boolean;
+}) => (
   <Button
     variant="ghost"
     size="sm"
     className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+    disabled={disabled}
     onClick={onIgnore}
   >
     <EyeOff className="size-3" />
@@ -210,15 +217,20 @@ const IgnoreButton = ({ onIgnore }: { onIgnore: () => void }) => (
 const useIgnoreHandler = (url: string) => {
   const { ignoreItem, restoreIgnored } = useMrInbox();
   const { confirm } = useDialog();
-  return async () => {
-    const ok = await confirm({
-      title: "忽略此条？",
-      description: "忽略后不再出现在收件箱（可在面板底部「已忽略」里恢复）。",
-      destructive: true,
-      confirmLabel: "忽略",
-    });
-    if (!ok) return;
+  const [ignoring, setIgnoring] = useState(false);
+  const ignoringRef = useRef(false);
+  const handleIgnore = async () => {
+    if (ignoringRef.current) return;
+    ignoringRef.current = true;
     try {
+      const ok = await confirm({
+        title: "忽略此条？",
+        description: "忽略后不再出现在收件箱（可在面板底部「已忽略」里恢复）。",
+        destructive: true,
+        confirmLabel: "忽略",
+      });
+      if (!ok) return;
+      setIgnoring(true);
       const snapshot = await ignoreItem(url);
       toast.success("已忽略", {
         // 限时撤销入口；常驻恢复入口见面板底部「已忽略」
@@ -240,8 +252,12 @@ const useIgnoreHandler = (url: string) => {
       toast.error(
         `忽略失败：${err instanceof Error ? err.message : String(err)}`,
       );
+    } finally {
+      ignoringRef.current = false;
+      setIgnoring(false);
     }
   };
+  return { ignoring, handleIgnore };
 };
 
 /**
@@ -253,6 +269,7 @@ const IgnoredSection = () => {
   const [items, setItems] = useState<IgnoredEntry[]>([]);
   const [open, setOpen] = useState(false);
   const [restoringUrl, setRestoringUrl] = useState<string | null>(null);
+  const restoringRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -274,6 +291,8 @@ const IgnoredSection = () => {
   if (items.length === 0) return null;
 
   const handleRestore = async (url: string) => {
+    if (restoringRef.current) return;
+    restoringRef.current = true;
     setRestoringUrl(url);
     try {
       await restoreIgnored({ url });
@@ -283,6 +302,7 @@ const IgnoredSection = () => {
         `恢复失败：${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      restoringRef.current = false;
       setRestoringUrl(null);
     }
   };
@@ -346,7 +366,7 @@ const IgnoredSection = () => {
 
 const MrInboxRow = ({ entry }: { entry: MrInboxEntry }) => {
   const { data, setSeen } = useMrInbox();
-  const handleIgnore = useIgnoreHandler(entry.mrUrl);
+  const { ignoring, handleIgnore } = useIgnoreHandler(entry.mrUrl);
   // 合并（确认框 + 请求 + 提示 + 防重入）与待回归行共用一份：hooks/use-merge-mr.ts
   const { merging, merge } = useMergeMr();
   const unread = entry.seenAtMs === null;
@@ -441,7 +461,7 @@ const MrInboxRow = ({ entry }: { entry: MrInboxEntry }) => {
           unread={unread}
           onToggle={() => void setSeen(entry.mrUrl, unread)}
         />
-        <IgnoreButton onIgnore={() => void handleIgnore()} />
+        <IgnoreButton disabled={ignoring} onIgnore={() => void handleIgnore()} />
         {data?.gitTokenConfigured && entry.mr?.mergeable && (
           <Button
             variant="ghost"
@@ -476,9 +496,10 @@ const MyBugRow = ({ entry }: { entry: BugInboxEntry }) => {
   const { tasks, loaded: tasksLoaded, loadError: tasksLoadError } = useTaskList();
   const { confirm } = useDialog();
   const router = useRouter();
-  const handleIgnore = useIgnoreHandler(entry.bugUrl);
+  const { ignoring, handleIgnore } = useIgnoreHandler(entry.bugUrl);
   // 推进请求进行中（按钮 disabled + 转圈、防双击）
   const [fixing, setFixing] = useState(false);
+  const fixingRef = useRef(false);
   // 状态流转进行中（chip 转圈、防双击）
   const [transitioning, setTransitioning] = useState(false);
   // 下拉是否打开（打开时懒加载可流转列表）
@@ -533,6 +554,7 @@ const MyBugRow = ({ entry }: { entry: BugInboxEntry }) => {
   }, [entry.statusLabel]);
 
   const handleFix = async () => {
+    if (fixingRef.current) return;
     const storyId = entry.relatedStoryId?.trim();
     const hit = storyId
       ? tasks.find(
@@ -562,34 +584,40 @@ const MyBugRow = ({ entry }: { entry: BugInboxEntry }) => {
     if (!hit) {
       // 死路打通（2026-07-14）：原来只 toast「找不到对应任务」就没下文了——
       // 线上 bug 的 story 任务早已合并归档、这是常态而非异常。改为引导新建改bug任务。
-      const ok = await confirm({
-        title: "新建改bug任务？",
-        description: `没有找到${
-          entry.relatedStoryName ? `「${entry.relatedStoryName}」` : "关联需求"
-        }对应的开发中任务（可能已合并归档）。新建一个任务来改这个 bug。`,
-        confirmLabel: "去新建",
-      });
-      if (!ok) return;
-      const q = new URLSearchParams({
-        fixBug: "1",
-        name: entry.name,
-        // 任务的飞书链接优先挂关联 story（之后同 story 的 bug「改bug」能匹配上这个任务）、
-        // 推不出 story URL 时退 bug 自身链接
-        url:
-          buildStoryUrlFromBug(entry.bugUrl, entry.relatedStoryId) ??
-          entry.bugUrl,
-        bugUrl: entry.bugUrl,
-        ...(entry.relatedStoryName ? { storyName: entry.relatedStoryName } : {}),
-      });
-      router.push(`/workitems/new?${q.toString()}`);
+      fixingRef.current = true;
+      try {
+        const ok = await confirm({
+          title: "新建改bug任务？",
+          description: `没有找到${
+            entry.relatedStoryName ? `「${entry.relatedStoryName}」` : "关联需求"
+          }对应的开发中任务（可能已合并归档）。新建一个任务来改这个 bug。`,
+          confirmLabel: "去新建",
+        });
+        if (!ok) return;
+        const q = new URLSearchParams({
+          fixBug: "1",
+          name: entry.name,
+          // 任务的飞书链接优先挂关联 story（之后同 story 的 bug「改bug」能匹配上这个任务）、
+          // 推不出 story URL 时退 bug 自身链接
+          url:
+            buildStoryUrlFromBug(entry.bugUrl, entry.relatedStoryId) ??
+            entry.bugUrl,
+          bugUrl: entry.bugUrl,
+          ...(entry.relatedStoryName ? { storyName: entry.relatedStoryName } : {}),
+        });
+        router.push(`/workitems/new?${q.toString()}`);
+      } finally {
+        fixingRef.current = false;
+      }
       return;
     }
     // 任务正在跑：不叠加推进、跳过去看现场
     if (hit.runStatus === "running") {
       toast.error("该任务正在运行、等它完成后再推进");
-      router.push(`/tasks/${hit.id}`);
+      router.push(`/tasks/${encodeURIComponent(hit.id)}`);
       return;
     }
+    fixingRef.current = true;
     setFixing(true);
     try {
       // 预置得在推进弹窗可选列表里才有意义——缺失则 confirm 重建后再跳深链
@@ -619,12 +647,13 @@ const MyBugRow = ({ entry }: { entry: BugInboxEntry }) => {
           ? { storyName: entry.relatedStoryName }
           : {}),
       });
-      router.push(`/tasks/${hit.id}?${q.toString()}`);
+      router.push(`/tasks/${encodeURIComponent(hit.id)}?${q.toString()}`);
     } catch (err) {
       toast.error(
         `打开改bug失败：${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      fixingRef.current = false;
       setFixing(false);
     }
   };
@@ -782,7 +811,7 @@ const MyBugRow = ({ entry }: { entry: BugInboxEntry }) => {
           unread={unread}
           onToggle={() => void setSeen(entry.bugUrl, unread)}
         />
-        <IgnoreButton onIgnore={() => void handleIgnore()} />
+        <IgnoreButton disabled={ignoring} onIgnore={() => void handleIgnore()} />
       </div>
     </li>
   );
@@ -792,9 +821,10 @@ const MyBugRow = ({ entry }: { entry: BugInboxEntry }) => {
 const RegressionBugRow = ({ entry }: { entry: BugInboxEntry }) => {
   const { data, setSeen, transitionBug } = useMrInbox();
   const { confirm, prompt } = useDialog();
-  const handleIgnore = useIgnoreHandler(entry.bugUrl);
+  const { ignoring, handleIgnore } = useIgnoreHandler(entry.bugUrl);
   // pass / reject 进行中（哪个按钮 busy）；合并走共享 hook（hooks/use-merge-mr.ts）
   const [busy, setBusy] = useState<"pass" | "reject" | null>(null);
+  const busyRef = useRef(false);
   const { merging, merge } = useMergeMr();
   const unread = entry.seenAtMs === null;
 
@@ -846,24 +876,36 @@ const RegressionBugRow = ({ entry }: { entry: BugInboxEntry }) => {
   };
 
   const handlePass = async () => {
-    const ok = await confirm({
-      title: "确认回归通过？",
-      description: entry.name,
-      confirmLabel: "通过并关闭",
-    });
-    if (!ok) return;
-    await runTransition("pass");
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      const ok = await confirm({
+        title: "确认回归通过？",
+        description: entry.name,
+        confirmLabel: "通过并关闭",
+      });
+      if (!ok) return;
+      await runTransition("pass");
+    } finally {
+      busyRef.current = false;
+    }
   };
 
   const handleReject = async () => {
-    const reason = await prompt({
-      title: "打回原因",
-      defaultValue: "",
-      confirmLabel: "不通过",
-      validate: (v) => (v.trim() ? "" : "请填写打回原因"),
-    });
-    if (reason === null) return;
-    await runTransition("reject", reason.trim());
+    if (busyRef.current) return;
+    busyRef.current = true;
+    try {
+      const reason = await prompt({
+        title: "打回原因",
+        defaultValue: "",
+        confirmLabel: "不通过",
+        validate: (v) => (v.trim() ? "" : "请填写打回原因"),
+      });
+      if (reason === null) return;
+      await runTransition("reject", reason.trim());
+    } finally {
+      busyRef.current = false;
+    }
   };
 
   const handleMerge = () => {
@@ -986,7 +1028,7 @@ const RegressionBugRow = ({ entry }: { entry: BugInboxEntry }) => {
           unread={unread}
           onToggle={() => void setSeen(entry.bugUrl, unread)}
         />
-        <IgnoreButton onIgnore={() => void handleIgnore()} />
+        <IgnoreButton disabled={ignoring} onIgnore={() => void handleIgnore()} />
       </div>
     </li>
   );
@@ -999,17 +1041,15 @@ export const MrInboxPanel = ({
   const { data, refreshing, scanNotice, refresh, markAllSeen } = useMrInbox();
   // 「全部已读」请求进行中（按钮 disabled + 转圈、防双击）
   const [markingAll, setMarkingAll] = useState(false);
+  const markingAllRef = useRef(false);
 
   // 完整 Popover 才出「全部已读」；任务详情条（带 filter）不占位
   const isFullPanel = !filterWorkItemId;
 
   // 角色显隐：读本地 settings（与扫描端一致）；任务条场景强制只看 MR 组
-  const visible = useMemo(() => {
-    if (filterWorkItemId) {
-      return new Set<InboxGroupId>(["pendingMr"]);
-    }
-    return inboxGroupsVisibleForRole(getSettings().userRole);
-  }, [filterWorkItemId]);
+  const visible = filterWorkItemId
+    ? new Set<InboxGroupId>(["pendingMr"])
+    : inboxGroupsVisibleForRole(getSettings().userRole);
 
   const pendingMr =
     data?.status === "ok"
@@ -1033,6 +1073,7 @@ export const MrInboxPanel = ({
     pendingRegression.filter((it) => it.seenAtMs === null).length;
 
   const handleMarkAllSeen = async () => {
+    if (markingAllRef.current) return;
     // 只扫当前角色可见分组里的未读（与 unreadHere 同源）
     const urls: string[] = [];
     if (showMr) {
@@ -1051,6 +1092,7 @@ export const MrInboxPanel = ({
       }
     }
     if (urls.length === 0) return;
+    markingAllRef.current = true;
     setMarkingAll(true);
     try {
       await markAllSeen(urls);
@@ -1060,6 +1102,7 @@ export const MrInboxPanel = ({
         `全部已读失败：${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      markingAllRef.current = false;
       setMarkingAll(false);
     }
   };

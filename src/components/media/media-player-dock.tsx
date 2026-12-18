@@ -71,6 +71,7 @@ import { IDLE_HIDE_MS, chromeVisible } from "@/lib/media/media-chrome";
 import { DEFAULT_FPS, estimateFpsFromDeltas, stepFrameTarget } from "@/lib/media/media-frame";
 import {
   DOCK_MARGIN,
+  DOCK_TOP_SAFE_INSET,
   MINI_H,
   MINI_W,
   clampGeometry,
@@ -263,8 +264,8 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
   }, []);
 
   const aspect = isVideo && state.videoWidth > 0 && state.videoHeight > 0 ? state.videoWidth / state.videoHeight : null;
-  const autoGeo = useMemo(() => defaultGeometry(kind, aspect, vp), [kind, aspect, vp]);
-  const floatGeo = userGeo ? clampGeometry(userGeo, vp) : autoGeo;
+  const autoGeo = useMemo(() => defaultGeometry(kind, aspect, vp, DOCK_TOP_SAFE_INSET), [kind, aspect, vp]);
+  const floatGeo = userGeo ? clampGeometry(userGeo, vp, DOCK_TOP_SAFE_INSET) : autoGeo;
   const rect: DockGeometry =
     mode === "mini"
       ? { x: vp.width - MINI_W - DOCK_MARGIN, y: vp.height - MINI_H - DOCK_MARGIN, w: MINI_W, h: MINI_H }
@@ -318,8 +319,8 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
     const dy = e.clientY - d.startY;
     const next =
       d.kind === "move"
-        ? moveGeometry(d.start, dx, dy, vp)
-        : resizeGeometry(d.start, d.edge ?? "corner", dx, dy, vp);
+        ? moveGeometry(d.start, dx, dy, vp, DOCK_TOP_SAFE_INSET)
+        : resizeGeometry(d.start, d.edge ?? "corner", dx, dy, vp, DOCK_TOP_SAFE_INSET);
     d.latest = next;
     setUserGeo(next);
   };
@@ -459,9 +460,13 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
   useEffect(() => {
     if (!isVideo) return;
     let cancelled = false;
+    const controller = new AbortController();
     void (async () => {
       try {
-        const res = await fetch(localMediaSubtitlesUrl(path), { cache: "no-store" });
+        const res = await fetch(localMediaSubtitlesUrl(path), {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!res.ok) return;
         const json = (await res.json()) as { items?: Array<{ path: string; label: string }> };
         if (!cancelled) {
@@ -469,11 +474,12 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
           setTrackIndex(0);
         }
       } catch {
-        // 没字幕就算了
+        // 没字幕或已取消就算了
       }
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [path, isVideo, load.reloadNonce]);
   const tracks = captionSlot.path === path ? captionSlot.tracks : NO_TRACKS;
@@ -775,13 +781,12 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
   }, []);
 
   // ---------- 键盘 ----------
-  const hoverRef = useRef(false);
   const groupSize = session.items.length;
   useEffect(() => {
     const active = () => {
       const root = rootRef.current;
       if (!root) return false;
-      return hoverRef.current || root.contains(document.activeElement);
+      return isFullscreen || root.contains(document.activeElement);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (!active() || isEditableTarget(e.target)) return;
@@ -953,12 +958,6 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
         aria-label={`播放器：${title}`}
         tabIndex={-1}
         data-media-dock=""
-        onPointerEnter={() => {
-          hoverRef.current = true;
-        }}
-        onPointerLeave={() => {
-          hoverRef.current = false;
-        }}
         // 拖动 / 缩放时指针被捕获在顶栏或把手上，事件冒泡到这里统一处理；全屏下同一个事件顺便喂给「静止计时」
         onPointerMove={(e) => {
           onDragMove(e);

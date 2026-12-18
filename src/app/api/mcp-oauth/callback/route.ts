@@ -47,7 +47,7 @@ const renderHtml = (ok: boolean, title: string, detail: string): string => `<!do
     <p>${esc(detail)}</p>
   </div>
   <script>
-    try { if (window.opener) window.opener.postMessage({ type: "mcp-oauth", ok: ${ok} }, "*"); } catch (e) {}
+    try { if (window.opener) window.opener.postMessage({ type: "mcp-oauth", ok: ${ok} }, window.location.origin); } catch (e) {}
     ${ok ? "setTimeout(function(){ try { window.close(); } catch (e) {} }, 1200);" : ""}
   </script>
 </body>
@@ -56,7 +56,11 @@ const renderHtml = (ok: boolean, title: string, detail: string): string => `<!do
 const htmlResponse = (body: string, status = 200) =>
   new Response(body, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8" },
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
   });
 
 export const GET = async (req: Request) => {

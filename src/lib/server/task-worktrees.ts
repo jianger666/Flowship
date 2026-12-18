@@ -16,6 +16,7 @@
  * 不 import task-fs / task-runner（task-fs 反过来 import 本模块、保证无环）。
  */
 
+import { createLogger } from "./logger";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import os from "node:os";
@@ -74,6 +75,8 @@ import type {
   Task,
   TaskMode,
 } from "@/lib/types";
+
+const log = createLogger("task-worktrees");
 
 /** re-export：调用方 / 单测可从本模块取分支名白名单校验 */
 export { isSafeBranchName };
@@ -1372,9 +1375,7 @@ const tryReleaseDeletedTaskOrphan = async (
       return false;
     }
   }
-  console.log(
-    `[task-worktrees] 发现已删任务孤儿 worktree，强制释放后重试：${occupying}`,
-  );
+  log.info(`发现已删任务孤儿 worktree，强制释放后重试：${occupying}`);
   const removed = await forceRemoveWorktree(repoPath, occupying);
   if (!removed.ok) {
     await fs.rm(occupying, { recursive: true, force: true }).catch(() => {});
@@ -1711,9 +1712,7 @@ const ensureTaskWorktreesInner = async (ctx: {
 
     // 非 git / 只读仓（读快照）：路径映射已原地返回、这里跳过建 worktree
     if (skipsWorktreeIsolation(task, repoPath)) {
-      console.log(
-        `[task-worktrees] 跳过${isTaskReadonlyRepo(task, repoPath) ? "只读" : "非 git"}目录（原地使用、不建隔离工作区）：${repoPath}`,
-      );
+      log.info(`跳过${isTaskReadonlyRepo(task, repoPath) ? "只读" : "非 git"}目录（原地使用、不建隔离工作区）：${repoPath}`);
       continue;
     }
 
@@ -1864,9 +1863,7 @@ const ensureTaskWorktreesInner = async (ctx: {
                 `仓库 ${repoPath} 当前在 ${where} 分支、任务分支是 ${branch}、自动切回失败：${switched.stderr || switched.stdout}`,
               );
             }
-            console.log(
-              `[task-worktrees] worktree 已切回任务分支：${workDir}（${currentBranch || "detached HEAD"} → ${branch}）`,
-            );
+            log.info(`worktree 已切回任务分支：${workDir}（${currentBranch || "detached HEAD"} → ${branch}）`);
           }
         }
         // 热路径 dep clone：oneshot/defer 跳过同步拷贝；正式路径逐单元验 lease
@@ -2481,9 +2478,7 @@ const cloneDepDirsLocked = async (
       if (await pathExists(dst)) {
         // 克隆期间 agent 已自己装好了依赖（或 worktree 被别的路径填了）——不覆盖、丢弃中转副本
         await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
-        console.log(
-          `[task-worktrees] 依赖目录 ${rel} 克隆期间目标已存在、丢弃中转副本 repo=${repoPath}`,
-        );
+        log.info(`依赖目录 ${rel} 克隆期间目标已存在、丢弃中转副本 repo=${repoPath}`);
         continue;
       }
       await fs.rename(tmp, dst);

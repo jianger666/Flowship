@@ -39,6 +39,7 @@ import {
 } from "@/lib/server/task-stream";
 import { isDesktopToolName } from "@/lib/desktop-tool-display";
 import { buildGroupQaSummaryEvent } from "@/lib/group-qa";
+import { getPendingAsk } from "@/lib/server/chat-pending";
 import { onSettingsWritten } from "@/lib/server/settings-fs";
 import { getTask } from "@/lib/server/task-fs";
 import {
@@ -118,6 +119,7 @@ export interface GroupOutboundDeps {
   sendMarkdown: typeof sendMarkdownCardToChat;
   shareToGroup: (task: Task, input: ShareToGroupInput) => Promise<unknown>;
   rememberAskCard: typeof rememberAskCard;
+  getPendingAsk: typeof getPendingAsk;
   isBridgeEnabled: typeof isFeishuChatBridgeEnabled;
   isAskToGroupEnabled: typeof isAskToGroupEnabled;
   isAdvanceResultToGroupEnabled: typeof isAdvanceResultToGroupEnabled;
@@ -156,6 +158,7 @@ const defaultDeps = (): GroupOutboundDeps => ({
       input,
     ),
   rememberAskCard,
+  getPendingAsk,
   isBridgeEnabled: isFeishuChatBridgeEnabled,
   isAskToGroupEnabled,
   isAdvanceResultToGroupEnabled,
@@ -269,11 +272,8 @@ export const __setGroupOutboundDepsForTest = (
  */
 export const GROUP_PUMP_RETRY_DELAYS_MS = [300, 1_200, 4_000] as const;
 
-/** 有重试链在跑的 task（同一 task 同时只留一条链，连着来的 done 帧不堆定时器） */
-const pumpRetryActive = new Set<string>();
-const pumpRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
 const armPumpRetries = (taskId: string): void => {
+  const { pumpRetryActive, pumpRetryTimers } = getReg();
   if (pumpRetryActive.has(taskId)) return;
   if (groupQuestionQueueLength(taskId) === 0) return;
   pumpRetryActive.add(taskId);
@@ -304,6 +304,7 @@ const armPumpRetries = (taskId: string): void => {
 };
 
 const clearPumpRetries = (): void => {
+  const { pumpRetryActive, pumpRetryTimers } = getReg();
   for (const timer of pumpRetryTimers.values()) clearTimeout(timer);
   pumpRetryTimers.clear();
   pumpRetryActive.clear();
@@ -355,8 +356,9 @@ export const sendAskCardToGroup = async (
   task: Task,
   askId: string,
   questions: CardStreamAskQuestion[],
+  opts?: { chatId?: string; mention?: { openId: string; name: string } },
 ): Promise<void> => {
-  const chatId = await deps.getBoundGroupChatId(task);
+  const chatId = opts?.chatId ?? (await deps.getBoundGroupChatId(task));
   // 无群静默跳过：只打 warn 不写事件（问群卡高频，事件流别脏；和播报 skipped_no_group 同口径，review 十二轮-1）
   if (!chatId) {
     warn("问群卡无群跳过", `task=${task.id} ask=${askId}`);
@@ -375,6 +377,7 @@ export const sendAskCardToGroup = async (
     askId,
     questions,
     senderName,
+    ...(opts?.mention ? { mention: opts.mention } : {}),
   });
   let sent: Awaited<ReturnType<typeof deps.sendAskCard>>;
   try {
@@ -401,13 +404,26 @@ export const sendAskCardToGroup = async (
 const handleAskUserRequest = async (
   taskId: string,
   meta: Record<string, unknown> | undefined,
+  runTag: string | null,
 ): Promise<void> => {
-  if (!(await deps.isAskToGroupEnabled())) return;
+  const activeReply = peekGroupReply(taskId, runTag);
+  if (!activeReply && !(await deps.isAskToGroupEnabled())) return;
   const opts = askOptsFromGroupEvent(meta);
   if (!opts) return;
   const task = await deps.getTask(taskId);
   if (!task) return;
-  await sendAskCardToGroup(task, opts.askId, opts.questions);
+  const mention =
+    activeReply && !activeReply.requesterIsBot && activeReply.requesterOpenId
+      ? { openId: activeReply.requesterOpenId, name: activeReply.requesterName }
+      : undefined;
+  await sendAskCardToGroup(
+    task,
+    opts.askId,
+    opts.questions,
+    activeReply
+      ? { chatId: activeReply.chatId, ...(mention ? { mention } : {}) }
+      : undefined,
+  );
 };
 
 // ----------------- 回答 / 产物回群 -----------------
@@ -750,7 +766,15 @@ const ensureStreamState = async (
   if (hit) return hit;
   if (streams.size >= GROUP_STREAM_STATES_MAX) {
     const oldest = streams.keys().next().value;
-    if (oldest !== undefined) streams.delete(oldest);
+    if (oldest !== undefined) {
+      const evicted = streams.get(oldest);
+      streams.delete(oldest);
+      if (evicted?.stream) {
+        void evicted.stream.finalize([]).catch((err) => {
+          warn("淘汰超限流式状态时收口卡片", err);
+        });
+      }
+    }
   }
   const st: GroupStreamState = {
     enabled: true,
@@ -1002,6 +1026,9 @@ const flushQuestionReply = async (
   } else if (!anyText) {
     if (askerIsBot) {
       recorded = BOT_EMPTY_NOTE;
+    } else if ((!entry.runTag || entry.sameSession) && deps.getPendingAsk(taskId)) {
+      // 仅主会话承载的轮次才认 getPendingAsk(taskId)（旁路 restricted 通道没有 ask_user 工具，避免被主会话提问卡误吞提示）
+      recorded = "（已发起提问卡片等待确认）";
     } else {
       toSend = [`${at} ${GROUP_EMPTY_HINT}`];
       recorded = `${askerName ? `@${askerName} ` : ""}${GROUP_EMPTY_HINT}`;
@@ -1424,7 +1451,7 @@ export const handleGroupOutboundEvent = async (
     }
 
     if (ev.event.kind === "ask_user_request") {
-      await handleAskUserRequest(taskId, ev.event.meta);
+      await handleAskUserRequest(taskId, ev.event.meta, runTag);
       return;
     }
     if (isAskVoid) {
@@ -1473,6 +1500,9 @@ type GroupOutboundGlobal = {
   turns: Map<string, string>;
   /** 群答疑流式卡的 per 登记状态（token → 状态）；收口 / 被摘时清掉 */
   streams: Map<string, GroupStreamState>;
+  /** 有重试链在跑的 task（同一 task 同时只留一条链，跨 chunk 共享、连着来的 done 帧不堆定时器） */
+  pumpRetryActive: Set<string>;
+  pumpRetryTimers: Map<string, ReturnType<typeof setTimeout>>;
 };
 
 const getReg = (): GroupOutboundGlobal => {
@@ -1487,11 +1517,15 @@ const getReg = (): GroupOutboundGlobal => {
       chains: new Map(),
       turns: new Map(),
       streams: new Map(),
+      pumpRetryActive: new Set(),
+      pumpRetryTimers: new Map(),
     };
   }
-  // 热更新后沿用的旧 globalThis 注册表可能没有 turns / streams（旧版本建的）：补上
+  // 热更新后沿用的旧 globalThis 注册表可能没有新字段（旧版本建的）：补上
   g[REG_KEY]!.turns ??= new Map();
   g[REG_KEY]!.streams ??= new Map();
+  g[REG_KEY]!.pumpRetryActive ??= new Set();
+  g[REG_KEY]!.pumpRetryTimers ??= new Map();
   return g[REG_KEY]!;
 };
 
@@ -1510,10 +1544,12 @@ export const ensureFeishuGroupOutboundRegistered = (): void => {
   setTalkQueueGroupOtherDropHandler(handleGroupOtherDropped);
   reg.unsub = subscribeAllTaskStreams((taskId, ev) => {
     const prev = reg.chains.get(taskId) ?? Promise.resolve();
-    reg.chains.set(
-      taskId,
-      prev.then(() => handleGroupOutboundEvent(taskId, ev)),
-    );
+    const next = prev
+      .then(() => handleGroupOutboundEvent(taskId, ev))
+      .finally(() => {
+        if (reg.chains.get(taskId) === next) reg.chains.delete(taskId);
+      });
+    reg.chains.set(taskId, next);
   });
   console.log(`${LOG} 已注册全局 tap`);
 };

@@ -186,8 +186,9 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
   // 对话粘性序（组间 + 组内）；空 = 还没 hydrate，buildRepoGroups 回落 updatedAt
   const [chatOrder, setChatOrder] = useState<string[]>([]);
   const [orderHydrated, setOrderHydrated] = useState(false);
-  // 归档中 id（防双击连发）
+  // 归档中 id（防双击连发；ref 提供同步防重入，state 驱动按钮禁用）
   const [archivingIds, setArchivingIds] = useState<Set<string>>(new Set());
+  const archivingIdsRef = useRef<Set<string>>(new Set());
   // 已点「展开其余」的组（默认每组只展 4 条）；置顶组不限、不进这里
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
 
@@ -390,9 +391,11 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
   // 置顶 / 取消置顶：乐观更新 → 失败回滚 + refresh 兜底
   const handlePin = async (task: TaskSummary) => {
     const next = !task.pinned;
+    let prevOrder = pinnedOrder;
     upsertTask({ ...task, pinned: next });
     // 新置顶：追加到手动序末尾；取消：从序里摘掉
     setPinnedOrder((prev) => {
+      prevOrder = prev;
       const cleaned = prev.filter((id) => id !== task.id);
       const order = next ? [...cleaned, task.id] : cleaned;
       saveSidebarPinnedOrder(order);
@@ -403,6 +406,8 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
       upsertTask(updated);
     } catch (err) {
       upsertTask({ ...task, pinned: task.pinned });
+      setPinnedOrder(prevOrder);
+      saveSidebarPinnedOrder(prevOrder);
       toast.error(`操作失败：${(err as Error).message}`);
       void refresh();
     }
@@ -442,17 +447,27 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
   // willCleanup 只用于归档前确认框的预告（还没请求，只能预测）；归档后的 toast 一律以服务端回报 report 为准。
   // 口径与服务端 archiveTaskWithReport 一致：isWorktreeTaskLike（task-worktrees.ts isWorktreeTask 的前端同口径）
   const handleArchive = async (task: TaskSummary) => {
-    if (archivingIds.has(task.id)) return;
+    if (archivingIdsRef.current.has(task.id) || archivingIds.has(task.id)) return;
+    archivingIdsRef.current.add(task.id);
     const willCleanup = isWorktreeTaskLike(task);
     if (task.runStatus === "running") {
-      const ok = await confirm({
-        title: "当前任务还在执行",
-        description: willCleanup
-          ? "归档会停止 agent 并清理隔离工作区（分支保留，取消归档后下次推进会自动重建），是否继续归档？"
-          : "归档后任务仍在后台跑，是否继续归档？",
-        confirmLabel: "归档",
-      });
-      if (!ok) return;
+      let ok = false;
+      try {
+        ok = await confirm({
+          title: "当前任务还在执行",
+          description: willCleanup
+            ? "归档会停止 agent 并清理隔离工作区（分支保留，取消归档后下次推进会自动重建），是否继续归档？"
+            : "归档后任务仍在后台跑，是否继续归档？",
+          confirmLabel: "归档",
+        });
+      } catch {
+        archivingIdsRef.current.delete(task.id);
+        return;
+      }
+      if (!ok) {
+        archivingIdsRef.current.delete(task.id);
+        return;
+      }
     }
     setArchivingIds((prev) => new Set(prev).add(task.id));
     // 先乐观、再标记：标记窗口内轮询/SSE 回来的旧快照不得盖掉这一笔
@@ -460,77 +475,82 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
     markArchiving(task.id, true);
     // 点了就走 + 进行中反馈 + 成败就地换结果 toast 的时序都在 runArchiveWithFeedback（可单测，见 archive-feedback.ts）；
     // 这里只负责本地状态：落库后的 upsert / 置顶序、失败后恢复行、撤销
-    await runArchiveWithFeedback({
-      task,
-      activeId,
-      willCleanup,
-      archive: () => setTaskArchivedWithReport(task.id, true),
-      onArchived: ({ task: updated }) => {
-        upsertTask(updated);
-        setPinnedOrder((prev) => {
-          const order = prev.filter((id) => id !== task.id);
-          saveSidebarPinnedOrder(order);
-          return order;
-        });
-      },
-      // toast 只认服务端回报（清了 / 保留了哪些工作区、取消了几条定时），不再按任务形状预测（review D2b-06）
-      resultToast: ({ report }) =>
-        buildArchiveToast({
-          title: task.title,
-          wasRunning: task.runStatus === "running",
-          report,
-          plainSuffix: "、可在会话管理找回",
-        }),
-      undoAction: () => ({
-        label: "撤销",
-        onClick: () => {
-          void (async () => {
-            // 恢复方向同样标记：窗口内服务端旧快照（archived:true）不得闪掉刚恢复的行
-            markArchiving(task.id, false);
-            try {
-              const { task: restored, report: restoreReport } =
-                await setTaskArchivedWithReport(task.id, false);
-              upsertTask(restored);
-              // 撤销也把定时找回来了：说一声（没定时就不打扰）
-              // （Q9-06：已过点记为「已错过」/ 已用满次数的也要说，不只恢复了才说）
-              if (restoreToastNeeded(restoreReport)) {
-                toast.success(buildRestoreToast(task.title, restoreReport));
-              }
-              // 恢复归档的置顶时把手动序接回去（跟会话页 restorePinnedOrder 同语义），
-              // 否则钉还在、序掉到末尾
-              if (restored.pinned) {
-                setPinnedOrder((prev) => {
-                  if (prev.includes(task.id)) return prev;
-                  const order = [...prev, task.id];
-                  saveSidebarPinnedOrder(order);
-                  return order;
-                });
-              }
-            } catch (err) {
-              toast.error(`撤销失败：${(err as Error).message}`);
-            } finally {
-              unmarkArchiving(task.id);
-            }
-          })();
+    try {
+      await runArchiveWithFeedback({
+        task,
+        activeId,
+        willCleanup,
+        archive: () => setTaskArchivedWithReport(task.id, true),
+        onArchived: ({ task: updated }) => {
+          upsertTask(updated);
+          setPinnedOrder((prev) => {
+            const order = prev.filter((id) => id !== task.id);
+            saveSidebarPinnedOrder(order);
+            return order;
+          });
         },
-      }),
-      onFailed: () => {
-        // 先放行再恢复：标记窗口内恢复性 upsert 会被当旧快照拒掉
-        unmarkArchiving(task.id);
-        upsertTask({ ...task, archived: task.archived });
-        void refresh();
-      },
-      onSettled: () => {
-        unmarkArchiving(task.id);
-        setArchivingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(task.id);
-          return next;
-        });
-      },
-      navigate: (to) => router.push(to),
-      toast,
-    });
+        // toast 只认服务端回报（清了 / 保留了哪些工作区、取消了几条定时），不再按任务形状预测（review D2b-06）
+        resultToast: ({ report }) =>
+          buildArchiveToast({
+            title: task.title,
+            wasRunning: task.runStatus === "running",
+            report,
+            plainSuffix: "、可在会话管理找回",
+          }),
+        undoAction: () => ({
+          label: "撤销",
+          onClick: () => {
+            void (async () => {
+              // 恢复方向同样标记：窗口内服务端旧快照（archived:true）不得闪掉刚恢复的行
+              markArchiving(task.id, false);
+              try {
+                const { task: restored, report: restoreReport } =
+                  await setTaskArchivedWithReport(task.id, false);
+                upsertTask(restored);
+                // 撤销也把定时找回来了：说一声（没定时就不打扰）
+                // （Q9-06：已过点记为「已错过」/ 已用满次数的也要说，不只恢复了才说）
+                if (restoreToastNeeded(restoreReport)) {
+                  toast.success(buildRestoreToast(task.title, restoreReport));
+                }
+                // 恢复归档的置顶时把手动序接回去（跟会话页 restorePinnedOrder 同语义），
+                // 否则钉还在、序掉到末尾
+                if (restored.pinned) {
+                  setPinnedOrder((prev) => {
+                    if (prev.includes(task.id)) return prev;
+                    const order = [...prev, task.id];
+                    saveSidebarPinnedOrder(order);
+                    return order;
+                  });
+                }
+              } catch (err) {
+                toast.error(`撤销失败：${(err as Error).message}`);
+              } finally {
+                unmarkArchiving(task.id);
+              }
+            })();
+          },
+        }),
+        onFailed: () => {
+          // 先放行再恢复：标记窗口内恢复性 upsert 会被当旧快照拒掉
+          unmarkArchiving(task.id);
+          upsertTask({ ...task, archived: task.archived });
+          void refresh();
+        },
+        onSettled: () => {
+          unmarkArchiving(task.id);
+          archivingIdsRef.current.delete(task.id);
+          setArchivingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(task.id);
+            return next;
+          });
+        },
+        navigate: (to) => router.push(to),
+        toast,
+      });
+    } finally {
+      archivingIdsRef.current.delete(task.id);
+    }
   };
 
   const empty = sorted.length === 0;

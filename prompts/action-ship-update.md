@@ -31,54 +31,19 @@
 
 ### 1. 读上下文（只读、不重新探测）
 
-- 最新 build artifact（commit message 依据）：若写了「本轮无代码改动 / 有效实现来源：沿用 build #N（`actions/N-build.md`）」→ 继续 `read` `actions/N-build.md`、递归到有代码改动的 build；最新 review artifact（如有）。
-- `task.mrs[]`（每仓既有提测 MR 的 `version` / `targetBranch` / `url`；本次 `mrVersion` = 旧 `version` + 1）、`task.feishuTesterUserKeys`、`task.feishuStoryUrl`。
-- 上一轮 ship artifact（「当前 action 历史」里**本 action 之前**、n 最大的 ship；别取当前这轮自己）的 §2：取测试人员**中文名**（mention 块要 `cn_name`）。
+- 最新 build artifact（commit message 依据；无代码改动 build 按「跨 action 共享规范 §8」递归追溯有效实现来源）；最新 review artifact（如有）。
+- `task.mrs[]`（既有提测 MR 的 `version` / `targetBranch` / `url`；本次 `mrVersion` = 旧 `version` + 1）、`task.feishuTesterUserKeys`、`task.feishuStoryUrl`。
+- 上一轮 ship artifact（**本 action 之前**、n 最大的 ship）§2：取测试人员中文名（mention 块要 `cn_name`）。
 
 ### 2. 逐仓 push + submit_mr
 
-对 `task.repoPaths` 里每个仓（每仓一次独立 shell 调用）：
+对 `task.repoPaths` 里每个仓（每仓一次独立 shell 调用），优先执行内置脚本：
 
 ```bash
-cd <repoPath>
-
-# 目标分支 = 该仓测试分支（没配则 test）
-TARGET=<该仓测试分支、默认 test>
-
-BRANCH=$(git branch --show-current)
-[ -n "$BRANCH" ] || { echo "[error] detached HEAD、停止本仓 ship"; exit 1; }
-
-# fail-fast：fetch 失败必须退出（否则 diff 拿空会被误判成无改动）
-if ! git fetch origin "$TARGET" 2>&1; then
-  echo "[error] git fetch origin/$TARGET 失败、停止本仓 ship"
-  exit 1
-fi
-
-# ⚠️ 顺序铁则：先 commit 工作区改动、再判有无改动
-if [ -n "$(git status --porcelain)" ]; then
-  git add -A
-  git commit -m "<commit msg>"   # conventional commit 风格
-fi
-
-CHANGES=$(git diff "origin/$TARGET...$BRANCH" --name-only)
-if [ -z "$CHANGES" ]; then
-  echo "[skip] 本仓相对 origin/$TARGET 无改动、跳过 push + MR"
-  exit 0
-fi
-
-# fail-fast：push 被拒就停、绝不 force push、绝不 pull/merge 测试分支进 feature
-if ! git push -u origin "$BRANCH" 2>&1; then
-  echo "[error] git push 失败、停止本仓 ship（绝不 force push / merge 测试分支）"
-  exit 1
-fi
-
-HEAD_SHA=$(git rev-parse HEAD)
-REMOTE_URL=$(git config --get remote.origin.url)
-PROJECT_PATH=$(echo "$REMOTE_URL" | sed -E 's#^[^@]+@[^:]+:##; s#^https?://[^/]+/##; s#\.git$##')
-echo "[ok] TARGET=$TARGET BRANCH=$BRANCH HEAD=$HEAD_SHA PROJECT=$PROJECT_PATH"
+scripts/ship-repo-push.sh <repoPath> <TARGET> "<commit msg>"
 ```
 
-`[skip]` = 本仓无改动：不 push、不调 `submit_mr`、artifact §3 写「跳过、原因：本仓无改动」。`[error]` = 停止本仓、对照「0. 兜底」表。
+`TARGET` = 该仓测试分支（没配则 `test`）；`<commit msg>` 用 conventional commit 风格。脚本封装了 detached HEAD 检查、`git fetch origin "$TARGET"` fail-fast、**先 commit 再判 `git diff origin/$TARGET...$BRANCH --name-only`** 与 `git push -u origin "$BRANCH"` fail-fast，输出 `[ok] TARGET=... BRANCH=... HEAD=... PROJECT=...` 供下方 `submit_mr` 使用；脚本不可用时按同等红线手工执行。`[skip]` = 本仓无改动：不 push、不调 `submit_mr`、artifact §3 写「跳过、原因：本仓无改动」。`[error]` = 停止本仓、对照「0. 兜底」表。
 
 push 成功后对每仓调 `submit_mr`：
 

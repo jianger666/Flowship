@@ -1,15 +1,17 @@
 import { NextResponse } from "next/server";
 import { hasUrlUserinfo, redactUrlUserinfo } from "@/lib/custom-provider-url";
-import type { CustomProviderFormat } from "@/lib/types";
+import { isAntigravityProvider, type CustomProviderFormat } from "@/lib/types";
 import {
   listModelOptions,
   parseFormatParam,
   type ModelCatalogSource,
 } from "@/lib/server/model-catalog";
+import { readSettingsFile } from "@/lib/server/settings-fs";
 
 export const runtime = "nodejs";
 
 interface RequestBody {
+  provider?: string;
   apiKey?: string;
   /** 有值 = 自定义 provider 路径（baseUrl + apiKey + format） */
   baseUrl?: string;
@@ -37,7 +39,14 @@ export const POST = async (req: Request) => {
   }
 
   let source: ModelCatalogSource;
-  if (body.baseUrl) {
+  if (isAntigravityProvider(body.provider)) {
+    const settingsRes = await readSettingsFile();
+    const rawPath =
+      settingsRes.status === "ok" ? settingsRes.settings.antigravityPath : undefined;
+    const binaryPath =
+      typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : undefined;
+    source = { kind: "antigravity", binaryPath };
+  } else if (body.baseUrl) {
     // 自定义 provider：baseUrl 必填；apiKey 允许空（本地无鉴权端点）
     const baseUrl = body.baseUrl.trim();
     if (!baseUrl) {

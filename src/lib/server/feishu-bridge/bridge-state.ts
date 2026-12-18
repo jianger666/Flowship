@@ -157,6 +157,7 @@ const INBOUND_AT_WRITE_THROTTLE_MS = 60_000;
 
 /** 记「最近收到入向消息」时刻（节流写盘、跨重启保留） */
 export const rememberInboundReceivedAt = async (ts: number): Promise<void> => {
+  if (!Number.isFinite(ts) || ts <= 0) return;
   return enqueueBridgeStateWrite(async () => {
     const store = await readStoreForWrite();
     if (ts - store.lastInboundAt < INBOUND_AT_WRITE_THROTTLE_MS) return;

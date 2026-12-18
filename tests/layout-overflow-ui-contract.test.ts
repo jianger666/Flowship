@@ -143,7 +143,7 @@ describe("弹窗超高也能看完（X5：a / b / c 三层，各自可单独回�
       );
 
     it.each([
-      "max-h-[calc(100dvh-2rem)]",
+      "max-h-[calc(100dvh-8rem)]",
       "overflow-y-auto",
       "[-webkit-app-region:no-drag]",
     ])("AlertDialogContent 带 %s", (token) => {
@@ -214,7 +214,7 @@ describe("弹窗超高也能看完（X5：a / b / c 三层，各自可单独回�
       );
     });
 
-    it("外层 wrapper 仍是整页遮罩滚", () => {
+    it("外层 wrapper 仍是整页遮罩滚，且顶部留 pt-16 安全区避开 Windows 标题栏", () => {
       const wrapper = classTokensOf(
         functionBody(dialogSource(), "DialogContent"),
         /<div className="([^"]*\bfixed inset-0\b[^"]*)"/,
@@ -229,7 +229,9 @@ describe("弹窗超高也能看完（X5：a / b / c 三层，各自可单独回�
           "place-items-center",
           "overflow-x-hidden",
           "overflow-y-auto",
-          "p-4",
+          "px-4",
+          "pt-16",
+          "pb-4",
         ]),
       );
     });
@@ -238,16 +240,17 @@ describe("弹窗超高也能看完（X5：a / b / c 三层，各自可单独回�
       expect(footerTokens()).toContain(token);
     });
 
-    it("DialogFooter 的 bottom 偏移恰好抵消外层 wrapper 的 padding（F1：sticky 从滚动容器内边距内沿算起，bottom-0 会在窗口底边留一条缝、露出正文）", () => {
+    it("DialogFooter 的 bottom 偏移恰好抵消外层 wrapper 的底部 padding（F1：sticky 从滚动容器内边距内沿算起，bottom-0 会在窗口底边留一条缝、露出正文）", () => {
       const wrapper = classTokensOf(
         functionBody(dialogSource(), "DialogContent"),
         /<div className="([^"]*\bfixed inset-0\b[^"]*)"/,
         "DialogContent 外层的遮罩滚 wrapper",
       );
-      const pad = wrapper.find((t) => /^p-\d+$/.test(t)) ?? "";
-      expect(pad).not.toBe("");
+      const padBottom = wrapper.find((t) => /^p[b]?-\d+$/.test(t)) ?? "";
+      expect(padBottom).not.toBe("");
+      const num = padBottom.replace(/^p[b]?-/, "");
       const bottoms = footerTokens().filter((t) => /^-?bottom-/.test(t));
-      expect(bottoms).toEqual([`-bottom-${pad.slice(2)}`]);
+      expect(bottoms).toEqual([`-bottom-${num}`]);
     });
 
     it.each(["-mx-4", "-mb-4", "rounded-b-xl", "border-t"])(

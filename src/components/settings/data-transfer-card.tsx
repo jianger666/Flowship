@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dialog";
 import { SettingRow } from "@/components/ui/setting-row";
 import { useDialog } from "@/hooks/use-dialog";
+import { usePolling } from "@/hooks/use-polling";
 
 /** GET /api/system/data-export 返回的范围元信息 */
 interface ScopeMeta {
@@ -76,8 +77,16 @@ const formatTime = (iso?: string): string => {
   return Number.isNaN(d.getTime()) ? "未知时间" : d.toLocaleString("zh-CN", { hour12: false });
 };
 
+const SCOPE_LABEL_FALLBACK: Record<string, string> = {
+  tasks: "任务与对话",
+  settings: "设置与账号",
+  capabilities: "自定义动作 / 技能 / 规则",
+  "agent-sessions": "AI 续聊上下文",
+  worktrees: "代码工作区",
+};
+
 const scopeLabel = (metas: ScopeMeta[], id: string): string =>
-  metas.find((m) => m.id === id)?.label ?? id;
+  metas.find((m) => m.id === id)?.label ?? SCOPE_LABEL_FALLBACK[id] ?? id;
 
 export const DataTransferCard = () => {
   const { confirm } = useDialog();
@@ -87,20 +96,34 @@ export const DataTransferCard = () => {
   const [exportOpen, setExportOpen] = useState(false);
   // 导出范围的元信息（体积 / 文件数，打开导出框时拉）
   const [scopeMetas, setScopeMetas] = useState<ScopeMeta[] | null>(null);
+  const [scopeLoadError, setScopeLoadError] = useState<string | null>(null);
   // 导出范围的勾选状态（打开框时按默认勾选初始化）
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   // 导出进行中
   const [exporting, setExporting] = useState(false);
+  // 取消导入进行中
+  const [cancelling, setCancelling] = useState(false);
   // 导入文件上传中（确认前）
   const [uploading, setUploading] = useState(false);
   // 隐藏的文件选择框（导入用）
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const loadingScopesRef = useRef(false);
+  const exportingRef = useRef(false);
+  const cancellingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshStatus = useCallback(async () => {
     try {
       const res = await fetch("/api/system/data-import");
       const data = (await res.json()) as { status?: ImportStatus; error?: string };
-      if (res.ok && data.status) setStatus(data.status);
+      if (res.ok && data.status && mountedRef.current) setStatus(data.status);
     } catch {
       // 状态拉不到不打扰：这张卡的其它功能（导出）不受影响
     }
@@ -110,36 +133,51 @@ export const DataTransferCard = () => {
     void refreshStatus();
   }, [refreshStatus]);
 
-  // 解压中：轮询进度直到 ready / error
-  useEffect(() => {
-    if (status?.phase !== "extracting") return;
-    const t = window.setInterval(() => void refreshStatus(), 1500);
-    return () => window.clearInterval(t);
-  }, [status?.phase, refreshStatus]);
+  // 解压中：每 1.5s 轮询进度直到 ready / error（切后台暂停、回前台立即补刷）
+  usePolling(refreshStatus, {
+    enabled: status?.phase === "extracting",
+    intervalMs: 1500,
+  });
 
-  const openExport = async () => {
-    setExportOpen(true);
-    if (scopeMetas) return;
+  const loadScopeMetas = async () => {
+    if (loadingScopesRef.current) return;
+    loadingScopesRef.current = true;
+    setScopeLoadError(null);
     try {
       const res = await fetch("/api/system/data-export");
       const data = (await res.json()) as { scopes?: ScopeMeta[]; error?: string };
       if (!res.ok || !data.scopes) {
-        toast.error(`读取数据体积失败：${data.error ?? `HTTP ${res.status}`}`);
+        const msg = data.error ?? `HTTP ${res.status}`;
+        if (mountedRef.current) setScopeLoadError(msg);
+        toast.error(`读取数据体积失败：${msg}`);
         return;
       }
+      if (!mountedRef.current) return;
       setScopeMetas(data.scopes);
       setChecked(Object.fromEntries(data.scopes.map((s) => [s.id, s.defaultChecked])));
     } catch (err) {
-      toast.error(`读取数据体积失败：${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (mountedRef.current) setScopeLoadError(msg);
+      toast.error(`读取数据体积失败：${msg}`);
+    } finally {
+      loadingScopesRef.current = false;
     }
   };
 
+  const openExport = async () => {
+    setExportOpen(true);
+    if (scopeMetas) return;
+    await loadScopeMetas();
+  };
+
   const startExport = async () => {
+    if (exportingRef.current) return;
     const scopes = (scopeMetas ?? []).filter((s) => checked[s.id]).map((s) => s.id);
     if (scopes.length === 0) {
       toast.error("至少勾选一项要导出的内容");
       return;
     }
+    exportingRef.current = true;
     setExporting(true);
     try {
       const res = await fetch("/api/system/data-export", {
@@ -160,11 +198,15 @@ export const DataTransferCard = () => {
     } catch (err) {
       toast.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setExporting(false);
+      exportingRef.current = false;
+      if (mountedRef.current) setExporting(false);
     }
   };
 
   const cancelImport = async () => {
+    if (cancellingRef.current) return;
+    cancellingRef.current = true;
+    setCancelling(true);
     try {
       const res = await fetch("/api/system/data-import", { method: "DELETE" });
       if (!res.ok) {
@@ -176,6 +218,9 @@ export const DataTransferCard = () => {
       await refreshStatus();
     } catch (err) {
       toast.error(`取消失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      cancellingRef.current = false;
+      if (mountedRef.current) setCancelling(false);
     }
   };
 
@@ -192,9 +237,7 @@ export const DataTransferCard = () => {
         return;
       }
       const s = data.summary;
-      const scopeNames = (scopeMetas ?? []).length
-        ? s.scopes.map((id) => scopeLabel(scopeMetas ?? [], id)).join("、")
-        : s.scopes.join("、");
+      const scopeNames = s.scopes.map((id) => scopeLabel(scopeMetas ?? [], id)).join("、");
       const ok = await confirm({
         title: "导入这份数据？",
         description:
@@ -310,6 +353,7 @@ export const DataTransferCard = () => {
               variant="outline"
               size="sm"
               className="shrink-0"
+              disabled={cancelling}
               onClick={() => void cancelImport()}
             >
               取消导入
@@ -326,6 +370,7 @@ export const DataTransferCard = () => {
               variant="ghost"
               size="sm"
               className="ml-2 h-6 px-2"
+              disabled={cancelling}
               onClick={() => void cancelImport()}
             >
               清除
@@ -358,10 +403,25 @@ export const DataTransferCard = () => {
               <DialogDescription>打包成一个 zip 存到下载目录，拷到另一台电脑用「导入数据」打开。</DialogDescription>
             </DialogHeader>
             {scopeMetas === null ? (
-              <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-                <Loader2 className="animate-spin" />
-                正在统计各部分体积…
-              </div>
+              scopeLoadError ? (
+                <div role="alert" className="flex items-center justify-between gap-3 py-4 text-sm text-destructive">
+                  <span className="min-w-0 flex-1">读取数据体积失败：{scopeLoadError}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => void loadScopeMetas()}
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+                  <Loader2 className="animate-spin" />
+                  正在统计各部分体积…
+                </div>
+              )
             ) : (
               <div className="space-y-1">
                 {scopeMetas.map((s) => (

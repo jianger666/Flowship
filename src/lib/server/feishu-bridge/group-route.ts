@@ -58,6 +58,7 @@ import {
   isGroupNonOwnerGuardEnabled,
 } from "@/lib/server/group-non-owner-guard-config";
 import { handleTaskQuestionInject } from "@/lib/server/task-question-inject";
+import { LruTtlMap } from "@/lib/server/lru-ttl-map";
 import { getTask, listTasks } from "@/lib/server/task-fs";
 import { advanceTask, wakeTaskSessionForGroup } from "@/lib/server/task-runner";
 import {
@@ -578,7 +579,7 @@ export const parseGroupCommand = (text: string): GroupCommand => {
 
 // ----------------- chat_id → 本机 task 反查（带缓存） -----------------
 
-const CHAT_TASK_CACHE_KEY = "__flowshipFeishuGroupChatTaskCacheV1__";
+const CHAT_TASK_CACHE_KEY = "__flowshipFeishuGroupChatTaskCacheV2__";
 /** 命中缓存有效期——群绑定极少变，10 分钟足够省掉 meegle 往返 */
 const POSITIVE_TTL_MS = 10 * 60_000;
 /**
@@ -590,16 +591,21 @@ const MULTI_BOUND_TTL_MS = 60_000;
 const NEGATIVE_TTL_MS = 60_000;
 /** 单次扫描的任务上限（按 updatedAt 倒序取），防任务多时把 meegle 打爆 */
 const MAX_SCAN_TASKS = 20;
+const CHAT_TASK_HITS_MAX = 500;
+const CHAT_TASK_MISSES_MAX = 1_000;
 
 type ChatTaskCache = {
-  hits: Map<string, { taskId: string; at: number; coBound?: CoBoundTask[] }>;
-  misses: Map<string, number>;
+  hits: LruTtlMap<string, { taskId: string; coBound?: CoBoundTask[] }>;
+  misses: LruTtlMap<string, true>;
 };
 
 const getChatTaskCache = (): ChatTaskCache => {
   const g = globalThis as unknown as Record<string, ChatTaskCache | undefined>;
   if (!g[CHAT_TASK_CACHE_KEY]) {
-    g[CHAT_TASK_CACHE_KEY] = { hits: new Map(), misses: new Map() };
+    g[CHAT_TASK_CACHE_KEY] = {
+      hits: new LruTtlMap({ maxEntries: CHAT_TASK_HITS_MAX, ttlMs: POSITIVE_TTL_MS }),
+      misses: new LruTtlMap({ maxEntries: CHAT_TASK_MISSES_MAX, ttlMs: NEGATIVE_TTL_MS }),
+    };
   }
   return g[CHAT_TASK_CACHE_KEY]!;
 };
@@ -643,23 +649,25 @@ export const resolveGroupRoute = async (
   const cache = getChatTaskCache();
   const now = Date.now();
 
-  const hit = cache.hits.get(chatId);
-  if (hit && now - hit.at < (hit.coBound?.length ? MULTI_BOUND_TTL_MS : POSITIVE_TTL_MS)) {
+  const hit = cache.hits.get(chatId, now);
+  if (hit) {
     // 命中也要活体校验：删任务 / 解绑 / 换绑都会让缓存撒谎，一次读全覆盖
     //（review 十三轮-1；换绑解绑经常发生在飞书侧，写钩子拦不住，只能读时验）。
     // 读炸了 fail-open 沿用旧命中（抖一下不断流）；明确对不上才删了重扫。
     let fresh = false;
     try {
       const task = await deps.getTask(hit.taskId);
-      fresh = !!task && ((await deps.getBoundGroupChatId(task)) === chatId);
+      fresh =
+        !!task &&
+        isGroupRouteCandidate(task) &&
+        (await deps.getBoundGroupChatId(task)) === chatId;
     } catch {
       fresh = true;
     }
     if (fresh) return { taskId: hit.taskId, coBound: hit.coBound ?? [] };
     cache.hits.delete(chatId);
   }
-  const missAt = cache.misses.get(chatId);
-  if (missAt && now - missAt < NEGATIVE_TTL_MS) return null;
+  if (cache.misses.has(chatId, now)) return null;
 
   // 候选要带上本任务群关联字段：getBoundGroupChatId 本任务优先，没有它本地关联的群永远扫不到
   let candidates: Awaited<ReturnType<typeof listTasks>> = [];
@@ -678,7 +686,7 @@ export const resolveGroupRoute = async (
       err instanceof Error ? err.message : err,
     );
     // 失败也写负缓存：和正常 miss 同口径 60 秒 staleness，outage 期不让每条 @ 都触发一次全量扫描。
-    cache.misses.set(chatId, Date.now());
+    cache.misses.set(chatId, true);
     return null;
   }
 
@@ -686,6 +694,31 @@ export const resolveGroupRoute = async (
   // 「先扫到」= 最近更新，必须它占位；后面较老的任务不许覆盖（否则缓存里的归属
   // 取决于「哪个群的消息先触发了扫描」，群消息会随机串到旧任务）
   const cachedInScan = new Set<string>();
+  const resolveAndCacheBound = async (
+    bound: string,
+    firstTask: (typeof candidates)[number],
+    startIdx: number,
+  ): Promise<GroupRoute> => {
+    // 先命中的 firstTask 是候选里 updatedAt 最新的；再往后找「本地关联了同一个群」的同伴（读它们不用打网络），
+    // 有同伴就在其中挑一个受理（活着的优先），并把缓存改成这个挑选结果（缓存期缩短，见 MULTI_BOUND_TTL_MS）
+    const peers: typeof candidates = [];
+    for (const p of candidates.slice(startIdx)) {
+      if (!hasLocalGroupBinding(p)) continue;
+      try {
+        if ((await deps.getBoundGroupChatId(p)) === bound) peers.push(p);
+      } catch {
+        // 同伴读不出来就当没有：不影响主路径
+      }
+    }
+    if (peers.length === 0) {
+      cache.hits.set(bound, { taskId: firstTask.id });
+      return { taskId: firstTask.id, coBound: [] };
+    }
+    const chosen = pickRouteTask(firstTask, peers);
+    const coBound = [firstTask, ...peers].map(toCoBoundTask);
+    cache.hits.set(bound, { taskId: chosen.id, coBound }, Date.now(), MULTI_BOUND_TTL_MS);
+    return { taskId: chosen.id, coBound };
+  };
   for (let i = 0; i < candidates.length; i += 1) {
     const t = candidates[i]!;
     // candidate 级 try/continue：单个绑定读取一抖只跳过这一个候选，不穿出整条入向链
@@ -703,29 +736,14 @@ export const resolveGroupRoute = async (
     if (!bound) continue;
     if (!cachedInScan.has(bound)) {
       cachedInScan.add(bound);
-      cache.hits.set(bound, { taskId: t.id, at: Date.now() });
-    }
-    if (bound === chatId) {
-      cache.misses.delete(chatId);
-      // 先命中的 t 是候选里 updatedAt 最新的；再往后找「本地关联了同一个群」的同伴（读它们不用打网络），
-      // 有同伴就在其中挑一个受理（活着的优先），并把缓存改成这个挑选结果（缓存期缩短，见 MULTI_BOUND_TTL_MS）
-      const peers: typeof candidates = [];
-      for (const p of candidates.slice(i + 1)) {
-        if (!hasLocalGroupBinding(p)) continue;
-        try {
-          if ((await deps.getBoundGroupChatId(p)) === chatId) peers.push(p);
-        } catch {
-          // 同伴读不出来就当没有：不影响主路径
-        }
+      const resolved = await resolveAndCacheBound(bound, t, i + 1);
+      if (bound === chatId) {
+        cache.misses.delete(chatId);
+        return resolved;
       }
-      if (peers.length === 0) return { taskId: t.id, coBound: [] };
-      const chosen = pickRouteTask(t, peers);
-      const coBound = [t, ...peers].map(toCoBoundTask);
-      cache.hits.set(chatId, { taskId: chosen.id, at: Date.now(), coBound });
-      return { taskId: chosen.id, coBound };
     }
   }
-  cache.misses.set(chatId, Date.now());
+  cache.misses.set(chatId, true);
   return null;
 };
 
@@ -2002,22 +2020,36 @@ const injectGroupMessage = async (args: {
  * 队首还忙 → 放回队首静默等下一轮（不回群）。
  * 串行 guard：done 与 action 帧可能连着到，重入只跑一份。
  */
-const questionPumpRunning = new Set<string>();
-// guard 撞车登记：inbound pump 还在 await inject 时，done 的 pump 不丢机会，
-// 当前这轮结束后再补圈（无定时器、无递归，review G 三轮；循环本来就会 drain 队，
-// 补圈只覆盖“判空后、清 guard 前”那个微秒窗口）。
-const questionPumpWanted = new Set<string>();
+const QUESTION_PUMP_STATE_KEY = "__flowshipGroupQuestionPumpV1__";
+type QuestionPumpState = {
+  running: Set<string>;
+  // guard 撞车登记：inbound pump 还在 await inject 时，done 的 pump 不丢机会，
+  // 当前这轮结束后再补圈（无定时器、无递归，review G 三轮；循环本来就会 drain 队，
+  // 补圈只覆盖“判空后、清 guard 前”那个微秒窗口）。
+  wanted: Set<string>;
+};
+const getQuestionPumpState = (): QuestionPumpState => {
+  const g = globalThis as unknown as Record<string, QuestionPumpState | undefined>;
+  if (!g[QUESTION_PUMP_STATE_KEY]) {
+    g[QUESTION_PUMP_STATE_KEY] = {
+      running: new Set<string>(),
+      wanted: new Set<string>(),
+    };
+  }
+  return g[QUESTION_PUMP_STATE_KEY]!;
+};
 export const pumpGroupQuestionQueue = async (taskId: string): Promise<void> => {
   if (!taskId) return;
-  if (questionPumpRunning.has(taskId)) {
-    questionPumpWanted.add(taskId);
+  const pumpState = getQuestionPumpState();
+  if (pumpState.running.has(taskId)) {
+    pumpState.wanted.add(taskId);
     return;
   }
-  questionPumpRunning.add(taskId);
+  pumpState.running.add(taskId);
   try {
     // 忙是 break 走 while 条件、不直接 return——直接 return 会留 stale Wanted（review 五轮-3）
     do {
-      questionPumpWanted.delete(taskId);
+      pumpState.wanted.delete(taskId);
       for (;;) {
         const { head, expired } = shiftGroupQuestionQueue(taskId);
         // 过期丢弃要给用户交代（入队时承诺过“答完就答你”）；机器人发件人整条静默（review 八轮-1/八轮-2）。
@@ -2093,9 +2125,9 @@ export const pumpGroupQuestionQueue = async (taskId: string): Promise<void> => {
         }
         // sent/failed/其它 skip：本轮已收口（失败路径注入链自己回过群），继续下一条
       }
-    } while (questionPumpWanted.delete(taskId));
+    } while (pumpState.wanted.delete(taskId));
   } finally {
-    questionPumpRunning.delete(taskId);
+    pumpState.running.delete(taskId);
   }
 };
 
@@ -2233,11 +2265,13 @@ export const routeGroupInboundMessage = async (
   //    sender_name 是用户可改的群昵称 → 必须先清洗：它会进 agent prompt 抬头、
   //    进 @ 标签、进事件 meta，不洗就能伪造「任务所有者」抬头顶掉降信任前缀
   // let：下面绑定了任务后会用 roster 兜底补名（sender_name 经常为空）
+  const senderIsBot = isGroupBotSender(msg);
   let requester = {
-    openId: msg.sender_id,
+    openId: senderIsBot
+      ? msg.sender_bot_open_id || msg.sender_id
+      : msg.sender_id,
     name: sanitizeGroupMemberName(msg.sender_name) || GROUP_MEMBER_FALLBACK_NAME,
   };
-  const senderIsBot = isGroupBotSender(msg);
 
   // 4) chat_id → 本机任务
   const route = await resolveGroupRoute(msg.chat_id);

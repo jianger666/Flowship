@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { usePolling } from "@/hooks/use-polling";
 import { localMediaUrl } from "@/lib/media/media-url";
 
 export interface MediaFileInfo {
@@ -82,23 +83,33 @@ export const useMediaFileInfo = (
     return info;
   }, []);
 
+  const inflightRef = useRef(false);
+  const pollRefresh = useCallback(async () => {
+    if (inflightRef.current) return;
+    inflightRef.current = true;
+    try {
+      await refresh();
+    } finally {
+      inflightRef.current = false;
+    }
+  }, [refresh]);
+
+  usePolling(pollRefresh, {
+    enabled: Boolean(path && enabled),
+    intervalMs,
+    immediate: true,
+  });
+
   useEffect(() => {
     if (!path || !enabled) return;
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, intervalMs);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void pollRefresh();
     };
-    document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("focus", onVisible);
+    window.addEventListener("focus", onFocus);
     return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("focus", onFocus);
     };
-  }, [path, enabled, intervalMs, refresh]);
+  }, [path, enabled, pollRefresh]);
 
   return { info: state && state.path === path ? state.info : null, refresh };
 };

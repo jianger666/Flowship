@@ -59,6 +59,8 @@ export const SidebarResizeHandle = ({
 }: SidebarResizeHandleProps) => {
   const handleRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragState | null>(null);
+  const onResizingChangeRef = useRef(onResizingChange);
+  onResizingChangeRef.current = onResizingChange;
   const [dragging, setDragging] = useState(false);
 
   // 拖动期间全局光标 / 禁选：指针移出命中条后光标不该变回箭头、划过的文字不该被选中
@@ -73,13 +75,23 @@ export const SidebarResizeHandle = ({
     };
   }, [dragging]);
 
+  // 拖动中途卸载时复位父级 resizing 状态
+  useEffect(
+    () => () => {
+      if (!dragRef.current) return;
+      dragRef.current = null;
+      onResizingChangeRef.current(false);
+    },
+    [],
+  );
+
   const containerWidth = () => handleRef.current?.parentElement?.parentElement?.clientWidth ?? null;
 
   const endDrag = () => {
     if (!dragRef.current) return;
     dragRef.current = null;
     setDragging(false);
-    onResizingChange(false);
+    onResizingChangeRef.current(false);
   };
 
   return (
@@ -105,7 +117,11 @@ export const SidebarResizeHandle = ({
           if (!row) return;
           const rowRect = row.getBoundingClientRect();
           e.preventDefault();
-          e.currentTarget.setPointerCapture(e.pointerId);
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // 合成指针事件或指针已释放时可能抛 DOMException，忽略即可
+          }
           dragRef.current = {
             pointerId: e.pointerId,
             rowLeft: rowRect.left,

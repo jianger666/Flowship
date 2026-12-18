@@ -8,6 +8,7 @@
  * 返回：{ ok } | { ok:false, error }
  */
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { clearMcpOAuth } from "@/lib/server/mcp-oauth";
 
 export const runtime = "nodejs";
@@ -18,18 +19,31 @@ const json = (data: unknown, status = 200) =>
     headers: { "Content-Type": "application/json" },
   });
 
-export const POST = async (req: Request) => {
+export const POST = withApiErrorHandler(async (req: Request) => {
   let serverName: string;
   try {
-    const body = (await req.json()) as { serverName?: unknown };
-    if (typeof body.serverName !== "string" || !body.serverName.trim()) {
+    const body = (await req.json()) as unknown;
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      typeof (body as { serverName?: unknown }).serverName !== "string" ||
+      !(body as { serverName: string }).serverName.trim()
+    ) {
       return json({ ok: false, error: "缺 serverName" }, 400);
     }
-    serverName = body.serverName.trim();
+    serverName = (body as { serverName: string }).serverName.trim();
   } catch {
     return json({ ok: false, error: "请求体解析失败" }, 400);
   }
 
-  await clearMcpOAuth(serverName);
-  return json({ ok: true });
-};
+  try {
+    await clearMcpOAuth(serverName);
+    return json({ ok: true });
+  } catch (err) {
+    return json(
+      { ok: false, error: err instanceof Error ? err.message : String(err) },
+      500,
+    );
+  }
+}, "mcp-oauth/revoke");

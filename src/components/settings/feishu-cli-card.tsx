@@ -16,6 +16,7 @@ import { CheckCircle2, Download, Loader2, LogIn, Trash2, XCircle } from "lucide-
 import { toast } from "sonner";
 
 import { useDialog } from "@/hooks/use-dialog";
+import { usePolling } from "@/hooks/use-polling";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -96,34 +97,36 @@ export const FeishuCliSection = ({
   const [busy, setBusy] = useState(false);
   // 可访问空间列表（登录后懒加载、失败静默）
   const [projects, setProjects] = useState<MeegleProjectOption[]>([]);
-  // 有安装 / 登录流程在跑时轮询加密（2s）、否则不轮询
-  const timerRef = useRef<number | null>(null);
+  // 卸载守卫：避免组件卸载后迟到的轮询响应 setState
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
       const res = await fetch("/api/system/feishu-cli");
-      if (!res.ok) return;
-      setState((await res.json()) as FeishuCliState);
+      if (!res.ok || !mountedRef.current) return;
+      const next = (await res.json()) as FeishuCliState;
+      if (mountedRef.current) setState(next);
     } catch {
       // 静默、下轮再试
     }
   }, []);
 
-  // 首次拉取；有流程在跑时 2s 轮询
+  // 首次拉取；有流程在跑时 2s 轮询（只依赖布尔态，避免每次响应重建定时器）
   useEffect(() => {
     void refresh();
   }, [refresh]);
-  useEffect(() => {
-    const active =
-      state?.install.running ||
+  const isPolling = Boolean(
+    state?.install.running ||
       state?.logins.larkCli?.running ||
-      state?.logins.meegle?.running;
-    if (!active) return;
-    timerRef.current = window.setInterval(() => void refresh(), 2000);
-    return () => {
-      if (timerRef.current) window.clearInterval(timerRef.current);
-    };
-  }, [state, refresh]);
+      state?.logins.meegle?.running,
+  );
+  usePolling(refresh, { enabled: isPolling, intervalMs: 2000 });
 
   // meegle 已登录后懒拉空间列表（设置页下拉数据源；失败静默、下拉仍显示当前值）
   useEffect(() => {

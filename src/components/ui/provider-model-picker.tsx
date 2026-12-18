@@ -18,6 +18,7 @@ import { listProviderOptions, providerDisplayName } from "@/lib/agent-provider";
 import { getSettings } from "@/lib/local-store";
 import {
   CURSOR_PROVIDER_ID,
+  isAntigravityProvider,
   isCursorProvider,
   type ModelOption,
   type ModelSelection,
@@ -40,6 +41,8 @@ interface Props {
   variant?: "full" | "compact";
   /** false：只画模型（chat 已发过 / 推进）。默认 true */
   showProvider?: boolean;
+  /** 任务模式下排除不支持系统工具的 Antigravity（仍保留当前已绑定的值以便重选） */
+  excludeAntigravity?: boolean;
   emptyPlaceholder?: string;
   onModelOpenChange?: (open: boolean) => void;
   /** 本窗口提供方和设置页默认不一致时，hover 提示（对话 footer 用） */
@@ -58,13 +61,17 @@ export const ProviderModelPicker = ({
   providerDisabled,
   variant = "full",
   showProvider = true,
+  excludeAntigravity = false,
   emptyPlaceholder = "选择模型",
   onModelOpenChange,
   differFromSettingsHint = false,
   providerDisabledReason,
 }: Props) => {
   const settings = getSettings();
-  const options = listProviderOptions(settings);
+  const options = listProviderOptions(settings, {
+    excludeAntigravity,
+    keepProviderId: providerId,
+  });
   const compact = variant === "compact";
   const settingsDefault = settings.provider ?? CURSOR_PROVIDER_ID;
   const showHint =
@@ -74,7 +81,9 @@ export const ProviderModelPicker = ({
 
   // 当前值不在可选列表里（绑定的自定义提供方被删了 / 地址被清空）：下拉显示占位，选哪家都会触发切换
   const unavailable =
-    !isCursorProvider(providerId) && !options.some((o) => o.value === providerId);
+    !isCursorProvider(providerId) &&
+    !isAntigravityProvider(providerId) &&
+    !options.some((o) => o.value === providerId);
   const providerLocked = providerDisabled ?? disabled;
   const providerPicker = (
     <Picker

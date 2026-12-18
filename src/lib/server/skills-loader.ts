@@ -123,8 +123,10 @@ export const scanSkillsDir = async (
 
   const found: SkillEntry[] = [];
 
-  // 已访问的 realpath（目录级 symlink 解析后防环：A→B→A 会死循环）
-  const seenRealDirs = new Set<string>();
+  // 已访问的 realpath（目录级 symlink 解析后防环：A→B→A 会死循环；同时纳入 rootDir 与普通目录，防 self/parent 软链重复扫描）
+  const seenRealDirs = new Set<string>([
+    await fs.realpath(rootDir).catch(() => path.resolve(rootDir)),
+  ]);
 
   // 递归 walk、深度限制 + 跳过隐藏目录（.git 之类）
   const walk = async (dir: string, depth: number): Promise<void> => {
@@ -136,9 +138,8 @@ export const scanSkillsDir = async (
       return;
     }
     for (const ent of entries) {
-      // 跳过 . 开头隐藏文件 / 目录（.git / .DS_Store 等）；
-      // depth=0 的 root 本身已经在外面 stat 过、这里只过滤子项
-      if (ent.name.startsWith(".") && depth > 0) continue;
+      // 跳过 . 开头隐藏文件 / 目录（含根目录下的 .git / .skill-import-* / .DS_Store 等）
+      if (ent.name.startsWith(".")) continue;
       let abs = path.join(dir, ent.name);
       // 目录级 symlink 解析一次再跟进（agentskills 规范里常见的链接装法，
       // 如 <repo>/.agents/skills/<name> → .cursor/skills/<name>）；
@@ -158,7 +159,14 @@ export const scanSkillsDir = async (
           continue;
         }
       }
-      if (ent.isDirectory() || symlinkedDir) {
+      if (ent.isDirectory()) {
+        const real = await fs.realpath(abs).catch(() => path.resolve(abs));
+        if (seenRealDirs.has(real)) continue;
+        seenRealDirs.add(real);
+        await walk(abs, depth + 1);
+        continue;
+      }
+      if (symlinkedDir) {
         await walk(abs, depth + 1);
         continue;
       }

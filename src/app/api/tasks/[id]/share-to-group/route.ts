@@ -17,6 +17,7 @@
 import { getTask, setTaskGroupAssociation } from "@/lib/server/task-fs";
 import {
   FeishuGroupError,
+  isSafeHttpUrl,
   shareToRequirementGroup,
   type ShareKind,
   type ShareLink,
@@ -90,13 +91,20 @@ export const POST = async (req: Request, { params }: Ctx) => {
 
   let body: PostBody;
   try {
-    body = (await req.json()) as PostBody;
+    const raw: unknown = await req.json();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return errorResponse("请求体必须是 JSON 对象", 400);
+    }
+    body = raw as PostBody;
   } catch {
     return errorResponse("body 不是合法 JSON");
   }
 
   if (!isShareKind(body.kind)) {
     return errorResponse("kind 必须是 artifact / message / question");
+  }
+  if (body.content !== undefined && typeof body.content !== "string") {
+    return errorResponse("content 必须是字符串");
   }
   const content = (body.content ?? "").trim();
   if (!content) return errorResponse("content 不能为空");
@@ -109,7 +117,7 @@ export const POST = async (req: Request, { params }: Ctx) => {
     for (const item of body.links) {
       if (!item || typeof item !== "object") continue;
       const url = typeof item.url === "string" ? item.url.trim() : "";
-      if (!url) continue;
+      if (!isSafeHttpUrl(url)) continue;
       links.push({
         label: typeof item.label === "string" ? item.label.trim() : "链接",
         url,

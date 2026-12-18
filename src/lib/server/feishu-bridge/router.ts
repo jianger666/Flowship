@@ -27,6 +27,7 @@ import {
 } from "@/lib/server/route-helpers";
 import {
   defaultModelForProvider,
+  isAntigravityProvider,
   isCursorProvider,
   type FeAiFlowSettings,
   type TaskSummary,
@@ -115,46 +116,7 @@ export type BridgeCommandHandler = (
   ctx: BridgeCommandContext,
 ) => Promise<"handled" | "handled_failed" | "passthrough">;
 
-const commandHandlers = new Map<string, BridgeCommandHandler>();
-
-/** 注册 `/name` 命令；同名覆盖 */
-export const registerBridgeCommand = (
-  name: string,
-  handler: BridgeCommandHandler,
-): void => {
-  const key = name.replace(/^\//, "").trim().toLowerCase();
-  if (!key) return;
-  commandHandlers.set(key, handler);
-};
-
-/** 单测清命令表 */
-export const __clearBridgeCommandsForTest = (): void => {
-  commandHandlers.clear();
-};
-
-// ----------------- card.action 扩展点（S3b 实现） -----------------
-
 export type CardActionHandler = (event: unknown) => Promise<void>;
-
-let cardActionHandler: CardActionHandler | null = null;
-
-/** 注册 card.action.trigger 处理器（S3b 实现）；传 null 注销（测试清理用） */
-export const registerCardActionHandler = (
-  handler: CardActionHandler | null,
-): void => {
-  cardActionHandler = handler;
-};
-
-/** inbound 把 card.action.trigger NDJSON 原样丢进来 */
-export const dispatchCardActionEvent = async (event: unknown): Promise<void> => {
-  if (!cardActionHandler) {
-    console.warn(
-      "[feishu-bridge/router] card.action.trigger 无 handler（S3b 未接）、丢弃",
-    );
-    return;
-  }
-  await cardActionHandler(event);
-};
 
 // ----------------- 注入结果钩子（S3c：reaction + 撤回出队多订阅） -----------------
 
@@ -176,8 +138,65 @@ export type InjectResultPayload = {
 
 type InjectResultCb = (payload: InjectResultPayload) => void | Promise<void>;
 
-/** 多订阅者：reactions 等各自 listen，互不覆盖 */
-const injectResultListeners = new Set<InjectResultCb>();
+const ROUTER_STATE_KEY = "__flowshipFeishuRouterStateV1__";
+
+type RouterStateSingleton = {
+  commandHandlers: Map<string, BridgeCommandHandler>;
+  cardActionHandler: CardActionHandler | null;
+  /** 多订阅者：reactions 等各自 listen，互不覆盖 */
+  injectResultListeners: Set<InjectResultCb>;
+};
+
+const getRouterState = (): RouterStateSingleton => {
+  const g = globalThis as unknown as Record<
+    string,
+    RouterStateSingleton | undefined
+  >;
+  if (!g[ROUTER_STATE_KEY]) {
+    g[ROUTER_STATE_KEY] = {
+      commandHandlers: new Map(),
+      cardActionHandler: null,
+      injectResultListeners: new Set(),
+    };
+  }
+  return g[ROUTER_STATE_KEY]!;
+};
+
+/** 注册 `/name` 命令；同名覆盖 */
+export const registerBridgeCommand = (
+  name: string,
+  handler: BridgeCommandHandler,
+): void => {
+  const key = name.replace(/^\//, "").trim().toLowerCase();
+  if (!key) return;
+  getRouterState().commandHandlers.set(key, handler);
+};
+
+/** 单测清命令表 */
+export const __clearBridgeCommandsForTest = (): void => {
+  getRouterState().commandHandlers.clear();
+};
+
+// ----------------- card.action 扩展点（S3b 实现） -----------------
+
+/** 注册 card.action.trigger 处理器（S3b 实现）；传 null 注销（测试清理用） */
+export const registerCardActionHandler = (
+  handler: CardActionHandler | null,
+): void => {
+  getRouterState().cardActionHandler = handler;
+};
+
+/** inbound 把 card.action.trigger NDJSON 原样丢进来 */
+export const dispatchCardActionEvent = async (event: unknown): Promise<void> => {
+  const handler = getRouterState().cardActionHandler;
+  if (!handler) {
+    console.warn(
+      "[feishu-bridge/router] card.action.trigger 无 handler（S3b 未接）、丢弃",
+    );
+    return;
+  }
+  await handler(event);
+};
 
 /**
  * 追加注入结果监听；返回注销函数。
@@ -186,6 +205,7 @@ const injectResultListeners = new Set<InjectResultCb>();
 export const addInjectResultListener = (
   cb: InjectResultCb,
 ): (() => void) => {
+  const { injectResultListeners } = getRouterState();
   injectResultListeners.add(cb);
   return () => {
     injectResultListeners.delete(cb);
@@ -197,16 +217,18 @@ export const addInjectResultListener = (
  * 生产代码请用 addInjectResultListener。
  */
 export const onInjectResult = (cb: InjectResultCb | null): void => {
+  const { injectResultListeners } = getRouterState();
   injectResultListeners.clear();
   if (cb) injectResultListeners.add(cb);
 };
 
 /** 单测清空监听 */
 export const __clearInjectResultListenersForTest = (): void => {
-  injectResultListeners.clear();
+  getRouterState().injectResultListeners.clear();
 };
 
 const emitInjectResult = async (payload: InjectResultPayload): Promise<void> => {
+  const { injectResultListeners } = getRouterState();
   if (injectResultListeners.size === 0) return;
   for (const cb of [...injectResultListeners]) {
     try {
@@ -486,7 +508,14 @@ const extractMarkdownFiles = async (
     probe.files += refs.length;
     return { text: stripped, attachments };
   }
-  for (const ref of refs) {
+  if (refs.length > MAX_ATTACHMENTS) {
+    console.warn(
+      `[feishu-bridge/router] markdown 文件链接超过上限（${refs.length} > ${MAX_ATTACHMENTS}），仅下载前 ${MAX_ATTACHMENTS} 个`,
+    );
+  }
+  const cappedRefs = refs.slice(0, MAX_ATTACHMENTS);
+  for (const ref of cappedRefs) {
+    if (attachments.length >= MAX_ATTACHMENTS) break;
     try {
       const r = await downloadFileAttachment(
         messageId,
@@ -1081,6 +1110,7 @@ export const loadBridgeBootContext = async (
   const settings = {
     apiKey: typeof raw.apiKey === "string" ? raw.apiKey.trim() : "",
     defaultModel: (raw.defaultModel as ModelSelection | undefined) ?? { id: "" },
+    antigravityDefaultModel: raw.antigravityDefaultModel as ModelSelection | undefined,
     provider: migrated.provider,
     customProviders: migrated.customProviders,
   };
@@ -1097,10 +1127,14 @@ export const loadBridgeBootContext = async (
   const model = taskBoot?.model ?? defaultModelForProvider(settings, provider);
   const apiKey = isCursorProvider(provider)
     ? settings.apiKey
-    : (findCustomProvider(settings, provider)?.apiKey ?? "");
+    : isAntigravityProvider(provider)
+      ? ""
+      : (findCustomProvider(settings, provider)?.apiKey ?? "");
   const hasCreds = isCursorProvider(provider)
     ? !!apiKey
-    : !!findCustomProvider(settings, provider)?.baseUrl.trim();
+    : isAntigravityProvider(provider)
+      ? true
+      : !!findCustomProvider(settings, provider)?.baseUrl.trim();
   if (!hasCreds) return null;
   if (!isValidModel(model)) return null;
   const repos = Array.isArray(raw.repos) ? raw.repos : [];
@@ -1184,7 +1218,7 @@ const tryCommandOrSkill = async (
   const command = rawCommand.toLowerCase();
   const args = (m[2] ?? "").trim();
 
-  const handler = commandHandlers.get(command);
+  const handler = getRouterState().commandHandlers.get(command);
   if (handler) {
     const result = await handler({ msg, command, args, text: trimmed });
     if (result === "handled") return { kind: "handled" };
@@ -1324,7 +1358,7 @@ export const resolveReplyContext = async (
   try {
     const rec = await deps.larkApi(
       "GET",
-      `/open-apis/im/v1/messages/${msg.message_id}`,
+      `/open-apis/im/v1/messages/${encodeURIComponent(msg.message_id)}`,
     );
     const data = (rec.data as Record<string, unknown> | undefined) ?? rec;
     const items = Array.isArray(data.items) ? data.items : [];

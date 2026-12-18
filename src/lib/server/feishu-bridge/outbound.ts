@@ -386,19 +386,24 @@ const extractToolPreviewTarget = (argsSummary: string): string => {
  * Hermes `_runtime_tool_summary` 同款：把工具名 + 摘要收成单行 subtitle。
  * 例：正在执行终端：pnpm lint / 正在读取：foo.ts / 正在使用 shell
  */
+const finalizeRuntimePreviewLine = (rawLine: string): string => {
+  const redacted = redactSecretsInText(redactToolDetail(rawLine));
+  if (redacted.length <= RUNTIME_HEADER_MAX_CHARS) return redacted;
+  return `${redacted.slice(0, RUNTIME_HEADER_MAX_CHARS - 1).trimEnd()}…`;
+};
+
 export const formatToolRuntimePreview = (
   name: string,
   argsSummary: string,
 ): string => {
   const raw = argsSummary.replace(/\s+/g, " ").trim();
   if (raw.startsWith("正在")) {
-    return raw.length <= RUNTIME_HEADER_MAX_CHARS
-      ? raw
-      : `${raw.slice(0, RUNTIME_HEADER_MAX_CHARS - 1).trimEnd()}…`;
+    return finalizeRuntimePreviewLine(raw);
   }
 
   const toolName = (name || "").trim().toLowerCase();
-  const preview = extractToolPreviewTarget(raw);
+  // 先按 JSON/键值规则脱敏再抽目标，防止 JSON 内敏感字段名或凭据透出到卡片副标题与推送摘要
+  const preview = extractToolPreviewTarget(redactToolDetail(raw));
   const isUrl = /^https?:\/\//i.test(preview);
   const looksSearch =
     /\bsite:\S+/i.test(preview) ||
@@ -431,10 +436,7 @@ export const formatToolRuntimePreview = (
     action = "正在读取";
   } else {
     const readable = toolName.replace(/_/g, " ").trim() || "工具";
-    const fallback = `正在使用 ${readable}`;
-    return fallback.length <= RUNTIME_HEADER_MAX_CHARS
-      ? fallback
-      : `${fallback.slice(0, RUNTIME_HEADER_MAX_CHARS - 1).trimEnd()}…`;
+    return finalizeRuntimePreviewLine(`正在使用 ${readable}`);
   }
 
   let target = preview;
@@ -456,8 +458,7 @@ export const formatToolRuntimePreview = (
   }
 
   const line = target ? `${action}：${target}` : action;
-  if (line.length <= RUNTIME_HEADER_MAX_CHARS) return line;
-  return `${line.slice(0, RUNTIME_HEADER_MAX_CHARS - 1).trimEnd()}…`;
+  return finalizeRuntimePreviewLine(line);
 };
 
 // ---- Hermes timeline 渲染参数（对齐 render_card 默认值） ----
@@ -500,6 +501,8 @@ const TOOL_DETAIL_QUOTED_REDACTION_RE = new RegExp(
   `(["']?${TOOL_DETAIL_KEY_PATTERN}["']?\\s*[:=]\\s*)(["'])(.*?)(\\2)`,
   "gis",
 );
+const TOOL_DETAIL_AUTH_HEADER_RE =
+  /\b(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s'"`,;&}\]]+)/gi;
 
 const isSensitiveToolDetailKey = (key: string): boolean => {
   const lowered = key.toLowerCase();
@@ -521,8 +524,8 @@ const redactToolDetailValue = (value: unknown): unknown => {
 };
 
 /**
- * Hermes `_redact_tool_detail`：JSON 结构化脱敏优先，失败再走 key=value 正则。
- * 避免工具 args 里的 token/secret 进飞书卡片。
+ * Hermes `_redact_tool_detail`：JSON 结构化脱敏优先，失败再走 key=value / Authorization 头正则。
+ * 避免工具 args 里的 token/secret/Bearer 凭据进飞书卡片。
  */
 export const redactToolDetail = (text: string): string => {
   if (!text) return text;
@@ -533,7 +536,8 @@ export const redactToolDetail = (text: string): string => {
   } catch {
     // 非 JSON → 正则
   }
-  const quoted = text.replace(
+  const authRedacted = text.replace(TOOL_DETAIL_AUTH_HEADER_RE, "$1[REDACTED]");
+  const quoted = authRedacted.replace(
     TOOL_DETAIL_QUOTED_REDACTION_RE,
     "$1$2[REDACTED]$4",
   );
@@ -701,23 +705,42 @@ const resolveLocalImagePath = async (
  * finalize 前把正文里的本地图片路径换成 image_key（失败降级文案）。
  * 流式期间原样保留——回改已推前缀会破坏打字机（决策 #12 简化取舍，见模块顶注释）。
  */
+/** 单轮 finalize 本地图片最多上传张数，防止多图黑洞拖垮总预算与单飞队列 */
+export const MAX_LOCAL_IMAGES_PER_TURN = 10;
+
 export const replaceLocalImagesInMarkdown = async (
   markdown: string,
   upload: UploadImageFn = uploadImageImpl,
   taskId?: string,
+  opts?: { deadline?: number; maxUploads?: number },
 ): Promise<string> => {
   const re = /!\[([^\]]*)\]\(([^)]+)\)/g;
   const matches = [...markdown.matchAll(re)];
   if (matches.length === 0) return markdown;
-  let out = markdown;
-  // 从后往前替换，避免 offset 漂移
-  for (let i = matches.length - 1; i >= 0; i--) {
-    const m = matches[i]!;
+  const maxUploads = opts?.maxUploads ?? MAX_LOCAL_IMAGES_PER_TURN;
+  const deadline = opts?.deadline;
+  let uploadedOrAttempted = 0;
+  const replacements: Array<{ start: number; length: number; text: string }> = [];
+
+  // 按文档出现顺序决定上传前 maxUploads 张（且受 deadline 总预算约束），超出或预算不足直接降级
+  for (const m of matches) {
     const full = m[0]!;
     const alt = m[1] ?? "";
     const src = (m[2] ?? "").trim();
     const start = m.index ?? -1;
     if (start < 0 || !isLocalImageSrc(src)) continue;
+    if (
+      uploadedOrAttempted >= maxUploads ||
+      (deadline !== undefined && deadline - monoNow() < finalizeMinSendMs)
+    ) {
+      replacements.push({
+        start,
+        length: full.length,
+        text: "[图片：仅 app 内可见]",
+      });
+      continue;
+    }
+    uploadedOrAttempted += 1;
     let filePath = src;
     if (/^file:\/\//i.test(src)) {
       // `file:///C:/x` → `C:/x`（不是 `/C:/x`，Q4-03 同族）；`file:////h/s`、`file://h/s` 留给下面的 UNC 守卫
@@ -733,12 +756,23 @@ export const replaceLocalImagesInMarkdown = async (
     try {
       // 原始 src（含 `file://h/s` 这种剥完像相对路径的 UNC）与解析后的路径都要过守卫，upload 不会被调用
       if (isUncLikePath(src)) throw new Error("UNC");
-      const key = await uploadLocalImageGuarded(upload, filePath);
+      const uploadTask = uploadLocalImageGuarded(upload, filePath);
+      const key =
+        deadline !== undefined
+          ? await raceDeadline(uploadTask, deadline, "本地图片上传")
+          : await uploadTask;
       replacement = `![${alt}](${key})`;
     } catch {
       replacement = "[图片：仅 app 内可见]";
     }
-    out = out.slice(0, start) + replacement + out.slice(start + full.length);
+    replacements.push({ start, length: full.length, text: replacement });
+  }
+
+  let out = markdown;
+  // 从后往前替换，避免 offset 漂移
+  for (let i = replacements.length - 1; i >= 0; i--) {
+    const r = replacements[i]!;
+    out = out.slice(0, r.start) + r.text + out.slice(r.start + r.length);
   }
   return out;
 };
@@ -1437,6 +1471,9 @@ const sendFallbackChunk = async (
       `[feishu-bridge/outbound] 终稿文字补发被限流（明确未发出），${fallbackRetryDelayMs}ms 后重发一次：`,
       err instanceof Error ? err.message : err,
     );
+    if (deadline - monoNow() - fallbackRetryDelayMs < finalizeMinSendMs) {
+      throw new FinalizeBudgetExhaustedError("后续补发");
+    }
     if (fallbackRetryDelayMs > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, fallbackRetryDelayMs));
     }
@@ -1605,6 +1642,7 @@ const finalizeTurn = async (
         withDiagrams,
         uploadImageImpl,
         taskId,
+        { deadline: budgetDeadline },
       );
       turn.answerText = replaced;
       card.pushAnswer(replaced);
@@ -1847,10 +1885,12 @@ export const handleFeishuOutboundEvent = async (
 const enqueueOutboundEvent = (taskId: string, ev: TaskStreamEvent): void => {
   const g = getOutboundGlobal();
   const prev = g.chains.get(taskId) ?? Promise.resolve();
-  g.chains.set(
-    taskId,
-    prev.then(() => handleFeishuOutboundEvent(taskId, ev)),
-  );
+  const next = prev
+    .then(() => handleFeishuOutboundEvent(taskId, ev))
+    .finally(() => {
+      if (g.chains.get(taskId) === next) g.chains.delete(taskId);
+    });
+  g.chains.set(taskId, next);
 };
 
 /**

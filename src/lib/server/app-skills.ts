@@ -9,12 +9,13 @@
  * 所有写操作都锚定在 getAppSkillsDir() 之下。与 app-rules isSafeRuleName 同构。
  */
 
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { getGlobalCursorDirs } from "./cursor-config";
-import { writeFileFsynced } from "./data-root";
+import { renameWithRetry, writeFileFsynced } from "./data-root";
 import { getToolsSkillsDir } from "./feishu-cli";
 import {
   getAppSkillsDir,
@@ -254,13 +255,13 @@ export const writeAppSkill = async (
   if (!content.trim()) return "SKILL.md 内容不能为空";
   const dir = path.join(getAppSkillsDir(), name);
   const file = path.join(dir, "SKILL.md");
-  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
   try {
     await fs.mkdir(dir, { recursive: true });
     // 先写临时文件再 rename 覆盖：写到一半失败（磁盘满 / 被打断）时旧 SKILL.md 不会被截成半截；
     // rename 之前 fsync(tmp)（Q9-04）：断电后不会得到 0 字节的 SKILL.md——这是用户自己写的内容，丢了没处找
     await writeFileFsynced(tmp, content);
-    await fs.rename(tmp, file);
+    await renameWithRetry(tmp, file);
     return null;
   } catch (err) {
     await fs.rm(tmp, { force: true }).catch(() => {});
@@ -287,7 +288,13 @@ const deletionRootFor = async (
           ? (result.settings.repos as Array<{ path?: unknown }>)
           : [];
       const norm = (p: string) => String(p ?? "").replace(/[/\\]+$/, "");
-      if (!repos.some((r) => norm(String(r?.path)) === norm(root))) return null;
+      if (
+        !repos.some(
+          (r) => typeof r?.path === "string" && norm(r.path) === norm(root),
+        )
+      ) {
+        return null;
+      }
     } catch {
       return null;
     }
@@ -410,7 +417,8 @@ export const sweepStaleSkillImportLeftovers = async (
     if (!name.startsWith(SKILL_IMPORT_TMP_PREFIX)) continue;
     const abs = path.join(root, name);
     try {
-      const st = await fs.stat(abs);
+      const st = await fs.lstat(abs);
+      if (!st.isDirectory()) continue;
       if (now - st.mtimeMs < maxAgeMs) continue;
       await fs.rm(abs, { recursive: true, force: true });
       removed.push(name);
@@ -556,16 +564,16 @@ const replaceDirWithCopy = async (srcDir: string, dest: string, limits?: SkillCo
       throw err;
     }
     try {
-      await fs.rename(dest, backup);
+      await renameWithRetry(dest, backup);
       backedUp = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; // 本来就没有旧版
     }
     try {
-      await fs.rename(tmp, dest);
+      await renameWithRetry(tmp, dest);
     } catch (err) {
       if (backedUp) {
-        await fs.rename(backup, dest).catch(() => {});
+        await renameWithRetry(backup, dest).catch(() => {});
         backedUp = false;
       }
       throw err;
@@ -654,5 +662,12 @@ export const listCursorGlobalSkills = async (): Promise<
 /** 展示用：把 absPath 里的 home 前缀替换成 ~（设置页列表更短更可读） */
 export const shortenHomePath = (p: string): string => {
   const home = os.homedir();
-  return home && p.startsWith(home) ? `~${p.slice(home.length)}` : p;
+  if (!home) return p;
+  const base = home.replace(/[/\\]+$/, "");
+  if (!base) return p;
+  if (p === base) return "~";
+  if (p.startsWith(base + path.sep) || p.startsWith(`${base}/`)) {
+    return `~${p.slice(base.length)}`;
+  }
+  return p;
 };

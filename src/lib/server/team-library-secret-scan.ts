@@ -1146,6 +1146,30 @@ const PRIVATE_KEY_RE = /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY(?: BLOCK)?-----/;
  */
 const CONN_STRING_RE =
   /(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/\s:@]*):([^/\s@]+)@/;
+const CONN_STRING_RE_GLOBAL = new RegExp(CONN_STRING_RE.source, "g");
+const MAX_CONN_STRINGS_PER_LINE = 20;
+const MAX_CONN_STRING_CANDIDATES_PER_LINE = 200;
+
+/**
+ * 一行里全部非占位连接串口令（按口令值行内去重并封顶，防止前一个占位连接串掩盖后面的真实口令）。
+ */
+const findConnectionStringSecrets = (line: string): string[] => {
+  if (!line.includes("://") || !line.includes("@")) return [];
+  const out: string[] = [];
+  let candidates = 0;
+  let seen: Set<string> | null = null;
+  for (const m of line.matchAll(CONN_STRING_RE_GLOBAL)) {
+    if (++candidates > MAX_CONN_STRING_CANDIDATES_PER_LINE) break;
+    const password = m[2]!;
+    if (isPlaceholderSecretValue(password)) continue;
+    if (seen === null) seen = new Set();
+    if (seen.has(password)) continue;
+    seen.add(password);
+    out.push(password);
+    if (out.length >= MAX_CONN_STRINGS_PER_LINE) break;
+  }
+  return out;
+};
 
 /** .pgpass：host:port:db:user:pass（host/port 可为 *） */
 const PGPASS_RE = /^([^:\s]+):(\*|\d+):([^:]*):([^:]*):(.+)$/;
@@ -1630,15 +1654,14 @@ export const scanSensitiveFiles = (
         if (PRIVATE_KEY_RE.test(line)) {
           pushHit(hits, file.path, lineNo, "private-key", "PRIVATE KEY ", "BEGIN");
         }
-        const connInComment = CONN_STRING_RE.exec(line);
-        if (connInComment && !isPlaceholderSecretValue(connInComment[2]!)) {
+        for (const connPass of findConnectionStringSecrets(line)) {
           pushHit(
             hits,
             file.path,
             lineNo,
             "connection-string",
             "连接串口令 ",
-            connInComment[2]!,
+            connPass,
           );
         }
         // 注释里贴的平台令牌同样要拦（sk- / ghp_ / glpat- / Bearer …）
@@ -1661,16 +1684,15 @@ export const scanSensitiveFiles = (
         pushHit(hits, file.path, lineNo, "private-key", "PRIVATE KEY ", "BEGIN");
       }
 
-      // 2) 连接串 user:pass@
-      const conn = CONN_STRING_RE.exec(line);
-      if (conn && !isPlaceholderSecretValue(conn[2]!)) {
+      // 2) 连接串 user:pass@（扫描行内全部非占位连接串）
+      for (const connPass of findConnectionStringSecrets(line)) {
         pushHit(
           hits,
           file.path,
           lineNo,
           "connection-string",
           "连接串口令 ",
-          conn[2]!,
+          connPass,
         );
       }
 

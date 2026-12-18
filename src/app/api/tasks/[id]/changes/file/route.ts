@@ -14,6 +14,7 @@
 import { NextResponse } from "next/server";
 
 import { parseChangesQuery } from "@/lib/changes/scope";
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { getTaskMeta } from "@/lib/server/task-fs";
 import { readTaskChangeFileDiff } from "@/lib/server/task-changes";
 
@@ -23,7 +24,7 @@ interface Ctx {
   params: Promise<{ id: string }>;
 }
 
-export const GET = async (req: Request, { params }: Ctx) => {
+export const GET = withApiErrorHandler(async (req: Request, { params }: Ctx) => {
   const { id } = await params;
   const url = new URL(req.url);
   const repoPath = url.searchParams.get("repoPath")?.trim();
@@ -45,4 +46,4 @@ export const GET = async (req: Request, { params }: Ctx) => {
     return NextResponse.json({ error: result.error }, { status: result.status });
   }
   return NextResponse.json({ file: result.data });
-};
+}, "tasks/changes/file");

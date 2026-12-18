@@ -175,6 +175,7 @@ type FieldEqKind =
   | "mcpServers"
   | "actionLayout"
   | "defaultModel"
+  | "optionalModel"
   | "meegleProject"
   | "companyEnv"
   | "provider"
@@ -218,6 +219,8 @@ const FIELD_EQ_KIND = {
   mcpServers: "mcpServers",
   actionLayout: "actionLayout",
   defaultModel: "defaultModel",
+  antigravityDefaultModel: "optionalModel",
+  antigravityPath: "stringEmpty",
   meegleProject: "meegleProject",
   companyEnv: "companyEnv",
   provider: "provider",
@@ -284,6 +287,15 @@ export const isFieldEqual = (
       if (x.id !== y.id) return false;
       const xp = x.params ?? [];
       const yp = y.params ?? [];
+      if (xp.length !== yp.length) return false;
+      return xp.every((p, i) => p.id === yp[i].id && p.value === yp[i].value);
+    }
+    case "optionalModel": {
+      const x = a[key] as FeAiFlowSettings["antigravityDefaultModel"];
+      const y = b[key] as FeAiFlowSettings["antigravityDefaultModel"];
+      if ((x?.id ?? "") !== (y?.id ?? "")) return false;
+      const xp = x?.params ?? [];
+      const yp = y?.params ?? [];
       if (xp.length !== yp.length) return false;
       return xp.every((p, i) => p.id === yp[i].id && p.value === yp[i].value);
     }
@@ -404,6 +416,8 @@ export const useSettings = (): UseSettingsResult => {
     () => ({
       apiKey: !isFieldEqual("apiKey", settings, savedSettings),
       defaultModel: !isFieldEqual("defaultModel", settings, savedSettings),
+      antigravityDefaultModel: !isFieldEqual("antigravityDefaultModel", settings, savedSettings),
+      antigravityPath: !isFieldEqual("antigravityPath", settings, savedSettings),
       repos: !isFieldEqual("repos", settings, savedSettings),
       jumpIde: !isFieldEqual("jumpIde", settings, savedSettings),
       submitShortcut: !isFieldEqual("submitShortcut", settings, savedSettings),

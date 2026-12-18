@@ -22,6 +22,7 @@ import { requestOpenInBrowser } from "@/components/browser/browser-panel-bridge"
 import { useBrowserAvailable } from "@/components/browser/use-browser-session";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
+import { usePolling } from "@/hooks/use-polling";
 import { cn } from "@/lib/utils";
 import { getIdeAnchorProps } from "@/lib/ide-open";
 import { getRepoWorkDirs, repoTail, shellQuotePath } from "@/lib/path-utils";
@@ -77,7 +78,9 @@ export const WorkspaceActions = ({ task, compact = false }: Props) => {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
+    let cancelled = false;
     void initSettings().then(() => {
+      if (cancelled) return;
       const s = getSettings();
       const previewCommands: Record<string, string> = {};
       for (const r of s.repos) {
@@ -86,6 +89,9 @@ export const WorkspaceActions = ({ task, compact = false }: Props) => {
       }
       setPrefs({ jumpIde: s.jumpIde ?? "cursor", previewCommands });
     });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // 本 task 可预览的仓（有配置命令的）——没配就整个预览区不渲染
@@ -119,16 +125,12 @@ export const WorkspaceActions = ({ task, compact = false }: Props) => {
     (s) => s.taskId === task.id && derivePreviewPhase(s, now) === "starting",
   );
 
-  // 有可预览仓才轮询（平时 4s、启动中 1.5s、本地调用很轻）；没配预览命令的任务零开销
-  useEffect(() => {
-    if (candidates.length === 0) return;
-    void refreshSlots();
-    const timer = setInterval(
-      () => void refreshSlots(),
-      previewPollInterval({ anyStarting }),
-    );
-    return () => clearInterval(timer);
-  }, [candidates.length, anyStarting, refreshSlots]);
+  // 有可预览仓才轮询（平时 4s、启动中 1.5s、本地调用很轻；usePolling 后台暂停 + 防重入）；没配预览命令的任务零开销
+  usePolling(refreshSlots, {
+    enabled: candidates.length > 0,
+    intervalMs: previewPollInterval({ anyStarting }),
+    immediate: true,
+  });
 
   const workCwd = task.workCwd;
   const hasRepoBar = !!workCwd && task.repoPaths.length > 0;
@@ -168,6 +170,7 @@ export const WorkspaceActions = ({ task, compact = false }: Props) => {
 
   // 启动 / 重启 / 重新启动共用：命令由 server 从权威配置查（CR-01），server 起新进程前会先清掉同仓旧进程
   const start = async (repoPath: string) => {
+    if (pendingRef.current.has(repoPath)) return;
     setRepoPending(repoPath, true);
     try {
       const res = await startTaskPreview(task.id, repoPath);
@@ -189,6 +192,7 @@ export const WorkspaceActions = ({ task, compact = false }: Props) => {
   };
 
   const stop = async (repoPath: string) => {
+    if (pendingRef.current.has(repoPath)) return;
     setRepoPending(repoPath, true);
     try {
       await stopTaskPreview(repoPath);

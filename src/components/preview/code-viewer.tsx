@@ -208,6 +208,7 @@ export const CodeViewer = ({
   const [baselineMtime, setBaselineMtime] = useState(mtimeMs);
   const [draft, setDraft] = useState(text);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [conflict, setConflict] = useState<{ currentMtimeMs: number } | null>(null);
   const [caret, setCaret] = useState({ line: 1, col: 1 });
 
@@ -349,9 +350,10 @@ export const CodeViewer = ({
 
   const save = useCallback(
     async (force = false) => {
-      if (saving) return;
+      if (savingRef.current) return;
       const snapshot = draft;
       if (snapshot === baseline && !force) return;
+      savingRef.current = true;
       setSaving(true);
       try {
         const res = await fetch("/api/system/write-local-file", {
@@ -383,10 +385,11 @@ export const CodeViewer = ({
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "保存失败");
       } finally {
+        savingRef.current = false;
         setSaving(false);
       }
     },
-    [saving, draft, baseline, baselineMtime, path, eol, bom, onSaved],
+    [draft, baseline, baselineMtime, path, eol, bom, onSaved],
   );
 
   const revert = async () => {
@@ -557,8 +560,8 @@ export const CodeViewer = ({
             <TextButton variant="destructive" onClick={() => void save(true)} disabled={saving}>
               覆盖保存
             </TextButton>
-            <TextButton onClick={onRequestReload}>放弃我的修改并重新加载</TextButton>
-            <TextButton onClick={() => setConflict(null)}>稍后处理</TextButton>
+            <TextButton onClick={onRequestReload} disabled={saving}>放弃我的修改并重新加载</TextButton>
+            <TextButton onClick={() => setConflict(null)} disabled={saving}>稍后处理</TextButton>
           </span>
         </div>
       )}

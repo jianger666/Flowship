@@ -516,8 +516,12 @@ export const resolveGitHostForPrompt = (
   switch (ev.kind) {
     case "allowlist-hit":
     case "pin-match":
+      return { host: ev.host };
     case "unpinned":
-      return { host: originHost.trim() };
+      if (NON_GITLAB_PUBLIC_HOSTS.has(splitGitHost(ev.host).hostname)) {
+        return {};
+      }
+      return { host: ev.host };
     case "allowlist-miss":
       return { host: ev.allow.join(" / "), untrustedOriginHost: originHost.trim() };
     case "pin-mismatch":

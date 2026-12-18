@@ -15,6 +15,8 @@
  *   task 侧的用法以工具 description 为准（_super.md「核心机制」只留跨工具的顺序与边界），测试对账 description 与这里同口径
  */
 
+import { LARK_CLI_SCOPE_PERMISSION_BULLET } from "./prompts/lark-cli-rules";
+
 /**
  * ask_user 回合纪律（chat / task 单一源）。
  * 调完工具后立刻前台挂返回里的 curl 等答案；提问后再说的话用户看不见。
@@ -115,6 +117,6 @@ export const chatTurnProtocolSection = (): string =>
     ASK_USER_TURN_LINE,
     WAIT_TOOL_TURN_LINE,
     SCHEDULE_TOOL_TURN_LINE,
-    "- 飞书权限缺失时（`app_scope_not_applied`）：把缺的 scope 原样列出来问用户去开通，只推免审的常规权限（发消息、收消息、群信息、卡片这类）；群成员列表（`im:chat:members:read`）要审核、只告知不催（仅“我在不在群”可查），看不懂的也只告知；身份缺失（`token_missing` / 未登录）→ 问用户是否代为登录（见「飞书 CLI 登录兜底」）。不要反复重试同一条，更不许静默降级凑合（比如拿不到 open_id 就发纯文本代替真 `@`，必须先停下来问用户要）。",
+    LARK_CLI_SCOPE_PERMISSION_BULLET,
     "- 内部机制（工具名 / 协议）别在正文里提、直接给用户该看的内容。",
   ].join("\n");

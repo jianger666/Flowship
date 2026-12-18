@@ -46,6 +46,7 @@ import { describeRetryPending } from "@/lib/settings-retry-pending";
 import { createScrollSpy, type ScrollSpy } from "@/lib/settings-scroll-end";
 import { scrollAnchorIntoContainer } from "@/lib/scroll-anchor";
 import {
+  ANTIGRAVITY_PROVIDER_ID,
   CURSOR_PROVIDER_ID,
   DEFAULT_MEEGLE_PROJECT,
   defaultModelForProvider,
@@ -55,6 +56,7 @@ import {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { AntigravitySection } from "@/components/settings/antigravity-card";
 import { ApiKeySection, DefaultModelSection } from "@/components/settings/api-key-card";
 import {
   CustomProviderList,
@@ -75,7 +77,7 @@ import { useWhatsNew } from "@/components/whats-new-host";
 import { emptyCompanyEnv } from "@/lib/company-env";
 import { hasWhatsNewFor } from "@/lib/whats-new";
 
-// 左侧锚点导航（七组，顺序 = 卡片自上而下的顺序）：id 同 ?focus= 取值（card-<id>）
+// 左侧锚点导航（八组，顺序 = 卡片自上而下的顺序）：id 同 ?focus= 取值（card-<id>）
 const NAV_ITEMS: Array<{ focus: string; label: string }> = [
   { focus: "model", label: "模型" },
   { focus: "connect", label: "连接" },
@@ -337,6 +339,24 @@ const SettingsPage = () => {
 
       {/* 右侧内容列（保持长滚动） */}
       <div className="min-w-0 max-w-3xl flex-1 space-y-6">
+        {/* 窄屏（<768px）横向滚动分区导航：替代左侧隐藏的锚点栏 */}
+        <nav
+          aria-label="设置分区导航"
+          className="-mx-2 flex items-center gap-1 overflow-x-auto px-2 pb-1 md:hidden"
+        >
+          {NAV_ITEMS.map((item) => (
+            <ChoiceButton
+              key={item.focus}
+              shape="tab"
+              selected={activeFocus === item.focus}
+              onClick={() => scrollToFocus(item.focus)}
+              className="shrink-0 cursor-pointer"
+            >
+              {item.label}
+            </ChoiceButton>
+          ))}
+        </nav>
+
         {/* 顶部返回链接 + 页标题——sticky 浮顶：长页滚到底也能一眼找到回去的路
             （2026-07-15 用户反馈「滚到下边不知道怎么回去」）。
             -mt-8/pt-8 抵消容器 py-8：吸附时盖住上方 32px 滚动区、自然位置不变不跳动 */}
@@ -465,6 +485,20 @@ const SettingsPage = () => {
                   </div>
                 </div>
               </div>
+              <AntigravitySection
+                antigravityPath={settings.antigravityPath ?? ""}
+                onPathChange={(v) => update("antigravityPath", v)}
+                onPathCommit={(v) =>
+                  saveFieldValue("antigravityPath", v.trim() || undefined)
+                }
+                defaultModel={defaultModelForProvider(
+                  settings,
+                  ANTIGRAVITY_PROVIDER_ID,
+                )}
+                onDefaultModelChange={(next) =>
+                  saveFieldValue("antigravityDefaultModel", next)
+                }
+              />
               <CustomProviderList
                 items={customProviders}
                 onChange={(next) => update("customProviders", next)}

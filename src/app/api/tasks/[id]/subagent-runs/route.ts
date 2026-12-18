@@ -23,6 +23,7 @@
  * 任何响应都 no-store：运行中的内容每秒都在变，缓存只会让面板看起来卡住。
  */
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { getSubagentRunSnapshot } from "@/lib/server/subagent-transcript";
 import { errorResponse } from "@/lib/server/route-helpers";
 import { isSubagentRunTerminal } from "@/lib/subagent-run";
@@ -47,7 +48,7 @@ const json = (body: unknown, status = 200): Response =>
     },
   });
 
-export const GET = async (req: Request, { params }: Ctx) => {
+export const GET = withApiErrorHandler(async (req: Request, { params }: Ctx) => {
   const { id } = await params;
   if (!isSafeId(id)) return errorResponse("invalid_task_id", 400);
 
@@ -83,4 +84,4 @@ export const GET = async (req: Request, { params }: Ctx) => {
     return json({ ok: true, unchanged: true, rev: snapshot.rev });
   }
   return json({ ok: true, run: snapshot });
-};
+}, "tasks/subagent-runs");

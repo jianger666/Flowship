@@ -17,7 +17,9 @@
  */
 
 import {
+  ANTIGRAVITY_PROVIDER_LABEL,
   defaultModelForProvider,
+  isAntigravityProvider,
   isCursorProvider,
   type ModelOption,
   type ModelSelection,
@@ -144,11 +146,14 @@ export const repoTailsLabel = (repoPaths: string[] | undefined): string => {
   return tails.length > 0 ? tails.join("、") : "未绑仓库";
 };
 
+/** 规范化仓库路径：去首尾空白并剥离尾部的 `/` 与 Windows `\` */
+const normalizeRepoPath = (p: string): string => p.trim().replace(/[\\/]+$/, "");
+
 const repoTailOfAll = (repoPaths: string[] | undefined): string[] => {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const p of repoPaths ?? []) {
-    const tail = repoPathTail(p.trim().replace(/[\\/]+$/, ""));
+    const tail = repoPathTail(normalizeRepoPath(p));
     if (tail && !seen.has(tail)) {
       seen.add(tail);
       out.push(tail);
@@ -534,11 +539,15 @@ export const readPanelProviderBrief = async (
   const migrated = migrateProviderSettings(raw);
   // 目标提供方：对话自带的优先；未知 id（自定义被删）不硬套当前，直接标 gone
   const want = providerOverride?.trim() || migrated.provider;
-  const known = isCursorProvider(want) || migrated.customProviders.some((p) => p.id === want);
+  const known =
+    isCursorProvider(want) ||
+    isAntigravityProvider(want) ||
+    migrated.customProviders.some((p) => p.id === want);
   const provider = known ? want : migrated.provider;
   const providerGone = !known;
   const settings = {
     defaultModel: (raw.defaultModel as ModelSelection | undefined) ?? { id: "" },
+    antigravityDefaultModel: raw.antigravityDefaultModel as ModelSelection | undefined,
     customProviders: migrated.customProviders,
     provider,
   };
@@ -552,7 +561,7 @@ export const readPanelProviderBrief = async (
   for (const r of Array.isArray(raw.repos) ? raw.repos : []) {
     const p =
       r && typeof r === "object"
-        ? String((r as { path?: unknown }).path ?? "").trim().replace(/\/+$/, "")
+        ? normalizeRepoPath(String((r as { path?: unknown }).path ?? ""))
         : "";
     if (p && !seen.has(p)) {
       seen.add(p);
@@ -562,15 +571,19 @@ export const readPanelProviderBrief = async (
   const disabledMcpServers = Array.isArray(raw.disabledMcpServers)
     ? (raw.disabledMcpServers as unknown[]).filter((x): x is string => typeof x === "string")
     : [];
-  // 凭据门对齐 loadBridgeBootContext：cursor 看 apiKey，自定义看 baseUrl
+  // 凭据门对齐 loadBridgeBootContext：cursor 看 apiKey，antigravity 看本地 agy，自定义看 baseUrl
   const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
   const custom = findCustomProvider({ customProviders: migrated.customProviders }, provider);
   const hasCreds = isCursorProvider(provider)
     ? !!apiKey
-    : !!custom?.baseUrl?.trim();
+    : isAntigravityProvider(provider)
+      ? true
+      : !!custom?.baseUrl?.trim();
   const providerLabel = isCursorProvider(provider)
     ? "Cursor"
-    : (custom?.name?.trim() || provider);
+    : isAntigravityProvider(provider)
+      ? ANTIGRAVITY_PROVIDER_LABEL
+      : (custom?.name?.trim() || provider);
   return {
     provider,
     providerLabel,
@@ -634,7 +647,7 @@ export const checkPanelModelId = async (
  * 过滤用的 repo 值伪造了最多筛出空列表，但建对话会把坏 path 落盘，必须拦。
  */
 export const isAllowedPanelRepo = async (repoPath: string): Promise<boolean> => {
-  const repo = repoPath.trim().replace(/\/+$/, "");
+  const repo = normalizeRepoPath(repoPath);
   if (!repo) return true;
   if (repo.includes("..") || repo.length > 500) return false;
   const [brief, all] = await Promise.all([
@@ -645,7 +658,7 @@ export const isAllowedPanelRepo = async (repoPath: string): Promise<boolean> => 
   return all.some(
     (t) =>
       t.mode === "chat" &&
-      (t.repoPaths ?? []).map((p) => p.trim().replace(/\/+$/, "")).includes(repo),
+      (t.repoPaths ?? []).map(normalizeRepoPath).includes(repo),
   );
 };
 
@@ -697,13 +710,17 @@ export const listPanelChats = async (opts: {
     return [];
   }
   const endedSet = new Set(ended);
+  const filterRepo =
+    opts.repo !== undefined && opts.repo !== ""
+      ? normalizeRepoPath(opts.repo)
+      : opts.repo;
   return all
     .filter((t) => t.mode === "chat")
     .filter((t) => {
-      if (opts.repo === undefined) return true;
-      const paths = (t.repoPaths ?? []).map((p) => p.trim().replace(/\/+$/, ""));
-      if (opts.repo === "") return paths.length === 0;
-      return paths.includes(opts.repo);
+      if (filterRepo === undefined) return true;
+      const paths = (t.repoPaths ?? []).map(normalizeRepoPath);
+      if (filterRepo === "") return paths.length === 0;
+      return paths.includes(filterRepo);
     })
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     .map((t) => toPanelRow(t, endedSet.has(t.id)))
@@ -758,7 +775,7 @@ export const createPanelChat = async (opts: {
   if (!brief.hasCreds) return { ok: false, error: "缺少 API Key 或模型凭据，请先在设置页配置" };
   const modelId = opts.modelId?.trim() || brief.defaultModelId;
   if (!modelId) return { ok: false, error: "没有默认模型，请先在设置页配置默认模型" };
-  const repo = opts.repoPath?.trim().replace(/\/+$/, "") ?? "";
+  const repo = opts.repoPath ? normalizeRepoPath(opts.repoPath) : "";
   let task: Task;
   try {
     task = await getDeps().createTask({
@@ -877,6 +894,15 @@ const fetchAllModelsUncached = async (provider: string): Promise<ModelOption[]> 
       .filter((m) => m.id.trim() && !seen.has(m.id) && (seen.add(m.id), true))
       .sort((a, b) => a.displayName.localeCompare(b.displayName, "en", { sensitivity: "base" }));
   }
+  if (isAntigravityProvider(provider)) {
+    const { listAntigravityModels } = await import("@/lib/server/antigravity-cli");
+    return listAntigravityModels({
+      binaryPath:
+        typeof raw.antigravityPath === "string" && raw.antigravityPath.trim()
+          ? raw.antigravityPath.trim()
+          : undefined,
+    });
+  }
   const migrated = migrateProviderSettings(raw);
   const entry = findCustomProvider({ customProviders: migrated.customProviders }, provider);
   if (!entry?.baseUrl?.trim()) throw new Error("自定义 provider  baseUrl 缺失");
@@ -961,7 +987,7 @@ export const showRepoListCard = async (opts: {
     const counts = new Map<string, number>();
     for (const t of all) {
       if (t.mode !== "chat") continue;
-      const paths = (t.repoPaths ?? []).map((p) => p.trim().replace(/\/+$/, "")).filter(Boolean);
+      const paths = (t.repoPaths ?? []).map(normalizeRepoPath).filter(Boolean);
       if (paths.length === 0) {
         counts.set("", (counts.get("") ?? 0) + 1);
       } else {
@@ -1069,14 +1095,16 @@ export const showAllModelsCard = async (
       provider = task.provider?.trim() ?? "";
       ctx = { taskId };
     }
-    if (!provider) {
-      const brief = await readPanelProviderBrief();
-      provider = brief?.provider ?? "";
-    }
-    if (!provider) {
+    const brief = await readPanelProviderBrief(provider || undefined);
+    if (!brief) {
       await getDeps().sendOwnerText("提供方读不到，先去电脑上确认配置");
       return "handled";
     }
+    if (brief.providerGone) {
+      await getDeps().sendOwnerText("这个对话的提供方已经没了，去电脑设置页看看");
+      return "handled";
+    }
+    provider = brief.provider;
     await getDeps().sendOwnerText("正在拉取模型列表，稍等…");
     let models: ModelOption[];
     try {
@@ -1181,7 +1209,7 @@ export const handleChatsCardAction = async (
       }
       case "create": {
         // 语义校验：仓库不在可选范围 / 模型不在目录都拒，不把脏值建进任务
-        const repo = value.repo?.trim().replace(/\/+$/, "") ?? "";
+        const repo = value.repo ? normalizeRepoPath(value.repo) : "";
         if (repo && !(await isAllowedPanelRepo(repo).catch(() => false))) {
           await say("这个仓库不在可选范围里，重新选一个");
           return;
@@ -1216,7 +1244,7 @@ export const handleChatsCardAction = async (
           return;
         }
         if (value.forNew) {
-          const repo = value.repo?.trim().replace(/\/+$/, "") ?? "";
+          const repo = value.repo ? normalizeRepoPath(value.repo) : "";
           if (repo && !(await isAllowedPanelRepo(repo).catch(() => false))) {
             await say("这个仓库不在可选范围里，重新选一个");
             return;
@@ -1242,11 +1270,16 @@ export const handleChatsCardAction = async (
           await say("还没有当前对话，先换一个或新开一个");
           return;
         }
-        // 语义校验：候选命中才写，伪造 id 进不了 setTaskModel
+        // 先校验对话仍在，避免已删除 / 非 chat 对话触发 5–15s 全量模型拉取
         const target = await getDeps().getTask(taskId).catch(() => null);
+        if (!target || target.mode !== "chat") {
+          await say("这个对话不在了");
+          return;
+        }
+        // 语义校验：候选命中才写，伪造 id 进不了 setTaskModel
         const check = await checkPanelModelId(
           value.modelId,
-          target && target.mode === "chat" ? (target.provider?.trim() || undefined) : undefined,
+          target.provider?.trim() || undefined,
         );
         if (!check.ok) {
           await say(check.error);

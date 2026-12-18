@@ -5,11 +5,12 @@
  * POST   → { action: "install" } 一键安装两个 CLI + 官方 skills
  *          { action: "login", tool: "lark-cli" | "meegle", meegleHost? } 发起登录
  *          { action: "cancel-login", tool: "lark-cli" | "meegle" } 取消进行中的登录（幂等；不点也会在 10 分钟后自动取消）
- * DELETE → 卸载（bin + skills 删除、HOME 级登录态保留、重装即用）
+ * DELETE → 卸载（bin + skills + ~/.lark-cli / ~/.meegle 配置与登录态一并清理）
  */
 
 import { NextResponse } from "next/server";
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import {
   cancelLogin,
   getFeishuCliStatus,
@@ -23,7 +24,7 @@ import { errorResponse } from "@/lib/server/route-helpers";
 
 export const runtime = "nodejs";
 
-export const GET = async () => {
+export const GET = withApiErrorHandler(async () => {
   const status = await getFeishuCliStatus();
   return NextResponse.json({
     ok: true,
@@ -34,7 +35,7 @@ export const GET = async () => {
       meegle: getLoginState("meegle"),
     },
   });
-};
+}, "system/feishu-cli");
 
 interface PostBody {
   action?: string;
@@ -43,12 +44,16 @@ interface PostBody {
 }
 
 export const POST = async (req: Request) => {
-  let body: PostBody;
+  let raw: unknown;
   try {
-    body = (await req.json()) as PostBody;
+    raw = await req.json();
   } catch {
     return errorResponse("body 不是合法 JSON");
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return errorResponse("body 必须是 JSON 对象");
+  }
+  const body = raw as PostBody;
 
   if (body.action === "install") {
     const started = startInstall();

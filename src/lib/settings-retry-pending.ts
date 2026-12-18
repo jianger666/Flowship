@@ -21,6 +21,8 @@ export const SETTING_FIELD_LABELS = {
   provider: "默认模型提供方",
   customProviders: "自定义模型提供方",
   defaultModel: "默认模型",
+  antigravityDefaultModel: "Antigravity 默认模型",
+  antigravityPath: "Antigravity CLI 路径",
   repos: "仓库",
   jumpIde: "代码跳转 IDE",
   submitShortcut: "提交快捷键",

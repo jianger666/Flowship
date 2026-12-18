@@ -28,6 +28,7 @@ import { EmptyHint } from "@/components/ui/empty-hint";
 import { LoadingState } from "@/components/ui/loading-state";
 import { fetchAllSchedules } from "@/lib/schedule-client";
 import { isFinishedStatus, scheduleEmptyMessage, type ScheduleListItem } from "@/lib/schedule";
+import { usePolling } from "@/hooks/use-polling";
 
 type FilterKey = "ongoing" | "finished" | "all";
 
@@ -75,15 +76,18 @@ const SchedulesPage = () => {
     }
   }, []);
 
+  usePolling(load, {
+    enabled: true,
+    intervalMs: POLL_MS,
+    immediate: true,
+  });
+
   useEffect(() => {
-    void load();
-    const id = window.setInterval(() => void load(), POLL_MS);
     return () => {
-      window.clearInterval(id);
       // 卸载后迟到的响应一律作废
       loadSeqRef.current += 1;
     };
-  }, [load]);
+  }, []);
 
   const counts = useMemo(() => {
     const list = items ?? [];
@@ -201,7 +205,7 @@ const SchedulesPage = () => {
                 footer={
                   // 真链接（不是 button + router.push）：可以新标签 / 新窗口打开、能复制地址
                   <Link
-                    href={`/tasks/${r.taskId}`}
+                    href={`/tasks/${encodeURIComponent(r.taskId)}`}
                     className="mt-1 flex max-w-full cursor-pointer items-center gap-1.5 text-left text-[11px] text-muted-foreground hover:text-foreground"
                   >
                     <Badge variant={r.taskMode === "chat" ? "outline" : "secondary"} size="xs">

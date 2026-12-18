@@ -11,11 +11,18 @@
  * 落地位置：~/Downloads（找不到回退数据目录）、文件名带时间戳不互相覆盖。
  */
 
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { dataRoot, describeConfigReadError, stripBom } from "./data-root";
+import {
+  dataRoot,
+  describeConfigReadError,
+  hardenPathMode,
+  stripBom,
+  supportsUnixFileMode,
+} from "./data-root";
 import { redactSecretsInText } from "./event-secret-redact";
 import { listIdeToolsDetailed } from "./ide-tools";
 
@@ -46,8 +53,11 @@ export const redactDiagnosticText = (text: string): string => {
   out = out.replace(/\bgl(?:pat|dt|cbt|ptt|rt|oas|soat|ffct)-[A-Za-z0-9_-]{16,}/g, "gl***-[REDACTED]");
   // OpenAI 风格 / 常见 sk- 前缀密钥
   out = out.replace(/\bsk-[A-Za-z0-9_-]{20,}/g, "sk-[REDACTED]");
-  // Authorization / Bearer 头（整个取值）
-  out = out.replace(/(\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token)?\s*)[A-Za-z0-9._~+\/=-]{8,}/gi, "$1[REDACTED]");
+  // Authorization / Bearer 头（支持普通与 JSON 引号形态）
+  out = out.replace(
+    /(\bAuthorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token)?\s*)[A-Za-z0-9._~+\/=-]{8,}/gi,
+    "$1[REDACTED]",
+  );
   out = out.replace(/(\bBearer\s+)[A-Za-z0-9._~+\/-]{16,}=*/gi, "$1[REDACTED]");
   // URL 里的 userinfo 口令：scheme://user:pass@host
   out = out.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\/\s:@]+:)[^\/\s@]+@/gi, "$1[REDACTED]@");
@@ -74,6 +84,8 @@ const readSanitizedConfig = async (): Promise<string> => {
       `jumpIde: ${String(cfg.jumpIde ?? "cursor")}`,
       `provider: ${String(cfg.provider ?? "cursor")}`,
       `defaultModel: ${JSON.stringify(cfg.defaultModel ?? null)}`,
+      `antigravityDefaultModel: ${JSON.stringify(cfg.antigravityDefaultModel ?? null)}`,
+      `antigravityPath: ${typeof cfg.antigravityPath === "string" && cfg.antigravityPath.trim() ? cfg.antigravityPath.trim() : "（自动检测）"}`,
       `customProviders: ${
         Array.isArray(cfg.customProviders)
           ? (cfg.customProviders as Array<{ id?: string; name?: string; defaultModel?: unknown }>)
@@ -103,19 +115,43 @@ const readSanitizedConfig = async (): Promise<string> => {
   }
 };
 
-// 读文件尾部 maxBytes 字节（文件不存在 / 读不了会抛、由调用方决定怎么呈现）
-const readFileTail = async (file: string, maxBytes: number): Promise<string> => {
-  const stat = await fs.stat(file);
-  const start = Math.max(0, stat.size - maxBytes);
+// 内部版本：同时返回裁掉残缺首行前的原始读取字节数（供 readMainLogTail 准确判断主文件是否已满 300KB）
+const readFileTailWithBytes = async (
+  file: string,
+  maxBytes: number,
+): Promise<{ text: string; rawBytes: number }> => {
   const fh = await fs.open(file, "r");
   try {
-    const buf = Buffer.alloc(stat.size - start);
-    await fh.read(buf, 0, buf.length, start);
-    return buf.toString("utf8");
+    const stat = await fh.stat();
+    const start = Math.max(0, stat.size - maxBytes);
+    const targetLen = stat.size - start;
+    if (targetLen <= 0) return { text: "", rawBytes: 0 };
+    const buf = Buffer.alloc(targetLen);
+    let totalRead = 0;
+    while (totalRead < targetLen) {
+      const { bytesRead } = await fh.read(
+        buf,
+        totalRead,
+        targetLen - totalRead,
+        start + totalRead,
+      );
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+    }
+    let text = buf.subarray(0, totalRead).toString("utf8");
+    if (start > 0) {
+      const firstNl = text.indexOf("\n");
+      if (firstNl !== -1) text = text.slice(firstNl + 1);
+    }
+    return { text, rawBytes: totalRead };
   } finally {
     await fh.close();
   }
 };
+
+// 读文件尾部 maxBytes 字节（文件不存在 / 读不了会抛、由调用方决定怎么呈现）
+export const readFileTail = async (file: string, maxBytes: number): Promise<string> =>
+  (await readFileTailWithBytes(file, maxBytes)).text;
 
 // 壳日志目录：dataRoot = <userData>/data、日志在 <userData>/logs
 const shellLogsDir = (): string => path.join(dataRoot(), "..", "logs");
@@ -132,8 +168,9 @@ export const readMainLogTail = async (): Promise<string> => {
   let main: string;
   let mainBytes = 0;
   try {
-    main = await readFileTail(logPath, LOG_TAIL_BYTES);
-    mainBytes = Buffer.byteLength(main);
+    const res = await readFileTailWithBytes(logPath, LOG_TAIL_BYTES);
+    main = res.text;
+    mainBytes = res.rawBytes;
   } catch (err) {
     main = `（main.log 读取失败：${logPath}、${err instanceof Error ? err.message : String(err)}——dev 模式没有壳日志属正常）`;
   }
@@ -210,20 +247,33 @@ export const exportDiagnostics = async (appVersion?: string): Promise<string> =>
   // 整份内容过一遍日志脱敏（config 概要已按固定格式脱过，这里主要管 main.log / installer.log 尾部）
   const content = redactDiagnosticText(rawContent);
 
-  // 时间戳文件名（本地时间、精确到分、重复导出不覆盖）
+  // 时间戳文件名（本地时间、精确到秒；同秒连点遇 EEXIST 时追加毫秒与短随机后缀不覆盖）
   const ts = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
-  const filename = `Flowship诊断-${ts.getFullYear()}${pad(ts.getMonth() + 1)}${pad(ts.getDate())}-${pad(ts.getHours())}${pad(ts.getMinutes())}${pad(ts.getSeconds())}.txt`;
+  const stem = `Flowship诊断-${ts.getFullYear()}${pad(ts.getMonth() + 1)}${pad(ts.getDate())}-${pad(ts.getHours())}${pad(ts.getMinutes())}${pad(ts.getSeconds())}`;
+  const ms = String(ts.getMilliseconds()).padStart(3, "0");
+  const writeOpts = supportsUnixFileMode()
+    ? ({ encoding: "utf8", mode: 0o600, flag: "wx" } as const)
+    : ({ encoding: "utf8", flag: "wx" } as const);
 
   // 首选「下载」目录（mac / win 都是 ~/Downloads）、写不进回退数据目录
   const downloads = path.join(os.homedir(), "Downloads");
   for (const dir of [downloads, dataRoot()]) {
-    try {
-      const target = path.join(dir, filename);
-      await fs.writeFile(target, content, "utf8");
-      return target;
-    } catch {
-      // 目录不存在 / 无权限、试下一个
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidateName =
+        attempt === 0
+          ? `${stem}.txt`
+          : `${stem}-${ms}-${randomBytes(2).toString("hex")}.txt`;
+      const target = path.join(dir, candidateName);
+      try {
+        await fs.writeFile(target, content, writeOpts);
+        await hardenPathMode(target, 0o600);
+        return target;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EEXIST") continue;
+        // 目录不存在 / 无权限、试下一个目录
+        break;
+      }
     }
   }
   throw new Error("诊断包写不进下载目录和数据目录");

@@ -10,14 +10,23 @@
  */
 import { NextResponse } from "next/server";
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { readSettingsFile } from "@/lib/server/settings-fs";
 
 export const runtime = "nodejs";
 
-export const GET = async (): Promise<Response> => {
+const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store",
+  Pragma: "no-cache",
+} as const;
+
+export const GET = withApiErrorHandler(async (): Promise<Response> => {
   const result = await readSettingsFile();
   if (result.status === "missing") {
-    return NextResponse.json({ exists: false, settings: null });
+    return NextResponse.json(
+      { exists: false, settings: null },
+      { headers: NO_STORE_HEADERS },
+    );
   }
   if (result.status === "error") {
     console.error("[/api/settings/full] config.json 不可读:", result.reason);
@@ -25,8 +34,11 @@ export const GET = async (): Promise<Response> => {
     // readSettingsFile 保证它不含文件内容（只有类别 / 出错位置 / fs 报错）
     return NextResponse.json(
       { error: "settings_unreadable", reason: result.reason },
-      { status: 500 },
+      { status: 500, headers: NO_STORE_HEADERS },
     );
   }
-  return NextResponse.json({ exists: true, settings: result.settings });
-};
+  return NextResponse.json(
+    { exists: true, settings: result.settings },
+    { headers: NO_STORE_HEADERS },
+  );
+}, "settings/full");

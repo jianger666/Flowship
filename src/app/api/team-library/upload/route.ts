@@ -31,16 +31,20 @@ export const GET = async () => {
 };
 
 export const POST = async (req: Request) => {
-  let body: {
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return errorResponse("body 不是合法 JSON");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return errorResponse("请求体必须是 JSON 对象", 400);
+  }
+  const body = raw as {
     skillNames?: unknown;
     category?: unknown;
     force?: unknown;
   };
-  try {
-    body = (await req.json()) as typeof body;
-  } catch {
-    return errorResponse("body 不是合法 JSON");
-  }
   if (!Array.isArray(body.skillNames)) {
     return errorResponse("skillNames 必须是字符串数组");
   }
@@ -51,6 +55,9 @@ export const POST = async (req: Request) => {
   const skillNames = body.skillNames as string[];
   if (skillNames.length === 0) {
     return errorResponse("skillNames 不能为空");
+  }
+  if (skillNames.some((n) => !n.trim())) {
+    return errorResponse("skillNames 不能包含空白项");
   }
   if (typeof body.category !== "string" || !body.category.trim()) {
     return errorResponse("category 必填");
@@ -75,6 +82,9 @@ export const POST = async (req: Request) => {
           results: result.results,
           ...(result.sensitiveHits
             ? { sensitiveHits: result.sensitiveHits }
+            : {}),
+          ...(result.pendingReview
+            ? { pendingReview: true, mrUrl: result.mrUrl }
             : {}),
         },
         { status: 409 },

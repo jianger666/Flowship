@@ -15,6 +15,8 @@ export interface Viewport {
 }
 
 export const DOCK_MARGIN = 16;
+/** 桌面顶栏（AppHeader / Windows titleBarOverlay）高 56px，悬浮窗上沿默认留 64px 安全区，避免右上关闭键与系统窗口 × 重叠 */
+export const DOCK_TOP_SAFE_INSET = 64;
 export const DOCK_MIN_W = 300;
 export const DOCK_MIN_H = 200;
 /** 顶栏 + 控制区大致高度：算默认外框时给画面区让出来 */
@@ -23,14 +25,19 @@ export const DOCK_CHROME_H = 200;
 export const MINI_W = 340;
 export const MINI_H = 52;
 
-/** 把外框夹进视口（四边各留 margin）；视口小于最小尺寸时以视口为准 */
-export const clampGeometry = (g: DockGeometry, vp: Viewport): DockGeometry => {
+/** 把外框夹进视口（四边各留 margin，顶部可指定更大的 topInset 避开顶栏）；视口小于最小尺寸时以视口为准 */
+export const clampGeometry = (
+  g: DockGeometry,
+  vp: Viewport,
+  topInset = DOCK_MARGIN,
+): DockGeometry => {
+  const safeTop = Math.min(topInset, Math.max(DOCK_MARGIN, vp.height - DOCK_MARGIN - 80));
   const maxW = Math.max(120, vp.width - DOCK_MARGIN * 2);
-  const maxH = Math.max(80, vp.height - DOCK_MARGIN * 2);
+  const maxH = Math.max(80, vp.height - safeTop - DOCK_MARGIN);
   const w = clampNumber(g.w, Math.min(DOCK_MIN_W, maxW), maxW);
   const h = clampNumber(g.h, Math.min(DOCK_MIN_H, maxH), maxH);
   const x = clampNumber(g.x, DOCK_MARGIN, Math.max(DOCK_MARGIN, vp.width - w - DOCK_MARGIN));
-  const y = clampNumber(g.y, DOCK_MARGIN, Math.max(DOCK_MARGIN, vp.height - h - DOCK_MARGIN));
+  const y = clampNumber(g.y, safeTop, Math.max(safeTop, vp.height - h - DOCK_MARGIN));
   return { x, y, w, h };
 };
 
@@ -45,6 +52,7 @@ export const defaultGeometry = (
   kind: MediaKind,
   aspect: number | null,
   vp: Viewport,
+  topInset = DOCK_MARGIN,
 ): DockGeometry => {
   const ratio = aspect && Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
   let w: number;
@@ -53,7 +61,7 @@ export const defaultGeometry = (
     w = 440;
     h = 330;
   } else if (ratio < 1) {
-    h = Math.min(vp.height - DOCK_MARGIN * 2, 720);
+    h = Math.min(vp.height - topInset - DOCK_MARGIN, 720);
     w = Math.max(DOCK_MIN_W, Math.round((h - DOCK_CHROME_H) * ratio));
   } else {
     w = Math.min(560, Math.max(DOCK_MIN_W, vp.width - DOCK_MARGIN * 2));
@@ -62,6 +70,7 @@ export const defaultGeometry = (
   return clampGeometry(
     { x: vp.width - w - DOCK_MARGIN, y: vp.height - h - DOCK_MARGIN, w, h },
     vp,
+    topInset,
   );
 };
 
@@ -71,7 +80,8 @@ export const moveGeometry = (
   dx: number,
   dy: number,
   vp: Viewport,
-): DockGeometry => clampGeometry({ ...g, x: g.x + dx, y: g.y + dy }, vp);
+  topInset = DOCK_MARGIN,
+): DockGeometry => clampGeometry({ ...g, x: g.x + dx, y: g.y + dy }, vp, topInset);
 
 export type ResizeEdge = "right" | "bottom" | "corner" | "left" | "top" | "tl" | "tr" | "bl";
 
@@ -89,8 +99,10 @@ export const resizeGeometry = (
   dx: number,
   dy: number,
   vp: Viewport,
+  topInset = DOCK_MARGIN,
 ): DockGeometry => {
   let { x, y, w, h } = g;
+  const safeTop = Math.min(topInset, Math.max(DOCK_MARGIN, vp.height - DOCK_MARGIN - 80));
   const right = x + w;
   const bottom = y + h;
   const dragRight = edge === "right" || edge === "corner" || edge === "tr";
@@ -103,10 +115,10 @@ export const resizeGeometry = (
   if (dragTop) h = g.h - dy;
   // 被拖的边最远只能到视口边距；没被拖的方向不设上限（交给 clampGeometry 兜底）
   const maxW = dragRight ? vp.width - DOCK_MARGIN - x : dragLeft ? right - DOCK_MARGIN : Infinity;
-  const maxH = dragBottom ? vp.height - DOCK_MARGIN - y : dragTop ? bottom - DOCK_MARGIN : Infinity;
+  const maxH = dragBottom ? vp.height - DOCK_MARGIN - y : dragTop ? bottom - safeTop : Infinity;
   w = Math.max(Math.min(DOCK_MIN_W, vp.width - DOCK_MARGIN * 2), Math.min(w, maxW));
-  h = Math.max(Math.min(DOCK_MIN_H, vp.height - DOCK_MARGIN * 2), Math.min(h, maxH));
+  h = Math.max(Math.min(DOCK_MIN_H, vp.height - safeTop - DOCK_MARGIN), Math.min(h, maxH));
   if (dragLeft) x = right - w;
   if (dragTop) y = bottom - h;
-  return clampGeometry({ x, y, w, h }, vp);
+  return clampGeometry({ x, y, w, h }, vp, safeTop);
 };

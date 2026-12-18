@@ -18,7 +18,7 @@
  *   上膛前后是同一个按钮元素（换 props、不换元素树）——焦点就留在刚点的那个按钮上，不用 autoFocus。
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, Pause, Play, Trash2, X, Zap } from "lucide-react";
 import { toast } from "sonner";
 
@@ -55,6 +55,7 @@ export const ScheduleActions = ({
   onChanged: () => void | Promise<void>;
 }) => {
   const [busy, setBusy] = useState<ScheduleAction | null>(null);
+  const busyRef = useRef(false);
   // 已「上膛」等第二下确认的破坏性操作
   const [armed, setArmed] = useState<ScheduleAction | null>(null);
 
@@ -65,11 +66,12 @@ export const ScheduleActions = ({
   }, [armed]);
 
   const run = async (spec: ButtonSpec): Promise<void> => {
-    if (busy) return;
+    if (busyRef.current || busy) return;
     if (spec.destructive && armed !== spec.action) {
       setArmed(spec.action);
       return;
     }
+    busyRef.current = true;
     setArmed(null);
     setBusy(spec.action);
     try {
@@ -91,6 +93,7 @@ export const ScheduleActions = ({
         /* ignore */
       }
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };

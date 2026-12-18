@@ -56,10 +56,25 @@ export const HOST_INJECTED_ENV_KEYS = [
  */
 export function stripReportFlagsFromNodeOptions(value: string): string {
   const tokens = value.match(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/g) ?? [];
+  const kept: string[] = [];
   // 只剔宿主自己追加的那几个（不动用户自带的其它 --report-* 设置）
-  return tokens
-    .filter((t) => !HOST_INJECTED_REPORT_FLAGS.has(t.split("=")[0]!))
-    .join(" ");
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    const flag = token.split("=")[0]!;
+    if (HOST_INJECTED_REPORT_FLAGS.has(flag)) {
+      // 空格分隔的 `--report-directory <dir>` 需同时跳过紧随其后且不以 `-` 开头的路径参数，避免残留裸路径导致子进程 Node 启动崩溃
+      if (
+        token === "--report-directory" &&
+        i + 1 < tokens.length &&
+        !tokens[i + 1]!.startsWith("-")
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    kept.push(token);
+  }
+  return kept.join(" ");
 }
 
 /** 宿主（旧版 electron-app/main.js startServer 曾写进 NODE_OPTIONS）的取证旗标名（不含取值） */
@@ -70,6 +85,11 @@ const HOST_INJECTED_REPORT_FLAGS: ReadonlySet<string> = new Set([
   "--report-exclude-env",
 ]);
 
+/** 大小写不敏感匹配用（Windows 浅拷贝对象区分键名大小写，对齐 stripGitTokenEnv） */
+const HOST_INJECTED_ENV_KEYS_UPPER: ReadonlySet<string> = new Set(
+  HOST_INJECTED_ENV_KEYS.map((key) => key.toUpperCase()),
+);
+
 /**
  * 返回一份剔除宿主注入变量的浅拷贝 env（不修改传入对象 / process.env）。
  * 给 agent shell 工具 spawn 子进程时传 `env: stripHostInjectedEnv()` 用。
@@ -77,21 +97,31 @@ const HOST_INJECTED_REPORT_FLAGS: ReadonlySet<string> = new Set([
 export function stripHostInjectedEnv(
   base: Record<string, string | undefined> = process.env,
 ): NodeJS.ProcessEnv {
-  const cleaned = { ...base };
-  for (const key of HOST_INJECTED_ENV_KEYS) {
-    delete cleaned[key];
+  const cleaned: Record<string, string | undefined> = { ...base };
+  for (const key of Object.keys(cleaned)) {
+    const upper = key.toUpperCase();
+    if (HOST_INJECTED_ENV_KEYS_UPPER.has(upper)) {
+      delete cleaned[key];
+      continue;
+    }
+    // NODE_OPTIONS 不能整个删（用户自带的 --max-old-space-size 等要保留），只剔宿主追加的 --report-* 取证旗标
+    if (upper === "NODE_OPTIONS") {
+      const val = cleaned[key];
+      if (typeof val === "string") {
+        const stripped = stripReportFlagsFromNodeOptions(val);
+        if (stripped) cleaned[key] = stripped;
+        else delete cleaned[key];
+      }
+      continue;
+    }
+    // server 自己的 NODE_ENV=production（Next standalone 的 server.js 第一批语句无条件写它，第四轮 Q1-06）：
+    // 不能放进 HOST_INJECTED_ENV_KEYS（hermetic-env 据此表删键会把 vitest 的 NODE_ENV=test 一起删掉），
+    // 所以在这里单独、且只剔 "production"——用户命令拿到它会让 npm / yarn 1 漏装 devDependencies（tsc / eslint / vitest 缺失）、
+    // 预览 dev server 以 production 值起。用户自己设的 development / test 等值原样保留。
+    if (upper === "NODE_ENV" && cleaned[key] === "production") {
+      delete cleaned[key];
+    }
   }
-  // NODE_OPTIONS 不能整个删（用户自带的 --max-old-space-size 等要保留），只剔宿主追加的 --report-* 取证旗标
-  if (typeof cleaned.NODE_OPTIONS === "string") {
-    const stripped = stripReportFlagsFromNodeOptions(cleaned.NODE_OPTIONS);
-    if (stripped) cleaned.NODE_OPTIONS = stripped;
-    else delete cleaned.NODE_OPTIONS;
-  }
-  // server 自己的 NODE_ENV=production（Next standalone 的 server.js 第一批语句无条件写它，第四轮 Q1-06）：
-  // 不能放进 HOST_INJECTED_ENV_KEYS（hermetic-env 据此表删键会把 vitest 的 NODE_ENV=test 一起删掉），
-  // 所以在这里单独、且只剔 "production"——用户命令拿到它会让 npm / yarn 1 漏装 devDependencies（tsc / eslint / vitest 缺失）、
-  // 预览 dev server 以 production 值起。用户自己设的 development / test 等值原样保留。
-  if (cleaned.NODE_ENV === "production") delete (cleaned as Record<string, string | undefined>).NODE_ENV;
   // 收窄回 ProcessEnv：剔除只减不增
   return cleaned as NodeJS.ProcessEnv;
 }

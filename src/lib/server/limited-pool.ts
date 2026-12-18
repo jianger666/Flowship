@@ -74,6 +74,8 @@ export const runWithLimit = async <T, R>(
     if ((await Promise.race([done, expired])) === "expired") {
       // 先挂标志再通知：放手后在途 lane 跑完手上这一个也不会再领新任务（不依赖调用方的 shouldStop 是「粘」的）
       abandoned = true;
+      // 接管在途 done 的迟到 rejection，防止放手后 worker 抛错触发 UnhandledPromiseRejection
+      void done.catch(() => {});
       guard.onAbandon();
     }
   } finally {

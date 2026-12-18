@@ -67,6 +67,7 @@ describe("rollbackChoiceDraft（R20-10）：单选 / 步进类字段被拒后回
       ["browserMaxTabs", 30, 20],
       ["browserTabSaver", "aggressive", "balanced"],
       ["defaultModel", { id: "m-new" }, { id: "m-old" }],
+      ["antigravityDefaultModel", { id: "gemini-2.5-pro" }, { id: "gemini-2.5-flash" }],
       ["meegleProject", { key: "b", name: "B", simpleName: "b" }, { key: "a", name: "A", simpleName: "a" }],
     ];
     expect(new Set(cases.map(([k]) => k))).toEqual(CHOICE_FIELDS);
@@ -199,6 +200,7 @@ const fieldKinds = ((): Record<string, string> => {
  */
 const NOT_ROLLED_BACK: Record<string, string> = {
   apiKey: "文本框：回滚会吃掉用户刚输入的内容",
+  antigravityPath: "文本框：回滚会吃掉用户刚输入的内容",
   gitToken: "文本框",
   branchTemplate: "文本框",
   browserTabSaverKeepAlive: "文本框里整块编辑的站点清单：回滚会吃掉用户刚输入的内容（同 branchTemplate）",

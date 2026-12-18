@@ -25,7 +25,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-import { dataRoot, writePrivateFileAtomic } from "./data-root";
+import {
+  dataRoot,
+  renameWithRetry,
+  stripBom,
+  writePrivateFileAtomic,
+} from "./data-root";
 
 export type TeamSkillState = "enabled" | "disabled";
 
@@ -55,7 +60,7 @@ export const readTeamSkillStates = async (): Promise<
 > => {
   try {
     const raw = await fs.readFile(teamSkillStatesPath(), "utf-8");
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = JSON.parse(stripBom(raw)) as unknown;
     return parseStatesObject(parsed) ?? {};
   } catch {
     return {};
@@ -76,7 +81,7 @@ const backupCorruptSkillStates = async (): Promise<void> => {
   const filePath = teamSkillStatesPath();
   const backupPath = `${filePath}.corrupt-${Date.now()}`;
   try {
-    await fs.rename(filePath, backupPath);
+    await renameWithRetry(filePath, backupPath);
     console.warn(
       `[team-skill-states] skill-states.json 损坏、已备份到 ${path.basename(backupPath)}`,
     );
@@ -108,7 +113,7 @@ export const readTeamSkillStatesForSync =
     }
 
     try {
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = JSON.parse(stripBom(raw)) as unknown;
       const states = parseStatesObject(parsed);
       if (!states) {
         // 根类型不是对象（null / 数组 / 标量）——当损坏

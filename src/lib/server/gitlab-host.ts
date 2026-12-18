@@ -6,6 +6,8 @@
  * 并不可信。PAT 真正出站前必须再过 `trusted-git-host.assertTrustedGitHost`（首次绑定固定 / 白名单）；
  * 本文件另提供在可信时机把推导结果固定下来的入口（pinTrustedGitHostFromRepoPaths / FromSettings）。
  */
+import path from "node:path";
+
 import { deriveHostFromRepo } from "./submit-mr-guard";
 import {
   hasTrustedGitHostRecord,
@@ -52,12 +54,18 @@ export const resolveEffectiveGitHost = async (
   repoPaths: string[],
   excludeRepoPaths?: ReadonlyArray<string> | ReadonlySet<string>,
 ): Promise<string | null> => {
-  const exclude = new Set(excludeRepoPaths ?? []);
-  const hosts: Array<string | null> = [];
-  for (const repoPath of repoPaths) {
-    if (exclude.has(repoPath)) continue;
-    hosts.push(await deriveHostFromRepo(repoPath));
+  const exclude = new Set<string>();
+  if (excludeRepoPaths) {
+    for (const p of excludeRepoPaths) {
+      exclude.add(path.resolve(p));
+    }
   }
+  const targets = repoPaths.filter(
+    (repoPath) => !exclude.has(path.resolve(repoPath)),
+  );
+  const hosts = await Promise.all(
+    targets.map((repoPath) => deriveHostFromRepo(repoPath)),
+  );
   return pickUnifiedGitHost(hosts);
 };
 

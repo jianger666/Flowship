@@ -13,6 +13,7 @@
  *   这不是错误、也不该弹提示吓人。
  */
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { getTask } from "@/lib/server/task-fs";
 import { interruptWaits } from "@/lib/server/session-wait";
 import { errorResponse } from "@/lib/server/route-helpers";
@@ -23,7 +24,7 @@ interface Ctx {
 
 export const runtime = "nodejs";
 
-export const POST = async (_req: Request, { params }: Ctx) => {
+export const POST = withApiErrorHandler(async (_req: Request, { params }: Ctx) => {
   const { id } = await params;
 
   const task = await getTask(id);
@@ -35,4 +36,4 @@ export const POST = async (_req: Request, { params }: Ctx) => {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
-};
+}, "tasks/wait/skip");

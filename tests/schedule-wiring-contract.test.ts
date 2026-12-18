@@ -99,9 +99,10 @@ describe("会话生命周期：归档 / 删除 → 定时一起取消", () => {
   });
 
   it("取消失败只 log、不挡归档主流程（cancelSchedulesWithNotice）", () => {
-    const helperAt = runner.indexOf("const cancelSchedulesWithNotice = async (");
+    const helpers = src("src/lib/server/task-lifecycle-helpers.ts");
+    const helperAt = helpers.indexOf("export const cancelSchedulesWithNotice = async (");
     expect(helperAt).toBeGreaterThan(0);
-    const body = runner.slice(helperAt, helperAt + 1500);
+    const body = helpers.slice(helperAt, helperAt + 1500);
     expect(body).toMatch(/try \{\s*const cancelled = await cancelAllSchedulesForTask[\s\S]*?\} catch \(err\) \{\s*console\.warn\(/);
   });
 

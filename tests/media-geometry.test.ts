@@ -8,6 +8,7 @@ import {
   DOCK_MARGIN,
   DOCK_MIN_H,
   DOCK_MIN_W,
+  DOCK_TOP_SAFE_INSET,
   clampGeometry,
   defaultGeometry,
   moveGeometry,
@@ -394,5 +395,15 @@ describe("resizeGeometry：夹进视口", () => {
     const copy = { ...g };
     resizeGeometry(g, "tl", -30, -30, VP);
     expect(g).toEqual(copy);
+  });
+
+  it("传入 DOCK_TOP_SAFE_INSET（64px）时，拖动或向上缩放都不会侵入 Windows 56px 顶栏安全区", () => {
+    const moved = moveGeometry(g, 0, -1000, VP, DOCK_TOP_SAFE_INSET);
+    expect(moved.y).toBe(DOCK_TOP_SAFE_INSET);
+    const resized = resizeGeometry(g, "top", 0, -1000, VP, DOCK_TOP_SAFE_INSET);
+    expect(resized.y).toBe(DOCK_TOP_SAFE_INSET);
+    expect(bottom(resized)).toBe(bottom(g));
+    const clamped = clampGeometry({ x: 500, y: 0, w: 400, h: 300 }, VP, DOCK_TOP_SAFE_INSET);
+    expect(clamped.y).toBe(DOCK_TOP_SAFE_INSET);
   });
 });

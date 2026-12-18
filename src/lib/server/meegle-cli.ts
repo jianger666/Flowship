@@ -16,6 +16,7 @@
  *   排队等在 chain 上、30s/10s timeout 仍只罩 execFileAsync——排队时间不计入超时。
  */
 
+import { LruTtlMap } from "./lru-ttl-map";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { promisify } from "node:util";
@@ -71,6 +72,48 @@ const isMeegleExecTransient = (err: unknown): boolean => {
   );
 };
 
+/**
+ * 解析 meegle CLI 的 JSON 输出（容忍非 JSON 日志前缀行，如 `[WARN] deprecated flag\n{"ok":true}`）。
+ * 不再只试首个 `{` / `[` 的较小下标（会被 `[WARN]` 的 `[` 误伤），改为遍历各候选起始位
+ * （行首 `{` / `[` 及首个 `{` / `[`），返回第一个 `JSON.parse` 成功的结果。
+ */
+export const parseMeegleJsonStdout = (stdout: string): unknown => {
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    /* fallthrough to prefix-tolerant scan */
+  }
+  const candidates = new Set<number>();
+  // 扫描每一行首个非空白字符为 { 或 [ 的位置
+  let pos = 0;
+  while (pos < stdout.length) {
+    let i = pos;
+    while (i < stdout.length && (stdout[i] === " " || stdout[i] === "\t" || stdout[i] === "\r")) {
+      i++;
+    }
+    if (i < stdout.length && (stdout[i] === "{" || stdout[i] === "[")) {
+      candidates.add(i);
+    }
+    const nl = stdout.indexOf("\n", pos);
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  // 兜底：前缀与 JSON 同行（如 `WARNING: {"ok":true}`）
+  for (const ch of ["{", "["] as const) {
+    const idx = stdout.indexOf(ch);
+    if (idx >= 0) candidates.add(idx);
+  }
+  const ordered = [...candidates].sort((a, b) => a - b);
+  for (const idx of ordered) {
+    try {
+      return JSON.parse(stdout.slice(idx));
+    } catch {
+      /* try next candidate */
+    }
+  }
+  throw new SyntaxError("no valid JSON payload found");
+};
+
 const runMeegleUnlocked = async (args: string[]): Promise<unknown> => {
   const bin = meegleBin();
   try {
@@ -117,22 +160,8 @@ const runMeegleUnlocked = async (args: string[]): Promise<unknown> => {
     throw new MeegleError("error", (e.stderr || e.message || "meegle 调用失败").slice(0, 500));
   }
   try {
-    return JSON.parse(stdout);
+    return parseMeegleJsonStdout(stdout);
   } catch {
-    // 有些命令可能带非 JSON 前缀行、截取首个 { / [ 起始再试一次
-    const idx = Math.min(
-      ...["{", "["].map((c) => {
-        const i = stdout.indexOf(c);
-        return i < 0 ? Number.MAX_SAFE_INTEGER : i;
-      }),
-    );
-    if (idx < Number.MAX_SAFE_INTEGER) {
-      try {
-        return JSON.parse(stdout.slice(idx));
-      } catch {
-        /* fallthrough */
-      }
-    }
     throw new MeegleError("error", `meegle 输出不是 JSON：${stdout.slice(0, 200)}`);
   }
 };
@@ -242,10 +271,11 @@ const asStr = (v: unknown): string | undefined =>
 // 需要立刻拿最新（用户点刷新 / 刚改完工作项）走 `invalidateWorkitemDetailCache`。
 /** 工作项详情缓存有效期：5 分钟（与 projectsCache 10 分钟同量级、更保守） */
 export const WORKITEM_DETAIL_TTL_MS = 5 * 60 * 1000;
-const workitemDetailCache = new Map<
-  string,
-  { at: number; detail: Record<string, unknown> }
->();
+const WORKITEM_DETAIL_MAX_ENTRIES = 300;
+const workitemDetailCache = new LruTtlMap<string, Record<string, unknown>>({
+  maxEntries: WORKITEM_DETAIL_MAX_ENTRIES,
+  ttlMs: WORKITEM_DETAIL_TTL_MS,
+});
 const workitemDetailCacheKey = (id: string, projectKey?: string): string =>
   `${projectKey ?? ""}:${id}`;
 
@@ -277,8 +307,8 @@ export const fetchWorkitemDetail = async (
 ): Promise<Record<string, unknown>> => {
   const cacheKey = workitemDetailCacheKey(workItemId, projectKey);
   const cached = workitemDetailCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < WORKITEM_DETAIL_TTL_MS) {
-    return cached.detail;
+  if (cached) {
+    return cached;
   }
 
   const args = ["workitem", "get", "--work-item-id", workItemId];
@@ -294,12 +324,8 @@ export const fetchWorkitemDetail = async (
       detail = r;
     }
   }
-  // 成功才缓存（空对象也算一次成功响应、避免同 key 狂打）；顺手清已过期条目防 Map 无界增长
-  const now = Date.now();
-  for (const [k, e] of workitemDetailCache) {
-    if (now - e.at >= WORKITEM_DETAIL_TTL_MS) workitemDetailCache.delete(k);
-  }
-  workitemDetailCache.set(cacheKey, { at: now, detail });
+  // 成功才缓存（空对象也算一次成功响应、避免同 key 狂打）；LruTtlMap 自动淘汰过期与超限条目
+  workitemDetailCache.set(cacheKey, detail);
   return detail;
 };
 
@@ -317,11 +343,13 @@ let identityCache: MeegleIdentity | undefined;
 /** 本人邮箱缓存（需求群成员注册表的 key）；只缓存成功结果 */
 let myEmailCache: string | undefined;
 
-/** 清 me / identity 进程内缓存（换账号后必须调；projectsCache 自带 TTL 不在此列） */
+/** 清 me / identity / 负缓存 / 空间列表等进程内缓存（换账号后必须调） */
 export const invalidateMeegleIdentityCaches = (): void => {
   meCache = undefined;
   identityCache = undefined;
   myEmailCache = undefined;
+  identityNegCachedAt = 0;
+  projectsCache = null;
   // 换账号后工作项可见性 / 权限可能不同，详情缓存一并作废
   invalidateWorkitemDetailCache();
 };
@@ -1019,10 +1047,15 @@ export const fetchProjectSimpleNames = async (): Promise<Map<string, string>> =>
 
 /** URL → 结构化字段；非工作项详情 URL 返回 null */
 // 成功结果按 url 缓存：同一 task 反复起 agent 不重付 decode CLI
-const decodeUrlCache = new Map<
+const DECODE_URL_TTL_MS = 30 * 60 * 1000;
+const DECODE_URL_MAX_ENTRIES = 500;
+const decodeUrlCache = new LruTtlMap<
   string,
   { workItemId: string; simpleName?: string; typeKey?: string }
->();
+>({
+  maxEntries: DECODE_URL_MAX_ENTRIES,
+  ttlMs: DECODE_URL_TTL_MS,
+});
 
 export const decodeWorkitemUrl = async (
   url: string,

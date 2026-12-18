@@ -26,6 +26,8 @@
  * - chat prompt 里没有 [NEXT_ACTION] / [USER_MESSAGE] 任务容器概念
  */
 
+import { createLogger } from "./logger";
+import { RECONNECT_BACKOFF_MS, RECONNECT_MAX, sleepWithCancel } from "./runner-shared";
 import { Agent } from "./agent-backend";
 import { CHAT_SYSTEM_TOOL_NAMES } from "./chat-system-tools";
 import {
@@ -55,6 +57,12 @@ import {
   setTaskSessionAgentId,
 } from "./task-fs";
 import { getEventsLogPath, readEventsTail } from "./task-fs-core";
+import {
+  applyPromptBudget,
+  PROMPT_BUDGET_BYTES,
+  promptBytesOf,
+  type PromptSection,
+} from "./prompt-budget";
 import { redactSecretsInText } from "./event-secret-redact";
 import {
   DROPPED_META_TEXT_MAX,
@@ -203,7 +211,8 @@ import {
   resolveTaskProvider,
   sessionMatchesProvider,
 } from "@/lib/agent-provider";
-import { isCursorProvider } from "@/lib/types";
+import { isPendingAntigravityAgentId } from "@/lib/agent-provider";
+import { isAntigravityProvider, isCursorProvider } from "@/lib/types";
 import {
   beginChatQueueInFlight,
   dequeueChatMessage,
@@ -255,6 +264,8 @@ import {
   type ChatUsageEstimator,
 } from "./chat-reclaim";
 
+const log = createLogger("chat-runner");
+
 // ----------------- 配置 -----------------
 
 // 整轮 run 硬顶 24h（ask-wait 挂着等答案也算在内）。超时未答会 expire 提问。
@@ -302,6 +313,10 @@ interface RunningChatRecord {
    * （与切模型 / MCP / workdir 同一套懒重启语义）。
    */
   contextDocsSignature: string;
+  /** 本会话是否已在起手或前序轮次注入过 mediaDisplayReminder（避免每轮线性堆积） */
+  sentMediaReminder?: boolean;
+  /** 上一轮注入的 keepAlive 状态签名（仅在开关或 curl 变化时按需注入，避免长对话每轮重复堆砌） */
+  lastKeepAliveKey?: string;
   /**
    * 本轮在消费的 run 句柄（consumeChatRun 接管时置、流结束 / 下一轮 send 起手清）。
    * 「立即发送」用它 steer 插话——只有 Cursor 本地 run 带 steer；claim / 冷启动占位期为 undefined。
@@ -1023,9 +1038,7 @@ const scheduleReclaimAfterScheduledRun = (
       if ((cur.runSeq ?? 0) !== seq) return;
       const blocked = chatReclaimBlock(taskId, cur);
       if (blocked !== null) {
-        console.log(
-          `[chat-runner] 定时 run 收尾后暂不回收 task=${taskId}（${blocked}），交给空闲清扫`,
-        );
+        log.info(`定时 run 收尾后暂不回收 task=${taskId}（${blocked}），交给空闲清扫`);
         return;
       }
       reclaimChatSession(taskId, cur, "scheduled-end");
@@ -1462,134 +1475,151 @@ const buildInitialPrompt = (
 ): string => {
   const eventsLogPath = getEventsLogPath(task.id);
 
-  const lines: string[] = [
+  const headerLines: string[] = [
     "你正在 Flowship 的 **Chat 任务**里跑——一个自由对话助手。和用户来回聊、答疑、查资料、读写代码都行。",
     "",
     `任务 ID：\`${task.id}\``,
     `任务标题：${task.title}`,
   ];
-  // 身份行 = 姓名（meegle）+ 设置页角色（v1.1.3 起角色只从设置取）；两者都拿不到整行跳过
   if (userIdentityLine.trim()) {
-    lines.push(userIdentityLine.trim());
+    headerLines.push(userIdentityLine.trim());
   }
-  lines.push(
+  headerLines.push(
     "",
-    // 回合协议（正常多轮对话、说完自然结束回复）单一源、见 wait-protocol-prompt.ts
     chatTurnProtocolSection(),
     "",
-    // 工具清单 = 能力导向、不硬编码具体工具名：cursor 链路真实名是 Read/StrReplace 等
-    // PascalCase、pi 链路是 read/edit 等小写——写死任何一端都会漂移（双链路审计实测踩过），
-    // schema 才是唯一真相源，这里只声明权威来源——不再复述能力清单（读 / 搜 / 编辑 / shell 这些是在重述 schema，模型本来就看得到）
     "## 你能用的工具",
     "",
     "**准确名称与参数一律以你实际收到的工具 schema 为准，不要凭记忆猜名字**（含平台工具与用户配置的 MCP 工具，按场景用）。",
-    "",
   );
-  // 仅 win32 注入（PowerShell 语法条再按当前壳判定）——mac 用户不吃无关内容
   const windowsToolDiscipline = buildWindowsToolDisciplineDirective();
   if (windowsToolDiscipline) {
-    lines.push(windowsToolDiscipline, "");
+    headerLines.push("", windowsToolDiscipline);
   }
-  lines.push(
+
+  const rulesBlock = [
     "## 用户规则（必遵守）",
     "",
     "下面是用户在能力页配置的规则、每条都必须遵守：",
     "",
     rulesSection,
-    "",
-    // Cursor 服务端会按 API key 归属账号把「账号级 User Rules」注入 SDK agent 上下文
-    //（实测确认、settingSources:[] 关不掉）——那些规则是给 Cursor IDE 用的（如「必须调
-    // cursor-feedback」）、在本产品里会误导 agent 找不存在的工具、显式声明忽略。
-    // 只有 Cursor 后端才有这个注入；pi / 自定义后端不走 Cursor 账号，对它们这句是纯噪音，不注入
-    ...(isCursorBackend ? [CURSOR_ACCOUNT_RULES_NOTE, ""] : []),
+    ...(isCursorBackend ? ["", CURSOR_ACCOUNT_RULES_NOTE] : []),
+  ].join("\n");
+
+  const skillsBlock = [
     "## Skills（Flowship 自带能力扩展）",
     "",
     "下面是可用 skill 的 index、命中场景时用 SDK 内置 `read` 工具读取对应 SKILL.md 拿完整指令：",
     "",
     renderSkillsForPrompt(skills),
-    "",
-    // 本地文件展示写法（展示 / 交付给用户的本机文件都写完整绝对路径；单一源 media-display-prompt；task 侧在 task-prompts 的 sharedRules 末尾追加同一段）
-    mediaDisplayPromptSection(),
-    "",
-    // 内置浏览器一节（单一源 browser/prompt.ts；task 侧在 task-prompts 的 sharedRules 末尾追加同一段）。
-    // 无桌面壳 / 握手失败时为空串——没有工具就不描述工具
-    ...(browserPromptSection() ? [browserPromptSection(), ""] : []),
-    // 电脑操作一节同理（单一源 desktop/prompt.ts；task 侧同一段）：只有桌面壳声明了 desktop.v1（macOS / Windows）才有
-    ...(desktopPromptSection() ? [desktopPromptSection(), ""] : []),
+  ].join("\n");
+
+  const browserBlock = browserPromptSection();
+  const desktopBlock = desktopPromptSection();
+
+  const cwdLines: string[] = [
     `## 任务 cwd（agent shell / read 默认基准目录）：${formatRepoSectionForPrompt(task.repoPaths, {
       nonGitRepoPaths: task.nonGitRepoPaths,
       originalRepoPaths: task.repoPaths,
     })}`,
-    "",
-  );
-  // 未绑仓：cwd=home，写文件/副作用命令误伤面大——注入一句确认闸（UI 常驻提示由批 B）
+  ];
   if (task.repoPaths.length === 0) {
-    lines.push(
-      "⚠️ 当前未绑定工作目录、cwd 是用户主目录——写文件/执行有副作用的命令前必须先向用户确认。",
+    cwdLines.push(
       "",
+      "⚠️ 当前未绑定工作目录、cwd 是用户主目录——写文件/执行有副作用的命令前必须先向用户确认。",
     );
   } else {
-    // 项目规则（必读）：cursor 链路实测不会自动加载 AGENTS.md（双链路审计确认）；pi 的 resource-loader 只带 cwd 及其祖先目录里的。
-    // 以前只查「公共父目录/AGENTS.md」一个文件：单仓恰好等于仓库根所以对，多仓时那个文件几乎不存在，各仓根的约定谁都看不到（审代码 r28 P2-3）。
-    // 现在逐仓看、按后端 + cwd 选（chat 没有 worktree 隔离：工作路径 = repoPaths，cwd = getEffectiveCwd），文案与 task 同一份
-    const found = task.repoPaths.map((repoPath) => findProjectRulesFile(repoPath)).filter((file): file is string => file !== null);
+    const found = task.repoPaths
+      .map((repoPath) => findProjectRulesFile(repoPath))
+      .filter((file): file is string => file !== null);
     const projectRules = formatProjectRulesSection(
       selectProjectRulesFiles(found, getEffectiveCwd(task.repoPaths), isCursorBackend),
     );
-    if (projectRules) lines.push(projectRules, "");
+    if (projectRules) cwdLines.push("", projectRules);
   }
-  // 绑了只读仓：紧挨 cwd 注入只读约定（chat 没有单独「仓库分支配置」段）
   const readonlyDirective = renderReadonlyRepoDirective(task);
-  if (readonlyDirective) {
-    lines.push(readonlyDirective, "");
-  }
-  // 绑了脚本仓：同位置注入脚本仓性质说明（与只读约定独立、两层解耦）
+  if (readonlyDirective) cwdLines.push("", readonlyDirective);
   const scriptDirective = renderScriptRepoDirective(task);
-  if (scriptDirective) {
-    lines.push(scriptDirective, "");
-  }
-  // 绑仓 + settings 有 gitToken → 注入 GitLab 访问说明（纯聊天不注）
-  if (gitlabAccessSection.trim()) {
-    lines.push(gitlabAccessSection.trim(), "");
-  }
-  // lark-cli 身份缺失 → 主动问是否代为登录（常驻、不绑 gitToken）
-  if (larkCliAuthSection.trim()) {
-    lines.push(larkCliAuthSection.trim(), "");
-  }
-  // 公司环境常驻声明（有 servers/PG 时）
-  if (companyEnvBriefSection.trim()) {
-    lines.push(companyEnvBriefSection.trim(), "");
-  }
+  if (scriptDirective) cwdLines.push("", scriptDirective);
+
   const continuing = historyInject.turns.length > 0;
-  lines.push(
+  const eventsLogLines: string[] = [
     continuing
       ? "## 任务事件日志（更早细节 / 工具过程）"
       : "## 任务事件日志（按需读、`chat-history-recovery` skill 详述）",
     "",
     `  \`${eventsLogPath}\``,
-    "",
-  );
+  ];
   if (continuing) {
-    lines.push(
-      "最近几轮对话正文已在下方「本窗口已有对话」。工具过程、更早的轮次在这个文件里；需要时再 read 末尾，不要整份贴给用户。",
+    eventsLogLines.push(
       "",
+      "最近几轮对话正文已在下方「本窗口已有对话」。工具过程、更早的轮次在这个文件里；需要时再 read 末尾，不要整份贴给用户。",
     );
   }
-  // 没有上下文文档时整段不注入（空串不占位）
+
   const contextDocsSection = renderContextDocsSection(task);
-  if (contextDocsSection) lines.push(contextDocsSection, "");
+  const openingStanceBlock = buildOpeningStanceSection(
+    task.id,
+    firstMessage,
+    historyInject,
+    keepAlive,
+    loopWaitCurl,
+  ).join("\n");
+  const keepAliveBlock = keepAlive ? keepAliveSection(loopWaitCurl) : "";
 
-  lines.push(
-    ...buildOpeningStanceSection(task.id, firstMessage, historyInject, keepAlive, loopWaitCurl),
-  );
+  const sec = (
+    name: string,
+    tier: PromptSection["tier"],
+    content: string,
+    droppedPlaceholder?: string,
+  ): PromptSection => ({
+    name,
+    tier,
+    content,
+    bytes: promptBytesOf(content),
+    ...(droppedPlaceholder ? { droppedPlaceholder } : {}),
+  });
 
-  // 保活段必须放**最后**（评审 P2）：起手 prompt 里还有一句「recency 钉」（说完自然结束回复），
-  // 它靠位置取胜——保活段插在中段的话，模型最后读到的仍是「说完结束」，
-  // 于是起会话 / 重建 / resume 后的第一句永远不挂住（第二句起走 composeChatPrompt 才生效）。
-  // 钉子本身也按开关改口（见 buildOpeningStanceSection），两道保险。
-  if (keepAlive) lines.push(keepAliveSection(loopWaitCurl), "");
+  const sections: PromptSection[] = [
+    sec("header", 0, headerLines.join("\n")),
+    sec("rulesSection", 1, rulesBlock),
+    sec("skillsSection", 2, skillsBlock, "（Skills 索引因 prompt 预算裁剪，按需查 skills 目录）"),
+    sec("mediaDisplay", 0, mediaDisplayPromptSection()),
+    ...(browserBlock
+      ? [sec("browserPrompt", 2, browserBlock, "（内置浏览器说明因 prompt 预算裁剪，以工具 schema 为准）")]
+      : []),
+    ...(desktopBlock
+      ? [sec("desktopPrompt", 2, desktopBlock, "（电脑操作说明因 prompt 预算裁剪，以工具 schema 为准）")]
+      : []),
+    sec("cwdSection", 0, cwdLines.join("\n")),
+    ...(gitlabAccessSection.trim()
+      ? [sec("gitlabAccess", 2, gitlabAccessSection.trim(), "（GitLab 访问说明因 prompt 预算裁剪）")]
+      : []),
+    ...(larkCliAuthSection.trim()
+      ? [sec("larkCliAuth", 2, larkCliAuthSection.trim(), "（lark-cli 鉴权说明因 prompt 预算裁剪）")]
+      : []),
+    ...(companyEnvBriefSection.trim()
+      ? [sec("companyEnvBrief", 2, companyEnvBriefSection.trim(), "（公司环境说明因 prompt 预算裁剪）")]
+      : []),
+    sec("eventsLog", 0, eventsLogLines.join("\n")),
+    ...(contextDocsSection
+      ? [sec("contextDocs", 3, contextDocsSection, "（上下文文档因 prompt 预算裁剪，按需用 read 读取）")]
+      : []),
+    sec("openingStance", 0, openingStanceBlock),
+    ...(keepAliveBlock ? [sec("keepAlive", 0, keepAliveBlock)] : []),
+  ];
 
-  return lines.join("\n");
+  const budgeted = applyPromptBudget(sections, PROMPT_BUDGET_BYTES);
+  if (budgeted.dropped.length > 0 || budgeted.overBudget) {
+    console.warn(
+      `[chat-runner] buildInitialPrompt 触发预算裁剪 task=${task.id} total=${budgeted.totalBytes}/${budgeted.budget} dropped=${budgeted.dropped.map((d) => d.name).join(",") || "none"} overBudget=${budgeted.overBudget}`,
+    );
+  }
+
+  const ordered = sections
+    .map((s) => budgeted.contents[s.name] ?? "")
+    .filter((part) => part.length > 0);
+  return `${ordered.join("\n\n")}${keepAliveBlock ? "\n" : ""}`;
 };
 
 /** 仅供测试：直接调 chat 起手 prompt 的拼装（生产代码只在 runChat 里调 buildInitialPrompt） */
@@ -2026,6 +2056,13 @@ export const runChatSession = async (
           settingSources: [],
         },
         mcpServers: mergedMcp,
+        onAgentIdResolved: (resolvedId) => {
+          const live = runningChats.get(task.id);
+          if (live && live.instanceId === myInstanceId && live.agent === agent) {
+            live.agentId = resolvedId;
+            void setTaskSessionAgentId(task.id, resolvedId);
+          }
+        },
       }),
       SDK_CREATE_RESUME_TIMEOUT_MS,
       "Agent.create",
@@ -2180,12 +2217,15 @@ export const runChatSession = async (
     settleFirstOp("delivered");
 
     // 回填真实 agentId / agent 实例（占位注册时是空串 / null）——从此会话可被 send 续接。
-    // agentId 同步落盘（V0.11.1 会话持久化）：服务重启后 Agent.resume 接回
+    // agentId 同步落盘（V0.11.1 会话持久化）：服务重启后 Agent.resume 接回；
+    // Antigravity 的 agy:pending-... 占位 ID 不落盘，等 stdout 拿到真实 conversation_id 后由 onAgentIdResolved 同步并落盘
     cur.agentId = agent.agentId;
     cur.agent = agent;
     // X3：首包已受理——记序号并按首条消息文本认出这一轮是不是定时触发（冷启动路径的定时 run 同样要回收）
     markChatRunAccepted(cur, firstMessage?.text ?? "");
-    void setTaskSessionAgentId(task.id, agent.agentId);
+    if (!isPendingAntigravityAgentId(agent.agentId)) {
+      void setTaskSessionAgentId(task.id, agent.agentId);
+    }
 
     // 首轮成功后 fire-and-forget 用 SDK auto 生成短标题（搭车本轮 apiKey；
     // 内部查 titleAutoPending 幂等、不阻塞主对话 consume）
@@ -2509,9 +2549,7 @@ export const resumeChatSession = async (
       mcp: mcpStats,
       tags: { path: "resume" },
     });
-    console.log(
-      `[chat-runner] task=${task.id} 会话已恢复（Agent.resume agentId=${agent.agentId}、instance=#${instanceId}${opts.claimRun ? "、已认领首发" : ""}）`,
-    );
+    log.info(`task=${task.id} 会话已恢复（Agent.resume agentId=${agent.agentId}、instance=#${instanceId}${opts.claimRun ? "、已认领首发" : ""}）`);
     return instanceId;
   } catch (err) {
     // V0.13.x：网络类失败不清锚点（自动重连还要靠它再试）；确定性失败才清
@@ -2553,8 +2591,6 @@ export const resumeChatSession = async (
 
 // ----------------- V0.13.x：chat run 网络断自动重连（同 task-runner 口径、重试 5 次） -----------------
 
-const RECONNECT_MAX = 5;
-const RECONNECT_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000];
 
 /**
  * R14 Q8-05：自动重连链「放弃」时要报给用户的真因。确定性的 resume 失败（agent 不存在 / 凭据失效 / 模型下线…）
@@ -2579,6 +2615,7 @@ const readServerChatCreds = async (
     defaultModel: (result.settings.defaultModel as ModelSelection | undefined) ?? {
       id: "",
     },
+    antigravityDefaultModel: result.settings.antigravityDefaultModel as ModelSelection | undefined,
     provider: migrated.provider,
     customProviders: migrated.customProviders,
   };
@@ -2595,23 +2632,14 @@ const readServerChatCreds = async (
     if (!settings.apiKey.trim()) return null;
     return { apiKey: settings.apiKey, model };
   }
+  if (isAntigravityProvider(providerId)) {
+    return { apiKey: "", model };
+  }
   const cp = findCustomProvider(settings, providerId);
   if (!cp?.baseUrl.trim()) return null;
   return { apiKey: cp.apiKey ?? "", model };
 };
 
-// 可中断 sleep（1s 分片）：退避期间用户停止要立即生效
-const sleepWithCancel = async (
-  ms: number,
-  isCancelled: () => boolean,
-): Promise<boolean> => {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (isCancelled()) return true;
-    await new Promise((r) => setTimeout(r, Math.min(1_000, deadline - Date.now())));
-  }
-  return isCancelled();
-};
 
 /**
  * chat run 网络类失败的自动重连：写「重连中 n/5」事件 → 退避 → resumeChatSession 接回 →
@@ -3517,9 +3545,7 @@ const consumeChatRun = async (
       // R14 Q8-04：重连后的会话真有产出了 → 预算归零（system / status 不算，见 reconnect-budget.ts）。
       // 放在 handleSdkMessage 之前：信号只关心「流上来了什么」，与本地落盘是否成功无关
       if (reconnectBudget.noteSdkMessage(msg)) {
-        console.log(
-          `[chat-runner] task=${task.id} 重连后已收到新消息、重连预算归零`,
-        );
+        log.info(`task=${task.id} 重连后已收到新消息、重连预算归零`);
       }
       // handleSdkMessage 内部已在 thinking / tool_call case 自己 flush buffer
       // chat 主消息流接 instanceId lease（缺省 opHandle ≠ 永远 current 的语义已删）
@@ -3754,15 +3780,21 @@ export const composeChatPrompt = (
    * 不给 → keepAliveSection 退回 customTool 的 `wait(until_message=true)` 模式（老会话 / 通道没开起来）。
    */
   loopWaitCurl?: string,
+  /** 去重选项：复用已有会话且前序轮次已注入过对应规则时，跳过重复追加，避免长对话上下文线性膨胀 */
+  opts?: { omitMediaReminder?: boolean; omitKeepAlive?: boolean },
 ): string => {
   const lines: string[] = [text];
   // 附件段走共享拼装（保活直送 / 队列取件也用同一份，别各写一遍——忘了拼 = 模型看不到用户贴的图）
   const attachments = formatAttachmentsBlock({ imagePaths, attachmentPaths });
   if (attachments) lines.push(attachments);
   // 例外：回复会原文发到飞书群的消息（所有者群消息的尾注已在 text 里）——那句规则要求别出现产物路径，两句相反，不带（见 shouldAppendMediaReminder）
-  if (shouldAppendMediaReminder(text)) lines.push("", mediaDisplayReminder());
+  if (!opts?.omitMediaReminder && shouldAppendMediaReminder(text)) {
+    lines.push("", mediaDisplayReminder());
+  }
   // 放最后（离生成点最近）：本轮开着 keepalive 就先回答、答完再跑那条等待命令挂着
-  if (keepAlive) lines.push("", keepAliveSection(loopWaitCurl));
+  if (keepAlive && !opts?.omitKeepAlive) {
+    lines.push("", keepAliveSection(loopWaitCurl));
+  }
   return lines.join("\n");
 };
 
@@ -4198,13 +4230,22 @@ export const sendChatMessage = async (
   let foreignToken: string | undefined;
   let run: ChatRun;
   try {
+    const loopWaitCurl = keepAlivePrompt ? ensureLoopWaitCurl(task.id) : undefined;
+    const keepAliveKey = keepAlivePrompt ? (loopWaitCurl ?? "wait") : "";
+    const omitMediaReminder = rec.sentMediaReminder === true;
+    const omitKeepAlive = !keepAlivePrompt || rec.lastKeepAliveKey === keepAliveKey;
     const prompt = composeChatPrompt(
       text,
       imagePaths,
       attachmentPaths,
       keepAlivePrompt,
-      keepAlivePrompt ? ensureLoopWaitCurl(task.id) : undefined,
+      loopWaitCurl,
+      { omitMediaReminder, omitKeepAlive },
     );
+    if (!omitMediaReminder && shouldAppendMediaReminder(text)) {
+      rec.sentMediaReminder = true;
+    }
+    rec.lastKeepAliveKey = keepAliveKey;
     const perfTracker = createRunPerfTracker({
       taskId: task.id,
       agentId: rec.agent.agentId,
@@ -4890,9 +4931,7 @@ export const drainBackgroundResults = async (taskId: string): Promise<void> => {
     // 它读到 [WAIT_INTERRUPTED] 后就能处理这批结果；还要等别的再调一次 wait 即可。
     const wokenWaits = interruptWaits(taskId, "steer");
     if (wokenWaits > 0) {
-      console.log(
-        `[chat-runner] task=${taskId} 后台结果到达：${wokenWaits} 个 wait 已提前结束`,
-      );
+      log.info(`task=${taskId} 后台结果到达：${wokenWaits} 个 wait 已提前结束`);
     }
     // 总期限（STEER_TOTAL_TIMEOUT_MS）内主 AI 一直没收下：steerChatRun 返回 cancelled，但这和「会话被停止 / 关闭」不是一回事——
     // 会话与这一轮都还在，SDK 之后仍可能读到这批结果。措辞要如实：不写「已被停止或关闭」，

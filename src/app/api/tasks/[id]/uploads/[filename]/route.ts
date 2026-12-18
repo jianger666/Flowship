@@ -29,6 +29,8 @@ const EXT_TO_MIME: Record<string, string> = {
   gif: "image/gif",
 };
 
+const MAX_BYTES = 30 * 1024 * 1024;
+
 const errorJson = (message: string, status = 400) =>
   new Response(JSON.stringify({ error: message }), {
     status,
@@ -51,12 +53,16 @@ export const GET = async (_req: Request, { params }: Ctx) => {
 
   const absPath = path.join(dataRoot(), "tasks", id, "uploads", filename);
   try {
+    const stat = await fs.stat(absPath);
+    if (!stat.isFile()) return errorJson("not_found", 404);
+    if (stat.size > MAX_BYTES) return errorJson("文件过大（>30MB）", 413);
     const buf = await fs.readFile(absPath);
     // 一律以 Uint8Array 形式返回（避免 Node Buffer → Web Response 的类型差异）
     return new Response(new Uint8Array(buf), {
       status: 200,
       headers: {
         "Content-Type": mime,
+        "X-Content-Type-Options": "nosniff",
         // 用户上传图不会变、放心 cache（按 filename 唯一）
         "Cache-Control": "public, max-age=31536000, immutable",
       },

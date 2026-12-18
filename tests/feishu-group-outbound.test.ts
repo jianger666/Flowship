@@ -99,6 +99,7 @@ const baseDeps = (over: Record<string, unknown> = {}) => ({
   sendMarkdown: vi.fn(async () => ({ chat_id: CHAT, message_id: "om_md" })),
   shareToGroup: vi.fn(async () => ({})),
   rememberAskCard: vi.fn(async () => undefined),
+  getPendingAsk: vi.fn(() => undefined),
   isBridgeEnabled: async () => true,
   isAskToGroupEnabled: async () => true,
   isAdvanceResultToGroupEnabled: async () => true,
@@ -1936,5 +1937,127 @@ describe("review 十二轮：问群卡无群 warn", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe("群内 @bot 触发 ask_user 必推提问卡与空正文抑制", () => {
+  it("即使关闭『问题同步到需求群』，群内 @bot 正在进行的轮次触发 ask_user 仍推提问卡并 @ 发起人", async () => {
+    const sendAskCard = vi.fn(async () => ({
+      chat_id: CHAT,
+      message_id: "om_ask_1",
+      card_id: "c_ask_1",
+    }));
+    __setGroupOutboundDepsForTest(
+      baseDeps({
+        sendAskCard,
+        isAskToGroupEnabled: async () => false,
+      }) as never,
+    );
+    rememberGroupReply("task-1", {
+      chatId: CHAT,
+      requesterOpenId: REQUESTER.openId,
+      requesterName: REQUESTER.name,
+      kind: "question",
+      channel: "owner",
+    });
+
+    await handleGroupOutboundEvent(
+      "task-1",
+      askEvent({
+        askId: "ask-1",
+        questions: [
+          {
+            id: "q1",
+            question: "MR 有 1 处冲突怎么处理？",
+            options: [{ id: "a", label: "按 test 删除" }],
+          },
+        ],
+      }),
+    );
+
+    expect(sendAskCard).toHaveBeenCalledTimes(1);
+    const [chatId, card] = callArgs(sendAskCard, 0) as [
+      string,
+      { body: { elements: Array<{ element_id?: string; content?: string }> } },
+    ];
+    expect(chatId).toBe(CHAT);
+    const mentionEl = card.body.elements.find(
+      (el) => el.element_id === "md_gask_mention",
+    );
+    expect(mentionEl?.content).toContain(`<at id=${REQUESTER.openId}></at>`);
+  });
+
+  it("本轮因 ask_user 结束且无正文输出时，不补发 GROUP_EMPTY_HINT", async () => {
+    const sendMarkdown = vi.fn(async () => ({ chat_id: CHAT, message_id: "om_md" }));
+    __setGroupOutboundDepsForTest(
+      baseDeps({
+        sendMarkdown,
+        getPendingAsk: vi.fn(() => ({ askId: "ask-1" })),
+      }) as never,
+    );
+    rememberGroupReply("task-1", {
+      chatId: CHAT,
+      requesterOpenId: REQUESTER.openId,
+      requesterName: REQUESTER.name,
+      kind: "question",
+      channel: "owner",
+    });
+
+    await handleGroupOutboundEvent("task-1", {
+      kind: "done",
+      task: fullTask(),
+      ok: true,
+    } as never);
+
+    expect(sendMarkdown).not.toHaveBeenCalled();
+  });
+
+  it("主会话挂着 pending ask 时，旁路 restricted 答疑空输出仍应发送 GROUP_EMPTY_HINT", async () => {
+    const sendMarkdown = vi.fn(async () => ({ chat_id: CHAT, message_id: "om_md" }));
+    __setGroupOutboundDepsForTest(
+      baseDeps({
+        sendMarkdown,
+        getPendingAsk: vi.fn(() => ({ askId: "ask-main-session" })),
+      }) as never,
+    );
+    const handle = rememberGroupReply("task-1", {
+      chatId: CHAT,
+      requesterOpenId: REQUESTER.openId,
+      requesterName: REQUESTER.name,
+      kind: "question",
+      channel: "restricted",
+      sameSession: false,
+    });
+
+    await handleGroupOutboundEvent("task-1", {
+      kind: "done",
+      task: fullTask(),
+      ok: true,
+      origin: handle?.runTag,
+    } as never);
+
+    expect(sendMarkdown).toHaveBeenCalledTimes(1);
+    expect(String(callArgs(sendMarkdown, 0)[1])).toContain("这轮我没整理出回复");
+  });
+
+  it("多题提问卡展示明确的多题文字回复提示文案", async () => {
+    const { buildGroupAskCardJson, GROUP_ASK_HINT_ELEMENT_ID } = await import(
+      "@/lib/server/feishu-bridge/group-ask-card"
+    );
+    const card = buildGroupAskCardJson({
+      requirementName: "登录优化",
+      taskId: "task-1",
+      chatId: CHAT,
+      askId: "ask-multi",
+      questions: [
+        { id: "q1", question: "问题一" },
+        { id: "q2", question: "问题二" },
+      ],
+      senderName: "小明",
+    }) as { body: { elements: Array<{ element_id?: string; content?: string }> } };
+    const hintEl = card.body.elements.find(
+      (el) => el.element_id === GROUP_ASK_HINT_ELEMENT_ID,
+    );
+    expect(hintEl?.content).toContain("以上共 2 个问题");
   });
 });

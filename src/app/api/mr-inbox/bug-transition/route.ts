@@ -18,6 +18,7 @@ import {
   BUG_STATUS,
   buildBugDetailUrl,
   isBugPendingFixStatus,
+  isBugPendingRegressionStatus,
 } from "@/lib/mr-inbox";
 import {
   addWorkitemComment,
@@ -85,6 +86,9 @@ export const POST = async (req: Request) => {
   } catch {
     return errorResponse("请求体不是合法 JSON");
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return errorResponse("请求体必须是 JSON 对象");
+  }
 
   const projectKey =
     typeof body.projectKey === "string" ? body.projectKey.trim() : "";
@@ -142,8 +146,11 @@ export const POST = async (req: Request) => {
 
       await transitionBugState(projectKey, workItemId, transitionId);
 
-      // 新状态仍属待修 → 只失效缓存（statusLabel 过期）；否则从收件箱剔除
-      if (isBugPendingFixStatus(targetStateLabel)) {
+      // 新状态仍属待修或待回归 → 只失效缓存（避免自提 bug 流转到 RESOLVED 时被 recentMutations 误隐藏 10 分钟）；否则从收件箱剔除
+      if (
+        isBugPendingFixStatus(targetStateLabel) ||
+        isBugPendingRegressionStatus(targetStateLabel)
+      ) {
         invalidateMrInboxCache();
       } else {
         removeBugFromInboxCache(bugUrl);

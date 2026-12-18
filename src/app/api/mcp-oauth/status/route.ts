@@ -7,16 +7,17 @@
  * 返回：{ ok, statuses: Record<serverName, McpOAuthStatus> }
  */
 
+import { withApiErrorHandler } from "@/lib/server/api-handler";
 import { readEffectiveMcpServers } from "@/lib/server/cursor-config";
 import { evaluateMcpOAuthStatuses } from "@/lib/server/mcp-oauth";
 
 export const runtime = "nodejs";
 
-export const GET = async () => {
+export const GET = withApiErrorHandler(async () => {
   const servers = await readEffectiveMcpServers();
   const statuses = await evaluateMcpOAuthStatuses(servers);
   return new Response(JSON.stringify({ ok: true, statuses }), {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
-};
+}, "mcp-oauth/status");

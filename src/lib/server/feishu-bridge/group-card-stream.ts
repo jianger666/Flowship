@@ -177,11 +177,41 @@ const warnErr = (op: string, err: unknown): void => {
   console.warn(`${LOG} ${op} 失败:`, err instanceof Error ? err.message : err);
 };
 
-/** 超过预算就截头 + 提示（预算内原样） */
-const shrinkTo = (text: string, budget: number): string =>
-  text.length <= budget
-    ? text
-    : text.slice(0, Math.max(0, budget - SHRINK_HINT.length)) + SHRINK_HINT;
+/** 按 UTF-16 安全截前缀：切点落在高代理项（0xD800–0xDBFF）时回退 1，避免产生孤立代理项 */
+const safeSlicePrefix = (text: string, maxLen: number): string => {
+  if (maxLen <= 0) return "";
+  if (text.length <= maxLen) return text;
+  const code = text.charCodeAt(maxLen - 1);
+  const end = code >= 0xd800 && code <= 0xdbff ? maxLen - 1 : maxLen;
+  return text.slice(0, end);
+};
+
+/** 超过预算就截头 + 提示（预算内原样）；closeFence=true 时先闭合未闭合代码围栏再追加提示，且总长严格 <= budget */
+const shrinkTo = (
+  text: string,
+  budget: number,
+  closeFence = false,
+): string => {
+  if (closeFence) {
+    const closed = closeUnclosedCodeFence(text);
+    if (closed.length <= budget) return closed;
+    const maxBody = Math.max(0, budget - SHRINK_HINT.length);
+    let prefix = safeSlicePrefix(text, maxBody);
+    let closedPrefix = closeUnclosedCodeFence(prefix);
+    if (closedPrefix.length > maxBody) {
+      const overflow = closedPrefix.length - maxBody;
+      prefix = safeSlicePrefix(text, Math.max(0, maxBody - overflow));
+      closedPrefix = closeUnclosedCodeFence(prefix);
+      if (closedPrefix.length > maxBody) {
+        prefix = safeSlicePrefix(text, Math.max(0, maxBody - overflow - 4));
+        closedPrefix = closeUnclosedCodeFence(prefix);
+      }
+    }
+    return closedPrefix + SHRINK_HINT;
+  }
+  if (text.length <= budget) return text;
+  return safeSlicePrefix(text, Math.max(0, budget - SHRINK_HINT.length)) + SHRINK_HINT;
+};
 
 export const createGroupCardStream = (
   opts: GroupCardStreamOptions,
@@ -216,15 +246,16 @@ export const createGroupCardStream = (
   let chain: Promise<void> = Promise.resolve();
 
   const canonicalAnswer = (): string => {
-    let text = truncateForCard(desired);
-    if (shrinkLevel >= 0) text = shrinkTo(text, SHRINK_BUDGETS[shrinkLevel]);
-    if (closeFences) text = closeUnclosedCodeFence(text);
+    const text =
+      shrinkLevel >= 0
+        ? shrinkTo(desired, SHRINK_BUDGETS[shrinkLevel], closeFences)
+        : truncateForCard(desired, closeFences);
     return toCardMarkdown(text);
   };
-  const canonicalProcess = (): string => {
-    const text = truncateForCard(desiredProcess);
-    return shrinkLevel < 0 ? text : shrinkTo(text, SHRINK_BUDGETS[shrinkLevel] / 2);
-  };
+  const canonicalProcess = (): string =>
+    shrinkLevel >= 0
+      ? shrinkTo(desiredProcess, SHRINK_BUDGETS[shrinkLevel] / 2, closeFences)
+      : truncateForCard(desiredProcess, closeFences);
 
   /** 整卡 JSON（建卡 / 终稿 PUT 共用）；永远带 streaming_mode:true（关流式走随后的 PATCH settings，同私聊卡） */
   const buildCard = (): Record<string, unknown> => {
@@ -450,9 +481,12 @@ export const createGroupCardStream = (
       } catch (err) {
         lastErr = err;
         warnErr(`终稿更新（第 ${attempt + 1} 次）`, err);
+        const kind = classifyLarkFailure(err);
+        // 卡片已删除 / 鉴权失败：重试无意义，直接跳出走文本卡兜底
+        if (kind === "gone" || kind === "auth") break;
         // 体积超限：收紧一档就地重发（不占重试次数；档位有限，必然收敛）
         if (
-          classifyLarkFailure(err) === "too_long" &&
+          kind === "too_long" &&
           shrinkLevel < SHRINK_BUDGETS.length - 1
         ) {
           shrinkLevel += 1;
@@ -464,7 +498,25 @@ export const createGroupCardStream = (
       }
     }
     if (!putOk) {
-      // 终稿一直落不下去：全部块另发文本卡兜底（半截卡留在群里，但至少有完整答案）
+      // 终稿一直落不下去：先尽力关掉旧卡的 streaming_mode，避免留在群里永久转圈
+      const lastKind = classifyLarkFailure(lastErr);
+      if (
+        lastKind !== "gone" &&
+        lastKind !== "auth" &&
+        lastKind !== "stream_closed"
+      ) {
+        try {
+          await deps.patchSettings(
+            cardId,
+            { config: { streaming_mode: false, ...CARD_BASE_CONFIG } },
+            deps.nextSeq(cardId),
+            CARD_OP_TIMEOUT_MS,
+          );
+        } catch (closeErr) {
+          warnErr("终稿失败后关闭流式模式", closeErr);
+        }
+      }
+      // 全部块另发文本卡兜底（半截卡留在群里，但至少有完整答案）
       const fallback = await sendPlain(finalBlocks);
       return {
         delivered: fallback.ok,
