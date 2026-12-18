@@ -359,8 +359,8 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     const follow = second.send.mock.calls[0]?.[0] as string;
     expect(follow).toContain("那顺手把按钮改成蓝色");
     expect(follow).toContain("接着说了一句话");
-    expect(follow).toContain("# 边界");
-    expect(follow).toContain("主导权在你");
+    expect(follow).toContain("任务背景与边界同前");
+    expect(follow).not.toContain("# 边界");
     expect(follow).not.toContain("# 任务背景");
     expect(follow).not.toContain("# 本任务的需求群");
     // 又干净答完：轮数累加、这一轮也关掉

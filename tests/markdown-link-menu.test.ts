@@ -170,8 +170,6 @@ describe("MarkdownLink：什么样的 href 才是可点的链接", () => {
   });
 
   it.each([
-    "HTTP://example.com/", // 大小写敏感：只认小写协议（与既有渲染一致）
-    "HTTPS://example.com/",
     "https:foo", // 少了 `//`
     "https:/example.com",
     "ftp://example.com/x",

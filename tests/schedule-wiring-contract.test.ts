@@ -218,7 +218,7 @@ describe("UI 接线（review 🟡 修复）", () => {
     // 15 秒轮询 / 操作后的静默刷新不转圈（否则刷新按钮周期性闪烁 + 短暂禁用）；只有手动刷新 / 重试才置 loading
     expect(s).toContain("if (opts?.manual) setLoading(true);");
     expect(s.match(/setLoading\(true\)/g)).toHaveLength(1);
-    expect(s).toContain("window.setInterval(() => void load(), POLL_MS)");
+    expect(s).toMatch(/usePolling\(load,\s*\{[\s\S]*?intervalMs:\s*POLL_MS/);
     expect(s.match(/load\(\{ manual: true \}\)/g)).toHaveLength(2); // 刷新 + 重试两个按钮
     expect(s).toContain("const [loadError, setLoadError]");
     // 首次加载失败：不再 setItems([]) 伪装成空
@@ -229,7 +229,7 @@ describe("UI 接线（review 🟡 修复）", () => {
     expect(s).toContain("显示的是上次的数据");
     expect(s).toContain("scheduleEmptyMessage(filter, counts)");
     expect(s).toContain("<Link");
-    expect(s).toContain("href={`/tasks/${r.taskId}`}");
+    expect(s).toContain("href={`/tasks/${encodeURIComponent(r.taskId)}`}");
     expect(s).not.toContain("router.push(`/tasks/");
   });
 

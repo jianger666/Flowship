@@ -180,7 +180,7 @@ describe("接线契约", () => {
   });
 
   it("TaskSummary 声明 hasLiveSchedule（可选）", () => {
-    expect(read("src/lib/types.ts")).toMatch(/hasLiveSchedule\?: boolean;/);
+    expect(read("src/lib/types/task.ts")).toMatch(/hasLiveSchedule\?: boolean;/);
   });
 });
 

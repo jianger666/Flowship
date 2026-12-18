@@ -121,7 +121,8 @@ describe("task-runner 接线契约（S1b-04）", () => {
 
   it("总次数硬上限 > 单轮预算 5，且不改 RECONNECT_MAX 的既有语义", () => {
     expect(RECONNECT_TOTAL_MAX).toBeGreaterThan(5);
-    expect(src).toMatch(/const RECONNECT_MAX = 5;/);
+    expect(read("src/lib/server/runner-shared.ts")).toMatch(/export const RECONNECT_MAX = 5;/);
+    expect(src).toMatch(/\bRECONNECT_MAX\b/);
   });
 
   it("tryAutoReconnect：累计 reconnectTotal，超上限直接 give-up，并透传给下一轮与重连后的 consume", () => {

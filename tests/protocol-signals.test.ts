@@ -86,7 +86,7 @@ describe("信号常量 ↔ _super.md 一致性", () => {
     expect(superMd).not.toContain("wait_for_user");
     // P2：免审举例不得再含群成员（成员列表要审核、只告知）
     expect(superMd).not.toContain("群成员、群信息");
-    expect(superMd).toContain("群成员列表");
+    expect(superMd).toContain("im:chat:members:read");
   });
 
   it("旧协议残留不该再出现在 _super.md（已退役）", () => {

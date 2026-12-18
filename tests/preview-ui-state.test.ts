@@ -233,10 +233,10 @@ describe("PreviewControl 源码契约（SSR 看不到的交互接线）", () => 
 
   it("日志弹窗：可复制、可重启 / 停止，打开期间加快刷新", () => {
     expect(src).toContain("复制日志");
-    // 回调走 ref、effect 只依赖 logOpen：父组件每次渲染换新回调引用时，定时器不会被清掉重建（R15-08）
-    expect(src).toContain("setInterval(() => onRefreshRef.current(), PREVIEW_POLL_FAST_MS)");
-    expect(src).toMatch(/\}, \[logOpen\]\);/);
-    expect(src).not.toMatch(/\[logOpen, onRefresh\]/);
+    // 轮询走 usePolling（内置最新回调 ref、后台暂停、防重入），仅在 logOpen 为真时启用
+    expect(src).toMatch(
+      /usePolling\(onRefresh,\s*\{\s*enabled:\s*logOpen,\s*intervalMs:\s*PREVIEW_POLL_FAST_MS,?\s*\}\)/,
+    );
     expect(src).not.toContain("setInterval(onRefresh,");
   });
 

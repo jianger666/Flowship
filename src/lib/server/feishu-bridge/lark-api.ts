@@ -1278,8 +1278,8 @@ export const fetchInboundMessageDetail = async (
           { as, timeoutMs: remaining },
         );
         const first = parseMgetMessageDetails(rec)[0];
-        if (first?.deleted === true) return null;
-        if (!first || !first.text) continue;
+        if (!first) continue;
+        if (first.deleted === true || !first.text) return null;
         return first;
       } catch {
         // 换下一种身份再试；都失败由外层返回 null

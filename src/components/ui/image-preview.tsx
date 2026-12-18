@@ -238,7 +238,7 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
         >
           <X className="size-3.5" />
           <span>关闭预览</span>
-          <kbd className="rounded bg-white/15 px-1 py-0.5 font-mono text-[10px] leading-none text-white/80">
+          <kbd className="rounded bg-white/15 px-1 py-0.5 font-mono text-[11px] leading-none text-white/80">
             Esc
           </kbd>
         </button>

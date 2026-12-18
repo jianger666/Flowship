@@ -198,7 +198,7 @@ describe("C. 路由源码契约", () => {
   });
 
   it("不接收任何输入（没有 req 参数 / searchParams / 路径入参）——没有输入就没有路径遍历面", () => {
-    expect(code).toMatch(/export const GET = async \(\) =>/);
+    expect(code).toMatch(/export const GET = withApiErrorHandler\(\s*async \(\) =>/);
     expect(code).not.toMatch(/searchParams|req\.|request\./);
   });
 

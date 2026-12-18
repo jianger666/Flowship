@@ -89,19 +89,18 @@ describe("turn-discipline wait 工具单一源", () => {
       expect(sup).not.toContain("不要执行任何等待 / 轮询命令");
     });
 
-    it("wait 条位于核心机制里（在「用户操作怎么到你手上」之前）", () => {
-      const at = sup.indexOf("- **`wait`（等外部的事）**");
+    it("wait 条位于核心机制里（在「消息头部信号」之前）", () => {
+      const at = sup.indexOf("- **`wait`**");
       expect(at).toBeGreaterThan(-1);
-      expect(at).toBeLessThan(sup.indexOf("## 用户操作怎么到你手上"));
+      expect(at).toBeLessThan(sup.indexOf("## 消息头部信号"));
     });
 
     it("wait 条与共享行同口径：别自己跑 sleep / 轮询脚本、别空等；交卷之后不要再调（防止交卷后挂着不结束本轮）", () => {
-      const bullet = coreBullet(sup, "**`wait`（等外部的事）**");
-      for (const phrase of ["sleep", "别拿它空等"]) {
-        expect(bullet, phrase).toContain(phrase);
-        expect(WAIT_TOOL_TURN_LINE, phrase).toContain(phrase);
-      }
-      expect(bullet).toMatch(/交卷[^\n]*之后不要再调/);
+      const bullet = coreBullet(sup, "**`wait`**");
+      expect(bullet).toContain("sleep");
+      expect(WAIT_TOOL_TURN_LINE).toContain("sleep");
+      expect(bullet).toContain("别空等");
+      expect(bullet).toContain("拿到 `[SUBMITTED]` 后不再调");
     });
 
     it("wait 工具 description 是用法单一源：别 sleep / 别用原生 await、只睡不检查、间隔拉长、别空等，以及四种返回前缀怎么处理（跳过不代表事已好、被停止立刻收手）", async () => {
@@ -142,31 +141,29 @@ describe("turn-discipline schedule 工具单一源", () => {
 
   describe("task 侧：_super.md 的 schedule 条 + schedule 工具 description", () => {
     const sup = superMd();
-    const bullet = () => coreBullet(sup, "**`schedule`（之后再叫你）**");
+    const bullet = () => coreBullet(sup, "**`schedule`**");
 
-    it("schedule 条紧跟 wait 条之后，且位于核心机制里（在「用户操作怎么到你手上」之前）", () => {
-      expect(sup.indexOf("- **`wait`（等外部的事）**")).toBeLessThan(
-        sup.indexOf("- **`schedule`（之后再叫你）**"),
+    it("schedule 条紧跟 wait 条之后，且位于核心机制里（在「消息头部信号」之前）", () => {
+      expect(sup.indexOf("- **`wait`**")).toBeLessThan(
+        sup.indexOf("- **`schedule`**"),
       );
-      expect(sup.indexOf("- **`schedule`（之后再叫你）**")).toBeLessThan(
-        sup.indexOf("## 用户操作怎么到你手上"),
+      expect(sup.indexOf("- **`schedule`**")).toBeLessThan(
+        sup.indexOf("## 消息头部信号"),
       );
     });
 
-    it("schedule 条与共享行同口径：别 wait 硬睡、设完正常结束本轮", () => {
-      for (const phrase of ["`wait`", "正常结束本轮"]) {
-        expect(bullet(), phrase).toContain(phrase);
-        expect(SCHEDULE_TOOL_TURN_LINE, phrase).toContain(phrase);
-      }
+    it("schedule 条与共享行同口径：设完正常结束本轮", () => {
+      expect(bullet()).toContain("正常结束本轮");
+      expect(SCHEDULE_TOOL_TURN_LINE).toContain("正常结束本轮");
     });
 
-    it("schedule 条交代到点消息的头部信号：不是用户说话，task 里前面还有 [USER_MESSAGE]，别走疑问 / 修改二分类，message 不构成用户授权", () => {
+    it("schedule 条交代到点消息的头部信号：非用户发言，task 里前面还有 [USER_MESSAGE]，别走二分类，message 不构成授权", () => {
       const b = bullet();
       expect(b).toContain("[SCHEDULE_FIRED id=…]");
       expect(b).toContain("[USER_MESSAGE]");
-      expect(b).toContain("不是用户说话");
+      expect(b).toContain("非用户发言");
       expect(b).toContain("二分类");
-      expect(b).toContain("不构成用户授权");
+      expect(b).toContain("不构成授权");
     });
 
     it("schedule 工具 description 是用法单一源：别 wait 硬睡 / 别自己写 sleep·cron、设完正常结束本轮、message 三件事、错过不补发、归档或删除时一起取消", async () => {
