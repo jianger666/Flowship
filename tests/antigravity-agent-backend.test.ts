@@ -5,11 +5,13 @@ import type { ChildProcess, spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  buildAgyAcpArgs,
   buildAgyPromptArgs,
   buildAgyStreamArgs,
   createAntigravityAgent,
   extractAgyEffort,
   promptOnceAntigravity,
+  resolveAgyModelAndEffort,
   resumeAntigravityAgent,
   type AntigravityBackendDeps,
 } from "@/lib/server/antigravity-agent-backend";
@@ -57,19 +59,74 @@ const makeSpawnMock = (
     handler(cmd, args ?? []) as unknown as ChildProcess,
   ) as unknown as typeof spawn;
 
+/** 监听 FakeChildProcess.stdin 的 JSON-RPC 2.0 行并分发给回调 */
+const attachJsonRpcServer = (
+  child: FakeChildProcess,
+  onMsg: (msg: Record<string, unknown>) => void,
+): void => {
+  let buf = "";
+  child.stdin.on("data", (chunk: Buffer | string) => {
+    buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      onMsg(JSON.parse(t) as Record<string, unknown>);
+    }
+  });
+};
+
 describe("antigravity-agent-backend arg builders", () => {
-  it("extracts effort from model params", () => {
+  it("extracts effort from model params including Flowship thinking param and ignores default", () => {
     expect(
       extractAgyEffort([{ id: "reasoning_effort", value: "high" }]),
     ).toBe("high");
-    expect(
-      extractAgyEffort([{ id: "effort", value: "low" }]),
-    ).toBe("low");
+    expect(extractAgyEffort([{ id: "effort", value: "low" }])).toBe("low");
+    expect(extractAgyEffort([{ id: "thinking", value: "xhigh" }])).toBe("xhigh");
+    expect(extractAgyEffort([{ id: "thinking", value: "default" }])).toBeUndefined();
     expect(extractAgyEffort(undefined)).toBeUndefined();
     expect(extractAgyEffort([])).toBeUndefined();
   });
 
-  it("builds stream-json args with permission/sandbox, model, effort, and conversation", () => {
+  it("resolves both folded model+thinking params and legacy suffixed model slugs", () => {
+    expect(
+      resolveAgyModelAndEffort({
+        id: "gemini-4-neon",
+        params: [{ id: "thinking", value: "high" }],
+      }),
+    ).toEqual({
+      baseModelId: "gemini-4-neon",
+      rawModelId: "gemini-4-neon",
+      effort: "high",
+    });
+
+    expect(
+      resolveAgyModelAndEffort({
+        id: "gemini-4-neon-high",
+      }),
+    ).toEqual({
+      baseModelId: "gemini-4-neon",
+      rawModelId: "gemini-4-neon-high",
+      effort: "high",
+    });
+
+    expect(
+      resolveAgyModelAndEffort({
+        id: "gemini-4-neon",
+        params: [{ id: "thinking", value: "default" }],
+      }),
+    ).toEqual({
+      baseModelId: "gemini-4-neon",
+      rawModelId: "gemini-4-neon",
+      effort: undefined,
+    });
+  });
+
+  it("builds ACP and stream-json args with permission/sandbox, model, effort, and conversation", () => {
+    expect(buildAgyAcpArgs()).toEqual(["acp", "--dangerously-skip-permissions"]);
+    expect(buildAgyAcpArgs({ readOnly: true })).toEqual(["acp", "--sandbox"]);
+
     expect(
       buildAgyStreamArgs({
         model: { id: "gemini-2.5-pro", params: [{ id: "effort", value: "high" }] },
@@ -112,12 +169,356 @@ describe("antigravity-agent-backend arg builders", () => {
   });
 });
 
-describe("antigravity-agent-backend streaming & lifecycle", () => {
-  it("streams NDJSON events into SDKMessage and InteractionUpdate and binds agy: conversation id", async () => {
+describe("antigravity-agent-backend ACP real-time thinking & config", () => {
+  it("streams real-time agent_thought_chunk, tool calls, and agent_message_chunk over agy acp", async () => {
+    let spawnedArgs: string[] = [];
+    const child = new FakeChildProcess();
+    const receivedMethods: Array<{ method?: string; params?: Record<string, unknown> }> = [];
+    const permissionResponses: Array<Record<string, unknown>> = [];
+
+    attachJsonRpcServer(child, (msg) => {
+      if (msg.result && typeof msg.id === "number" && msg.id === 9001) {
+        permissionResponses.push(msg.result as Record<string, unknown>);
+        return;
+      }
+      const id = msg.id as number | undefined;
+      const method = msg.method as string | undefined;
+      const params = msg.params as Record<string, unknown> | undefined;
+      receivedMethods.push({ method, params });
+
+      if (method === "initialize") {
+        child.emitLine({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+      } else if (method === "session/new") {
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            sessionId: "acp_sess_42",
+            configOptions: [
+              {
+                id: "model",
+                category: "model",
+                options: [{ value: "gemini-4-neon" }],
+              },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                options: [
+                  { value: "low" },
+                  { value: "medium" },
+                  { value: "high" },
+                  { value: "extra" },
+                ],
+              },
+            ],
+          },
+        });
+      } else if (method === "session/set_config_option") {
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            configOptions: [
+              {
+                id: "thought_level",
+                category: "thought_level",
+                options: [
+                  { value: "low" },
+                  { value: "medium" },
+                  { value: "high" },
+                  { value: "extra" },
+                ],
+              },
+            ],
+          },
+        });
+      } else if (method === "session/prompt") {
+        // 1. 实时思考流
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_sess_42",
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "Let me inspect the repository first." },
+            },
+          },
+        });
+        // 2. 工具调用 + 权限询问
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_sess_42",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-acp-1",
+              title: "read_file",
+              status: "in_progress",
+              rawInput: { path: "README.md" },
+            },
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          id: 9001,
+          method: "session/request_permission",
+          params: {
+            sessionId: "acp_sess_42",
+            options: [
+              { optionId: "opt-allow", kind: "allow_once", name: "Allow" },
+              { optionId: "opt-deny", kind: "reject_once", name: "Deny" },
+            ],
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_sess_42",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-acp-1",
+              status: "completed",
+              rawOutput: "# Flowship",
+            },
+          },
+        });
+        // 3. 正文流
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_sess_42",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Done analyzing!" },
+            },
+          },
+        });
+        // 4. 回合结束
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: { stopReason: "end_turn" },
+        });
+      }
+    });
+
+    const deps: AntigravityBackendDeps = {
+      resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
+      spawnProcess: makeSpawnMock((_cmd, args) => {
+        spawnedArgs = [...args];
+        return child;
+      }),
+    };
+
+    const resolvedIds: string[] = [];
+    const agent = await createAntigravityAgent(
+      {
+        kind: "antigravity",
+        model: {
+          id: "gemini-4-neon",
+          params: [{ id: "thinking", value: "xhigh" }],
+        },
+        onAgentIdResolved: (id) => resolvedIds.push(id),
+      },
+      deps,
+    );
+
+    const deltas: Array<{ type: string; text?: string }> = [];
+    const run = await agent.send("Analyze README.md", {
+      onDelta: ({ update }) =>
+        deltas.push(update as unknown as { type: string; text?: string }),
+    });
+
+    const messages: Array<{
+      type: string;
+      text?: string;
+      status?: string;
+      message?: { content?: Array<{ type: string; text?: string }> };
+    }> = [];
+    for await (const msg of run.stream()) {
+      messages.push(
+        msg as unknown as {
+          type: string;
+          text?: string;
+          status?: string;
+          message?: { content?: Array<{ type: string; text?: string }> };
+        },
+      );
+    }
+
+    const res = await run.wait();
+    expect(res.status).toBe("finished");
+    expect(spawnedArgs).toEqual(["acp", "--dangerously-skip-permissions"]);
+    expect(agent.agentId).toBe("agy:acp_sess_42");
+    expect(resolvedIds).toEqual(["agy:acp_sess_42"]);
+
+    // 验证 model 与 thought_level（xhigh → extra 别名匹配）分离设置
+    expect(
+      receivedMethods.some(
+        (m) =>
+          m.method === "session/set_config_option" &&
+          m.params?.configId === "model" &&
+          m.params?.value === "gemini-4-neon",
+      ),
+    ).toBe(true);
+    expect(
+      receivedMethods.some(
+        (m) =>
+          m.method === "session/set_config_option" &&
+          m.params?.configId === "thought_level" &&
+          m.params?.value === "extra",
+      ),
+    ).toBe(true);
+
+    // 验证实时思考流与正文流
+    expect(messages).toContainEqual({
+      type: "thinking",
+      text: "Let me inspect the repository first.",
+    });
+    expect(deltas).toContainEqual({
+      type: "thinking-delta",
+      text: "Let me inspect the repository first.",
+    });
+    expect(
+      messages.some(
+        (m) =>
+          m.type === "assistant" &&
+          m.message?.content?.some((c) => c.text === "Done analyzing!"),
+      ),
+    ).toBe(true);
+    expect(messages.some((m) => m.type === "tool_call" && m.status === "completed")).toBe(
+      true,
+    );
+
+    // 验证权限请求自动选择 allow_once
+    expect(permissionResponses).toEqual([
+      { outcome: { outcome: "selected", optionId: "opt-allow" } },
+    ]);
+
+    agent.close();
+  });
+
+  it("resumes ACP session, suppresses session/load replay, and sends session/cancel on cancel()", async () => {
+    const child = new FakeChildProcess();
+    const notifications: Array<{ method?: string; params?: Record<string, unknown> }> = [];
+    let promptRpcId: number | undefined;
+
+    attachJsonRpcServer(child, (msg) => {
+      const id = msg.id as number | undefined;
+      const method = msg.method as string | undefined;
+      const params = msg.params as Record<string, unknown> | undefined;
+      if (id === undefined) {
+        notifications.push({ method, params });
+        if (method === "session/cancel" && promptRpcId !== undefined) {
+          child.emitLine({
+            jsonrpc: "2.0",
+            id: promptRpcId,
+            result: { stopReason: "cancelled" },
+          });
+        }
+        return;
+      }
+
+      if (method === "initialize") {
+        child.emitLine({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+      } else if (method === "session/resume") {
+        // 模拟不支持 session/resume，回落到 session/load
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: "Method not found" },
+        });
+      } else if (method === "session/load") {
+        // 回放的历史消息不应污染新回合
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "conv_saved_99",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "OLD_REPLAY_IGNORED" },
+            },
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: { sessionId: "conv_saved_99", configOptions: [] },
+        });
+      } else if (method === "session/set_config_option") {
+        child.emitLine({ jsonrpc: "2.0", id, result: { configOptions: [] } });
+      } else if (method === "session/prompt") {
+        promptRpcId = id;
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "conv_saved_99",
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "Thinking before cancel..." },
+            },
+          },
+        });
+      }
+    });
+
+    const deps: AntigravityBackendDeps = {
+      resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
+      spawnProcess: makeSpawnMock(() => child),
+      cancelGraceMs: 50,
+    };
+
+    const agent = await resumeAntigravityAgent(
+      "agy:conv_saved_99",
+      {
+        kind: "antigravity",
+        model: { id: "gemini-4-neon-high" },
+      },
+      deps,
+    );
+
+    const deltas: Array<{ type: string; text?: string }> = [];
+    const run = await agent.send("Continue task", {
+      onDelta: ({ update }) =>
+        deltas.push(update as unknown as { type: string; text?: string }),
+    });
+
+    // 等收到首条思考增量后取消
+    const iter = run.stream()[Symbol.asyncIterator]();
+    const first = await iter.next();
+    expect(first.value).toEqual({
+      type: "thinking",
+      text: "Thinking before cancel...",
+    });
+
+    await run.cancel();
+    const res = await run.wait();
+    expect(res.status).toBe("cancelled");
+    expect(
+      notifications.some(
+        (n) =>
+          n.method === "session/cancel" &&
+          n.params?.sessionId === "conv_saved_99",
+      ),
+    ).toBe(true);
+    expect(deltas.some((d) => d.text === "OLD_REPLAY_IGNORED")).toBe(false);
+    agent.close();
+  });
+});
+
+describe("antigravity-agent-backend stream-json fallback & lifecycle", () => {
+  it("streams NDJSON events (including thinking_delta) into SDKMessage and InteractionUpdate", async () => {
     let spawnedArgs: string[] = [];
     const child = new FakeChildProcess();
 
     const deps: AntigravityBackendDeps = {
+      transport: "stream-json",
       resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
       spawnProcess: makeSpawnMock((_cmd, args) => {
         spawnedArgs = [...args];
@@ -125,6 +526,13 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
           child.emitLine({
             event: "init",
             conversation_id: "conv_999",
+          });
+          child.emitLine({
+            event: "step_update",
+            step_update: {
+              step_type: "thinking",
+              text_delta: "Step-by-step reasoning",
+            },
           });
           child.emitLine({
             event: "step_update",
@@ -197,12 +605,14 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
 
     const messages: Array<{
       type: string;
+      text?: string;
       message?: { content?: Array<{ type: string; text?: string }> };
     }> = [];
     for await (const msg of run.stream()) {
       messages.push(
         msg as unknown as {
           type: string;
+          text?: string;
           message?: { content?: Array<{ type: string; text?: string }> };
         },
       );
@@ -214,6 +624,10 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
     expect(resolvedIds).toEqual(["agy:conv_999"]);
     expect(spawnedArgs).toContain("--model");
     expect(spawnedArgs).toContain("gemini-2.5-pro");
+    expect(messages).toContainEqual({
+      type: "thinking",
+      text: "Step-by-step reasoning",
+    });
     expect(messages.some((m) => m.type === "tool_call")).toBe(true);
     expect(
       messages.some(
@@ -235,6 +649,7 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
   it("rejects concurrent send() while a run is active and settles active run as cancelled on close()", async () => {
     const child = new FakeChildProcess();
     const deps: AntigravityBackendDeps = {
+      transport: "stream-json",
       resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
       spawnProcess: makeSpawnMock(() => child),
       cancelGraceMs: 20,
@@ -271,6 +686,7 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
     const child = new FakeChildProcess();
 
     const deps: AntigravityBackendDeps = {
+      transport: "stream-json",
       resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
       spawnProcess: makeSpawnMock((_cmd, args) => {
         spawnedArgs = [...args];
@@ -320,6 +736,7 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
   it("emits text-delta when CLI only returns result.response without streaming text_delta", async () => {
     const child = new FakeChildProcess();
     const deps: AntigravityBackendDeps = {
+      transport: "stream-json",
       resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
       spawnProcess: makeSpawnMock(() => {
         queueMicrotask(() => {
@@ -358,6 +775,7 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
     let spawnCount = 0;
 
     const deps: AntigravityBackendDeps = {
+      transport: "stream-json",
       resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
       spawnProcess: makeSpawnMock(() => {
         spawnCount += 1;
@@ -407,6 +825,7 @@ describe("antigravity-agent-backend streaming & lifecycle", () => {
       const proc = new FakeChildProcess();
       proc.autoCloseOnKill = false;
       const deps: AntigravityBackendDeps = {
+        transport: "stream-json",
         resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
         spawnProcess: makeSpawnMock(() => proc),
         cancelGraceMs: 15,

@@ -31,12 +31,16 @@ interface RequestBody {
  * 拉取 / 10 分钟内存缓存 / 超时都在 `@/lib/server/model-catalog`（子代理选模型共用）。
  */
 export const POST = async (req: Request) => {
-  let body: RequestBody;
+  let raw: unknown;
   try {
-    body = (await req.json()) as RequestBody;
+    raw = await req.json();
   } catch {
     return NextResponse.json({ error: "无效的请求体" }, { status: 400 });
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return NextResponse.json({ error: "请求体必须是 JSON 对象" }, { status: 400 });
+  }
+  const body = raw as RequestBody;
 
   let source: ModelCatalogSource;
   if (isAntigravityProvider(body.provider)) {

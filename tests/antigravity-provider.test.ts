@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -18,9 +19,15 @@ import {
   sessionMatchesProvider,
 } from "@/lib/agent-provider";
 import {
+  cancelAntigravityLogin,
   extractTrustedAntigravityAuthUrl,
+  getAntigravityCliStatus,
+  getAntigravityLoginState,
+  invalidateAntigravityStatusCache,
   isTrustedAntigravityAuthUrl,
+  isUnsupportedLoginSubcommandError,
   parseAgyModelsOutput,
+  startAntigravityLogin,
 } from "@/lib/server/antigravity-cli";
 import {
   ANTIGRAVITY_PROVIDER_ID,
@@ -263,5 +270,118 @@ describe("antigravity CLI parsers and auth URL guard", () => {
     );
     expect(routeSrc).not.toContain('searchParams.get("binaryPath")');
     expect(routeSrc).not.toContain("body.binaryPath");
+  });
+
+  it("detects unsupported legacy login subcommand errors from agy < 1.5.28", () => {
+    expect(
+      isUnsupportedLoginSubcommandError(
+        'Error: unexpected argument "login". | Prompts are read only from -p/--print',
+      ),
+    ).toBe(true);
+    expect(
+      isUnsupportedLoginSubcommandError("error: unknown subcommand 'login'"),
+    ).toBe(true);
+    expect(isUnsupportedLoginSubcommandError("not logged in")).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "falls back to agy models / agy acp --login on legacy CLI and reports early login crash",
+    async () => {
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "flowship-agy-legacy-"));
+      try {
+        const legacyBin = path.join(tmpDir, "agy-legacy");
+        writeFileSync(
+          legacyBin,
+          [
+            "#!/bin/sh",
+            'if [ "$1" = "--version" ]; then echo "agy 1.5.27"; exit 0; fi',
+            'if [ "$1" = "login" ]; then echo \'Error: unexpected argument "login".\' >&2; exit 2; fi',
+            'if [ "$1" = "models" ]; then echo "gemini-2.5-pro  Gemini 2.5 Pro"; exit 0; fi',
+            'if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then echo "Starting legacy ACP login..."; sleep 5; exit 0; fi',
+            "exit 1",
+          ].join("\n"),
+          "utf8",
+        );
+        chmodSync(legacyBin, 0o755);
+
+        invalidateAntigravityStatusCache();
+        const status = await getAntigravityCliStatus({
+          binaryPath: legacyBin,
+          force: true,
+        });
+        expect(status.installed).toBe(true);
+        expect(status.version).toBe("1.5.27");
+        expect(status.loggedIn).toBe(true);
+        expect(status.authDetail).toContain("agy update");
+
+        const started = await startAntigravityLogin({ binaryPath: legacyBin });
+        expect(started).toEqual({ ok: true });
+        expect(getAntigravityLoginState()?.running).toBe(true);
+        expect(getAntigravityLoginState()?.tail.join(" ")).toContain(
+          "Starting legacy ACP login...",
+        );
+        await cancelAntigravityLogin();
+
+        const brokenBin = path.join(tmpDir, "agy-broken");
+        writeFileSync(
+          brokenBin,
+          [
+            "#!/bin/sh",
+            'echo "fatal: broken auth backend" >&2',
+            "exit 2",
+          ].join("\n"),
+          "utf8",
+        );
+        chmodSync(brokenBin, 0o755);
+
+        const failed = await startAntigravityLogin({ binaryPath: brokenBin });
+        expect(failed.ok).toBe(false);
+        expect(failed.error).toContain("code=2");
+        expect(getAntigravityLoginState()?.running).toBe(false);
+      } finally {
+        await cancelAntigravityLogin();
+        invalidateAntigravityStatusCache();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("folds effort-suffixed agy models into a single model option with native thinking parameter", () => {
+    const parsed = parseAgyModelsOutput(
+      [
+        "gemini-4-neon-high         Gemini 4 Neon (High)",
+        "gemini-4-neon-xhigh        Gemini 4 Neon (XHigh)",
+        "gemini-4-neon-medium       Gemini 4 Neon (Medium)",
+        "gemini-4-neon-low          Gemini 4 Neon (Low)",
+        "gemini-4-carbon-medium     Gemini 4 Carbon (Medium)",
+        "gemini-4-carbon-high       Gemini 4 Carbon (High)",
+        "gemini-pro-orchestrator-neon   Orchestrator (Neon)",
+      ].join("\n"),
+    );
+
+    expect(parsed.map((m) => ({ id: m.id, displayName: m.displayName }))).toEqual([
+      { id: "gemini-4-neon", displayName: "Gemini 4 Neon" },
+      { id: "gemini-4-carbon", displayName: "Gemini 4 Carbon" },
+      { id: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)" },
+    ]);
+
+    const neonParam = parsed[0]?.parameters?.[0];
+    expect(neonParam?.id).toBe("thinking");
+    expect(neonParam?.values.map((v) => v.value)).toEqual([
+      "default",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+
+    const carbonParam = parsed[1]?.parameters?.[0];
+    expect(carbonParam?.values.map((v) => v.value)).toEqual([
+      "default",
+      "medium",
+      "high",
+    ]);
+
+    expect(parsed[2]?.parameters).toBeUndefined();
   });
 });

@@ -65,6 +65,7 @@ export function createPollingController(
   let disposed = false;
   let inFlight = false;
   let pausedForHidden = false;
+  let generation = 0;
 
   const isHidden = (): boolean =>
     pauseWhenHidden &&
@@ -78,33 +79,47 @@ export function createPollingController(
     }
   };
 
+  const safeOnError = (err: unknown): void => {
+    if (!onError) return;
+    try {
+      onError(err);
+    } catch {
+      /* 吞掉错误回调自身抛出的异常，避免产生 unhandled rejection */
+    }
+  };
+
   const invokeOnce = (): void => {
     if (disposed || !running || inFlight) {
       return;
     }
+    const runGen = generation;
     inFlight = true;
     try {
       const result = callback();
       if (result && typeof (result as PromiseLike<void>).then === "function") {
         void Promise.resolve(result)
           .catch((err) => {
-            onError?.(err);
+            safeOnError(err);
           })
           .finally(() => {
-            inFlight = false;
+            if (generation === runGen) {
+              inFlight = false;
+            }
           });
-      } else {
+      } else if (generation === runGen) {
         inFlight = false;
       }
     } catch (err) {
-      inFlight = false;
-      onError?.(err);
+      if (generation === runGen) {
+        inFlight = false;
+      }
+      safeOnError(err);
     }
   };
 
   const armTimer = (): void => {
     clearTimer();
-    if (disposed || !running || intervalMs <= 0) {
+    if (disposed || !running || !Number.isFinite(intervalMs) || intervalMs <= 0) {
       return;
     }
     timer = setInterval(() => {
@@ -158,7 +173,9 @@ export function createPollingController(
   };
 
   const stop = (): void => {
+    generation += 1;
     running = false;
+    inFlight = false;
     pausedForHidden = false;
     clearTimer();
     if (unsubscribeVisibility) {

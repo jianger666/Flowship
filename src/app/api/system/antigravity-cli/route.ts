@@ -50,12 +50,16 @@ interface PostBody {
 }
 
 export const POST = async (req: Request) => {
-  let body: PostBody;
+  let raw: unknown;
   try {
-    body = (await req.json()) as PostBody;
+    raw = await req.json();
   } catch {
     return errorResponse("body 不是合法 JSON");
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return errorResponse("body 必须是 JSON 对象");
+  }
+  const body = raw as PostBody;
 
   if (body.action === "install") {
     const started = startAntigravityInstall();

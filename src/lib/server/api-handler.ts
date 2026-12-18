@@ -23,7 +23,12 @@ const extractHttpStatus = (err: unknown): number | null => {
       : typeof e.status === "number"
         ? e.status
         : null;
-  if (candidate !== null && candidate >= 400 && candidate < 600) {
+  if (
+    candidate !== null &&
+    Number.isInteger(candidate) &&
+    candidate >= 400 &&
+    candidate < 600
+  ) {
     return candidate;
   }
   return null;
@@ -43,20 +48,24 @@ export const withApiErrorHandler = <TArgs extends unknown[]>(
       const tag = routeLabel ? `[api:${routeLabel}]` : "[api]";
       console.error(`${tag} unhandled error (${status}):`, message || err);
 
-      if (status >= 400 && status < 500 && message) {
-        return NextResponse.json({ error: message }, { status });
+      if (status >= 400 && status < 500) {
+        const code =
+          err &&
+          typeof err === "object" &&
+          typeof (err as HttpStatusError).code === "string" &&
+          (err as HttpStatusError).code!.length > 0
+            ? (err as HttpStatusError).code
+            : undefined;
+        return NextResponse.json(
+          {
+            error: message || "request_failed",
+            ...(code ? { code } : {}),
+          },
+          { status },
+        );
       }
-      const code =
-        err && typeof err === "object" && typeof (err as HttpStatusError).code === "string"
-          ? (err as HttpStatusError).code
-          : undefined;
-      return NextResponse.json(
-        {
-          error: status >= 500 ? "internal_error" : message || "request_failed",
-          ...(code ? { code } : {}),
-        },
-        { status },
-      );
+
+      return NextResponse.json({ error: "internal_error" }, { status });
     }
   };
 };

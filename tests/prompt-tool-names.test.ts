@@ -149,6 +149,8 @@ const NOT_TOOL_NAMES: Record<string, string> = {
   submit_ref: "browser_fill_form 工具的参数名（browser/tools.ts：「submit_ref 可选，全部成功才点」），不是工具",
   advance_failed: "事件 meta.subkind（advance-chain-runner.ts：自动推进失败时写进事件流的子类），不是工具",
   create_file: "Cursor SDK 内置的「写文件」类工具名（sdk-message-handler.ts 的 WRITE_TOOL_NAMES 白名单），不是 Flowship 注册的工具；_shared.md 还特意写明工具名「不带 `_file` 后缀」",
+  set_config_option: "Antigravity CLI ACP 协议 JSON-RPC 方法名（`session/set_config_option`，antigravity-agent-backend.ts），不是 Flowship 工具",
+  set_model: "Antigravity CLI ACP 协议 JSON-RPC 方法名（`session/set_model`，antigravity-agent-backend.ts），不是 Flowship 工具",
 };
 
 /** 一个 TS 源文件里全部字符串 / 模板字面量的文本与起始行号（`${}` 表达式不算；注释和标识符都不是字面量——注释里点名工具不算在教模型） */

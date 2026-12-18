@@ -159,17 +159,44 @@ const migrateLegacyRecord = async (
   }
 };
 
-const readRecord = async (serverName: string): Promise<OAuthRecord | null> => {
+type HashedReadResult =
+  | { status: "found"; record: OAuthRecord }
+  | { status: "mismatch" }
+  | { status: "missing" };
+
+const readHashedRecordOnly = async (
+  serverName: string,
+): Promise<HashedReadResult> => {
   try {
     const raw = await fs.readFile(recordFile(serverName), "utf-8");
     const rec = JSON.parse(raw) as OAuthRecord;
     // 身份强校验（CR-04）：记录不属于本 serverName（手动拷文件 / 极端碰撞）→ 拒用
-    if (rec.serverName !== serverName) return null;
-    return rec;
-  } catch {
-    // 新路径没有 → 尝试旧清洗规则文件的一次性迁移
-    return migrateLegacyRecord(serverName);
+    if (rec.serverName !== serverName) return { status: "mismatch" };
+    return { status: "found", record: rec };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { status: "missing" };
+    }
+    return { status: "mismatch" };
   }
+};
+
+/** 仅限已持有 withServerLock(serverName) 的调用方使用：新路径缺失时直接执行一次性旧文件迁移 */
+const readRecordLocked = async (
+  serverName: string,
+): Promise<OAuthRecord | null> => {
+  const res = await readHashedRecordOnly(serverName);
+  if (res.status === "found") return res.record;
+  if (res.status === "mismatch") return null;
+  return migrateLegacyRecord(serverName);
+};
+
+/** 锁外只读入口：新路径不存在时进入 withServerLock 复查后再迁移，避免并发迁移覆盖新写入的记录 */
+const readRecord = async (serverName: string): Promise<OAuthRecord | null> => {
+  const res = await readHashedRecordOnly(serverName);
+  if (res.status === "found") return res.record;
+  if (res.status === "mismatch") return null;
+  return withServerLock(serverName, () => readRecordLocked(serverName));
 };
 
 /** 原子写凭证文件（0600 + 目录 0700 + tmp/rename）——内部不加锁，由 withServerLock 罩 */
@@ -190,7 +217,10 @@ const patchRecord = async (
   patch: Partial<OAuthRecord>,
 ): Promise<void> =>
   withServerLock(serverName, async () => {
-    const cur = (await readRecord(serverName)) ?? { serverName, serverUrl };
+    const cur = (await readRecordLocked(serverName)) ?? {
+      serverName,
+      serverUrl,
+    };
     await writeRecord(serverName, { ...cur, ...patch });
   });
 
@@ -231,11 +261,15 @@ export const hardenMcpOAuthPerms = async (): Promise<void> => {
 class FileOAuthClientProvider implements OAuthClientProvider {
   // start 流程里 SDK 会调 redirectToAuthorization、把授权 URL 记这、start 同步读回返给前端
   lastAuthorizationUrl: string | undefined;
+  private readonly headless: boolean;
 
   constructor(
     private readonly serverName: string,
     private readonly serverUrl: string,
-  ) {}
+    opts: { headless?: boolean } = {},
+  ) {
+    this.headless = Boolean(opts.headless);
+  }
 
   get redirectUrl(): string {
     return getRedirectUri();
@@ -258,10 +292,13 @@ class FileOAuthClientProvider implements OAuthClientProvider {
     const s = Buffer.from(
       JSON.stringify({ s: this.serverName, n: nonce }),
     ).toString("base64url");
-    await patchRecord(this.serverName, this.serverUrl, {
-      state: s,
-      stateCreatedAt: Date.now(),
-    });
+    // headless 后台静默续期模式绝不改写落盘交互态，避免污染进行中的浏览器 OAuth 回调
+    if (!this.headless) {
+      await patchRecord(this.serverName, this.serverUrl, {
+        state: s,
+        stateCreatedAt: Date.now(),
+      });
+    }
     return s;
   }
 
@@ -286,12 +323,14 @@ class FileOAuthClientProvider implements OAuthClientProvider {
 
   async redirectToAuthorization(url: URL): Promise<void> {
     this.lastAuthorizationUrl = url.toString();
+    if (this.headless) return;
     await patchRecord(this.serverName, this.serverUrl, {
       authorizationUrl: url.toString(),
     });
   }
 
   async saveCodeVerifier(verifier: string): Promise<void> {
+    if (this.headless) return;
     await patchRecord(this.serverName, this.serverUrl, {
       codeVerifier: verifier,
     });
@@ -319,14 +358,24 @@ class FileOAuthClientProvider implements OAuthClientProvider {
   async invalidateCredentials(
     scope: "all" | "client" | "tokens" | "verifier" | "discovery",
   ): Promise<void> {
+    if (this.headless && scope === "verifier") return;
     // 与 patchRecord 同锁：避免 refresh/revoke 并发把读-改-写打穿
     await withServerLock(this.serverName, async () => {
-      const rec = await readRecord(this.serverName);
+      const rec = await readRecordLocked(this.serverName);
       if (!rec) return;
       if (scope === "all") {
         await writeRecord(this.serverName, {
           serverName: this.serverName,
           serverUrl: this.serverUrl,
+          // headless 模式下保留正在进行的浏览器授权态
+          ...(this.headless
+            ? {
+                state: rec.state,
+                stateCreatedAt: rec.stateCreatedAt,
+                codeVerifier: rec.codeVerifier,
+                authorizationUrl: rec.authorizationUrl,
+              }
+            : {}),
         });
         return;
       }
@@ -357,7 +406,7 @@ export const startMcpOAuth = async (
   // discovery 缓存（旧资源 / 授权服务器元数据）、tokens 都不能带到新地址：否则 auth() 会拿旧 client_id 去新授权服务器
   // 发起授权（invalid_client），或沿用旧 discovery 把授权流打到旧授权服务器。URL 没变（重新授权）才保留 client + discovery。
   await withServerLock(serverName, async () => {
-    const cur = await readRecord(serverName);
+    const cur = await readRecordLocked(serverName);
     const urlChanged =
       cur !== null &&
       normalizeServerUrl(cur.serverUrl) !== normalizeServerUrl(serverUrl);
@@ -410,7 +459,7 @@ export const completeMcpOAuth = async (
   // 在锁内原子校验并立即消费 state（含 TTL 校验），避免并发回调同时拿一次性 code 换 token 互相踩踏；
   // 切勿把 auth() 包进不可重入的 withServerLock（provider 内部 saveTokens/invalidateCredentials 也会取同一把锁）
   const serverUrl = await withServerLock(serverName, async () => {
-    const rec = await readRecord(serverName);
+    const rec = await readRecordLocked(serverName);
     if (!rec) {
       throw new Error(`[mcp-oauth] ${serverName} 无授权记录、请重新发起`);
     }
@@ -487,12 +536,13 @@ const getTokenStatus = async (serverName: string): Promise<TokenStatus> => {
 };
 
 // 本地 / 内网地址：本地 MCP 服务（如 figma desktop 的 127.0.0.1）不走 OAuth、不探测
-const isLocalUrl = (url: string): boolean => {
+export const isLocalUrl = (url: string): boolean => {
   try {
-    const h = new URL(url).hostname.replace(/^\[|\]$/g, "");
+    const h = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
     return (
       h === "localhost" ||
-      h === "127.0.0.1" ||
+      h.endsWith(".localhost") ||
+      /^127\.\d+\.\d+\.\d+$/.test(h) ||
       h === "0.0.0.0" ||
       h === "::1" ||
       h.endsWith(".local")
@@ -533,7 +583,9 @@ const probeOAuthRequired = async (
       redirect: "manual",
       signal: AbortSignal.timeout(5000),
     });
-    return res.status === 401;
+    const needsOAuth = res.status === 401;
+    await res.body?.cancel().catch(() => {});
+    return needsOAuth;
   } catch {
     return false;
   }
@@ -609,7 +661,9 @@ const resolveValidAccessToken = async (
 
   if (!rec.tokens.refresh_token) return null;
   try {
-    const provider = new FileOAuthClientProvider(serverName, serverUrl);
+    const provider = new FileOAuthClientProvider(serverName, serverUrl, {
+      headless: true,
+    });
     const result = await auth(provider, { serverUrl });
     if (result === "AUTHORIZED") {
       return (await readRecord(serverName))?.tokens?.access_token ?? null;

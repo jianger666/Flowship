@@ -202,6 +202,7 @@ export const AntigravitySection = ({
       const r = await callAction("login");
       if (!r.ok) {
         toast.error(`登录发起失败：${r.error}`);
+        void refresh();
         return;
       }
       toast.success("登录流程已启动，浏览器会自动打开授权页");

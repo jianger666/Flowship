@@ -76,7 +76,7 @@ export const cacheKeyOf = (source: ModelCatalogSource): string =>
   source.kind === "cursor"
     ? `cursor-v3:${source.apiKey}`
     : source.kind === "antigravity"
-      ? `antigravity-v1:${source.binaryPath ?? ""}`
+      ? `antigravity-v2:${source.binaryPath ?? ""}`
       : `custom-v5:${source.baseUrl}:${source.format}:${source.apiKey}`;
 
 /**
