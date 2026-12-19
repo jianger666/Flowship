@@ -297,7 +297,7 @@ export function createActivityLog({
           : 0;
         const summary = `滚动页面到约 ${Math.round(ratio * 100)}%`;
         const last = entries[entries.length - 1];
-        if (last && last.kind === "scroll" && last.actor === "user" && last.tabId === tabId) {
+        if (last && last.id > seenCursor && last.kind === "scroll" && last.actor === "user" && last.tabId === tabId) {
           last.ts = ts;
           last.summary = truncateSummary(summary);
           last.url = cleanUrl(url);
@@ -350,6 +350,7 @@ export function createActivityLog({
         const st = last ? mergeState.get(last.id) : undefined;
         if (
           last &&
+          last.id > seenCursor &&
           st &&
           last.kind === "type" &&
           last.actor === "user" &&

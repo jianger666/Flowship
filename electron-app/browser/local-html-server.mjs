@@ -211,22 +211,24 @@ const isWithin = (rel, path) => rel === "" || (rel !== ".." && !rel.startsWith(`
  * @param {{ path?: typeof nodePath, home?: string, tmp?: string, platform?: string }} [deps] home / tmp 也要是 realpath 之后的
  */
 export const isBroadRoot = (realDir, { path = nodePath, home = "", tmp = "", platform = process.platform } = {}) => {
-  const fold = (p) => (platform === "win32" ? p.toLowerCase() : p);
+  const fold = (p) => (platform === "win32" || platform === "darwin" ? p.toLowerCase() : p);
   const dir = fold(path.resolve(realDir));
   const fsRoot = fold(path.parse(dir).root);
   if (dir === fsRoot) return true;
   const fromRoot = path.relative(fsRoot, dir).split(path.sep).filter(Boolean);
   // 文件系统根的一级子目录：/tmp /Users /home /opt /etc /Volumes、C:\Users …
   if (fromRoot.length <= 1) return true;
+  // 任一祖先段以点开头（含家目录之外的 /tmp/work/.git、/opt/app/.ssh 等）一律降级单文件模式
+  if (fromRoot.some((s) => s.startsWith("."))) return true;
   if (SYSTEM_BROAD_DIRS.some((d) => fold(path.resolve(d)) === dir)) return true;
-  if (platform !== "win32" && SYSTEM_BROAD_SUBTREES.some((d) => isWithin(path.relative(d, dir), path))) return true;
+  if (platform !== "win32" && SYSTEM_BROAD_SUBTREES.some((d) => isWithin(path.relative(fold(path.resolve(d)), dir), path))) return true;
   if (tmp && dir === fold(path.resolve(tmp))) return true;
   // 其它用户的家目录：/Users/<name>、/home/<name>（C:\Users\<name>）
   if (fromRoot.length === 2 && (fromRoot[0] === fold("Users") || fromRoot[0] === "home")) return true;
   // 挂载点根（posix）
   if (platform !== "win32") {
     const [a, b] = fromRoot;
-    if ((a === "Volumes" || a === "mnt") && fromRoot.length === 2) return true;
+    if ((a === fold("Volumes") || a === "mnt") && fromRoot.length === 2) return true;
     if (a === "media" && fromRoot.length === 3) return true;
     if (a === "run" && b === "media" && fromRoot.length === 4) return true;
   }
@@ -376,11 +378,8 @@ export const parseRange = (header, size) => {
   return { start, end: Math.min(end, size - 1) };
 };
 
-/** `child` 是否在 `root` 之内（含自身）：按路径段比较，`/a/bc` 不算在 `/a/b` 里 */
-export const isInsideRoot = (root, child, path = nodePath) => {
-  const rel = path.relative(root, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-};
+/** `child` 是否在 `root` 之内（含自身）：按路径段比较，`/a/bc` 不算在 `/a/b` 里，`..foo` 类文件名算在内部 */
+export const isInsideRoot = (root, child, path = nodePath) => isWithin(path.relative(root, child), path);
 
 // ───────────────────────── `file://` 引用翻译（纯函数） ─────────────────────────
 

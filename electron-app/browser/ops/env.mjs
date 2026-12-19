@@ -226,6 +226,7 @@ export const createHandlers = (deps) => {
         const setFiles = async (backendNodeId, sessionId) => {
           // 校验发生在动作队列之前，到这里已隔了 ref 解析 / 点击 / 等文件选择框（最长数秒）：交给页面前再核对一遍
           await recheck(taskId, files);
+          ctx.check?.();
           try {
             await tab.send("DOM.setFileInputFiles", { files: paths, backendNodeId }, sessionId, 10_000);
           } catch (err) {
@@ -255,6 +256,7 @@ export const createHandlers = (deps) => {
             await tab.withAiInput(() => clickAt(tab, loc.point));
             await tab.setAI(true);
             const chooser = await watch.promise;
+            ctx.check?.();
             if (chooser.params.mode === "selectSingle" && files.length > 1) throw tooMany("该文件选择框");
             if (typeof chooser.params.backendNodeId !== "number") {
               throw new BrowserError("INTERNAL", "文件选择框没有关联到输入框，无法上传。请改为 browser_snapshot 找到 type=file 的输入框直接上传");

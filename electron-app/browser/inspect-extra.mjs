@@ -244,6 +244,7 @@ export const buildAxeRunSource = (o = {}) => {
       })
     };
   });
+  run.catch(function () {});
   return Promise.race([run, timeout]).then(function (v) { clearTimeout(timer); return v; }, function (e) { clearTimeout(timer); return { error: String((e && e.message) || e).slice(0, 200) }; });
 }`;
 };
@@ -339,12 +340,13 @@ export const getSheetCollector = (tab) =>
     };
   });
 
-/** 在隔离世界里创建 / 复用指定名字的 world，返回 contextId */
-export const isolatedContextFor = async (tab, worldName) => {
-  let frameId = tab.mainFrameId;
-  if (!frameId) frameId = (await tab.send("Page.getFrameTree", {}))?.frameTree?.frame?.id;
-  if (!frameId) throw new BrowserError("INTERNAL", "找不到页面的主 frame");
-  const r = await tab.send("Page.createIsolatedWorld", { frameId, worldName });
+/** 在隔离世界里创建 / 复用指定名字的 world，返回 contextId（OOPIF 子会话传 sessionId） */
+export const isolatedContextFor = async (tab, worldName, sessionId = null) => {
+  const sid = sessionId ?? null;
+  let frameId = sid ? null : tab.mainFrameId;
+  if (!frameId) frameId = (await tab.send("Page.getFrameTree", {}, sid))?.frameTree?.frame?.id;
+  if (!frameId) throw new BrowserError("INTERNAL", sid ? "找不到子会话的根 frame" : "找不到页面的主 frame");
+  const r = await tab.send("Page.createIsolatedWorld", { frameId, worldName }, sid);
   if (typeof r?.executionContextId !== "number") throw new BrowserError("INTERNAL", "创建隔离世界失败");
   return r.executionContextId;
 };
@@ -366,18 +368,19 @@ const releaseQuiet = (tab, objectId, sessionId) => {
 
 /** 在隔离世界里对元素执行探针函数，返回布尔（失败 → 按敏感处理） */
 const probeSecret = async (tab, entry) => {
+  const sid = entry.sessionId ?? null;
   let objectId;
   try {
-    const contextId = await isolatedContextFor(tab, AXE_WORLD_NAME);
-    const resolved = await tab.send("DOM.resolveNode", { backendNodeId: entry.backendNodeId, executionContextId: contextId }, entry.sessionId ?? null);
+    const contextId = await isolatedContextFor(tab, AXE_WORLD_NAME, sid);
+    const resolved = await tab.send("DOM.resolveNode", { backendNodeId: entry.backendNodeId, executionContextId: contextId }, sid);
     objectId = resolved?.object?.objectId;
     if (!objectId) return true;
-    const r = await tab.send("Runtime.callFunctionOn", { objectId, functionDeclaration: SECRET_OR_HIDDEN_PROBE_SOURCE, returnByValue: true, silent: true }, entry.sessionId ?? null);
+    const r = await tab.send("Runtime.callFunctionOn", { objectId, functionDeclaration: SECRET_OR_HIDDEN_PROBE_SOURCE, returnByValue: true, silent: true }, sid);
     return r?.result?.value !== false;
   } catch {
     return true;
   } finally {
-    releaseQuiet(tab, objectId, entry.sessionId);
+    releaseQuiet(tab, objectId, sid);
   }
 };
 

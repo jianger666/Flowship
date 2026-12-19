@@ -21,6 +21,36 @@ const json = (body: unknown, status = 200) =>
 /** 请求体上限：内容上限的几倍（JSON 转义 / 多字节），超出直接拒绝，不去解析 */
 const MAX_BODY_BYTES = MAX_EDIT_BYTES * 8;
 
+const readBodyTextCapped = async (
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false }> => {
+  if (!req.body) {
+    const text = await req.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) return { ok: false };
+    return { ok: true, text };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { ok: true, text: Buffer.concat(chunks, total).toString("utf8") };
+};
+
 export const POST = async (req: Request) => {
   // 只收 application/json：跨站 <form> 能发的 text/plain 不会被当成写文件请求（再叠加 middleware 的跨站拦截）
   if (!(req.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) {
@@ -33,7 +63,15 @@ export const POST = async (req: Request) => {
 
   let body: Record<string, unknown>;
   try {
-    body = (await req.json()) as Record<string, unknown>;
+    const raw = await readBodyTextCapped(req, MAX_BODY_BYTES);
+    if (!raw.ok) {
+      return json({ error: "请求体过大", code: "too_large" }, 413);
+    }
+    const parsed = JSON.parse(raw.text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return json({ error: "body 不是合法 JSON", code: "invalid" }, 400);
+    }
+    body = parsed as Record<string, unknown>;
   } catch {
     return json({ error: "body 不是合法 JSON", code: "invalid" }, 400);
   }
@@ -44,7 +82,7 @@ export const POST = async (req: Request) => {
       content: body.content as string,
       eol: body.eol as "lf" | "crlf",
       bom: body.bom === true,
-      expectedMtimeMs: Number(body.expectedMtimeMs),
+      expectedMtimeMs: typeof body.expectedMtimeMs === "number" ? body.expectedMtimeMs : NaN,
       force: body.force === true,
     });
     return json({ ok: true, ...result });

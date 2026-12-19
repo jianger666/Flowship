@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld("__appUpdater", {
    * @param {(state: { phase: string, version: string|null, percent: number, error: string|null }) => void} callback
    */
   onState: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, state) => callback(state);
     ipcRenderer.on("update-state", listener);
     return () => ipcRenderer.removeListener("update-state", listener);
@@ -51,6 +52,7 @@ contextBridge.exposeInMainWorld("__notify", {
    * @param {(target: string) => void} callback
    */
   onTargetClick: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, target) => callback(target);
     ipcRenderer.on("notify-target-click", listener);
     return () => ipcRenderer.removeListener("notify-target-click", listener);
@@ -60,6 +62,7 @@ contextBridge.exposeInMainWorld("__notify", {
    * @param {(taskId: string) => void} callback
    */
   onNotifyClick: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, taskId) => callback(taskId);
     ipcRenderer.on("task-notify-click", listener);
     return () => ipcRenderer.removeListener("task-notify-click", listener);
@@ -75,7 +78,13 @@ const __deepLinkSubs = new Set();
 ipcRenderer.on("deep-link", (_event, payload) => {
   if (__deepLinkSubs.size > 0) {
     __deepLinkBuffered = null;
-    for (const cb of __deepLinkSubs) cb(payload);
+    for (const cb of [...__deepLinkSubs]) {
+      try {
+        cb(payload);
+      } catch {
+        /* 隔离单个订阅者异常，避免阻断后续订阅者 */
+      }
+    }
   } else {
     __deepLinkBuffered = payload;
   }
@@ -86,11 +95,34 @@ contextBridge.exposeInMainWorld("__deepLink", {
    * @param {(payload: { taskId: string }) => void} callback
    */
   onDeepLink: (callback) => {
+    if (typeof callback !== "function") return () => {};
     __deepLinkSubs.add(callback);
     if (__deepLinkBuffered?.taskId) {
       const p = __deepLinkBuffered;
       __deepLinkBuffered = null;
-      queueMicrotask(() => callback(p));
+      queueMicrotask(() => {
+        if (!__deepLinkSubs.has(callback)) {
+          if (__deepLinkBuffered === null) {
+            if (__deepLinkSubs.size > 0) {
+              for (const cb of [...__deepLinkSubs]) {
+                try {
+                  cb(p);
+                } catch {
+                  /* 隔离单个订阅者异常 */
+                }
+              }
+            } else {
+              __deepLinkBuffered = p;
+            }
+          }
+          return;
+        }
+        try {
+          callback(p);
+        } catch {
+          /* 隔离订阅者异常 */
+        }
+      });
     }
     return () => __deepLinkSubs.delete(callback);
   },
@@ -104,6 +136,7 @@ contextBridge.exposeInMainWorld("__closeConfirm", {
    * @param {(payload: { appName: string }) => void} callback
    */
   onRequest: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("app-close-confirm", listener);
     return () => ipcRenderer.removeListener("app-close-confirm", listener);
@@ -196,6 +229,7 @@ contextBridge.exposeInMainWorld("__browser", {
    * @param {(taskId: string, state: object) => void} callback
    */
   onState: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, taskId, state) => callback(taskId, state);
     ipcRenderer.on("browser:state", listener);
     return () => ipcRenderer.removeListener("browser:state", listener);
@@ -205,6 +239,7 @@ contextBridge.exposeInMainWorld("__browser", {
    * @param {(taskId: string, picked: object) => void} callback
    */
   onPicked: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, taskId, picked) => callback(taskId, picked);
     ipcRenderer.on("browser:picked", listener);
     return () => ipcRenderer.removeListener("browser:picked", listener);
@@ -219,12 +254,14 @@ contextBridge.exposeInMainWorld("__browser", {
   stopFind: (taskId) => ipcRenderer.send("browser:stopFind", taskId),
   /** 订阅查找进度 { taskId, activeMatchOrdinal, matches }。返回取消订阅函数 */
   onFound: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, found) => callback(found);
     ipcRenderer.on("browser:found", listener);
     return () => ipcRenderer.removeListener("browser:found", listener);
   },
   /** 订阅「页面持有焦点时按了 Cmd/Ctrl+F」→ 面板该打开查找条了。返回取消订阅函数 */
   onFindRequested: (callback) => {
+    if (typeof callback !== "function") return () => {};
     const listener = (_event, taskId) => callback(taskId);
     ipcRenderer.on("browser:findRequested", listener);
     return () => ipcRenderer.removeListener("browser:findRequested", listener);

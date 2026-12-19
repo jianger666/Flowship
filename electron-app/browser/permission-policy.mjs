@@ -182,6 +182,9 @@ export const originOf = (value) => {
   }
 };
 
+const NON_HTTP_SCHEME_RE =
+  /^(?:javascript|file|data|blob|about|chrome|mailto|tel|vbscript|filesystem|ws|wss|ftp|view-source|edge|opera|brave|devtools):/i;
+
 /** 入参里的 origin（AI 可能写成 `example.com` / `localhost:3000`）：先按原样，不成再按 https 补协议；仍不行返回 null */
 export const parseOriginArg = (value) => {
   if (typeof value !== "string") return null;
@@ -189,6 +192,7 @@ export const parseOriginArg = (value) => {
   if (raw === "") return null;
   const direct = originOf(raw);
   if (direct) return direct;
+  if (NON_HTTP_SCHEME_RE.test(raw)) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[^/]+:\d+(\/|$)/.test(raw)) return null; // 明确写了别的协议（file: / javascript: …）：不替它补
   return originOf(`https://${raw}`);
 };
@@ -212,9 +216,9 @@ export const createPermissionGrants = ({ now = Date.now, max = MAX_GRANT_ENTRIES
   const put = (origin, permission, decision, source) => {
     if (typeof origin !== "string" || typeof permission !== "string") return false;
     let m = byOrigin.get(origin);
-    if (!m) byOrigin.set(origin, (m = new Map()));
-    if (!m.has(permission)) {
+    if (!m?.has(permission)) {
       if (count >= max) return false;
+      if (!m) byOrigin.set(origin, (m = new Map()));
       count += 1;
     }
     m.set(permission, { decision, source: source === "ai" ? "ai" : "user", at: now() });

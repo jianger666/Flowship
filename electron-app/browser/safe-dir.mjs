@@ -47,9 +47,14 @@ const assertRealDir = (fs, p, label, { isRoot }) => {
  */
 export const ensureSafeDir = (dir, { fs = nodeFs, root, label = "目录", create = true, createRoot = true } = {}) => {
   if (typeof dir !== "string" || dir === "") throw new Error(`${label} 路径为空`);
+  const fold = (p) => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
   const resolved = nodePath.resolve(dir);
   const rootR = nodePath.resolve(root ?? nodePath.dirname(resolved));
-  if (resolved !== rootR && !resolved.startsWith(rootR + nodePath.sep)) throw new Error(`${label} 不在任务目录之下，拒绝使用`);
+  const relCheck = nodePath.relative(fold(rootR), fold(resolved));
+  const inside =
+    relCheck === "" ||
+    (relCheck !== ".." && !relCheck.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(relCheck));
+  if (!inside) throw new Error(`${label} 不在任务目录之下，拒绝使用`);
 
   try {
     fs.lstatSync(rootR);
@@ -59,9 +64,10 @@ export const ensureSafeDir = (dir, { fs = nodeFs, root, label = "目录", create
   }
   assertRealDir(fs, rootR, "任务目录", { isRoot: true });
 
-  const rel = nodePath.relative(rootR, resolved);
+  const subDepth = relCheck === "" ? 0 : relCheck.split(nodePath.sep).filter(Boolean).length;
+  const parts = subDepth === 0 ? [] : resolved.split(nodePath.sep).filter(Boolean).slice(-subDepth);
   let cur = rootR;
-  for (const part of rel === "" ? [] : rel.split(nodePath.sep)) {
+  for (const part of parts) {
     cur = nodePath.join(cur, part);
     try {
       fs.lstatSync(cur);

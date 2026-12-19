@@ -160,6 +160,13 @@ const CODES_WITH_LOG_DETAIL = new Set([
 const BUSY_TEXT = "正在处理上一次安装 / 卸载请求，请稍等它结束";
 const NOT_WINDOWS_TEXT = "当前系统不需要安装解锁组件";
 
+/** 合法本地 Windows 系统目录（拒绝 UNC、相对路径、目录穿越或任意用户目录） */
+const SAFE_SYSTEM_ROOT_RE = /^[A-Za-z]:\\Windows$/i;
+const resolveSafeSystemRoot = (env) => {
+  const raw = typeof env?.SystemRoot === "string" ? env.SystemRoot.trim().replace(/\\+$/, "") : "";
+  return SAFE_SYSTEM_ROOT_RE.test(raw) ? raw : "C:\\Windows";
+};
+
 /**
  * @param {{
  *   platform?: string,
@@ -191,7 +198,7 @@ export const createHelperInstaller = (deps) => {
   } = deps;
   const timeouts = { admin: ADMIN_TIMEOUT_MS, sid: SID_TIMEOUT_MS, ready: READY_TIMEOUT_MS, ...(deps.timeouts ?? {}) };
   const paths = helperPaths(env);
-  const powershellExe = nodePath.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const powershellExe = nodePath.win32.join(resolveSafeSystemRoot(env), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   let busy = false;
 
   /**

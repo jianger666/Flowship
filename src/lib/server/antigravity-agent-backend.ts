@@ -32,10 +32,18 @@ import { isDefaultThinkingValue } from "@/lib/custom-effort";
 
 import { resolveAgyBinary, splitAgyEffortSlug } from "./antigravity-cli";
 import {
+  buildAcpMcpServers,
+  startFlowshipMcpBridge,
+  stripFlowshipMcpToolPrefix,
+  type FlowshipMcpBridgeHandle,
+  type FlowshipMcpBridgeOptions,
+} from "./antigravity-mcp-bridge";
+import {
   stripHostInjectedEnv,
   stripHostInjectedEnvAndGitToken,
 } from "./host-env";
 import { CANCEL_WAIT_GRACE_MS } from "./run-wait";
+import { interruptWaits } from "./session-wait";
 
 const defaultExecFileAsync = promisify(execFile);
 
@@ -46,6 +54,12 @@ export interface AntigravityAgentInput {
   binaryPath?: string;
   model?: { id: string; params?: Array<{ id: string; value: string }> };
   local?: { cwd?: string; settingSources?: unknown; customTools?: unknown };
+  /** Flowship 解析后的用户 MCP 服务器配置（Record<string, McpServerConfig>） */
+  mcpServers?: unknown;
+  /** 会话身份；有值且非只读时，启动本地 Loopback MCP 桥暴露 Flowship 全部自有工具 */
+  callerToken?: string;
+  /** 只挂这些名字的 Flowship 系统工具（不传 = 全挂） */
+  systemToolNames?: readonly string[];
   readOnly?: boolean;
   omitGitToken?: boolean;
   taskId?: string;
@@ -69,6 +83,8 @@ export interface AntigravityBackendDeps {
   cancelGraceMs?: number;
   /** 指定传输模式（默认 `"acp"`，支持原生实时思考流；旧版 CLI 自动回退 `"stream-json"`） */
   transport?: AntigravityTransport;
+  /** 测试注入自定义 Flowship MCP 桥接启动器 */
+  startMcpBridge?: (opts: FlowshipMcpBridgeOptions) => Promise<FlowshipMcpBridgeHandle>;
 }
 
 type SendOptions = {
@@ -129,6 +145,7 @@ export interface AcpSessionUpdatePayload {
   name?: string;
   kind?: string;
   status?: string;
+  locations?: Array<{ path?: string; line?: number }>;
   rawInput?: unknown;
   input?: unknown;
   rawOutput?: unknown;
@@ -318,6 +335,324 @@ const extractAcpContentText = (content: unknown): string => {
   return "";
 };
 
+const ACP_TOOL_IDENTIFIER_MAP: Record<string, string> = {
+  bash: "shell",
+  shell: "shell",
+  sh: "shell",
+  exec: "shell",
+  execute: "shell",
+  execute_command: "shell",
+  run_command: "shell",
+  run_shell_command: "shell",
+  terminal: "shell",
+  read: "read",
+  read_file: "read",
+  readfile: "read",
+  view_file: "read",
+  view_file_outline: "read",
+  view_code_item: "read",
+  edit: "edit",
+  edit_file: "edit",
+  editfile: "edit",
+  replace_file_content: "edit",
+  multi_replace_file_content: "edit",
+  patch: "edit",
+  apply_patch: "edit",
+  str_replace: "edit",
+  str_replace_editor: "edit",
+  write: "write",
+  write_file: "write",
+  writefile: "write",
+  write_to_file: "write",
+  create_file: "write",
+  delete: "delete",
+  delete_file: "delete",
+  remove_file: "delete",
+  grep: "grep",
+  grep_search: "grep",
+  ripgrep: "grep",
+  search_files: "grep",
+  codebase_search: "grep",
+  glob: "glob",
+  find_by_name: "glob",
+  find_files: "glob",
+  file_search: "glob",
+  list_dir: "list_dir",
+  listdir: "list_dir",
+  ls: "list_dir",
+  list_directory: "list_dir",
+  list_files: "list_dir",
+  web_search: "web_search",
+  search_web: "web_search",
+  google_search: "web_search",
+  web_fetch: "web_fetch",
+  read_url_content: "web_fetch",
+  fetch_url: "web_fetch",
+  fetch: "web_fetch",
+  todo_write: "todo_write",
+  write_todos: "todo_write",
+  update_todos: "todo_write",
+};
+
+const mapKnownAcpToolIdentifier = (raw: string | undefined): string | undefined => {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return undefined;
+  const mapped = ACP_TOOL_IDENTIFIER_MAP[trimmed.toLowerCase()];
+  if (mapped) return mapped;
+  if (/^[\w.:-]+$/.test(trimmed)) return trimmed;
+  return undefined;
+};
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+const pickNonEmptyString = (
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined => {
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return undefined;
+};
+
+/**
+ * 把 ACP `tool_call` / `tool_call_update` 归一化成 Flowship `tool-display.ts` 认识的标准工具名。
+ * 绝不把人类可读的 `update.title`（例如 `File src/...` 或原始 shell 命令）当成工具名，
+ * 避免破坏 `读取了 N 个文件` 分组、`$ <cmd>` 摘要、IDE 路径跳转与底部状态文案。
+ */
+export const normalizeAcpToolName = (
+  update: AcpSessionUpdatePayload,
+  existingName?: string,
+): string => {
+  const flowshipFromName = stripFlowshipMcpToolPrefix(update.name);
+  if (flowshipFromName) return flowshipFromName;
+
+  const fromName = mapKnownAcpToolIdentifier(update.name);
+  if (fromName) return fromName;
+
+  const kind = (update.kind ?? "").trim().toLowerCase();
+  const title = typeof update.title === "string" ? update.title.trim() : "";
+  const titleLower = title.toLowerCase();
+
+  const flowshipFromTitle = stripFlowshipMcpToolPrefix(title);
+  if (flowshipFromTitle) return flowshipFromTitle;
+
+  // 已缓存精确工具名（如 submit_work / browser_* / ask_user / wait）时，不被后续 update 的泛化 kind 覆盖
+  if (existingName && existingName !== "tool") return existingName;
+
+  if (kind === "execute") return "shell";
+  if (kind === "read") return "read";
+  if (kind === "edit" || kind === "move") {
+    if (/^(?:write|create)\b/i.test(title)) return "write";
+    return "edit";
+  }
+  if (kind === "delete") return "delete";
+  if (kind === "fetch") return "web_fetch";
+  if (kind === "think") return "think";
+  if (kind === "search") {
+    if (titleLower.includes("web")) return "web_search";
+    if (/^(?:list|ls|dir)\b/i.test(title)) return "list_dir";
+    if (/^(?:glob|find)\b/i.test(title)) return "glob";
+    return "grep";
+  }
+
+  const fromTitleId = mapKnownAcpToolIdentifier(title);
+  if (fromTitleId) return fromTitleId;
+
+  if (/^(?:file|read|view)\s+/i.test(title)) return "read";
+  if (/^(?:edit|modify|patch|update)\s+/i.test(title)) return "edit";
+  if (/^(?:write|create)\s+/i.test(title)) return "write";
+  if (/^(?:delete|remove)\s+/i.test(title)) return "delete";
+
+  if (
+    isPlainRecord(update.rawInput) &&
+    pickNonEmptyString(update.rawInput, ["command", "cmd", "CommandLine"])
+  ) {
+    return "shell";
+  }
+
+  if (existingName && existingName !== "tool") return existingName;
+  return "tool";
+};
+
+/**
+ * 把 ACP `rawInput` / `locations` / `title` 补齐成 Flowship 认识的标准 args 字段
+ * （`command` / `path` / `pattern` / `query` / `url`），供 `tool-display.ts` 渲染摘要与链接。
+ */
+export const normalizeAcpToolArgs = (
+  toolName: string,
+  update: AcpSessionUpdatePayload,
+  existingArgs?: unknown,
+): unknown => {
+  const incoming =
+    update.rawInput !== undefined
+      ? update.rawInput
+      : update.input !== undefined
+        ? update.input
+        : undefined;
+
+  if (
+    incoming !== undefined &&
+    !isPlainRecord(incoming) &&
+    !isPlainRecord(existingArgs)
+  ) {
+    return incoming;
+  }
+
+  const args: Record<string, unknown> = {
+    ...(isPlainRecord(existingArgs) ? existingArgs : {}),
+    ...(isPlainRecord(incoming) ? incoming : {}),
+  };
+
+  const title = typeof update.title === "string" ? update.title.trim() : "";
+  const firstLocationPath = Array.isArray(update.locations)
+    ? update.locations.find(
+        (loc) => typeof loc?.path === "string" && loc.path.trim().length > 0,
+      )?.path?.trim()
+    : undefined;
+
+  if (!pickNonEmptyString(args, ["command", "cmd"])) {
+    const altCmd = pickNonEmptyString(args, ["CommandLine", "commandLine"]);
+    if (altCmd) args.command = altCmd;
+  }
+  if (!pickNonEmptyString(args, ["path", "file_path", "filePath", "target_file"])) {
+    const altPath = pickNonEmptyString(args, [
+      "AbsolutePath",
+      "TargetFile",
+      "SearchPath",
+      "DirectoryPath",
+    ]);
+    if (altPath) args.path = altPath;
+  }
+  if (!pickNonEmptyString(args, ["pattern", "regex", "query"])) {
+    const altPattern = pickNonEmptyString(args, ["Pattern", "Query"]);
+    if (altPattern) args.pattern = altPattern;
+  }
+  if (!pickNonEmptyString(args, ["url"])) {
+    const altUrl = pickNonEmptyString(args, ["Url", "URL"]);
+    if (altUrl) args.url = altUrl;
+  }
+
+  if (toolName === "shell") {
+    if (
+      !pickNonEmptyString(args, ["command", "cmd"]) &&
+      title &&
+      !(title.toLowerCase() in ACP_TOOL_IDENTIFIER_MAP)
+    ) {
+      args.command = title;
+    }
+  } else if (
+    toolName === "read" ||
+    toolName === "edit" ||
+    toolName === "write" ||
+    toolName === "delete"
+  ) {
+    if (
+      !pickNonEmptyString(args, [
+        "path",
+        "file_path",
+        "filePath",
+        "target_file",
+      ])
+    ) {
+      const stripped = title.match(
+        /^(?:file|read|view|edit|modify|patch|write|create|delete|remove)\s+(.+)$/i,
+      )?.[1]?.trim();
+      const pathVal = firstLocationPath || stripped;
+      if (pathVal) args.path = pathVal;
+    }
+  } else if (
+    toolName === "grep" ||
+    toolName === "glob" ||
+    toolName === "list_dir"
+  ) {
+    if (!pickNonEmptyString(args, ["path"]) && firstLocationPath) {
+      args.path = firstLocationPath;
+    }
+    if (
+      toolName === "grep" &&
+      !pickNonEmptyString(args, ["pattern", "regex", "query"]) &&
+      title &&
+      !(title.toLowerCase() in ACP_TOOL_IDENTIFIER_MAP)
+    ) {
+      args.pattern = title.replace(/^(?:search|grep|find)\s+/i, "").trim();
+    } else if (
+      toolName === "glob" &&
+      !pickNonEmptyString(args, ["globPattern", "glob_pattern", "pattern", "path"]) &&
+      title &&
+      !(title.toLowerCase() in ACP_TOOL_IDENTIFIER_MAP)
+    ) {
+      args.pattern = title.replace(/^(?:glob|find)\s+/i, "").trim();
+    } else if (
+      toolName === "list_dir" &&
+      !pickNonEmptyString(args, ["path"]) &&
+      title &&
+      !(title.toLowerCase() in ACP_TOOL_IDENTIFIER_MAP)
+    ) {
+      args.path = title.replace(/^(?:list|ls|dir|directory)\s+/i, "").trim();
+    }
+  } else if (toolName === "web_fetch") {
+    if (!pickNonEmptyString(args, ["url"]) && /^https?:\/\//i.test(title)) {
+      args.url = title;
+    }
+  } else if (toolName === "web_search") {
+    if (
+      !pickNonEmptyString(args, ["query"]) &&
+      title &&
+      !(title.toLowerCase() in ACP_TOOL_IDENTIFIER_MAP)
+    ) {
+      args.query = title.replace(/^(?:web\s+search|search)\s+/i, "").trim();
+    }
+  }
+
+  return args;
+};
+
+/**
+ * 解包 ACP 工具返回：`agy acp` 常把 shell/read 输出包在 `{ output: "..." }` 或
+ * `{ stdout, stderr }` 里；解成纯文本，避免落盘与摘要行出现原始 JSON `{"output":"..."}`。
+ */
+export const extractAcpToolOutput = (
+  update: AcpSessionUpdatePayload,
+): unknown => {
+  const raw = update.rawOutput;
+  if (typeof raw === "string") return raw;
+  if (isPlainRecord(raw)) {
+    if (typeof raw.output === "string") return raw.output;
+    const stdout = typeof raw.stdout === "string" ? raw.stdout : "";
+    const stderr = typeof raw.stderr === "string" ? raw.stderr : "";
+    if (stdout || stderr) {
+      return [stdout, stderr].filter(Boolean).join("\n");
+    }
+    if (typeof raw.text === "string") return raw.text;
+    if (raw.content !== undefined) {
+      const nested = extractAcpContentText(raw.content);
+      if (nested) return nested;
+    }
+    if (typeof raw.error === "string") return raw.error;
+  } else if (Array.isArray(raw)) {
+    const text = extractAcpContentText(raw);
+    if (text) return text;
+  }
+
+  const contentText = extractAcpContentText(update.content);
+  if (contentText) return contentText;
+  return raw ?? "";
+};
+
+const hasAcpToolErrorPayload = (update: AcpSessionUpdatePayload): boolean => {
+  if (isPlainRecord(update.rawOutput) && update.rawOutput.isError === true) {
+    return true;
+  }
+  if (isPlainRecord(update.content) && update.content.isError === true) {
+    return true;
+  }
+  return false;
+};
+
 const flattenConfigOptionValues = (opt: AcpConfigOption): string[] => {
   const out: string[] = [];
   if (!Array.isArray(opt.options)) return out;
@@ -406,6 +741,7 @@ export class AgyRunAdapter {
   private buffer: SDKMessage[] = [];
   private wakers: Array<() => void> = [];
   private openTools = new Map<string, { name: string; args: unknown }>();
+  private nextSyntheticToolId = 0;
   private ended = false;
   private cancelled = false;
   private sawOutput = false;
@@ -541,6 +877,14 @@ export class AgyRunAdapter {
         args: cached.args,
         status: "running",
       } as unknown as SDKMessage);
+      this.fireDelta({
+        type: "tool-call-started",
+        callId,
+        toolCall: {
+          type: cached.name,
+          args: { toolName: cached.name },
+        },
+      } as unknown as InteractionUpdate);
     }
     this.openTools.delete(callId);
     this.push({
@@ -612,17 +956,18 @@ export class AgyRunAdapter {
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {
-      const callId =
-        update.toolCallId || `agy-acp-tool-${this.openTools.size + 1}`;
+      let callId = update.toolCallId;
+      if (!callId) {
+        if (kind === "tool_call_update" && this.openTools.size > 0) {
+          const keys = Array.from(this.openTools.keys());
+          callId = keys[keys.length - 1];
+        } else {
+          callId = `agy-acp-tool-${++this.nextSyntheticToolId}`;
+        }
+      }
       const existing = this.openTools.get(callId);
-      const toolName =
-        update.title || update.name || existing?.name || update.kind || "tool";
-      const args =
-        update.rawInput !== undefined
-          ? update.rawInput
-          : update.input !== undefined
-            ? update.input
-            : (existing?.args ?? {});
+      const toolName = normalizeAcpToolName(update, existing?.name);
+      const args = normalizeAcpToolArgs(toolName, update, existing?.args);
       if (existing) {
         existing.name = toolName;
         existing.args = args;
@@ -635,12 +980,15 @@ export class AgyRunAdapter {
         status === "error" ||
         status === "cancelled"
       ) {
-        const hasError = status === "failed" || status === "error";
+        const hasError =
+          status === "failed" ||
+          status === "error" ||
+          status === "cancelled" ||
+          hasAcpToolErrorPayload(update);
+        const rawOutput = extractAcpToolOutput(update);
         const output =
-          update.rawOutput !== undefined
-            ? update.rawOutput
-            : extractAcpContentText(update.content);
-        this.emitToolFinish(callId, toolName, args, hasError, output ?? "");
+          status === "cancelled" && rawOutput === "" ? "已取消" : rawOutput;
+        this.emitToolFinish(callId, toolName, args, hasError, output);
         return;
       }
 
@@ -721,8 +1069,9 @@ export class AgyRunAdapter {
         const info = su.tool_info;
         const callId =
           info?.call_id ||
-          `agy-step-${typeof su.step_index === "number" ? su.step_index : this.openTools.size}`;
-        const toolName = info?.name || su.tool_name || "tool";
+          `agy-step-${typeof su.step_index === "number" ? su.step_index : ++this.nextSyntheticToolId}`;
+        const rawToolName = info?.name || su.tool_name || "tool";
+        const toolName = stripFlowshipMcpToolPrefix(rawToolName) ?? rawToolName;
         const args = info?.parameters ?? {};
 
         if (su.state === "ACTIVE") {
@@ -887,6 +1236,7 @@ const createAcpSessionAdapter = (opts: {
   deps: AntigravityBackendDeps;
 }): AntigravityAgentAdapter => {
   const spawnFn = opts.deps.spawnProcess ?? spawn;
+  const waitScope = `wait-scope:${randomUUID()}`;
   let conversationId = opts.initialConversationId;
   let child: ChildProcess | null = null;
   let sessionReady = false;
@@ -894,6 +1244,53 @@ const createAcpSessionAdapter = (opts: {
   let activeRun: AgyRunAdapter | null = null;
   let closed = false;
   let nextRpcId = 1;
+  let mcpBridge: FlowshipMcpBridgeHandle | null = null;
+  let mcpBridgePromise: Promise<FlowshipMcpBridgeHandle | null> | null = null;
+  let mcpBridgeGeneration = 0;
+
+  const ensureMcpBridge = async (): Promise<FlowshipMcpBridgeHandle | null> => {
+    if (closed || !opts.input.callerToken || opts.input.readOnly) {
+      return null;
+    }
+    if (mcpBridge) return mcpBridge;
+    if (!mcpBridgePromise) {
+      const gen = ++mcpBridgeGeneration;
+      const starter = opts.deps.startMcpBridge ?? startFlowshipMcpBridge;
+      mcpBridgePromise = starter({
+        callerToken: opts.input.callerToken,
+        ...(opts.input.taskId ? { taskId: opts.input.taskId } : {}),
+        waitScope,
+        ...(opts.input.systemToolNames
+          ? { systemToolNames: opts.input.systemToolNames }
+          : {}),
+      })
+        .then(async (handle) => {
+          if (closed || gen !== mcpBridgeGeneration) {
+            await handle.close().catch(() => {});
+            return null;
+          }
+          mcpBridge = handle;
+          return handle;
+        })
+        .catch((err) => {
+          if (gen === mcpBridgeGeneration) {
+            mcpBridgePromise = null;
+          }
+          throw err;
+        });
+    }
+    return mcpBridgePromise;
+  };
+
+  const closeMcpBridge = (): void => {
+    mcpBridgeGeneration += 1;
+    mcpBridgePromise = null;
+    const handle = mcpBridge;
+    mcpBridge = null;
+    if (handle) {
+      void handle.close().catch(() => {});
+    }
+  };
 
   interface PendingRpc {
     resolve: (res: Record<string, unknown>) => void;
@@ -1252,6 +1649,7 @@ const createAcpSessionAdapter = (opts: {
       const staleChild = child;
       child = null;
       sessionReady = false;
+      rejectAllPendingRpcs("Antigravity ACP 会话已重置");
       if (staleChild.exitCode === null && staleChild.signalCode === null) {
         killChildWithEscalation(staleChild);
       }
@@ -1262,8 +1660,13 @@ const createAcpSessionAdapter = (opts: {
     await sendRequest(proc, "initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
-      clientInfo: { name: "flowship", version: "1.11.1" },
+      clientInfo: { name: "flowship", version: "1.11.2" },
     });
+
+    const bridge = await ensureMcpBridge();
+    const acpMcpServers = opts.input.readOnly
+      ? []
+      : buildAcpMcpServers(opts.input.mcpServers, bridge?.serverConfig);
 
     let sessionResult: Record<string, unknown>;
     if (conversationId) {
@@ -1273,7 +1676,7 @@ const createAcpSessionAdapter = (opts: {
           sessionResult = await sendRequest(proc, "session/resume", {
             sessionId: conversationId,
             cwd: opts.cwd,
-            mcpServers: [],
+            mcpServers: acpMcpServers,
           });
         } catch (err) {
           const rpcCode = (err as { rpcCode?: number }).rpcCode;
@@ -1282,7 +1685,7 @@ const createAcpSessionAdapter = (opts: {
               sessionResult = await sendRequest(proc, "session/load", {
                 sessionId: conversationId,
                 cwd: opts.cwd,
-                mcpServers: [],
+                mcpServers: acpMcpServers,
               });
             } catch (loadErr) {
               const loadRpcCode = (loadErr as { rpcCode?: number }).rpcCode;
@@ -1308,7 +1711,7 @@ const createAcpSessionAdapter = (opts: {
     } else {
       sessionResult = await sendRequest(proc, "session/new", {
         cwd: opts.cwd,
-        mcpServers: [],
+        mcpServers: acpMcpServers,
       });
       const newSid =
         typeof sessionResult.sessionId === "string"
@@ -1358,6 +1761,7 @@ const createAcpSessionAdapter = (opts: {
         ...sendOpts,
         cancelGraceMs: opts.deps.cancelGraceMs,
         onCancel: () => {
+          interruptWaits(waitScope, "cancel");
           if (activeFallbackRun) {
             void activeFallbackRun.cancel();
             return;
@@ -1430,6 +1834,7 @@ const createAcpSessionAdapter = (opts: {
           const msg = err instanceof Error ? err.message : String(err);
           // 旧版 agy 若不支持 `acp` 子命令，自动降级为 stream-json
           if (!sessionReady && isUnsupportedAcpSubcommandError(msg) && !run.isEnded()) {
+            closeMcpBridge();
             if (run.isCancelled()) {
               run.onAcpPromptComplete({ stopReason: "cancelled" });
               return;
@@ -1480,6 +1885,8 @@ const createAcpSessionAdapter = (opts: {
     close(): void {
       if (closed) return;
       closed = true;
+      interruptWaits(waitScope, "cancel");
+      closeMcpBridge();
       if (streamFallbackAdapter) {
         streamFallbackAdapter.close();
         return;

@@ -101,7 +101,10 @@ export const buildPidCommandQuery = (pid, platform = process.platform) => {
 export const classifyPortOwners = (owners, opts = {}) => {
   const list = Array.isArray(owners) ? owners : [];
   if (list.length === 0) return { kind: "none", ours: [], others: [] };
-  const recorded = Number.isSafeInteger(opts?.recordedServerPid) ? opts.recordedServerPid : null;
+  const recorded =
+    Number.isSafeInteger(opts?.recordedServerPid) && opts.recordedServerPid > 1
+      ? opts.recordedServerPid
+      : null;
   const ours = [];
   const others = [];
   let sawForeign = false;

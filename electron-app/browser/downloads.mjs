@@ -48,7 +48,10 @@ export const sanitizeDownloadUrl = (url) => {
     u.password = "";
     return u.toString().slice(0, 500);
   } catch {
-    return raw.split(/[?#]/)[0].slice(0, 500);
+    return raw
+      .split(/[?#]/)[0]
+      .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, "$1")
+      .slice(0, 500);
   }
 };
 
@@ -70,13 +73,15 @@ const finiteNum = (v, fallback = 0) => (typeof v === "number" && Number.isFinite
 const snapshot = (rec) => ({ ...rec });
 
 /**
- * @param {{ now?: () => number, max?: number, maxBlocked?: number, startGraceMs?: number }} [opts]
+ * @param {{ now?: () => number, max?: number, maxBlocked?: number, startGraceMs?: number, caseInsensitive?: boolean }} [opts]
  */
 export const createDownloadRegistry = (opts = {}) => {
   const now = opts.now ?? Date.now;
   const max = opts.max ?? MAX_DOWNLOADS;
   const maxBlocked = opts.maxBlocked ?? MAX_BLOCKED_DOWNLOADS;
   const startGraceMs = opts.startGraceMs ?? WAIT_START_GRACE_MS;
+  const caseInsensitive = opts.caseInsensitive ?? (process.platform === "darwin" || process.platform === "win32");
+  const normPath = (p) => (typeof p === "string" ? (caseInsensitive ? p.toLowerCase() : p) : "");
 
   /** @type {DownloadRecord[]} 按 id 升序 */
   const items = [];
@@ -316,7 +321,10 @@ export const createDownloadRegistry = (opts = {}) => {
     waitSettled,
     dispose,
     /** 登记表里是否已有这个落盘路径（并发同名下载时，磁盘上还没文件，要靠它避开在途的同名路径） */
-    hasPath: (p) => items.some((it) => it.path === p),
+    hasPath: (p) => {
+      const target = normPath(p);
+      return target !== "" && items.some((it) => it.path !== "" && normPath(it.path) === target);
+    },
     get: (id) => {
       const r = find(id);
       return r ? snapshot(r) : null;

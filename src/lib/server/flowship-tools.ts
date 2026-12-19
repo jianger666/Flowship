@@ -140,11 +140,11 @@ export interface FlowshipToolContext {
   signal?: AbortSignal;
   /**
    * 这个会话跑在哪条后端上。`wait` 据此决定单次能挂多久：
-   * Cursor 会把「长挂 + 长时间没有任何流活动」的 customTool 当死连接重投（实测 ≈256s），
+   * Cursor / Antigravity MCP 会把「长挂 + 长时间没有任何流活动」的工具调用当死连接重投，
    * 所以那边单次只挂 {@link WAIT_SAFE_SECONDS}，到点让模型再调一次；pi 侧实测 30 分钟稳，不动。
    * 缺省（未知）按安全方向算——当成 Cursor。
    */
-  backend?: "cursor" | "pi";
+  backend?: "cursor" | "pi" | "antigravity";
 }
 
 export interface FlowshipToolDef {
@@ -1743,8 +1743,8 @@ export const invokeFlowshipTool = async (
  */
 export const FLOWSHIP_SDK_CUSTOM_TOOLS_SERVER = "custom-user-tools";
 
-/** TypeBox schema → SDK customTools.inputSchema（纯 JSON Schema） */
-const typeBoxToJsonSchema = (schema: unknown): Record<string, SDKJsonValue> => {
+/** TypeBox schema → SDK customTools / MCP inputSchema（纯 JSON Schema） */
+export const typeBoxToJsonSchema = (schema: unknown): Record<string, SDKJsonValue> => {
   const raw = JSON.parse(JSON.stringify(schema)) as unknown;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { type: "object", properties: {} };

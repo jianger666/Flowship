@@ -60,6 +60,8 @@ const KEY_ACTIONS = ["storage_get", "storage_set", "storage_remove"];
 /** idb_list 最多展开多少个库 / 每库多少个 object store（只列名字，防止巨型站点撑爆输出） */
 const MAX_IDB_DATABASES = 20;
 const MAX_IDB_STORES = 50;
+/** clearStorageData 排除 cookies 时的存储类型（同主机含 Flowship 自身端口时避免误清 Flowship cookie） */
+const NON_COOKIE_STORAGES = Object.freeze(["localstorage", "indexdb", "serviceworkers", "cachestorage", "filesystem", "websql"]);
 
 // ───────────────────────── 参数规整 ─────────────────────────
 
@@ -146,7 +148,7 @@ export const createHandlers = (deps) => {
     try {
       return deps.electron?.isAppUrl?.(u) === true;
     } catch {
-      return false;
+      return true; // fail-closed：无法确认非本应用域名时按本应用自身拒绝/排除
     }
   };
 
@@ -255,17 +257,51 @@ export const createHandlers = (deps) => {
     return { securityOrigin: origin };
   };
 
-  /** 在「DOMStorage 已 enable」的窗口里跑 fn(storageId, site)；用完 disable（best-effort），不留常驻状态 */
+  /** 按 tab 维护 DOMStorage / IndexedDB 域的引用计数：仅 0→1 时 enable、1→0 时 disable，避免并发读写重叠时提前 disable 中断在途 CDP 调用 */
+  const domStorageRefs = new WeakMap();
+  const idbRefs = new WeakMap();
+
+  const acquireCdpDomain = async (refs, tab, domain, signal) => {
+    let st = refs.get(tab);
+    if (!st) {
+      st = { count: 0, enablePromise: null };
+      refs.set(tab, st);
+    }
+    st.count += 1;
+    if (st.count === 1) {
+      st.enablePromise = Promise.resolve().then(() => tab.send(`${domain}.enable`));
+      st.enablePromise.catch(() => {});
+    }
+    try {
+      await abortable(st.enablePromise, signal);
+    } catch (err) {
+      st.count -= 1;
+      if (st.count <= 0) {
+        refs.delete(tab);
+        st.enablePromise?.then(() => tab.send(`${domain}.disable`).catch(() => {}), () => {});
+      }
+      throw err;
+    }
+    return () => {
+      st.count -= 1;
+      if (st.count <= 0) {
+        refs.delete(tab);
+        tab.send(`${domain}.disable`).catch(() => {});
+      }
+    };
+  };
+
+  /** 在「DOMStorage 已 enable」的窗口里跑 fn(storageId, site)；按引用计数在最后一个并发调用结束时 disable */
   const withDomStorage = async (tab, area, signal, fn) => {
     await abortable(tab.ensureCdp(), signal);
     const site = siteOf(tab);
-    await abortable(tab.send("DOMStorage.enable"), signal);
+    const release = await acquireCdpDomain(domStorageRefs, tab, "DOMStorage", signal);
     try {
       const ident = await storageIdentity(tab, site.origin);
       const storageId = { ...ident, isLocalStorage: area === "local" };
       return await fn(storageId, site);
     } finally {
-      tab.send("DOMStorage.disable").catch(() => {});
+      release();
     }
   };
 
@@ -302,6 +338,9 @@ export const createHandlers = (deps) => {
       baseHost = new URL(baseUrl).hostname;
     } catch {
       /* 上面已校验 */
+    }
+    if (!baseHost || isAppCookieDomain(baseHost, isAppUrl)) {
+      throw new BrowserError("URL_BLOCKED", "该域名指向 Flowship 应用自身，不允许写入 cookie");
     }
     if (cookie.domain !== undefined) {
       if (isAppCookieDomain(cookie.domain, isAppUrl)) throw new BrowserError("URL_BLOCKED", "该域名指向 Flowship 应用自身，不允许写入 cookie");
@@ -407,7 +446,7 @@ export const createHandlers = (deps) => {
   const idbList = async (session, tab, a, ctx, signal) => {
     await abortable(tab.ensureCdp(), signal);
     const site = siteOf(tab);
-    await abortable(tab.send("IndexedDB.enable"), signal);
+    const release = await acquireCdpDomain(idbRefs, tab, "IndexedDB", signal);
     try {
       const ident = await storageIdentity(tab, site.origin);
       const names = (await abortable(tab.send("IndexedDB.requestDatabaseNames", ident), signal))?.databaseNames;
@@ -436,7 +475,7 @@ export const createHandlers = (deps) => {
       void ctx;
       return { action: "idb_list", origin: site.origin, total: all.length, truncated: all.length > databases.length, databases };
     } finally {
-      tab.send("IndexedDB.disable").catch(() => {});
+      release();
     }
   };
 
@@ -605,8 +644,12 @@ export const createHandlers = (deps) => {
     ctx.check?.();
     const ses = tab.wc?.session;
     if (!ses || typeof ses.clearStorageData !== "function") throw new BrowserError("UNSUPPORTED", "当前标签页没有可用的站点数据存储");
-    // 只清这个 origin：不带 storages = 全部类型（cookie / localStorage / IndexedDB / Cache / ServiceWorker …）
-    await abortable(ses.clearStorageData({ origin: site.origin }), signal);
+    // 只清这个 origin：不带 storages = 全部类型（cookie / localStorage / IndexedDB / Cache / ServiceWorker …）；
+    // 若同主机对应 Flowship 应用自身（例如同主机不同端口），cookie 不分端口，显式排除 cookies 避免误清 Flowship 自身 cookie
+    const clearOpts = isAppCookieDomain(site.host, isAppUrl)
+      ? { origin: site.origin, storages: [...NON_COOKIE_STORAGES] }
+      : { origin: site.origin };
+    await abortable(ses.clearStorageData(clearOpts), signal);
     // 域 cookie（.example.com）不一定被 origin 维度清到：再按 cookie 逐个确认删除
     const jar = jarOf(tab);
     for (const c of await fetchCookies(tab, scope, undefined, signal)) {

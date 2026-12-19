@@ -15,6 +15,8 @@
  *   环上限 500 > 200，所以详情总是先于列表条目被淘汰）。
  */
 
+import { redactAndClip } from "./text-redact.mjs";
+
 export const REDACTED = "[已隐藏]";
 export const NET_DETAIL_MAX = 200;
 export const NET_BODY_MAX = 20_000;
@@ -340,15 +342,15 @@ export const assembleNetworkDetail = ({ entry, detail, includeBody, response, re
   };
   if (!includeBody) return out;
 
-  // 请求体：本身就在暂存里（requestWillBeSent 带的 postData），再被动补一次
+  // 请求体：本身就在暂存里（requestWillBeSent 带的 postData），先脱敏再截断，避免跨 20KB 边界凭据被拦腰截断漏脱敏
   const post = typeof requestPostData === "string" ? requestPostData : detail?.postData;
   if (typeof post === "string" && post !== "") {
-    const c = clipBody(post);
+    const c = redactAndClip(post, NET_BODY_MAX);
     out.requestBody = c.text;
     if (c.truncated) out.bodyTruncated = true;
   }
 
-  // 响应体：只给文本类 mime
+  // 响应体：只给文本类 mime，同样先脱敏再截断
   if (!response || response.ok !== true) {
     out.bodyUnavailableReason = response?.reason || "响应体不可用";
   } else if (!isTextMime(detail?.mimeType)) {
@@ -358,7 +360,7 @@ export const assembleNetworkDetail = ({ entry, detail, includeBody, response, re
     if (text === null) {
       out.bodyUnavailableReason = "响应体解码失败";
     } else {
-      const c = clipBody(text);
+      const c = redactAndClip(text, NET_BODY_MAX);
       out.responseBody = c.text;
       if (c.truncated) out.bodyTruncated = true;
     }

@@ -29,7 +29,7 @@ export function usePolling(
   callbackRef.current = callback;
 
   useEffect(() => {
-    if (!enabled || intervalMs <= 0) {
+    if (!enabled || !Number.isFinite(intervalMs) || intervalMs <= 0) {
       return;
     }
     const controller = createPollingController({

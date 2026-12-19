@@ -82,12 +82,12 @@ describe("release.yml：触发与前置闸", () => {
     for (const bad of ["vfoo", "v1.2.3-rc.1", "v1.2", "v1.2.3\nx"]) expect(re.test(bad), bad).toBe(false);
   });
 
-  it("verify（门禁）依赖 guard：guard 不过就不 build、不建 draft、不碰私钥", () => {
+  it("verify（门禁）与 build-release 均依赖 guard，electron 同时依赖两者：guard 或 verify 不过就不打包、不建 draft、不碰私钥", () => {
     const verify = jobBlock("verify");
     expect(verify).toMatch(/needs:\s*guard\b/);
-    // 下游一路 needs 链到 verify：build-release → verify，electron → build-release，finalize → electron
-    expect(jobBlock("build-release")).toMatch(/needs:\s*verify\b/);
-    expect(jobBlock("electron")).toMatch(/needs:\s*build-release\b/);
+    // build-release 与 verify 并行跑在 guard 之后，electron 同时依赖 verify 与 build-release，finalize 依赖 electron
+    expect(jobBlock("build-release")).toMatch(/needs:\s*guard\b/);
+    expect(jobBlock("electron")).toMatch(/needs:\s*\[\s*verify\s*,\s*build-release\s*\]/);
     expect(jobBlock("finalize")).toMatch(/needs:\s*electron\b/);
   });
 });
@@ -125,9 +125,9 @@ describe("release.yml：mac 固定签名身份（electron job）", () => {
   it("environment 隔离：mac 两个架构进 release（放签名私钥），win 进无 secret 的 release-win", () => {
     const electron = jobBlock("electron");
     expect(electron).toMatch(/^\s{4}environment:\s*\$\{\{\s*matrix\.environment\s*\}\}\s*$/m);
-    expect(electron).toMatch(/args: --win\s+sdk_platform: win32-x64\s+environment: release-win\s*\n/);
-    expect(electron).toMatch(/args: --mac --arm64\s+sdk_platform: darwin-arm64\s+environment: release\s*\n/);
-    expect(electron).toMatch(/args: --mac --x64\s+sdk_platform: darwin-x64\s+environment: release\s*\n/);
+    expect(electron).toMatch(/args: --win\b(?:(?!\n\s+- os:)[\s\S])*?sdk_platform: win32-x64\b(?:(?!\n\s+- os:)[\s\S])*?environment: release-win\s*\n/);
+    expect(electron).toMatch(/args: --mac --arm64\b(?:(?!\n\s+- os:)[\s\S])*?sdk_platform: darwin-arm64\b(?:(?!\n\s+- os:)[\s\S])*?environment: release\s*\n/);
+    expect(electron).toMatch(/args: --mac --x64\b(?:(?!\n\s+- os:)[\s\S])*?sdk_platform: darwin-x64\b(?:(?!\n\s+- os:)[\s\S])*?environment: release\s*\n/);
   });
 
   it("签名私钥 secret 只在 mac 的导入步骤里引用（各一次）；缺了就 exit 1、且导入发生在 electron-builder 之前", () => {

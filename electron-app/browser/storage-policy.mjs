@@ -14,6 +14,7 @@
  */
 import nodeFs from "node:fs";
 import nodePath from "node:path";
+import { ensureSafeDir } from "./safe-dir.mjs";
 
 // ───────────────────────── 常量 ─────────────────────────
 
@@ -430,6 +431,9 @@ export const parseStateFile = (text, deps) => {
         return { ok: false, reason: `第 ${i + 1} 个 origin 的 localStorage 条目必须是 { name: string, value: string }` };
       }
       if (it.name.length > MAX_STORAGE_KEY_CHARS) return { ok: false, reason: `第 ${i + 1} 个 origin 的 localStorage 键名过长` };
+      if (it.value.length > MAX_STORAGE_VALUE_CHARS) {
+        return { ok: false, reason: `第 ${i + 1} 个 origin 的 localStorage 值过长（上限 ${MAX_STORAGE_VALUE_CHARS} 字符）` };
+      }
       items.push({ name: it.name, value: it.value });
     }
     origins.push({ origin: parsed.origin, items });
@@ -503,13 +507,9 @@ export const stateDirFor = (userData, taskId) => {
 
 const unixMode = () => process.platform !== "win32";
 
-/** 确保目录存在、是真目录（不是符号链接）、权限 0700 */
-const ensureStateDir = (fs, dir) => {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = fs.lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("browser-state 不是普通目录（符号链接或文件），拒绝使用");
-  if (unixMode()) fs.chmodSync(dir, 0o700);
-};
+/** 确保目录存在、逐级非符号链接、属主为当前用户且权限 0700 */
+const ensureStateDir = (fs, dir, { create = true } = {}) =>
+  ensureSafeDir(dir, { fs, root: nodePath.dirname(nodePath.resolve(dir)), label: STATE_DIR_NAME, create });
 
 /**
  * 清理旧的导出文件：只动目录里的普通 `.json` 文件；超过 keep 个（保留最新的）或比 maxAgeMs 旧的删掉。返回删除个数。
@@ -585,18 +585,20 @@ export const writeStateFile = ({ fs = nodeFs, dir, base, text, now = Date.now() 
  * 用 O_NOFOLLOW 打开 + fstat（不是 lstat 之后再 open：避免检查与使用之间被换成符号链接）。
  */
 export const readStateFile = ({ fs = nodeFs, dir, base }) => {
-  let dst;
   try {
-    dst = fs.lstatSync(dir);
-  } catch {
-    throw new Error("还没有导出过登录状态（browser-state 目录不存在）。先用 export_state 导出一份");
+    ensureStateDir(fs, dir, { create: false });
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      throw new Error("还没有导出过登录状态（browser-state 目录不存在）。先用 export_state 导出一份");
+    }
+    throw err;
   }
-  if (dst.isSymbolicLink() || !dst.isDirectory()) throw new Error("browser-state 不是普通目录，拒绝读取");
   const filePath = nodePath.join(dir, `${base}.json`);
   const noFollow = typeof fs.constants?.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = typeof fs.constants?.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
   let fd;
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow | nonBlock);
   } catch (err) {
     if (err?.code === "ENOENT") throw new Error(`找不到导出文件 ${base}.json（只能导入 export_state 导出到任务目录里的文件）`);
     if (err?.code === "ELOOP") throw new Error("导出文件是符号链接，拒绝读取");
@@ -605,11 +607,27 @@ export const readStateFile = ({ fs = nodeFs, dir, base }) => {
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile()) throw new Error("导出文件不是普通文件，拒绝读取");
+    if (unixMode()) {
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      if (uid !== null && Number.isInteger(st.uid) && st.uid !== uid) {
+        throw new Error("导出文件的属主不是当前用户，拒绝读取");
+      }
+    }
     if (st.size > MAX_STATE_BYTES) throw new Error(`导出文件超过 ${Math.round(MAX_STATE_BYTES / 1024 / 1024)}MB 上限，拒绝读取`);
-    const buf = Buffer.alloc(Math.min(st.size, MAX_STATE_BYTES) + 1);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (n > MAX_STATE_BYTES) throw new Error(`导出文件超过 ${Math.round(MAX_STATE_BYTES / 1024 / 1024)}MB 上限，拒绝读取`);
-    return buf.subarray(0, n).toString("utf8");
+    const chunkSize = Math.min(Math.max(st.size + 1, 4096), 64 * 1024);
+    const chunkBuf = Buffer.alloc(chunkSize);
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, total);
+      if (n <= 0) break;
+      total += n;
+      if (total > MAX_STATE_BYTES) {
+        throw new Error(`导出文件超过 ${Math.round(MAX_STATE_BYTES / 1024 / 1024)}MB 上限，拒绝读取`);
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
   } finally {
     fs.closeSync(fd);
   }

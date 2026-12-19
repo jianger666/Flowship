@@ -133,24 +133,32 @@ export const readImageSize = (buf) => {
     }
     return null;
   }
-  // JPEG：扫描 SOFn 段
+  // JPEG：扫描 SOFn 段（跳过 0xff 填充字节、遇 SOS/EOI 终止、严格校验段长与宽高边界）
   if (buf[0] === 0xff && buf[1] === 0xd8) {
     let i = 2;
-    while (i + 9 < buf.length) {
+    while (i < buf.length) {
       if (buf[i] !== 0xff) {
         i += 1;
         continue;
       }
-      const marker = buf[i + 1];
-      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-        i += 2;
-        continue;
-      }
-      const len = buf.readUInt16BE(i + 2);
+      while (i < buf.length && buf[i] === 0xff) i += 1;
+      if (i >= buf.length) break;
+      const marker = buf[i];
+      i += 1;
+      if (marker === 0x00) continue;
+      if (marker === 0xda || marker === 0xd9) break;
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (i + 2 > buf.length) break;
+      const len = buf.readUInt16BE(i);
+      if (len < 2 || i + len > buf.length) break;
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { format: "jpeg", height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+        if (len < 7 || i + 7 > buf.length) break;
+        const height = buf.readUInt16BE(i + 3);
+        const width = buf.readUInt16BE(i + 5);
+        if (width > 0 && height > 0) return { format: "jpeg", height, width };
+        break;
       }
-      i += 2 + len;
+      i += len;
     }
   }
   return null;
@@ -301,6 +309,7 @@ export const drawAnnotations = (data, width, height, boxes) => {
  * 视口 CSS 框 → 图片像素框（imgW / viewportW 为像素比，高度同理分别算：避免取整误差累积）。
  */
 export const toPixelBoxes = (picked, { imgW, imgH, viewportW, viewportH }) => {
+  if (![imgW, imgH, viewportW, viewportH].every((n) => isFiniteNum(n) && n > 0)) return [];
   const sx = imgW / viewportW;
   const sy = imgH / viewportH;
   return picked.map((it) => ({

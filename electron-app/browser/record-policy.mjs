@@ -140,8 +140,10 @@ export const selectRecordingsToPrune = (entries, { keep, maxTotalBytes, protect 
     if (prot.has(e.name)) {
       kept += 1;
       total += Math.max(0, e.bytes || 0);
-      continue;
     }
+  }
+  for (const e of list) {
+    if (prot.has(e.name)) continue;
     const bytes = Math.max(0, e.bytes || 0);
     if (kept >= keep || total + bytes > maxTotalBytes) {
       remove.push(e.name);

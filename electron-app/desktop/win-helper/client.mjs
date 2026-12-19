@@ -96,6 +96,7 @@ export const createHelperClient = (deps = {}) => {
       };
 
       timer = setTimeout(() => finish(new HelperClientError("TIMEOUT", `解锁组件超过 ${Math.round(timeoutMs / 1000)} 秒没有回应`)), timeoutMs);
+      timer.unref?.();
       signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
@@ -113,11 +114,13 @@ export const createHelperClient = (deps = {}) => {
         }
       });
       socket.on("data", (chunk) => {
-        received = Buffer.concat([received, chunk]);
-        if (received.length > MAX_RESPONSE_BYTES) {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (received.length + buf.length > MAX_RESPONSE_BYTES) {
           finish(new HelperClientError("BAD_RESPONSE", "解锁组件的回应太长，不像是它发的"));
           return;
         }
+        received = Buffer.concat([received, buf]);
         const nl = received.indexOf(0x0a);
         if (nl < 0) return;
         const resp = parseResponse(received.subarray(0, nl).toString("utf8"));

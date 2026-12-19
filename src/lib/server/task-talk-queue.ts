@@ -368,6 +368,7 @@ export const pumpTalkQueueForKeepAlive = async (
   taskId: string,
 ): Promise<"delivered" | "defer_to_flush" | "empty"> => {
   const st = getState();
+  if (st.drainInFlight.has(taskId)) return "empty";
   if (getChatLifecycle(taskId) !== null) return "empty";
   if (!hasMessageWaiter(taskId)) return "empty";
   sweepExpired(taskId);
@@ -379,6 +380,7 @@ export const pumpTalkQueueForKeepAlive = async (
   // 队列、快照、drain 锁都在同步段里动完（不把半路状态留给别的 tick）
   q.splice(pickIdx >= 0 ? pickIdx : 0, 1);
   if (q.length === 0) st.queues.delete(taskId);
+  st.drainInFlight.add(taskId);
   publishSnapshot(taskId);
   let delivered = false;
   try {
@@ -415,6 +417,7 @@ export const pumpTalkQueueForKeepAlive = async (
   } finally {
     if (!delivered) putBackToHead(taskId, head);
     else stopDrainTimerIfIdle(taskId);
+    st.drainInFlight.delete(taskId);
   }
 };
 

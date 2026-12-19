@@ -30,7 +30,7 @@ import {
 import { collectInspectExtras, INSPECT_EXTRA_INCLUDES } from "../inspect-extra.mjs";
 import { redactHtmlInputValues } from "../picker.mjs";
 import { ensureSafeDir } from "../safe-dir.mjs";
-import { isSecretInfo } from "../secret-field.mjs";
+import { isSecretInfo, SECRET_FIELD_FNS_SOURCE } from "../secret-field.mjs";
 import { BrowserError } from "../server-channel.mjs";
 
 export const OPS = Object.freeze(["read", "inspect", "network_detail", "save"]);
@@ -423,13 +423,53 @@ const printPdf = async (tab, pdfOptions) => {
   return buf;
 };
 
-const SAVE_HTML_SOURCE = `function () {
+const SAVE_HTML_BODY = String.raw`
+  "use strict";
+  function lname(e) { return String(e.localName || e.tagName || "").toLowerCase(); }
+  function attrOf(e, n) { try { var v = e.getAttribute(n); return v === null || v === undefined ? "" : String(v); } catch (x) { return ""; } }
+  __SECRET_FNS__
+  function isSecret(e) {
+    var t = lname(e);
+    if (t !== "input" && t !== "textarea") return false;
+    try { return isSecretInfo(readSecretInfo(e)) === true; } catch (x) { return true; }
+  }
+  function isHiddenInput(e) {
+    return lname(e) === "input" && attrOf(e, "type").toLowerCase() === "hidden";
+  }
+  function dropsValue(e) {
+    return isHiddenInput(e) || isSecret(e);
+  }
   try {
     var d = document;
-    var dt = d.doctype ? "<!DOCTYPE " + d.doctype.name + ">\\n" : "";
-    return dt + d.documentElement.outerHTML;
+    var root = d && d.documentElement;
+    if (!root) return null;
+    var clone = root.cloneNode(true);
+    var all = [clone];
+    var q = clone.querySelectorAll ? clone.querySelectorAll("*") : [];
+    for (var k = 0; k < q.length; k++) all.push(q[k]);
+    var origAll = [root];
+    var oq = root.querySelectorAll ? root.querySelectorAll("*") : [];
+    for (var ok = 0; ok < oq.length; ok++) origAll.push(oq[ok]);
+    if (origAll.length !== all.length) return null;
+    for (var m = 0; m < all.length; m++) {
+      var n = all[m];
+      var secret = dropsValue(origAll[m]);
+      if (secret && lname(n) === "textarea") n.textContent = "";
+      if (secret) {
+        var names = [];
+        var al = n.attributes || [];
+        for (var z = 0; z < al.length; z++) names.push(String(al[z].name));
+        for (var y = 0; y < names.length; y++) {
+          if (names[y].toLowerCase() === "value") n.removeAttribute(names[y]);
+        }
+      }
+    }
+    var dt = d.doctype ? "<!DOCTYPE " + d.doctype.name + ">\n" : "";
+    return dt + clone.outerHTML;
   } catch (e) { return null; }
-}`;
+`;
+
+export const SAVE_HTML_SOURCE = `function () {${SAVE_HTML_BODY.replace("__SECRET_FNS__", () => SECRET_FIELD_FNS_SOURCE)}}`;
 
 export const createHandlers = (deps) => {
   const { requireSession, getConfig, abortable, scheduleState } = deps;
@@ -568,8 +608,10 @@ export const createHandlers = (deps) => {
       const shot = await abortable(tab.screenshot({ fullPage: a.fullPage !== false, format: "png", maxWidth: 100_000, signal }), signal);
       data = Buffer.from(String(shot?.dataBase64 ?? ""), "base64");
     } else {
-      const html = await abortable(runPageScript(tab, { source: SAVE_HTML_SOURCE, callOnNode }), signal);
-      if (typeof html !== "string" || html === "") throw new BrowserError("INTERNAL", "读取页面 HTML 失败");
+      const rawHtml = await abortable(runPageScript(tab, { source: SAVE_HTML_SOURCE, callOnNode }), signal);
+      if (typeof rawHtml !== "string" || rawHtml === "") throw new BrowserError("INTERNAL", "读取页面 HTML 失败");
+      if (Buffer.byteLength(rawHtml, "utf8") > SAVE_HTML_MAX_BYTES) throw new BrowserError("BAD_ARGS", "页面 HTML 超过 20MB，不保存");
+      const html = redactHtmlInputValues(rawHtml, { textareaBody: "keep" });
       if (Buffer.byteLength(html, "utf8") > SAVE_HTML_MAX_BYTES) throw new BrowserError("BAD_ARGS", "页面 HTML 超过 20MB，不保存");
       data = Buffer.from(html, "utf8");
     }

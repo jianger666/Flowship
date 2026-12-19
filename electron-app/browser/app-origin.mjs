@@ -19,7 +19,7 @@
 // 纯函数、无 Electron 依赖，可单测。
 
 /** 默认端口（URL.port 为空串时按协议补全；`http://127.0.0.1/` 与 `:80` 等价） */
-const DEFAULT_PORTS = { "http:": 80, "https:": 443 };
+const DEFAULT_PORTS = { "http:": 80, "https:": 443, "ws:": 80, "wss:": 443 };
 
 /**
  * 同机其他 Flowship 实例的约定端口（AGENTS.md 三端口约定）：8676 `pnpm dev:web` 网页热更、8776 FlowshipTest 桌面包、8876 正式桌面包。
@@ -126,7 +126,7 @@ export const createIsAppUrl = (getPort) => (url) => {
     return false;
   }
   const defaultPort = DEFAULT_PORTS[u.protocol];
-  if (defaultPort === undefined) return false; // 只有 http(s) 才可能是本应用的 origin
+  if (defaultPort === undefined) return false; // 只有 http(s) / ws(s) 才可能是本应用的 origin
   if (!isLoopbackHostname(u.hostname)) return false;
   const port = u.port === "" ? defaultPort : Number(u.port);
   if (FLOWSHIP_KNOWN_PORTS.includes(port)) return true;

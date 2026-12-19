@@ -214,15 +214,35 @@ export const findSensitiveRule = (p, { dataRoots = [], allowedUnderData = [] } =
  * }} deps
  * @returns {Promise<Array<{ path: string, name: string, size: number, ino?: number, dev?: number, mtimeMs?: number }>>}
  */
+const expandRootsWithRealpath = async (roots, fs) => {
+  const out = new Set();
+  for (const r of Array.isArray(roots) ? roots : []) {
+    if (typeof r !== "string" || r === "") continue;
+    out.add(r);
+    try {
+      const real = await fs.realpath(r);
+      if (real) out.add(real);
+    } catch {
+      /* 路径不存在或无法 realpath 时保留原路径 */
+    }
+  }
+  return [...out];
+};
+
 export const validateUploadFiles = async (paths, deps) => {
   if (!Array.isArray(paths) || paths.length === 0) throw new Error("paths 至少要有 1 个文件");
   if (paths.length > MAX_UPLOAD_FILES) throw new Error(`一次最多上传 ${MAX_UPLOAD_FILES} 个文件，收到 ${paths.length} 个`);
   const platform = deps.platform ?? process.platform;
+  const [dataRoots, allowedUnderData] = await Promise.all([
+    expandRootsWithRealpath(deps.dataRoots, deps.fs),
+    expandRootsWithRealpath(deps.allowedUnderData, deps.fs),
+  ]);
+  const sensOpts = { dataRoots, allowedUnderData };
   const out = [];
   for (const p of paths) {
     const shape = checkUploadShape(p, { platform });
     if (!shape.ok) throw new Error(`上传路径不合规：${shape.reason}`);
-    const hitRaw = findSensitiveRule(p, deps);
+    const hitRaw = findSensitiveRule(p, sensOpts);
     if (hitRaw) throw new Error(`出于安全考虑拒绝上传该文件：${hitRaw.message}`);
     let real;
     let st;
@@ -236,7 +256,7 @@ export const validateUploadFiles = async (paths, deps) => {
     if (st.size > MAX_UPLOAD_BYTES) {
       throw new Error(`文件「${path.basename(real).slice(0, 60)}」超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB 上限（${Math.ceil(st.size / 1024 / 1024)}MB）`);
     }
-    const hitReal = findSensitiveRule(real, deps);
+    const hitReal = findSensitiveRule(real, sensOpts);
     if (hitReal) throw new Error(`出于安全考虑拒绝上传该文件（符号链接指向受保护位置）：${hitReal.message}`);
     out.push({ path: real, name: path.basename(real), size: st.size, ino: st.ino, dev: st.dev, mtimeMs: st.mtimeMs });
   }
@@ -279,6 +299,11 @@ const sameSizeAndMtime = (before, now) => {
  * @returns {Promise<void>}
  */
 export const revalidateUploadFiles = async (files, deps) => {
+  const [dataRoots, allowedUnderData] = await Promise.all([
+    expandRootsWithRealpath(deps.dataRoots, deps.fs),
+    expandRootsWithRealpath(deps.allowedUnderData, deps.fs),
+  ]);
+  const sensOpts = { dataRoots, allowedUnderData };
   for (const f of files) {
     const label = String(f.name ?? path.basename(String(f.path))).slice(0, 60);
     let real;
@@ -306,7 +331,7 @@ export const revalidateUploadFiles = async (files, deps) => {
     if (st.size > MAX_UPLOAD_BYTES) {
       throw new Error(`文件「${label}」在校验之后变大并超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB 上限，已取消上传`);
     }
-    const hit = findSensitiveRule(real, deps);
+    const hit = findSensitiveRule(real, sensOpts);
     if (hit) throw new Error(`出于安全考虑已取消上传（「${label}」在校验之后指向了受保护位置）：${hit.message}`);
   }
 };

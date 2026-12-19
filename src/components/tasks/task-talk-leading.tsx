@@ -12,7 +12,9 @@ import { toast } from "sonner";
 
 import { ModelSelect } from "@/components/ui/model-select";
 import { Picker } from "@/components/ui/picker";
+import { ProviderUsagePopover } from "@/components/ui/provider-usage-popover";
 import { Tooltip } from "@/components/ui/tooltip";
+import { supportsProviderUsage } from "@/lib/provider-usage";
 import { listProviderOptions, resolveTaskProvider } from "@/lib/agent-provider";
 import { getSettings } from "@/lib/local-store";
 import type { TalkModelState } from "@/hooks/use-talk-model";
@@ -81,7 +83,6 @@ export const TaskTalkLeading = memo(function TaskTalkLeading({
             value={providerId || CURSOR_PROVIDER_ID}
             onChange={(id) => void handleProviderChange(id)}
             options={listProviderOptions(getSettings(), {
-              excludeAntigravity: true,
               keepProviderId: providerId,
             })}
             disabled={busy || savingProvider || providerLocked}
@@ -106,6 +107,9 @@ export const TaskTalkLeading = memo(function TaskTalkLeading({
           }}
         />
       </span>
+      {supportsProviderUsage(providerId) && (
+        <ProviderUsagePopover providerId={providerId} />
+      )}
     </span>
   );
 });

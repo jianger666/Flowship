@@ -105,6 +105,7 @@ export const runUntilStable = async (io, { maxSteps, stepTimeoutMs, timeoutMs })
     }
     steps += 1;
     m = await io.scrollToBottom();
+    io.check();
     const base = m.scrollHeight;
     let grew = false;
     const deadline = Math.min(io.now() + stepTimeoutMs, totalDeadline);
@@ -145,18 +146,25 @@ export const runUntilStable = async (io, { maxSteps, stepTimeoutMs, timeoutMs })
  */
 export const UNTIL_STABLE_EXPR = (doScroll) => `(function () {
   var de = document.documentElement;
+  var body = document.body;
   var scrollable = function (e) {
     var s = getComputedStyle(e);
     return /(auto|scroll|overlay)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 1;
   };
-  var pageH = Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0);
-  if (pageH > window.innerHeight + 1) {
+  var isLocked = function (e) {
+    if (!e) return false;
+    var oy = String(getComputedStyle(e).overflowY || '').toLowerCase();
+    return oy === 'hidden' || oy === 'clip';
+  };
+  var pageLocked = isLocked(de) || isLocked(body);
+  var pageH = Math.max(de.scrollHeight, body ? body.scrollHeight : 0);
+  if (!pageLocked && pageH > window.innerHeight + 1) {
     if (${doScroll ? "true" : "false"}) window.scrollTo({ left: window.scrollX, top: pageH, behavior: 'instant' });
-    return { scrollHeight: Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0), scrollTop: window.scrollY, clientHeight: window.innerHeight, where: 'page' };
+    return { scrollHeight: Math.max(de.scrollHeight, body ? body.scrollHeight : 0), scrollTop: window.scrollY, clientHeight: window.innerHeight, where: 'page' };
   }
   var el = document.elementFromPoint(Math.floor(innerWidth / 2), Math.floor(innerHeight / 2));
-  while (el && el !== document.body && el !== de && !scrollable(el)) el = el.parentElement;
-  if (!el || el === document.body || el === de) return { scrollHeight: pageH, scrollTop: window.scrollY, clientHeight: window.innerHeight, where: 'page' };
+  while (el && el !== body && el !== de && !scrollable(el)) el = el.parentElement;
+  if (!el || el === body || el === de) return { scrollHeight: pageH, scrollTop: window.scrollY, clientHeight: window.innerHeight, where: 'page' };
   if (${doScroll ? "true" : "false"}) el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
   return { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop, clientHeight: el.clientHeight, where: 'container' };
 })()`;

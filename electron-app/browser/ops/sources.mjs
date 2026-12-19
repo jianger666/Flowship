@@ -35,6 +35,7 @@ import {
 } from "../sources-core.mjs";
 import { isNonPublicHostname } from "../url-policy.mjs";
 import { isLoopbackHostname } from "../app-origin.mjs";
+import crypto from "node:crypto";
 import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
@@ -45,8 +46,6 @@ export const OPS = Object.freeze(["sources"]);
 
 export const SOURCES_ACTIONS = Object.freeze(["list", "get", "sourcemap", "issues"]);
 export const SOURCES_KINDS = Object.freeze(["all", "script", "style"]);
-
-const HUB_OWNER = "sources";
 const MAP_FETCH_TIMEOUT_MS = 10_000;
 const MAP_MAX_REDIRECTS = 3;
 const MAP_CACHE_MAX = 16;
@@ -126,14 +125,13 @@ const STATE_KEY = "sources-state";
 /** tab 级私有状态（`tab.getExt`；销毁时 `dispose` 摘监听） */
 const createTabState = (tab) => {
   const st = {
-    users: 0,
-    held: null,
     sheets: new Map(),
     nonDefault: new Set(),
     maps: new Map(),
     issues: createIssueRing(),
     auditUsers: 0,
-    auditsOn: null,
+    auditsEnabled: false,
+    auditsChain: Promise.resolve(),
     issueSeq: 0,
     offs: [],
     dispose() {
@@ -145,6 +143,7 @@ const createTabState = (tab) => {
         }
       }
       st.sheets.clear();
+      st.nonDefault.clear();
       st.maps.clear();
       st.issues.clear();
     },
@@ -164,6 +163,8 @@ const createTabState = (tab) => {
       } else if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
         st.issues.clear();
         st.sheets.clear(); // 旧页面的样式表 id 在新文档里全部失效
+        st.maps.clear(); // 导航后清空 sourcemap 缓存，避免跨源复用旧缓存或 30s 负缓存
+        st.nonDefault.clear(); // 导航后旧文档的 scriptId 失效
       } else if (method === "CSS.styleSheetAdded") {
         const h = params?.header;
         if (!h || typeof h.styleSheetId !== "string" || h.origin === "user-agent" || h.origin === "inspector") return;
@@ -576,26 +577,19 @@ export const createHandlers = (deps) => {
   const log = (m) => deps.log?.(m);
   const stateOf = (tab) => tab.getExt(STATE_KEY, () => createTabState(tab));
 
-  /** 在持有 hub 的期间执行 fn；同 tab 并发调用共用一次 acquire，最后一个走时才 release */
+  /** 在持有 hub 的期间执行 fn；每次调用用独立 Symbol 向 debugger-hub 登记，复用 hub 自身的引用计数与串行队列 */
   const withHub = async (tab, fn) => {
-    const st = stateOf(tab);
     const hub = getDebuggerHub(tab, { log });
-    st.users++;
+    const owner = Symbol("sources");
     try {
-      if (!st.held) st.held = hub.acquire(HUB_OWNER);
-      try {
-        await st.held;
-      } catch (err) {
-        st.held = null;
-        throw new BrowserError("INTERNAL", `无法启用调试器域读取脚本：${clip(String(err?.message ?? err), 120)}（页面可能正在导航，稍后重试）`);
-      }
+      await hub.acquire(owner);
+    } catch (err) {
+      throw new BrowserError("INTERNAL", `无法启用调试器域读取脚本：${clip(String(err?.message ?? err), 120)}（页面可能正在导航，稍后重试）`);
+    }
+    try {
       return await fn(hub);
     } finally {
-      st.users--;
-      if (st.users === 0) {
-        st.held = null;
-        await hub.release(HUB_OWNER).catch(() => {});
-      }
+      await hub.release(owner).catch(() => {});
     }
   };
 
@@ -621,8 +615,15 @@ export const createHandlers = (deps) => {
     const st = stateOf(tab);
     const mapUrl = resolveMapUrl(entry.sourceMapURL, entry.url);
     if (!mapUrl) return { map: null, reason: "该脚本没有可解析的 sourceMappingURL" };
+    const trustedHosts = trustedHostsOf(tab, entry.url);
+    const trustedKey = trustedHosts
+      .filter(Boolean)
+      .map((h) => h.toLowerCase())
+      .sort()
+      .join(",");
     const cap = opts.maxParseBytes;
-    const key = `${mapUrl.slice(0, 300)}#${mapUrl.length}${cap ? "#c" : ""}`;
+    const urlHash = crypto.createHash("sha256").update(mapUrl).digest("hex");
+    const key = `${urlHash}#${trustedKey}${cap ? `#c${cap}` : ""}`;
     const hit = st.maps.get(key);
     if (hit && (hit.map || Date.now() - hit.at < MAP_FAIL_TTL_MS)) return { map: hit.map, reason: hit.reason, mapUrl, ...(hit.crossHost ? { crossHost: true } : {}) };
     let map = null;
@@ -639,7 +640,7 @@ export const createHandlers = (deps) => {
           fetch: deps.fetch,
           lookup: deps.lookup,
           signal: opts.signal,
-          trustedHosts: trustedHostsOf(tab, entry.url),
+          trustedHosts,
           pageHost: hostPortOfUrl(tab.url),
           ...(cap ? { maxBytes: Math.min(cap, MAX_MAP_BYTES) } : {}),
         }));
@@ -794,17 +795,25 @@ export const createHandlers = (deps) => {
     });
   };
 
+  const runAuditsOp = (st, fn) => {
+    const next = st.auditsChain.then(fn, fn);
+    st.auditsChain = next.catch(() => {});
+    return next;
+  };
+
   const doIssues = async (tab, a) => {
     const st = stateOf(tab);
     st.auditUsers++;
     try {
-      if (st.auditUsers === 1 || !st.auditsOn) {
-        st.auditsOn = tab.send("Audits.enable", {}).catch((err) => {
-          st.auditsOn = null;
+      await runAuditsOp(st, async () => {
+        if (st.auditsEnabled) return;
+        try {
+          await tab.send("Audits.enable", {});
+          st.auditsEnabled = true;
+        } catch (err) {
           throw new BrowserError("INTERNAL", `无法启用 Audits 域：${clip(String(err?.message ?? err), 120)}`);
-        });
-      }
-      await st.auditsOn;
+        }
+      });
       // enable 会把已收集的问题重放成 issueAdded 事件；等一小段「静默」再汇总
       const t0 = Date.now();
       let seen = st.issueSeq;
@@ -816,8 +825,11 @@ export const createHandlers = (deps) => {
     } finally {
       st.auditUsers--;
       if (st.auditUsers === 0) {
-        st.auditsOn = null;
-        await tab.send("Audits.disable", {}).catch(() => {});
+        await runAuditsOp(st, async () => {
+          if (st.auditUsers > 0 || !st.auditsEnabled) return;
+          st.auditsEnabled = false;
+          await tab.send("Audits.disable", {}).catch(() => {});
+        });
       }
     }
     const sum = summarizeIssues(st.issues.list(), { types: a.types, limit: a.limit });

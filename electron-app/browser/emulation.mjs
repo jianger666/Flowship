@@ -152,6 +152,7 @@ const isActive = (k, v) => {
   if (k === "disableCache" || k === "disableJavascript") return v === true;
   if (k === "touch") return typeof v === "boolean"; // false = 显式关闭触屏（即使 mobile 预设），也要发
   if (k === "media") return v === "print" || v === "screen";
+  if (k === "cpuThrottle") return typeof v === "number" && v > 1;
   return true;
 };
 
@@ -375,11 +376,11 @@ const ASPECTS = [
     // 空串 = 取消该项覆盖；所有项总是一起发，免得 setEmulatedMedia 的整体替换语义把另一项冲掉。
     // E2·P5b：forced-colors / prefers-contrast / media 只在用到时才进命令（没用到 = 不出现 = 被整体替换语义清掉），
     // 这样老的「只有颜色方案 / 减少动态」命令形状不变
-    set: (v) => [
+    set: (v, prevV) => [
       {
         method: "Emulation.setEmulatedMedia",
         params: {
-          ...(v.media ? { media: v.media } : {}),
+          ...(v.media || prevV?.media ? { media: v.media } : {}),
           features: [
             { name: "prefers-color-scheme", value: v.colorScheme },
             { name: "prefers-reduced-motion", value: v.reducedMotion },
@@ -414,7 +415,7 @@ const ASPECTS = [
   },
   {
     id: "cpu",
-    pick: (s) => (typeof s.cpuThrottle === "number" && s.cpuThrottle >= 1 ? s.cpuThrottle : undefined),
+    pick: (s) => (typeof s.cpuThrottle === "number" && s.cpuThrottle > 1 ? s.cpuThrottle : undefined),
     set: (v) => [{ method: "Emulation.setCPUThrottlingRate", params: { rate: v } }],
     clear: () => [{ method: "Emulation.setCPUThrottlingRate", params: { rate: 1 } }],
   },

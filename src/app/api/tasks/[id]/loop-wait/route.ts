@@ -23,6 +23,7 @@
  * 不会替一个已经没人读的客户端领走消息。
  */
 import { getTask } from "@/lib/server/task-fs";
+import { sanitizeId } from "@/lib/server/task-fs-core";
 import { keepAliveSettingNow } from "@/lib/server/keep-alive";
 import {
   LOOP_END_MARK,
@@ -96,6 +97,11 @@ export const GET = async (req: Request, { params }: Ctx) => {
   const token = new URL(req.url).searchParams.get("token")?.trim() ?? "";
   if (!token) return errorJson("缺少 token", 400);
 
+  try {
+    sanitizeId(id);
+  } catch {
+    return errorJson("任务不存在", 404);
+  }
   const task = await getTask(id);
   if (!task) return errorJson("任务不存在", 404);
 
@@ -146,6 +152,7 @@ export const GET = async (req: Request, { params }: Ctx) => {
         if (closed) return;
         closed = true;
         if (heartbeat) clearInterval(heartbeat);
+        req.signal.removeEventListener("abort", onReqAbort);
         try {
           controller.close();
         } catch {

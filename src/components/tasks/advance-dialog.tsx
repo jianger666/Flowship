@@ -1501,7 +1501,6 @@ export const AdvanceDialog = ({
                       selection={pickedModel}
                       onModelChange={setPickedModel}
                       disabled={busy}
-                      excludeAntigravity
                       emptyPlaceholder="选择模型"
                     />
                     {/* v1.10.7：本次推进续不续用同一个 AI（默认跟设置页一致，只影响这一次；换提供方时强制关闭并置灰） */}

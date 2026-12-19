@@ -61,6 +61,7 @@ export const createDebuggerHub = (tab, deps = {}) => {
   let offCdp = null;
   let offHook = null;
   let enabling = null;
+  let disabling = null;
   let disposed = false;
 
   const sendSafe = async (method, sessionId) => {
@@ -103,7 +104,7 @@ export const createDebuggerHub = (tab, deps = {}) => {
         since: Date.now(),
       };
     } else if (method === "Debugger.resumed") {
-      paused = null;
+      if (paused && paused.sessionId === sid) paused = null;
     }
     for (const fn of [...listeners]) {
       try {
@@ -114,7 +115,7 @@ export const createDebuggerHub = (tab, deps = {}) => {
     }
   };
 
-  const stop = async () => {
+  const stop = () => {
     offCdp?.();
     offHook?.();
     offCdp = null;
@@ -125,39 +126,72 @@ export const createDebuggerHub = (tab, deps = {}) => {
   };
 
   return {
-    /** 登记一个使用者并确保 `Debugger` 已启用；主会话 enable 失败会抛（并回滚这次登记） */
+    /** 登记一个使用者并确保 `Debugger` 已启用；主会话 enable 失败会抛（并回滚这次登记与已启用的子会话） */
     async acquire(owner) {
       if (disposed) throw new Error("debugger hub 已销毁");
       owners.add(owner);
+      // 串行等待在途的 Debugger.disable，防止后发的 enable 被前一次 disable 乱序盖掉
+      while (disabling) {
+        await disabling;
+      }
+      if (disposed) {
+        owners.delete(owner);
+        throw new Error("debugger hub 已销毁");
+      }
+      if (!owners.has(owner)) return;
       if (!offCdp) {
         offCdp = tab.onCdpEvent(onEvent);
         offHook = tab.addSessionHook(async (sessionId) => {
-          if (owners.size > 0) await sendSafe("Debugger.enable", sessionId);
+          if (!disposed && owners.size > 0) await sendSafe("Debugger.enable", sessionId);
         });
         // 先订阅事件再 enable：enable 会同步重放 scriptParsed，晚订阅会漏
-        enabling = (async () => {
+        const enableTask = (async () => {
           const ids = tab.cdpSessionIds();
           const results = await Promise.all(ids.map((id) => sendSafe("Debugger.enable", id)));
-          // 主会话（ids[0] === null）必须成功；子会话失败只记日志
-          if (results[0] === false) throw new Error("Debugger.enable 失败");
-        })();
+          // 主会话（ids[0] === null）必须成功；若主会话失败，补偿关闭已启用的 OOPIF 子会话
+          if (results[0] === false) {
+            const enabledChildren = ids.slice(1).filter((_, i) => results[i + 1] === true);
+            if (enabledChildren.length > 0 && !disposed) {
+              await Promise.all(enabledChildren.map((id) => sendSafe("Debugger.disable", id)));
+            }
+            throw new Error("Debugger.enable 失败");
+          }
+        })().finally(() => {
+          if (enabling === enableTask) enabling = null;
+        });
+        enabling = enableTask;
       }
+      const curEnabling = enabling;
       try {
-        await enabling;
+        if (curEnabling) await curEnabling;
       } catch (err) {
         owners.delete(owner);
-        if (owners.size === 0) await stop();
+        if (owners.size === 0) stop();
         throw err;
+      }
+      if (disposed) {
+        owners.delete(owner);
+        throw new Error("debugger hub 已销毁");
       }
     },
 
     /** 释放一个使用者；最后一个释放时 `Debugger.disable` 并清空脚本表。幂等 */
     async release(owner) {
       if (!owners.delete(owner)) return;
+      if (owners.size > 0) return;
+      // 若此时有在途的 enable，先等它落地，再决定是否需要 disable，避免 disable 抢跑
+      if (enabling) {
+        await enabling.catch(() => {});
+      }
       if (owners.size > 0 || !offCdp) return;
       const ids = disposed ? [] : tab.cdpSessionIds();
-      await stop();
-      await Promise.all(ids.map((id) => sendSafe("Debugger.disable", id)));
+      stop();
+      if (ids.length === 0) return;
+      const p = Promise.all(ids.map((id) => sendSafe("Debugger.disable", id))).finally(() => {
+        if (disabling === p) disabling = null;
+      });
+      disabling = p;
+      await p;
     },
 
     /** 订阅 `Debugger.*` 事件；返回取消函数 */

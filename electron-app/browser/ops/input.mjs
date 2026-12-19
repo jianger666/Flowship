@@ -159,8 +159,8 @@ export const describeFillForm = (total, okCount, submit) => {
   return `填写了表单 ${okCount}/${total} 项${tail}${sub}`;
 };
 
-/** 这些错误意味着整个动作被打断 / 会话没了：不能当作「单字段失败」吞掉继续填 */
-const FATAL_CODES = new Set(["USER_TOOK_OVER", "USER_CONTROL", "CANCELLED", "NO_SESSION", "TAB_NOT_FOUND"]);
+/** 这些错误意味着整个动作被打断 / 会话没了 / 被对话框阻塞：不能当作「单字段失败」吞掉继续填 */
+const FATAL_CODES = new Set(["USER_TOOK_OVER", "USER_CONTROL", "CANCELLED", "NO_SESSION", "TAB_NOT_FOUND", "DIALOG_OPEN"]);
 export const isFatalFillError = (err, signal) => signal?.aborted === true || (err instanceof BrowserError && FATAL_CODES.has(err.code));
 
 const errMessage = (err) => String(err?.message ?? err).slice(0, 400);
@@ -297,10 +297,11 @@ export const createHandlers = (deps) => {
               settleNav = true;
               await I.mouseClickAt(tab, point, { button: a.button, clickCount: a.action === "double_click" ? 2 : 1, modifiers: mods });
               // R6-30 二轮复审②：click 自己就是一次 press + release，会把同一个键的按下态结束掉——不清的话 pressedState 留着旧值，
-              // 之后的 move 会带着 buttons:1。别的键仍按着就保留它们（并按这次落点更新位置）。
-              const rest = heldBits() & ~bit;
-              if (rest) {
-                pressedState.set(tab, { ...pressedState.get(tab), bits: rest });
+              // 之后的 move 会带着 buttons:1。别的键仍按着就保留它们（并按这次落点更新位置）；若期间 releaseHeld 已清空则不复活。
+              const cur = pressedState.get(tab);
+              const rest = cur ? heldBits() & ~bit : 0;
+              if (cur && rest && !ctx.signal?.aborted) {
+                pressedState.set(tab, { ...cur, bits: rest });
                 touchHeld(tab, a.x, a.y);
               } else {
                 pressedState.delete(tab);
@@ -319,10 +320,12 @@ export const createHandlers = (deps) => {
             case "up": {
               const left = heldBits() & ~bit;
               await I.mouse(tab, { type: "mouseReleased", x: a.x, y: a.y, button: a.button, buttons: left, clickCount: 1, modifiers: mods });
-              if (left) {
-                const cur = pressedState.get(tab);
+              const cur = pressedState.get(tab);
+              if (cur && left && !ctx.signal?.aborted) {
                 pressedState.set(tab, { ...cur, bits: left, x: a.x, y: a.y, at: Date.now(), nav: tab.navCommitted ?? 0 });
-              } else pressedState.delete(tab);
+              } else {
+                pressedState.delete(tab);
+              }
               break;
             }
             default:

@@ -25,7 +25,9 @@ import {
   validateUserAgent,
   VISION_DEFICIENCIES,
 } from "../emulation.mjs";
+import { cleanPromptText } from "../prompts.mjs";
 import { BrowserError } from "../server-channel.mjs";
+import { redactAndClip } from "../text-redact.mjs";
 
 export const OPS = Object.freeze(["dialog", "emulate"]);
 
@@ -158,24 +160,27 @@ const normalizeEmulateE2 = (args, h, out) => {
   if (o !== undefined && o !== null) {
     if (!h.isObj(o)) throw h.bad("参数 orientation 必须是对象 { alpha?, beta?, gamma? }（度）");
     const orientation = {};
+    let provided = 0;
     for (const [k, [lo, hi]] of Object.entries(ORIENTATION_LIMITS)) {
       const v = rangedNum(h, o, k, lo, hi);
+      if (v !== undefined) provided += 1;
       orientation[k] = v ?? 0;
     }
-    if (o.alpha === undefined && o.beta === undefined && o.gamma === undefined) throw h.bad("orientation 至少要给 alpha / beta / gamma 之一");
+    if (provided === 0) throw h.bad("orientation 至少要给 alpha / beta / gamma 之一");
     out.orientation = orientation;
   }
   const sa = args.safeArea;
   if (sa !== undefined && sa !== null) {
     if (!h.isObj(sa)) throw h.bad("参数 safeArea 必须是对象 { top?, right?, bottom?, left? }（CSS 像素）");
-    if (sa.top === undefined && sa.right === undefined && sa.bottom === undefined && sa.left === undefined) {
-      throw h.bad("safeArea 至少要给 top / right / bottom / left 之一");
-    }
     const safeArea = {};
+    let provided = 0;
     for (const side of ["top", "right", "bottom", "left"]) {
       // 整数：CDP 的 SafeAreaInsets 各边是 integer
-      safeArea[side] = rangedNum(h, sa, side, 0, SAFE_AREA_MAX, { integer: true }) ?? 0;
+      const v = rangedNum(h, sa, side, 0, SAFE_AREA_MAX, { integer: true });
+      if (v !== undefined) provided += 1;
+      safeArea[side] = v ?? 0;
     }
+    if (provided === 0) throw h.bad("safeArea 至少要给 top / right / bottom / left 之一");
     out.safeArea = safeArea;
   }
 };
@@ -217,9 +222,10 @@ export const createHandlers = (deps) => ({
     const accept = a.action === "accept";
     const r = await tab.answerDialog(accept, a.promptText, { by: "ai" });
     if (r.handled && r.dialog) {
-      // AI 处置写 actor:"ai" 条目，用户在面板时间线上能看到 AI 做了什么（§14.5）；页面文字只带到 80 字符
+      // AI 处置写 actor:"ai" 条目，用户在面板时间线上能看到 AI 做了什么（§14.5）；页面文字先清洗控制/双向字符、再脱敏限长到 80 字符
       const kindText = { alert: "提示框", confirm: "确认框", prompt: "输入框", beforeunload: "离开确认框" }[r.dialog.type] ?? "对话框";
-      const msg = r.dialog.message ? `「${r.dialog.message.slice(0, 80)}」` : "";
+      const cleaned = r.dialog.message ? redactAndClip(cleanPromptText(r.dialog.message, Infinity), 80).text : "";
+      const msg = cleaned ? `「${cleaned}」` : "";
       session.activityLog.addAI({
         kind: "dialog",
         tabId: tab.id,

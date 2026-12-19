@@ -31,8 +31,10 @@ export const RENDER_PARTITION = "flowship-mermaid-render";
 export const MAX_SOURCE_CHARS = 50_000;
 /** 渲染页就绪（含冷启动加载）等待上限 */
 export const PAGE_READY_TIMEOUT_MS = 20_000;
-/** 单次 `__flowshipMermaidRender` 调用上限 */
+/** 单次 `__flowshipMermaidRender` / CDP 截图调用上限 */
 export const RENDER_CALL_TIMEOUT_MS = 20_000;
+/** 清空渲染舞台的短超时上限 */
+export const CLEAR_STAGE_TIMEOUT_MS = 3_000;
 /** 最后一次渲染后多久销毁窗口 */
 export const IDLE_DESTROY_MS = 60_000;
 /** 最多排几个请求（不含正在渲的那个） */
@@ -150,7 +152,7 @@ export const createMermaidRenderer = ({ BrowserWindow, session, getBaseUrl, log 
   const state = { win: null, ready: null, idleTimer: null, sessionWired: false };
   /** @type {Array<{ id: number, source: string, cancelled: boolean, reply: (m: object) => void }>} */
   const queue = [];
-  /** @type {{ id: number, cancelled: boolean } | null} */
+  /** @type {{ id: number, cancelled: boolean, reply: (m: object) => void } | null} */
   let running = null;
   let destroyed = false;
 
@@ -341,18 +343,28 @@ export const createMermaidRenderer = ({ BrowserWindow, session, getBaseUrl, log 
     if (job.cancelled) throw new RenderError("CANCELLED", "渲染已取消");
     let png;
     try {
-      png = await capture(win, plan);
+      png = await withTimeout(capture(win, plan), RENDER_CALL_TIMEOUT_MS, "截图");
     } catch (err) {
-      if (err instanceof RenderError) throw err;
+      if (err instanceof RenderError) {
+        if (err.code === "TIMEOUT") destroyWindow("截图超时");
+        throw err;
+      }
       destroyWindow("截图失败");
       throw new RenderError("RENDER_FAILED", `截图失败：${err?.message || err}`);
     } finally {
       // 清空舞台，别让上一张图的 DOM 留着（窗口会复用）
       try {
         if (state.win && !state.win.isDestroyed()) {
-          await state.win.webContents.executeJavaScript("window.__flowshipMermaidClear && window.__flowshipMermaidClear()", false);
+          await withTimeout(
+            state.win.webContents.executeJavaScript("window.__flowshipMermaidClear && window.__flowshipMermaidClear()", false),
+            CLEAR_STAGE_TIMEOUT_MS,
+            "清空舞台",
+          );
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof RenderError && err.code === "TIMEOUT") {
+          destroyWindow("清空舞台超时");
+        }
         /* 非关键 */
       }
     }
@@ -410,7 +422,7 @@ export const createMermaidRenderer = ({ BrowserWindow, session, getBaseUrl, log 
       if (!req) return; // 别的协议（浏览器通道）的消息，不是我们的
       if (req.kind === "cancel") {
         for (const j of queue) if (j.id === req.id && j.reply === reply) j.cancelled = true;
-        if (running && running.id === req.id) running.cancelled = true;
+        if (running && running.id === req.id && running.reply === reply) running.cancelled = true;
         return;
       }
       reply({ kind: "mermaid-render-ack", id: req.id });
@@ -426,9 +438,10 @@ export const createMermaidRenderer = ({ BrowserWindow, session, getBaseUrl, log 
       queue.push({ id: req.id, source: req.source, cancelled: false, reply });
       void pump();
     });
-    // 这个 proc 退出：它的挂起请求没人收了，别白渲染
+    // 这个 proc 退出：它的挂起请求（含正在渲染中的）没人收了，别白渲染
     proc.once?.("exit", () => {
       for (const j of queue) if (j.reply === reply) j.cancelled = true;
+      if (running && running.reply === reply) running.cancelled = true;
     });
   };
 

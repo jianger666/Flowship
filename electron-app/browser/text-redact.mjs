@@ -277,7 +277,7 @@ export const redactSensitiveTextCounted = (input) => {
   text = text.replace(KEY_VALUE_RE, (m, q1, key, sep, value) => {
     if (/^(?:bearer|basic)$/i.test(value)) return m;
     if (/authorization$/i.test(key) && AUTH_SCHEME_ONLY_RE.test(value)) return m;
-    if (value.includes(REDACTED_TEXT)) return m;
+    if (isAlreadyRedactedValue(value)) return m;
     count += 1;
     const quote = value.startsWith('\\"') ? '\\"' : value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : "";
     return `${q1}${key}${q1}${sep}${quote}${REDACTED_TEXT}${quote}`;
@@ -285,22 +285,49 @@ export const redactSensitiveTextCounted = (input) => {
   return { text, count };
 };
 
+const REDACTED_AUTH_VALUE_RE = new RegExp(String.raw`^(?:${AUTH_SCHEMES})\s+\[已隐藏\]$`, "i");
+
+const isAlreadyRedactedValue = (value) => {
+  let inner = value;
+  if (inner.startsWith('\\"') && inner.endsWith('\\"') && inner.length >= 4) inner = inner.slice(2, -2);
+  else if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) inner = inner.slice(1, -1);
+  inner = inner.trim();
+  return inner === REDACTED_TEXT || REDACTED_AUTH_VALUE_RE.test(inner);
+};
+
 export const redactSensitiveText = (input) => redactSensitiveTextCounted(input).text;
 
-/** 脱敏前先截的窗口：正则管线是线性的，但对每个高频帧都扫一遍整串没必要；窗口比最终保留长度大得多，截断点附近的凭据仍能在窗口内被完整匹配 */
+/** 脱敏前先截的初始窗口；同时按 maxChars + REDACT_OVERLAP_CHARS 动态扩展，避免大 maxChars 或脱敏收缩暴露窗口末尾被劈断的凭据 */
 export const REDACT_WINDOW_CHARS = 16_384;
+const REDACT_OVERLAP_CHARS = 4096;
+const MAX_REDACT_CLIP_WINDOW = 256 * 1024;
 
 /**
- * 「先脱敏、后截断」：先取至多 {@link REDACT_WINDOW_CHARS} 字符脱敏，再截到 maxChars。
- * 窗口末尾若恰好落在一个凭据中间，那段残留在窗口之外的部分根本不会被保留（最终长度 ≤ maxChars ≪ 窗口），不构成泄露。
+ * 「先脱敏、后截断」：动态取覆盖 `maxChars + REDACT_OVERLAP_CHARS` 的窗口脱敏，再截到 maxChars。
+ * 若脱敏后文本大幅收缩导致可用长度不足 `maxChars + REDACT_OVERLAP_CHARS` 且原文仍有剩余，自动扩大窗口重扫（上限 256KB）；
+ * 若达到上限仍未扫完原文，则截去窗口尾部安全余量，绝不把被窗口劈断的半截凭据放进返回值。
  * @param {unknown} input
  * @param {number} maxChars
  * @returns {{ text: string, truncated: boolean, originalLength: number }}
  */
 export const redactAndClip = (input, maxChars) => {
   const raw = String(input ?? "");
-  const win = raw.length > REDACT_WINDOW_CHARS ? raw.slice(0, REDACT_WINDOW_CHARS) : raw;
-  const red = redactSensitiveText(win);
-  if (red.length > maxChars) return { text: red.slice(0, maxChars), truncated: true, originalLength: raw.length };
-  return { text: red, truncated: raw.length > win.length, originalLength: raw.length };
+  const limit = Math.max(0, Number.isFinite(maxChars) ? Math.floor(maxChars) : 0);
+  let winLen = Math.max(REDACT_WINDOW_CHARS, limit + REDACT_OVERLAP_CHARS);
+  while (true) {
+    if (raw.length <= winLen) {
+      const red = redactSensitiveText(raw);
+      if (red.length > limit) return { text: red.slice(0, limit), truncated: true, originalLength: raw.length };
+      return { text: red, truncated: false, originalLength: raw.length };
+    }
+    const red = redactSensitiveText(raw.slice(0, winLen));
+    if (red.length >= limit + REDACT_OVERLAP_CHARS) {
+      return { text: red.slice(0, limit), truncated: true, originalLength: raw.length };
+    }
+    if (winLen >= MAX_REDACT_CLIP_WINDOW) {
+      const safeLen = Math.min(limit, Math.max(0, red.length - REDACT_OVERLAP_CHARS));
+      return { text: red.slice(0, safeLen), truncated: true, originalLength: raw.length };
+    }
+    winLen = Math.min(raw.length, Math.max(winLen * 2, winLen + limit + REDACT_OVERLAP_CHARS), MAX_REDACT_CLIP_WINDOW);
+  }
 };

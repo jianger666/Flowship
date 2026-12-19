@@ -46,6 +46,9 @@ const IDE_PATH_SEGMENT = /^(?:[A-Za-z0-9\-._~!*'()]|%[0-9A-Fa-f]{2})+$/;
 // 绝对路径极限：Linux PATH_MAX 4096、全 %XX 编码后 ×3，8192 足够且能挡住超长构造
 const MAX_IDE_LINK_LENGTH = 8192;
 
+// 系统设置深链（x-apple.systempreferences: / ms-settings:）长度上限
+const MAX_SYSTEM_SETTINGS_URL_LENGTH = 512;
+
 const parseStrictUrl = (url) => {
   if (typeof url !== "string" || url.length === 0) return null;
   if (UNSAFE_CHARS.test(url)) return null;
@@ -70,6 +73,8 @@ export const isSafeExternalUrl = (url) => {
     // https://evil.com/，但交给系统的是原始串、各平台解释不一。要求原串就是规范的 `scheme://host…` 形态
     // （`//` 后紧跟 host 字符、不是又一个分隔符），且不含反斜杠
     if (!/^https?:\/\/[^/\\?#]/i.test(url) || url.includes("\\") || !u.hostname) return false;
+  } else if (url.length > MAX_SYSTEM_SETTINGS_URL_LENGTH || url.includes("\\")) {
+    return false;
   }
   return true;
 };
@@ -214,6 +219,7 @@ const isLoopbackHostname = (hostname) => {
     h.endsWith(".localhost") ||
     h === "[::1]" ||
     h === "[::]" ||
+    h === "[::ffff:0:0]" ||
     /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h)
   );
 };
@@ -225,7 +231,8 @@ const isLoopbackHostname = (hostname) => {
 export const isCanonicalAppOrigin = (url, { host, port }) => {
   try {
     const u = new URL(url);
-    return u.protocol === "http:" && u.hostname === host && Number(u.port) === port;
+    const urlPort = u.port ? Number(u.port) : 80;
+    return u.protocol === "http:" && u.hostname === host && urlPort === port;
   } catch {
     return false;
   }
@@ -246,7 +253,8 @@ export const isCanonicalAppOrigin = (url, { host, port }) => {
 export const isSameAppOrigin = (url, { host, port }) => {
   try {
     const u = new URL(url);
-    if (u.protocol !== "http:" || Number(u.port) !== port) return false;
+    const urlPort = u.port ? Number(u.port) : 80;
+    if (u.protocol !== "http:" || urlPort !== port) return false;
     return u.hostname === host || (isLoopbackHostname(host) && isLoopbackHostname(u.hostname));
   } catch {
     return false;

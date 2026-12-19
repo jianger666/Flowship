@@ -96,7 +96,6 @@ import {
 } from "@/lib/server/chat-checkpoint";
 import { isAntigravityProvider, isCursorProvider, type ModelSelection } from "@/lib/types";
 import {
-  ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE,
   isCustomProviderReady,
   migrateProviderSettings,
 } from "@/lib/agent-provider";
@@ -399,9 +398,6 @@ export const PATCH = async (req: Request, { params }: Ctx) => {
         task = await setTaskProvider(id, providerId, model);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (message === ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE) {
-          return NextResponse.json({ error: message }, { status: 400 });
-        }
         if (message.includes("不能切换提供方")) {
           return NextResponse.json({ error: message }, { status: 409 });
         }

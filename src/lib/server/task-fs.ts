@@ -69,14 +69,13 @@ import { settleActiveTime } from "@/lib/action-active-time";
 import { normalizeReqId } from "@/lib/req-id";
 import { mrTargetBranchOf } from "@/lib/task-display";
 import {
-  ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE,
   modelForProviderSwitch,
   isProviderSwitchLocked,
   providerRestsOnAnchorOnly,
   sessionAgentIdLooksAntigravity,
   sessionAgentIdLooksCustom,
 } from "@/lib/agent-provider";
-import { ANTIGRAVITY_PROVIDER_ID, isAntigravityProvider } from "@/lib/types";
+import { ANTIGRAVITY_PROVIDER_ID } from "@/lib/types";
 import { stampActionsProviderForSwitch, LEGACY_UNKNOWN_PROVIDER } from "@/lib/task-model";
 import {
   cleanupOrphanTaskWorktrees,
@@ -2937,9 +2936,6 @@ export const setTaskProvider = async (
   withTaskLock(id, async () => {
     const meta = await readMetaV06(id);
     if (!meta) return null;
-    if (meta.mode === "task" && isAntigravityProvider(provider)) {
-      throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
-    }
     // 硬约束 1：running 中禁止切（前端 disabled/latch 只是体验，后端必须再判）。
     if (meta.runStatus === "running") {
       throw new Error("正在运行中，不能切换提供方");

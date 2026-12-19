@@ -179,7 +179,7 @@ describe("buildPrintToPdfParams / buildElectronPdfOptions", () => {
     expect(e).toMatchObject({
       landscape: false,
       pageSize: { width: 8.5, height: 11 },
-      margins: { top: 1, bottom: 1, left: 1, right: 1 },
+      margins: { marginType: "custom", top: 1, bottom: 1, left: 1, right: 1 },
       displayHeaderFooter: true,
       preferCSSPageSize: false,
     });

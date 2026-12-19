@@ -328,7 +328,6 @@ import {
   MCP_HEALTH_LABEL,
 } from "@/lib/types";
 import {
-  ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE,
   findCustomProvider,
   isApiKeyFieldPresent,
   isPendingAntigravityAgentId,
@@ -1170,12 +1169,7 @@ const advanceTaskCore = async (
     reposDrifted ||
     rotationDue;
 
-  // Antigravity 当前仅支持 Chat 模式（未通过 MCP 桥接 submit_work / submit_mr 等工作流工具），
-  // 在 appendAction 前明确拦截，避免追加必然失败的 action
   const currentTaskProviderId = await resolveProviderIdFromDisk(task);
-  if (isAntigravityProvider(currentTaskProviderId)) {
-    throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
-  }
 
   // V2a 复用防线（审稿必查）：切提供方后内存旧会话还在。
   // 下轮用户若勾着「续用当前 agent」，不拦就会往旧提供方的会话里 send（拿旧凭据干活）。
@@ -1569,9 +1563,6 @@ const resumeCurrentActionCore = async (
   abortRunningCheck(input.task.id);
   const fresh = await getTaskMeta(input.task.id);
   if (!fresh) throw new Error("task 不存在、无法唤醒当前 action");
-  if (isAntigravityProvider(await resolveProviderIdFromDisk(fresh))) {
-    throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
-  }
   // 终态拒唤醒（盘上 fresh）
   await assertTaskNotTerminalForAdvance(fresh.id);
 
@@ -2977,9 +2968,6 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
             // V2a：记下本会话绑定的提供方，切提供方后复用防线靠它（对不上强制 fresh）。
             // 绑定的自定义提供方已被删除时这里直接报错（不静默落回 Cursor，D1-03）
             const createdProviderId = await resolveProviderIdForCreate(task);
-            if (isAntigravityProvider(createdProviderId)) {
-              throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
-            }
             const created = await withSdkDeadline(
               Agent.create({
                 apiKey,
@@ -5813,10 +5801,7 @@ export const startOneShotQuestion = (
       await failpoint("oneshot.beforeEnsure");
       // 绑定的自定义提供方已被删除：在准备工作区之前就拒（抛进下面 catch → error 事件 + 归位 runStatus + done(ok=false)），
       // 不静默落回 Cursor（上下文会出域，第四轮 Q2-02）。配置读不出来时 resolveProviderIdForCreate 不判「已删除」
-      const entryProviderId = await resolveProviderIdForCreate(task);
-      if (isAntigravityProvider(entryProviderId)) {
-        throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
-      }
+      await resolveProviderIdForCreate(task);
       // 纯答疑：只保证 cwd 目录在，跳过依赖拷贝（不挡首包）
       await writeOwnedEventAndPublish(
         task.id,
@@ -5907,9 +5892,6 @@ export const startOneShotQuestion = (
           await syncCompanyEnvFileFromSettings();
           // 解析提供方放在登记 token 之前：它抛错时还没有任何需要收的东西
           const oneshotProviderId = await resolveProviderIdForCreate(task);
-          if (isAntigravityProvider(oneshotProviderId)) {
-            throw new Error(ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE);
-          }
           // 登记本 one-shot 的 callerToken + awaiting notifier：本段在 per-task 串行链里，上面已验过没有正式 run / 活会话占位，
           // 正式启动也要进同一条链，所以槽是空的、不会和它互相覆盖。失败路径统一由外层 finally 摘（只摘自己的）
           oneshotCallerToken = String(allocTaskRunInstanceId());

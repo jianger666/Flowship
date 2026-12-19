@@ -48,13 +48,13 @@ describe("C1 纯函数：状态 → CDP 命令", () => {
     expect(old[0].params).toEqual({ features: [{ name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "" }] });
   });
 
-  it("取消 media 但保留别的媒体项：整体替换后 media 不再出现", () => {
+  it("取消 media 但保留别的媒体项：显式发 media:'' 以清除 Chromium 媒体类型覆盖", () => {
     const prev = mergeEmulation({}, { media: "print", colorScheme: "dark" });
     const next = mergeEmulation(prev, { media: null });
     expect(next).toEqual({ colorScheme: "dark" });
     const cmds = toCdpCommands(next, prev);
     expect(cmds).toHaveLength(1);
-    expect("media" in cmds[0].params).toBe(false);
+    expect(cmds[0].params.media).toBe("");
   });
 
   it("只有 media：color / motion 用空串占位；reset 的 clear 带 media:'' 与四个特征", () => {

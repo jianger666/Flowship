@@ -50,19 +50,34 @@ export const sanitizePdfTemplate = (input) => {
   let s = input.slice(0, PDF_TEMPLATE_MAX * 4); // 先限长再跑正则：病态输入不拖慢主进程
   s = s.replace(COMMENT_RE, "").replace(DANGEROUS_BLOCK_RE, "");
   const canonical = new Map(PDF_TEMPLATE_PLACEHOLDERS.map((p) => [p.toLowerCase(), p]));
-  let out = "";
+  /** @type {string[]} */
+  const tokens = [];
+  const pushText = (raw) => {
+    for (const ch of raw) {
+      if (/\s/.test(ch)) {
+        if (tokens.length > 0 && tokens[tokens.length - 1] !== " ") tokens.push(" ");
+      } else {
+        tokens.push(escapeText(ch));
+      }
+    }
+  };
   let last = 0;
   for (const m of s.matchAll(TAG_RE)) {
-    out += escapeText(s.slice(last, m.index));
+    pushText(s.slice(last, m.index));
     last = m.index + m[0].length;
     const open = PLACEHOLDER_OPEN_RE.exec(m[0]);
     const cls = open ? canonical.get((open[1] ?? open[2] ?? open[3]).toLowerCase()) : undefined;
-    // 放行的占位 span：重新输出成固定形态（丢掉原有属性）；闭合标签 / 其它任何标签一律丢弃
-    if (cls) out += `<span class="${cls}"></span>`;
+    // 放行的占位 span：作为不可拆分的原子单元输出（丢掉原有属性）；闭合标签 / 其它任何标签一律丢弃
+    if (cls) tokens.push(`<span class="${cls}"></span>`);
   }
-  out += escapeText(s.slice(last));
-  out = out.replace(/\s+/g, " ").trim();
-  return out.length > PDF_TEMPLATE_MAX ? out.slice(0, PDF_TEMPLATE_MAX) : out;
+  pushText(s.slice(last));
+  while (tokens.length > 0 && tokens[tokens.length - 1] === " ") tokens.pop();
+  let out = "";
+  for (const tok of tokens) {
+    if (out.length + tok.length > PDF_TEMPLATE_MAX) break;
+    out += tok;
+  }
+  return out.trimEnd();
 };
 
 /** 包一层固定样式（页眉页脚默认字号为 0）；没有内容返回 `<span></span>`（显式空模板，避免 Chromium 回落到默认的日期 / 网址） */
@@ -202,7 +217,15 @@ export const buildElectronPdfOptions = (options) => {
   if (p.scale !== undefined) out.scale = p.scale;
   if (p.pageRanges !== undefined) out.pageRanges = p.pageRanges;
   if (p.paperWidth !== undefined) out.pageSize = { width: p.paperWidth, height: p.paperHeight };
-  if (p.marginTop !== undefined) out.margins = { top: p.marginTop, bottom: p.marginBottom, left: p.marginLeft, right: p.marginRight };
+  if (p.marginTop !== undefined) {
+    out.margins = {
+      marginType: "custom",
+      top: p.marginTop,
+      bottom: p.marginBottom,
+      left: p.marginLeft,
+      right: p.marginRight,
+    };
+  }
   if (p.displayHeaderFooter) {
     out.displayHeaderFooter = true;
     out.headerTemplate = p.headerTemplate;

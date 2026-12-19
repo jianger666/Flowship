@@ -136,8 +136,10 @@ export const createHandlers = (deps) => {
   const listResult = (session, a) => {
     const state = getPermissionState(session);
     const enabled = deps.getConfig?.()?.pagePermissions === true;
+    const targetTab = tryGetTab(session, a.tabId);
+    const wantIncognito = targetTab?.incognito === true;
     // R6-22：授予表按 partition 分开——list 看的是目标 tab 所在那一份（无痕 / 普通互不可见）
-    const grants = state.grantsFor(tryGetTab(session, a.tabId)).list().map((g) => ({
+    const grants = state.grantsFor(targetTab).list().map((g) => ({
       origin: g.origin,
       permission: g.permission,
       decision: g.decision,
@@ -147,6 +149,7 @@ export const createHandlers = (deps) => {
     }));
     const emulated = [];
     for (const tab of session.tabs ?? []) {
+      if ((tab.incognito === true) !== wantIncognito) continue;
       for (const origin of deps.permissionGate?.emulatedGeolocationOrigins?.(tab) ?? []) emulated.push({ tabId: tab.id, origin });
     }
     let current = null;
@@ -158,8 +161,6 @@ export const createHandlers = (deps) => {
     // 第二十一轮：最近「没弹提示就被自动拒绝」的请求（最新在前，最多 RECENT_BLOCKED_SHOWN 条）——AI 据此回答「页面要麦克风为什么没弹提示」
     // R22-3：与授予表同口径按 partition 分开——目标是普通标签就只给普通标签上的记录，目标是无痕标签就只给无痕的（无痕上被拒的来源不会漏进普通标签的 list，反之亦然）
     const nowMs = typeof deps.now === "function" ? Number(deps.now()) : Date.now();
-    const targetTab = tryGetTab(session, a.tabId);
-    const wantIncognito = targetTab?.incognito === true;
     const mine = (state.recentBlocked ?? []).filter((e) => (e.incognito === true) === wantIncognito);
     const recentBlocked = mine.slice(0, RECENT_BLOCKED_SHOWN).map((e) => ({
       origin: e.origin,
@@ -271,9 +272,28 @@ export const createHandlers = (deps) => {
       })();
       // R6-22：只写目标 tab 所在 partition 的那一份——在普通标签上授予，不会让同源无痕标签也生效
       const grants = state.grantsFor(tab);
-      for (const p of targetsOf(perm)) {
+      const targets = targetsOf(perm);
+      const snapshot = targets.map((p) => {
+        const prev = grants.get(origin, p);
+        return { p, prev: prev ? { decision: prev.decision, source: prev.source } : null };
+      });
+      const written = [];
+      for (let i = 0; i < targets.length; i++) {
+        const p = targets[i];
         const ok = a.action === "grant" ? grants.allow(origin, p, "ai") : grants.deny(origin, p, "ai");
-        if (!ok) throw new BrowserError("DENIED", "本会话的权限记录已满，请先 permissions reset 清理后再试");
+        if (!ok) {
+          for (const idx of written) {
+            const { p: rp, prev } = snapshot[idx];
+            if (prev) {
+              if (prev.decision === "allow") grants.allow(origin, rp, prev.source);
+              else grants.deny(origin, rp, prev.source);
+            } else {
+              grants.reset({ origin, permission: rp });
+            }
+          }
+          throw new BrowserError("DENIED", "本会话的权限记录已满，请先 permissions reset 清理后再试");
+        }
+        written.push(i);
       }
       // 通知：把就在该 origin 上的标签的「通知代理」预先装好（页面常先读 Notification.permission 再决定要不要请求）；装不上不影响授予记录本身，
       // 页面之后真正请求通知权限时 request 处理器会再装一次、仍失败才拒绝

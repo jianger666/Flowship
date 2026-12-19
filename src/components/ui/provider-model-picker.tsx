@@ -13,7 +13,9 @@ import { useState } from "react";
 
 import { ModelQuickPicks, ModelSelect } from "@/components/ui/model-select";
 import { Picker } from "@/components/ui/picker";
+import { ProviderUsagePopover } from "@/components/ui/provider-usage-popover";
 import { Tooltip } from "@/components/ui/tooltip";
+import { supportsProviderUsage } from "@/lib/provider-usage";
 import { listProviderOptions, providerDisplayName } from "@/lib/agent-provider";
 import { getSettings } from "@/lib/local-store";
 import {
@@ -133,13 +135,22 @@ export const ProviderModelPicker = ({
   // compact 才保底：full 表单（推进弹窗 / 建任务）宽度充足，不需要。
   const modelSlotClass = compact ? "min-w-32 flex-1" : "min-w-0 flex-1";
 
+  const usageTrigger =
+    compact && supportsProviderUsage(providerId) ? (
+      <ProviderUsagePopover providerId={providerId} />
+    ) : null;
+
   const pickerRow = showProvider ? (
     <div className="flex min-w-0 flex-1 items-center gap-1.5">
       <div className="w-auto max-w-24 shrink-0">{providerEl}</div>
       <div className={modelSlotClass}>{modelSelect}</div>
+      {usageTrigger}
     </div>
   ) : (
-    <div className={modelSlotClass}>{modelSelect}</div>
+    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className={modelSlotClass}>{modelSelect}</div>
+      {usageTrigger}
+    </div>
   );
 
   if (compact) return pickerRow;

@@ -96,6 +96,12 @@ export const createIncognitoManager = ({ wipe, log = () => {}, nextSeq = nextInc
     /** tab 建成功后登记（弹窗继承 opener 的 partition 也走这里，计数 +1） */
     retain(name) {
       if (!isIncognitoPartition(name)) return;
+      if (wiping.has(name) || retired.has(name)) {
+        log(`[browser] 拒绝 retain 正在清空或已退役的无痕 partition：${name}`);
+        return;
+      }
+      const freeIdx = free.indexOf(name);
+      if (freeIdx >= 0) free.splice(freeIdx, 1);
       refs.set(name, (refs.get(name) ?? 0) + 1);
     },
 
@@ -124,7 +130,9 @@ export const createIncognitoManager = ({ wipe, log = () => {}, nextSeq = nextInc
         .then(
           () => {
             wiping.delete(name);
-            if (free.length < poolMax) free.push(name);
+            if (!refs.has(name) && !retired.has(name) && !free.includes(name) && free.length < poolMax) {
+              free.push(name);
+            }
           },
           (err) => {
             wiping.delete(name);

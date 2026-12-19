@@ -202,7 +202,7 @@ export const createTabRules = (tab, session, env = {}) => {
           if (sid === null) mainError = err;
         }
       }
-      if (mainError && want) return { ok: false, error: mainError };
+      if (mainError) return { ok: false, error: mainError };
       fetchOn = want;
       return { ok: true };
     } catch (err) {
@@ -526,6 +526,7 @@ export const createHandlers = (deps) => {
     let skipped = 0;
     const worker = async () => {
       while (todo.length > 0) {
+        if (signal?.aborted) return;
         if (Date.now() > deadline) {
           skipped += todo.length;
           for (const it of todo) bodies.set(it.entry.id, { requestText: it.found.detail.postData, response: { ok: false, reason: "导出的时间预算用尽，没有取这条的响应体" } });
@@ -534,6 +535,7 @@ export const createHandlers = (deps) => {
         }
         const it = todo.shift();
         const [response, fetched] = await Promise.all([tab.fetchNetworkResponseBody(it.entry.id), tab.fetchNetworkPostData(it.entry.id)]);
+        if (signal?.aborted) return;
         bodies.set(it.entry.id, { requestText: it.found.detail.postData ?? fetched, response });
       }
     };

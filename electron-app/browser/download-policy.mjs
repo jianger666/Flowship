@@ -131,10 +131,10 @@ export const decideDownload = ({ hasUserGesture, browserInitiated = false, navEx
   if (Number.isFinite(totalBytes) && totalBytes > MAX_DOWNLOAD_BYTES) {
     return { allow: false, code: "too-large", reason: `文件过大（超过 ${Math.round(MAX_DOWNLOAD_BYTES / 1024 ** 3)}GB 上限）` };
   }
-  if (activeCount >= MAX_ACTIVE_DOWNLOADS) {
+  if (!Number.isFinite(activeCount) || activeCount >= MAX_ACTIVE_DOWNLOADS) {
     return { allow: false, code: "too-many-active", reason: `同时进行的下载过多（上限 ${MAX_ACTIVE_DOWNLOADS} 个），请等当前下载完成` };
   }
-  if (recentCount >= MAX_DOWNLOADS_PER_WINDOW) {
+  if (!Number.isFinite(recentCount) || recentCount >= MAX_DOWNLOADS_PER_WINDOW) {
     return { allow: false, code: "too-frequent", reason: `下载过于频繁（${DOWNLOAD_WINDOW_MS / 1000} 秒内超过 ${MAX_DOWNLOADS_PER_WINDOW} 个）` };
   }
   return { allow: true };

@@ -139,6 +139,14 @@ export const createPromptHub = (deps = {}) => {
   let seq = 0;
   let disposed = false;
 
+  const safeOnChange = () => {
+    try {
+      onChange();
+    } catch (err) {
+      log(`[browser:prompt] onChange 回调出错（已忽略）：${err?.message || err}`);
+    }
+  };
+
   const settle = (entry, decision) => {
     if (!pending.delete(entry.info.id)) return false;
     if (entry.timer !== null) clearT(entry.timer);
@@ -146,7 +154,7 @@ export const createPromptHub = (deps = {}) => {
     try {
       entry.resolve(decision);
     } finally {
-      onChange();
+      safeOnChange();
     }
     return true;
   };
@@ -212,13 +220,14 @@ export const createPromptHub = (deps = {}) => {
         entry.abortOff = () => signal.removeEventListener("abort", onAbort);
       }
       pending.set(info.id, entry);
-      onChange();
+      safeOnChange();
     });
   };
 
   /**
    * 用户的回答（来自 IPC `prompt.answer`）。id 不存在 / 动作不在允许集合里 / 校验不过 → 返回 false 且提示保持挂起。
-   * decision 里除 `action` 外的字段（如 auth 的 username / password）原样交给等待者，本模块不保存、不记录。
+   * decision 里除 `action` 外的字段（如 auth 的 username / password）原样交给等待者，本模块不保存、不记录；
+   * 剥离 `timedOut` / `cancelled` / `overflow` 等内部状态键，防止调用方伪造状态标志。
    */
   const answer = (id, decision) => {
     const entry = pending.get(String(id));
@@ -233,7 +242,12 @@ export const createPromptHub = (deps = {}) => {
         return false;
       }
     }
-    return settle(entry, { ...payload, action: decision.action });
+    const resolved = payload && typeof payload === "object" ? { ...payload } : {};
+    delete resolved.timedOut;
+    delete resolved.cancelled;
+    delete resolved.overflow;
+    resolved.action = decision.action;
+    return settle(entry, resolved);
   };
 
   /** 展示用列表（按挂起顺序）；不含任何回答内容 */

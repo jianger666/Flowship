@@ -132,7 +132,11 @@ const streamBody = (
     return new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
   }
   const node = createReadStream(file.real, { start, end, highWaterMark: 256 * 1024 });
-  signal?.addEventListener("abort", () => node.destroy(), { once: true });
+  const onAbort = () => node.destroy();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  node.once("close", () => {
+    signal?.removeEventListener("abort", onAbort);
+  });
   // 流出错（文件被删 / 被截断）只终止这条响应，别抛成未处理异常
   node.on("error", () => node.destroy());
   return Readable.toWeb(node) as unknown as ReadableStream<Uint8Array>;

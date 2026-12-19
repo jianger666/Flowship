@@ -384,8 +384,11 @@ export const Agent = {
       return createAntigravityAgent({
         ...sanitized,
         ...(creds.binaryPath ? { binaryPath: creds.binaryPath } : {}),
+        callerToken: effectiveCallerToken,
+        ...(systemToolNames ? { systemToolNames } : {}),
         ...(readOnly ? { readOnly: true } : {}),
         ...(omitGitToken ? { omitGitToken: true } : {}),
+        ...(taskId ? { taskId } : {}),
         ...(onAgentIdResolved ? { onAgentIdResolved } : {}),
       } as AntigravityAgentInput) as unknown as AgentInstance;
     }
@@ -445,8 +448,11 @@ export const Agent = {
       return resumeAntigravityAgent(agentId, {
         ...sanitized,
         ...(creds.binaryPath ? { binaryPath: creds.binaryPath } : {}),
+        callerToken: effectiveCallerToken,
+        ...(systemToolNames ? { systemToolNames } : {}),
         ...(readOnly ? { readOnly: true } : {}),
         ...(omitGitToken ? { omitGitToken: true } : {}),
+        ...(taskId ? { taskId } : {}),
       } as AntigravityAgentInput) as unknown as AgentInstance;
     }
     if (creds.kind === "custom") {

@@ -112,8 +112,20 @@ export const createAuditLog = ({ dir, now = Date.now, retentionDays = DEFAULT_RE
           sizes.set(day, size);
           return;
         }
-        await fsImpl.appendFile(file, line, { encoding: "utf8", mode: 0o600 });
-        sizes.set(day, size + lineBytes);
+        try {
+          await fsImpl.appendFile(file, line, { encoding: "utf8", mode: 0o600 });
+          sizes.set(day, size + lineBytes);
+        } catch (err) {
+          if (err?.code === "ENOENT") {
+            dirReady = false;
+            sizes.delete(day);
+            await ensureDir();
+            await fsImpl.appendFile(file, line, { encoding: "utf8", mode: 0o600 });
+            sizes.set(day, lineBytes);
+            return;
+          }
+          throw err;
+        }
       })
       .catch((err) => {
         log(`[desktop-audit] 写审计日志失败（已忽略）：${err?.message || err}`);
@@ -128,7 +140,10 @@ export const createAuditLog = ({ dir, now = Date.now, retentionDays = DEFAULT_RE
       const cutoff = dayName(now() - retentionDays * 24 * 3600 * 1000);
       for (const name of names) {
         const m = /^(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
-        if (m && m[1] < cutoff) await fsImpl.unlink(path.join(dir, name)).catch(() => {});
+        if (m && m[1] < cutoff) {
+          await fsImpl.unlink(path.join(dir, name)).catch(() => {});
+          sizes.delete(m[1]);
+        }
       }
     } catch (err) {
       if (err?.code !== "ENOENT") log(`[desktop-audit] 清理旧日志失败（已忽略）：${err?.message || err}`);

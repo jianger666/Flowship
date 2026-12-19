@@ -145,6 +145,7 @@ const createTabState = (tab, deps) => {
   const st = {
     /** @type {Map<string, { id: string, url?: string, urlRegex?: string, line: number, column?: number, conditional: boolean, locations: any[] }>} */
     breakpoints: new Map(),
+    pendingBreakpoints: 0,
     seq: 0,
     pauseOnExceptions: "none",
     hub: null,
@@ -463,41 +464,78 @@ export const createHandlers = (deps) => {
 
   const setBreakpoint = async (session, tab, st, a, signal) => {
     if (a.url !== undefined && isAppUrl(a.url)) throw new BrowserError("URL_BLOCKED", "不能在本应用自身的脚本上设置断点");
-    if (st.breakpoints.size >= MAX_BREAKPOINTS) {
+    if (st.breakpoints.size + st.pendingBreakpoints >= MAX_BREAKPOINTS) {
       throw new BrowserError("BAD_ARGS", `每个标签页最多 ${MAX_BREAKPOINTS} 个断点：先用 list_breakpoints 查看，再 remove_breakpoint 删掉不用的`);
     }
-    // 条件在页面里执行 → 先过 evaluate 审批（与 browser_evaluate 同一道；被拒就根本不碰 CDP）
-    if (a.condition !== undefined) await approve(session, tab, `[调试器·条件断点] ${a.condition}`, signal);
-    const hub = await abortable(ensureActive(session, tab, st), signal);
-    const params = {
-      lineNumber: a.line - 1,
-      ...(a.column !== undefined ? { columnNumber: a.column - 1 } : {}),
-      ...(a.condition !== undefined ? { condition: a.condition } : {}),
-      ...(a.url !== undefined ? { url: a.url } : { urlRegex: a.urlRegex }),
-    };
-    let r;
+    st.pendingBreakpoints += 1;
     try {
-      r = await abortable(tab.send("Debugger.setBreakpointByUrl", params), signal);
-    } catch (err) {
-      if (err instanceof BrowserError) throw err;
-      throw new BrowserError("BAD_ARGS", `设置断点失败：${clip(String(err?.message ?? err), 160)}（该位置可能已有断点，或 url / 行号不对）`);
-    }
-    const cdpId = typeof r?.breakpointId === "string" ? r.breakpointId : "";
-    if (!cdpId) throw new BrowserError("INTERNAL", "调试器没有返回断点 id");
-    // CDP 的断点 id 形如 `1:5:0:<脚本完整 url>`——带着 url 里的 query 令牌，不能出站：对外用自己的短 id（bp1 / bp2…），cdpId 只留在主进程
-    const id = `bp${++st.seq}`;
-    const locations = (Array.isArray(r.locations) ? r.locations : []).slice(0, 5).map((l) => {
-      const s = hub.getScript(l.scriptId);
-      return {
-        ...(s?.url ? { url: clip(redactUrlSecrets(s.url), 300) } : {}),
-        line: Number.isInteger(l.lineNumber) ? l.lineNumber + 1 : undefined,
-        column: Number.isInteger(l.columnNumber) ? l.columnNumber + 1 : undefined,
+      // 条件在页面里执行 → 先过 evaluate 审批（与 browser_evaluate 同一道；被拒就根本不碰 CDP）
+      if (a.condition !== undefined) await approve(session, tab, `[调试器·条件断点] ${a.condition}`, signal);
+      if (st.disposed) throw new BrowserError("CANCELLED", "标签页已关闭");
+      const hub = await abortable(ensureActive(session, tab, st), signal);
+      if (st.disposed) throw new BrowserError("CANCELLED", "标签页已关闭");
+      const params = {
+        lineNumber: a.line - 1,
+        ...(a.column !== undefined ? { columnNumber: a.column - 1 } : {}),
+        ...(a.condition !== undefined ? { condition: a.condition } : {}),
+        ...(a.url !== undefined ? { url: a.url } : { urlRegex: a.urlRegex }),
       };
-    });
-    const entry = { id, cdpId, ...(a.url !== undefined ? { url: clip(redactUrlSecrets(a.url), 300) } : { urlRegex: clip(redactSensitiveText(a.urlRegex), 100) }), line: a.line, ...(a.column !== undefined ? { column: a.column } : {}), conditional: a.condition !== undefined, locations };
-    st.breakpoints.set(id, entry);
-    logAI(session, tab, `设置了断点 ${clip(entry.url ?? `/${entry.urlRegex}/`, 80)}:${a.line}${entry.conditional ? "（带条件）" : ""}`);
-    return { action: "set_breakpoint", breakpoint: bpView(entry), bound: locations.length > 0, count: st.breakpoints.size, limit: MAX_BREAKPOINTS };
+      let committed = false;
+      let exited = false;
+      const sendPromise = tab.send("Debugger.setBreakpointByUrl", params);
+      void sendPromise.then(
+        (res) => {
+          const orphanId = typeof res?.breakpointId === "string" ? res.breakpointId : "";
+          if (orphanId && (exited || st.disposed) && !committed) {
+            void tab.send("Debugger.removeBreakpoint", { breakpointId: orphanId }).catch(() => {});
+          }
+        },
+        () => {},
+      );
+      let r;
+      try {
+        r = await abortable(sendPromise, signal);
+      } catch (err) {
+        exited = true;
+        if (err instanceof BrowserError) throw err;
+        throw new BrowserError("BAD_ARGS", `设置断点失败：${clip(String(err?.message ?? err), 160)}（该位置可能已有断点，或 url / 行号不对）`);
+      }
+      const cdpId = typeof r?.breakpointId === "string" ? r.breakpointId : "";
+      if (!cdpId) throw new BrowserError("INTERNAL", "调试器没有返回断点 id");
+      if (st.disposed) {
+        exited = true;
+        void tab.send("Debugger.removeBreakpoint", { breakpointId: cdpId }).catch(() => {});
+        throw new BrowserError("CANCELLED", "标签页已关闭");
+      }
+      const rawLocations = Array.isArray(r.locations) ? r.locations : [];
+      if (a.urlRegex !== undefined) {
+        for (const l of rawLocations) {
+          const s = hub.getScript(l.scriptId);
+          if (s?.url && isAppUrl(s.url)) {
+            exited = true;
+            await tab.send("Debugger.removeBreakpoint", { breakpointId: cdpId }).catch(() => {});
+            throw new BrowserError("URL_BLOCKED", "不能在本应用自身的脚本上设置断点");
+          }
+        }
+      }
+      // CDP 的断点 id 形如 `1:5:0:<脚本完整 url>`——带着 url 里的 query 令牌，不能出站：对外用自己的短 id（bp1 / bp2…），cdpId 只留在主进程
+      const id = `bp${++st.seq}`;
+      const locations = rawLocations.slice(0, 5).map((l) => {
+        const s = hub.getScript(l.scriptId);
+        return {
+          ...(s?.url ? { url: clip(redactUrlSecrets(s.url), 300) } : {}),
+          line: Number.isInteger(l.lineNumber) ? l.lineNumber + 1 : undefined,
+          column: Number.isInteger(l.columnNumber) ? l.columnNumber + 1 : undefined,
+        };
+      });
+      const entry = { id, cdpId, ...(a.url !== undefined ? { url: clip(redactUrlSecrets(a.url), 300) } : { urlRegex: clip(redactSensitiveText(a.urlRegex), 100) }), line: a.line, ...(a.column !== undefined ? { column: a.column } : {}), conditional: a.condition !== undefined, locations };
+      committed = true;
+      st.breakpoints.set(id, entry);
+      logAI(session, tab, `设置了断点 ${clip(entry.url ?? `/${entry.urlRegex}/`, 80)}:${a.line}${entry.conditional ? "（带条件）" : ""}`);
+      return { action: "set_breakpoint", breakpoint: bpView(entry), bound: locations.length > 0, count: st.breakpoints.size, limit: MAX_BREAKPOINTS };
+    } finally {
+      st.pendingBreakpoints = Math.max(0, st.pendingBreakpoints - 1);
+    }
   };
 
   /** 对外的断点视图：去掉主进程内部的 cdpId */
@@ -622,7 +660,9 @@ export const createHandlers = (deps) => {
     if (!frame) throw new BrowserError("BAD_ARGS", `没有第 ${a.frame} 帧（当前调用栈共 ${paused.callFrames?.length ?? 0} 帧，frame 从 0 起）`);
     // 读运行时内存：与 browser_evaluate 同一道审批
     await approve(session, tab, `[调试器·读取暂停帧变量] 第 ${a.frame} 帧 ${clip(String(frame.functionName ?? ""), 60)} 的局部 / 闭包变量`, signal);
-    if (!livePause(tab)) throw new BrowserError("TIMEOUT", "等待授权期间页面已继续运行（暂停已结束），变量不可读了；需要的话重新触发断点");
+    if (!livePause(tab) || hub.getPaused() !== paused) {
+      throw new BrowserError("TIMEOUT", "等待授权期间暂停现场已变化或已结束，变量不可读了；请重新查看 status 后再读作用域");
+    }
     const sessionId = paused.sessionId ?? null;
     const picked = pickScopes(frame.scopeChain, a.depth);
     let budget = a.maxVars;

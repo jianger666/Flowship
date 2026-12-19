@@ -58,8 +58,84 @@ export const redactSecret = (text, secret) => {
   return out;
 };
 
+const MAX_CAUSE_DEPTH = 3;
+
 /**
- * 错误对象里的 message 带着 secret（任一写法）时，换成一个抹干净的新 Error（保留 name / 字符串类型的 code）；没带就原样返回同一个对象，
+ * @param {unknown} text
+ * @param {string[]} forms
+ */
+const hasSecretInText = (text, forms) =>
+  typeof text === "string" && forms.some((form) => text.includes(form));
+
+/**
+ * @param {unknown} err
+ * @param {string[]} forms
+ * @param {number} depth
+ * @param {Set<object>} seen
+ * @returns {boolean}
+ */
+const containsSecretInError = (err, forms, depth, seen) => {
+  if (err === null || err === undefined) return false;
+  if (typeof err === "string") return hasSecretInText(err, forms);
+  if (typeof err !== "object") return hasSecretInText(String(err), forms);
+  if (seen.has(err)) return false;
+  seen.add(err);
+  const anyErr = /** @type {any} */ (err);
+  const text = typeof anyErr.message === "string" ? anyErr.message : String(err);
+  if (hasSecretInText(text, forms)) return true;
+  if (typeof anyErr.stack === "string" && hasSecretInText(anyErr.stack, forms)) return true;
+  if (typeof anyErr.name === "string" && hasSecretInText(anyErr.name, forms)) return true;
+  if (typeof anyErr.code === "string" && hasSecretInText(anyErr.code, forms)) return true;
+  if (depth < MAX_CAUSE_DEPTH && anyErr.cause !== undefined) {
+    return containsSecretInError(anyErr.cause, forms, depth + 1, seen);
+  }
+  return false;
+};
+
+/**
+ * @param {unknown} err
+ * @param {string} secret
+ * @param {string[]} forms
+ * @param {number} depth
+ * @param {Set<object>} seen
+ * @returns {Error}
+ */
+const buildRedactedError = (err, secret, forms, depth, seen) => {
+  if (typeof err === "string") return new Error(redactSecret(err, secret));
+  if (err === null || typeof err !== "object") return new Error(redactSecret(String(err), secret));
+  if (seen.has(err)) return new Error("[Circular]");
+  seen.add(err);
+  const anyErr = /** @type {any} */ (err);
+  const text = typeof anyErr.message === "string" ? anyErr.message : String(err);
+  const clean = new Error(redactSecret(text, secret));
+  if (typeof anyErr.name === "string" && anyErr.name !== "Error") {
+    clean.name = redactSecret(anyErr.name, secret);
+  }
+  if (typeof anyErr.code === "string") {
+    /** @type {any} */ (clean).code = redactSecret(anyErr.code, secret);
+  }
+  if (typeof anyErr.stack === "string") {
+    clean.stack = redactSecret(anyErr.stack, secret);
+  }
+  if (anyErr.cause !== undefined) {
+    if (depth < MAX_CAUSE_DEPTH) {
+      const cause = anyErr.cause;
+      /** @type {any} */ (clean).cause =
+        typeof cause === "string"
+          ? redactSecret(cause, secret)
+          : containsSecretInError(cause, forms, depth + 1, new Set(seen))
+            ? buildRedactedError(cause, secret, forms, depth + 1, new Set(seen))
+            : cause;
+    } else {
+      /** @type {any} */ (clean).cause = undefined;
+    }
+  }
+  return clean;
+};
+
+/**
+ * 错误对象里的 message / stack / cause（最多递归 3 层）带着 secret（任一写法）时，换成一个抹干净的新 Error
+ * （保留 name / 字符串类型的 code，并同步脱敏 stack 与 cause）；没带就原样返回同一个对象，
  * 调用方的 instanceof / 属性判断不受影响。抛的不是 Error（字符串之类）同样处理。
  * @param {unknown} err
  * @param {unknown} secret
@@ -67,12 +143,7 @@ export const redactSecret = (text, secret) => {
  */
 export const redactError = (err, secret) => {
   if (typeof secret !== "string" || secret === "") return err;
-  const message = typeof err === "string" ? err : /** @type {any} */ (err)?.message;
-  const text = typeof message === "string" ? message : String(err);
-  if (!secretForms(secret).some((form) => text.includes(form))) return err;
-  const clean = new Error(redactSecret(text, secret));
-  const anyErr = /** @type {any} */ (err);
-  if (typeof anyErr?.name === "string" && anyErr.name !== "Error") clean.name = redactSecret(anyErr.name, secret);
-  if (typeof anyErr?.code === "string") /** @type {any} */ (clean).code = redactSecret(anyErr.code, secret);
-  return clean;
+  const forms = secretForms(secret);
+  if (!containsSecretInError(err, forms, 0, new Set())) return err;
+  return buildRedactedError(err, secret, forms, 0, new Set());
 };

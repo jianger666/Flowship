@@ -61,6 +61,7 @@ export const GET = async (req: Request) => {
       headers: {
         "Content-Type": isPptx ? PPTX_MIME : "application/pdf",
         "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (err) {

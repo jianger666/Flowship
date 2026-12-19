@@ -187,10 +187,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
     // 不拿它预填（否则默认值被当成用户配置），也不据此说「还没配置仓库」；等用户点「重试」
     if (!loaded) return;
     const s = getSettings();
-    const rawProviderId = s.provider ?? CURSOR_PROVIDER_ID;
-    const providerId = isAntigravityProvider(rawProviderId)
-      ? CURSOR_PROVIDER_ID
-      : rawProviderId;
+    const providerId = s.provider ?? CURSOR_PROVIDER_ID;
     const defaultModel = defaultModelForProvider(s, providerId);
     setPickedProvider(providerId);
     setUserRole(s.userRole);
@@ -700,10 +697,11 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
           models={availableModels}
           selection={pickedModel}
           onModelChange={setPickedModel}
-          excludeAntigravity
           emptyPlaceholder={
             defaultModelId
-              ? `默认: ${defaultModelId}（API Key 没填、改不了）`
+              ? isAntigravityProvider(pickedProvider)
+                ? `默认: ${defaultModelId}（当前未拉取到可选模型）`
+                : `默认: ${defaultModelId}（API Key 没填、改不了）`
               : "选择模型"
           }
         />

@@ -26,7 +26,8 @@ const FORMAT_VERSION = 1;
 /**
  * @param {{
  *   file: string,
- *   fsImpl?: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync" | "mkdirSync" | "unlinkSync">,
+ *   fsImpl?: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync" | "mkdirSync" | "unlinkSync"> &
+ *     Partial<Pick<typeof fs, "openSync" | "fsyncSync" | "closeSync">>,
  *   pid?: number,
  * }} deps
  * @returns {{ load: () => number, save: (until: number) => void, file: string }}
@@ -57,8 +58,23 @@ export const createCooldownStore = ({ file, fsImpl = fs, pid = process.pid }) =>
     const value = Number.isFinite(until) && until > 0 ? Math.floor(until) : 0;
     fsImpl.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${pid}.tmp`;
+    const payload = JSON.stringify({ v: FORMAT_VERSION, until: value });
     try {
-      fsImpl.writeFileSync(tmp, JSON.stringify({ v: FORMAT_VERSION, until: value }), { mode: 0o600 });
+      if (
+        typeof fsImpl.openSync === "function" &&
+        typeof fsImpl.fsyncSync === "function" &&
+        typeof fsImpl.closeSync === "function"
+      ) {
+        const fd = fsImpl.openSync(tmp, "w", 0o600);
+        try {
+          fsImpl.writeFileSync(fd, payload);
+          fsImpl.fsyncSync(fd);
+        } finally {
+          fsImpl.closeSync(fd);
+        }
+      } else {
+        fsImpl.writeFileSync(tmp, payload, { mode: 0o600 });
+      }
       fsImpl.renameSync(tmp, file);
     } catch (err) {
       try {

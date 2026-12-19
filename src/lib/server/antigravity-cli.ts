@@ -21,8 +21,16 @@ import {
   effortParamFromValues,
 } from "@/lib/custom-effort";
 import { buildOpenUrlSpec } from "@/lib/local-file-os";
-import type { ModelOption } from "@/lib/types";
+import {
+  translateUsageBucketLabel,
+  translateUsageGroupLabel,
+  type ProviderUsageBucket,
+  type ProviderUsageGroup,
+  type ProviderUsageSnapshot,
+} from "@/lib/provider-usage";
+import { ANTIGRAVITY_PROVIDER_ID, type ModelOption } from "@/lib/types";
 
+import { redactSecretsInText } from "./event-secret-redact";
 import { stripHostInjectedEnvAndGitToken } from "./host-env";
 
 const execFileAsync = promisify(execFile);
@@ -66,6 +74,7 @@ const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const CHILD_KILL_GRACE_MS = 3_000;
 const CHILD_FORCE_SETTLE_MS = 2_000;
 const STATUS_CACHE_TTL_MS = 30_000;
+const USAGE_CACHE_TTL_MS = 60_000;
 
 const G = globalThis as unknown as {
   __agyCliInstall?: AntigravityInstallState;
@@ -80,6 +89,12 @@ const G = globalThis as unknown as {
     ts: number;
   } | null;
   __agyStatusGen?: number;
+  __agyUsageCache?: {
+    key: string;
+    snapshot: ProviderUsageSnapshot;
+    ts: number;
+  } | null;
+  __agyUsageInFlight?: Map<string, Promise<ProviderUsageSnapshot>>;
 };
 
 /** 常见安装路径候选（Electron / 非登录 shell 启动时 PATH 可能不含 ~/.local/bin） */
@@ -158,6 +173,8 @@ export const resolveAgyBinary = async (
 export const invalidateAntigravityStatusCache = (): void => {
   G.__agyStatusGen = (G.__agyStatusGen ?? 0) + 1;
   G.__agyStatusCache = null;
+  G.__agyUsageCache = null;
+  G.__agyUsageInFlight?.clear();
 };
 
 const probeAgyVersion = async (bin: string): Promise<string | undefined> => {
@@ -801,6 +818,7 @@ const spawnLoginAttempt = (
   bin: string,
   args: string[],
   state: AntigravityLoginState,
+  spawnFn: typeof spawn = spawn,
 ): Promise<LoginAttemptResult> =>
   new Promise<LoginAttemptResult>((resolve) => {
     let settled = false;
@@ -813,7 +831,7 @@ const spawnLoginAttempt = (
 
     let child: ChildProcess;
     try {
-      child = spawn(bin, args, {
+      child = spawnFn(bin, args, {
         stdio: ["ignore", "pipe", "pipe"],
         detached: !isWin,
         windowsHide: true,
@@ -867,7 +885,7 @@ const spawnLoginAttempt = (
           state.openedUrls = (state.openedUrls ?? 0) + 1;
           const opener = buildOpenUrlSpec(trustedUrl, process.platform);
           try {
-            if (opener) {
+            if (spawnFn === spawn && opener) {
               spawn(opener.command, opener.args, {
                 detached: true,
                 stdio: "ignore",
@@ -931,10 +949,10 @@ const spawnLoginAttempt = (
         consumeLine(rest);
       }
     });
-    child.on("close", () => {
-      flushBuffers();
-    });
-    child.on("exit", (code) => {
+    let finalized = false;
+    child.on("close", (code) => {
+      if (finalized) return;
+      finalized = true;
       clearTimeout(timeoutTimer);
       flushBuffers();
       entry.release();
@@ -958,6 +976,8 @@ const spawnLoginAttempt = (
       done({ exitedEarly: true, code, tailText, error });
     });
     child.on("error", (err) => {
+      if (finalized) return;
+      finalized = true;
       clearTimeout(timeoutTimer);
       flushBuffers();
       entry.release();
@@ -967,7 +987,11 @@ const spawnLoginAttempt = (
   });
 
 export const startAntigravityLogin = async (
-  opts: { binaryPath?: string } = {},
+  opts: {
+    binaryPath?: string;
+    resolveBinaryFn?: (customPath?: string) => Promise<string | null>;
+    spawnFn?: typeof spawn;
+  } = {},
 ): Promise<{ ok: boolean; error?: string }> => {
   if (G.__agyCliLogin?.running) {
     return { ok: false, error: "登录流程已在进行中" };
@@ -975,7 +999,7 @@ export const startAntigravityLogin = async (
   const state: AntigravityLoginState = { running: true, tail: [] };
   G.__agyCliLogin = state;
 
-  const bin = await resolveAgyBinary(opts.binaryPath);
+  const bin = await (opts.resolveBinaryFn ?? resolveAgyBinary)(opts.binaryPath);
   if (state.cancelRequested || !state.running) {
     settleLogin(state);
     return { ok: false, error: "已取消登录" };
@@ -986,7 +1010,7 @@ export const startAntigravityLogin = async (
     return { ok: false, error };
   }
 
-  let attempt = await spawnLoginAttempt(bin, ["login"], state);
+  let attempt = await spawnLoginAttempt(bin, ["login"], state, opts.spawnFn);
 
   // agy < v1.5.28 不支持独立的 `agy login` 子命令，自动回退到 `agy acp --login`
   if (
@@ -1000,7 +1024,7 @@ export const startAntigravityLogin = async (
     state.error = undefined;
     state.exitCode = undefined;
     state.authUrl = undefined;
-    attempt = await spawnLoginAttempt(bin, ["acp", "--login"], state);
+    attempt = await spawnLoginAttempt(bin, ["acp", "--login"], state, opts.spawnFn);
   }
 
   if (state.cancelRequested) {
@@ -1028,4 +1052,332 @@ export const cancelAntigravityLogin = async (): Promise<{ cancelled: boolean }> 
   if (entry) await terminateLoginChild(entry, state);
   else settleLogin(state);
   return { cancelled: !state.running && state.exitCode !== 0 };
+};
+
+// ----------------- 账号用量 / 配额查询 -----------------
+
+const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+const toFiniteNumber = (v: unknown): number | undefined => {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+};
+
+const parseBucketRecord = (
+  raw: Record<string, unknown>,
+  index: number,
+  nowMs: number,
+): ProviderUsageBucket => {
+  const rawId = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `bucket-${index}`;
+  const rawLabel =
+    (typeof raw.name === "string" && raw.name.trim()) ||
+    (typeof raw.label === "string" && raw.label.trim()) ||
+    (typeof raw.window === "string" && raw.window.trim()) ||
+    (typeof raw.kind === "string" && raw.kind.trim()) ||
+    rawId;
+
+  const frac = toFiniteNumber(raw.remaining_fraction ?? raw.remainingFraction);
+  const pct = toFiniteNumber(
+    raw.remaining_percent ?? raw.remainingPercent ?? raw.percent_remaining,
+  );
+  let remainingPercent: number | null = null;
+  if (frac !== undefined) {
+    remainingPercent =
+      frac > 1 ? Math.min(100, Math.round(frac)) : Math.max(0, Math.min(100, Math.round(frac * 100)));
+  } else if (pct !== undefined) {
+    remainingPercent = Math.max(0, Math.min(100, Math.round(pct)));
+  } else if (raw.available === true) {
+    remainingPercent = 100;
+  }
+
+  const rawAmt = raw.remaining_amount ?? raw.remainingAmount;
+  const remainingAmount =
+    typeof rawAmt === "number" && Number.isFinite(rawAmt)
+      ? String(rawAmt)
+      : typeof rawAmt === "string" && rawAmt.trim()
+        ? rawAmt.trim()
+        : undefined;
+
+  const resetTimeRaw = raw.reset_time ?? raw.resetTime ?? raw.resetAt;
+  const resetTime =
+    typeof resetTimeRaw === "string" && resetTimeRaw.trim()
+      ? resetTimeRaw.trim()
+      : undefined;
+
+  let resetInSeconds = toFiniteNumber(
+    raw.reset_in_seconds ?? raw.resetInSeconds ?? raw.resetsInSeconds,
+  );
+  if (resetInSeconds === undefined && resetTime) {
+    const targetMs = Date.parse(resetTime);
+    if (Number.isFinite(targetMs)) {
+      resetInSeconds = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+    }
+  }
+
+  return {
+    id: rawId,
+    label: translateUsageBucketLabel(rawLabel),
+    rawLabel,
+    remainingPercent,
+    ...(remainingAmount ? { remainingAmount } : {}),
+    ...(resetTime ? { resetTime } : {}),
+    ...(resetInSeconds !== undefined ? { resetInSeconds } : {}),
+    ...(raw.disabled === true ? { disabled: true } : {}),
+  };
+};
+
+const extractRawGroups = (root: unknown): unknown[] => {
+  if (!isPlainObj(root)) return [];
+  if (isPlainObj(root.command) && isPlainObj(root.command.data)) {
+    const d = root.command.data;
+    if (Array.isArray(d.groups)) return d.groups;
+  }
+  if (isPlainObj(root.data) && Array.isArray(root.data.groups)) {
+    return root.data.groups;
+  }
+  if (isPlainObj(root.result) && Array.isArray(root.result.groups)) {
+    return root.result.groups;
+  }
+  if (Array.isArray(root.groups)) return root.groups;
+  if (Array.isArray(root.buckets)) {
+    return [{ id: "default", description: "模型额度", buckets: root.buckets }];
+  }
+  return [];
+};
+
+/**
+ * 解析 `agy usage --json`（或旧版 `agy -p "/usage" --output-format json`）输出为统一中文用量结构。
+ */
+export const parseAgyUsageOutput = (
+  stdout: string,
+  nowMs: number = Date.now(),
+): ProviderUsageSnapshot => {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return {
+      provider: ANTIGRAVITY_PROVIDER_ID,
+      fetchedAt: nowMs,
+      groups: [],
+      note: "Antigravity 未返回用量数据",
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const firstBrace = trimmed.indexOf("{");
+    const lastBrace = trimmed.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+
+  if (isPlainObj(parsed)) {
+    const errText =
+      typeof parsed.error === "string" && parsed.error.trim()
+        ? parsed.error.trim()
+        : isPlainObj(parsed.command) && typeof parsed.command.error === "string"
+          ? parsed.command.error.trim()
+          : undefined;
+    if (errText) {
+      throw new Error(sanitizeUsageErrorText(errText) || "获取 Antigravity 用量失败");
+    }
+
+    const rawGroups = extractRawGroups(parsed);
+    const groups: ProviderUsageGroup[] = [];
+    for (let gi = 0; gi < rawGroups.length; gi += 1) {
+      const g = rawGroups[gi];
+      if (!isPlainObj(g)) continue;
+      const rawBuckets = Array.isArray(g.buckets)
+        ? g.buckets
+        : Array.isArray(g.limits)
+          ? g.limits
+          : [];
+      const buckets: ProviderUsageBucket[] = [];
+      for (let bi = 0; bi < rawBuckets.length; bi += 1) {
+        const b = rawBuckets[bi];
+        if (!isPlainObj(b)) continue;
+        buckets.push(parseBucketRecord(b, bi, nowMs));
+      }
+      if (buckets.length === 0) continue;
+      const rawGroupLabel =
+        (typeof g.description === "string" && g.description.trim()) ||
+        (typeof g.name === "string" && g.name.trim()) ||
+        (typeof g.title === "string" && g.title.trim()) ||
+        (typeof g.id === "string" && g.id.trim()) ||
+        `group-${gi}`;
+      const groupId =
+        typeof g.id === "string" && g.id.trim()
+          ? g.id.trim()
+          : `${rawGroupLabel}-${gi}`;
+      groups.push({
+        id: groupId,
+        label: translateUsageGroupLabel(rawGroupLabel),
+        rawLabel: rawGroupLabel,
+        buckets,
+      });
+    }
+
+    return {
+      provider: ANTIGRAVITY_PROVIDER_ID,
+      fetchedAt: nowMs,
+      groups,
+      ...(groups.length === 0 ? { note: "暂无可展示的额度数据" } : {}),
+    };
+  }
+
+  return {
+    provider: ANTIGRAVITY_PROVIDER_ID,
+    fetchedAt: nowMs,
+    groups: [],
+    note: "无法解析 Antigravity 用量返回",
+  };
+};
+
+const USAGE_ERROR_MAX_LEN = 160;
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
+const USAGE_INLINE_SECRET_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [REDACTED]"],
+  [/\bya29\.[0-9A-Za-z._-]{12,}/g, "[REDACTED:token]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[REDACTED:apiKey]"],
+];
+
+const sanitizeUsageErrorText = (
+  raw: string,
+  maxLen: number = USAGE_ERROR_MAX_LEN,
+): string => {
+  let cleaned = redactSecretsInText(raw.replace(ANSI_ESCAPE_RE, ""));
+  for (const [re, replacement] of USAGE_INLINE_SECRET_RULES) {
+    cleaned = cleaned.replace(re, replacement);
+  }
+  cleaned = cleaned.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen)}…`;
+};
+
+const isUnsupportedUsageSubcommandError = (text: string): boolean =>
+  /unexpected argument\s+["']?usage["']?|unknown (?:sub)?command\s+["']?usage["']?|unrecognized (?:sub)?command\s+["']?usage["']?/i.test(
+    text,
+  );
+
+const formatAgyUsageExecError = (err: unknown): Error => {
+  const e = err as { stdout?: string; stderr?: string; message?: string; code?: number };
+  const combined = [e.stderr, e.stdout, e.message]
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .join(" ")
+    .trim();
+  if (/api[_ ]?key|gemini_api_key/i.test(combined)) {
+    return new Error(
+      "当前使用 Gemini API Key 登录，不支持账号额度查询，请在 Google AI Studio 查看用量",
+    );
+  }
+  if (/auth|login|not signed in|unauthenticated|credential/i.test(combined)) {
+    return new Error("尚未登录 Antigravity 账号，请先在「设置 → 模型 → Antigravity」完成登录");
+  }
+  const safe = sanitizeUsageErrorText(combined);
+  return new Error(safe ? `获取 Antigravity 用量失败：${safe}` : "获取 Antigravity 用量失败");
+};
+
+/** 调 `agy usage --json` 查询 Antigravity 账号剩余配额（带 60s 内存缓存、代数防覆盖与 single-flight 去重） */
+export const getAntigravityUsage = async (
+  opts: {
+    binaryPath?: string;
+    force?: boolean;
+    useCache?: boolean;
+    execFileFn?: (
+      file: string,
+      args: string[],
+      options: { timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
+    ) => Promise<{ stdout: string; stderr: string }>;
+  } = {},
+): Promise<ProviderUsageSnapshot> => {
+  const key = opts.binaryPath?.trim() ?? "";
+  const cacheEnabled = opts.useCache ?? !opts.execFileFn;
+  const cached = G.__agyUsageCache;
+  if (
+    !opts.force &&
+    cacheEnabled &&
+    cached &&
+    cached.key === key &&
+    Date.now() - cached.ts < USAGE_CACHE_TTL_MS
+  ) {
+    return cached.snapshot;
+  }
+
+  if (cacheEnabled) {
+    const existing = G.__agyUsageInFlight?.get(key);
+    if (existing) return existing;
+  }
+
+  const gen = (G.__agyStatusGen ??= 0);
+  const run = (async (): Promise<ProviderUsageSnapshot> => {
+    const bin = opts.execFileFn ? (key || "agy") : await resolveAgyBinary(key || undefined);
+    if (!bin) {
+      throw new Error(
+        "未检测到 Antigravity CLI（agy），请先在「设置 → 模型 → Antigravity」一键安装并登录",
+      );
+    }
+
+    const runExec = opts.execFileFn ?? execFileAsync;
+    const execOpts = {
+      timeout: 15_000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: stripHostInjectedEnvAndGitToken(),
+    };
+
+    let stdout = "";
+    try {
+      const res = await runExec(bin, ["usage", "--json"], execOpts);
+      stdout = res.stdout;
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      const combined = [e.stderr, e.stdout, e.message]
+        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        .join(" ");
+      if (isUnsupportedUsageSubcommandError(combined)) {
+        try {
+          const fallbackRes = await runExec(
+            bin,
+            ["-p", "/usage", "--output-format", "json"],
+            execOpts,
+          );
+          stdout = fallbackRes.stdout;
+        } catch (fbErr) {
+          throw formatAgyUsageExecError(fbErr);
+        }
+      } else {
+        throw formatAgyUsageExecError(err);
+      }
+    }
+
+    const snapshot = parseAgyUsageOutput(stdout);
+    if (cacheEnabled && G.__agyStatusGen === gen && snapshot.groups.length > 0) {
+      G.__agyUsageCache = { key, snapshot, ts: Date.now() };
+    }
+    return snapshot;
+  })();
+
+  if (cacheEnabled) {
+    const map = (G.__agyUsageInFlight ??= new Map());
+    map.set(key, run);
+    run
+      .finally(() => {
+        if (G.__agyUsageInFlight?.get(key) === run) {
+          G.__agyUsageInFlight.delete(key);
+        }
+      })
+      .catch(() => {});
+  }
+
+  return run;
 };

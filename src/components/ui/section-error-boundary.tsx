@@ -31,11 +31,7 @@ export class SectionErrorBoundary extends Component<Props, State> {
   }
 
   componentDidUpdate(prevProps: Props): void {
-    if (
-      this.state.hasError &&
-      prevProps.resetKey !== undefined &&
-      prevProps.resetKey !== this.props.resetKey
-    ) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
       this.setState({ hasError: false, message: "" });
     }
   }

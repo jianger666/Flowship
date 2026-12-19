@@ -152,6 +152,10 @@ export const createMermaidRenderClient = (
         settle(id, (p) => p.reject(new MermaidRenderError("RENDER_FAILED", "渲染结果为空")));
         return;
       }
+      if (png.length > MAX_PNG_BYTES) {
+        settle(id, (p) => p.reject(new MermaidRenderError("TOO_LARGE", "渲染出的图片超过体积上限")));
+        return;
+      }
       settle(id, (p) => p.resolve({ png, width, height }));
       return;
     }
@@ -178,12 +182,16 @@ export const createMermaidRenderClient = (
       return Promise.reject(new MermaidRenderError("CANCELLED", "渲染已取消"));
     }
     const id = nextId++;
-    const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_RENDER_TIMEOUT_MS;
+    const timeoutMs =
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : DEFAULT_RENDER_TIMEOUT_MS;
     return new Promise<MermaidPng>((resolve, reject) => {
       const resTimer = setTimeout(() => {
         settle(id, (p) => p.reject(new MermaidRenderError("TIMEOUT", `Mermaid 渲染超时（${Math.round(timeoutMs / 1000)}s）`)));
         sendCancel(id);
       }, timeoutMs);
+      resTimer.unref?.();
       const ackTimer = everAcked
         ? null
         : setTimeout(() => {
@@ -192,6 +200,7 @@ export const createMermaidRenderClient = (
             settle(id, (p) => p.reject(new MermaidRenderError("UNSUPPORTED", "桌面壳不支持 Mermaid 渲染")));
             sendCancel(id);
           }, ackTimeoutMs);
+      ackTimer?.unref?.();
       let offAbort: (() => void) | null = null;
       if (opts.signal) {
         const onAbort = (): void => {

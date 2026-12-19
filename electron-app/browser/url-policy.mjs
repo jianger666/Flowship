@@ -35,8 +35,12 @@ const isLoopbackLikeHost = (host) => {
 
 /** 协议名的外观判定：`scheme:` 开头。注意 `localhost:3000` 也长这样，调用方要先排除 host:port */
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+// 常见标准协议名：不按 host:port 补协议（避免 `javascript:123` / `file:8080` / `data:80` 被补成 https://...）
+const KNOWN_SCHEMES =
+  /^(?:javascript|file|data|about|blob|chrome|mailto|tel|ftp|ftps|ws|wss|vbscript|filesystem|view-source|edge|opera|brave|devtools):/i;
 // `host:port` / `a.b.c:8080/path`：端口是纯数字，这种不是协议
 const HOST_PORT = /^(?:\[[0-9a-f:.]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*):\d{1,5}(?:[/?#]|$)/i;
+const isHostPort = (raw) => !KNOWN_SCHEMES.test(raw) && HOST_PORT.test(raw);
 
 /**
  * 判定一个 URL 是否允许作为「主 frame 导航目标」。
@@ -81,17 +85,18 @@ export const normalizeAiUrl = (input) => {
   if (typeof input !== "string") return "";
   const raw = input.trim();
   if (raw === "") return "";
-  if (HOST_PORT.test(raw)) return `${preferredScheme(raw)}${raw}`;
+  if (isHostPort(raw)) return `${preferredScheme(raw)}${raw}`;
   if (HAS_SCHEME.test(raw)) return raw;
-  // `//example.com/x`（协议相对）
-  if (raw.startsWith("//")) return `https:${raw}`;
+  // `//example.com/x`（协议相对；回环走 http:，其余走 https:）
+  if (raw.startsWith("//")) return `${preferredScheme(raw).slice(0, -2)}${raw}`;
   return `${preferredScheme(raw)}${raw}`;
 };
 
 const preferredScheme = (raw) => {
-  const host = raw.replace(/^\/\//, "").split(/[/?#:]/)[0] ?? "";
+  const stripped = raw.replace(/^\/\//, "");
+  const host = stripped.split(/[/?#:]/)[0] ?? "";
   // `[::1]:3000` 的 split 会把方括号内切碎，单独处理
-  const bracket = /^\[[^\]]+\]/.exec(raw);
+  const bracket = /^\[[^\]]+\]/.exec(stripped);
   return isLoopbackLikeHost(bracket ? bracket[0] : host) ? "http://" : "https://";
 };
 
@@ -110,7 +115,7 @@ export const resolveUserInput = (input, opts = {}) => {
   if (raw === "") return { ok: false, reason: "地址为空" };
 
   const looksLikeUrl =
-    HOST_PORT.test(raw) ||
+    isHostPort(raw) ||
     (HAS_SCHEME.test(raw) && !/\s/.test(raw)) ||
     raw.startsWith("//") ||
     (!/\s/.test(raw) && (/^localhost(?:[/?#]|$)/i.test(raw) || /^[^\s/?#]+\.[^\s/?#]+/.test(raw)));

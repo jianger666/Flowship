@@ -420,11 +420,19 @@ export const createTraceAnalyzer = () => {
       longTotal += t.longTotalUs;
       longest = longest.concat(t.longest);
       busy += t.busyUs;
-      for (const [k, v] of t.names) bump(nameAgg, k, v.us, 1000);
+      for (const [k, v] of t.names) {
+        const c = nameAgg.get(k);
+        if (c) {
+          c.us += v.us;
+          c.n += v.n;
+        } else if (nameAgg.size < 1000) nameAgg.set(k, { us: v.us, n: v.n });
+      }
       for (const [k, v] of t.funcs) {
         const c = funcAgg.get(k);
-        if (c) c.us += v.us;
-        else funcAgg.set(k, { us: v.us, n: v.n });
+        if (c) {
+          c.us += v.us;
+          c.n += v.n;
+        } else funcAgg.set(k, { us: v.us, n: v.n });
       }
     }
     longest.sort((a, b) => b.ms - a.ms);

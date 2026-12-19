@@ -20,6 +20,7 @@ export class NetFilterError extends Error {}
 
 export const URL_REGEX_MAX_CHARS = 100;
 export const URL_REGEX_MAX_UNBOUNDED = 3;
+export const URL_REGEX_MAX_QUANTIFIER = 100;
 export const URL_REGEX_TIMEOUT_MS = 250;
 
 /** CDP `Network.ResourceType` 的全集（大小写不敏感匹配 + 常见简称） */
@@ -95,17 +96,24 @@ export const parseMethodFilter = (raw) => {
 
 // ───────────────────────── url_regex ─────────────────────────
 
-/** 读 src[j] 处的量词；不是量词（含非法的 `{` 字面量）返回 null */
+/** 读 src[j] 处的量词；不是量词（含非法的 `{` 字面量）返回 null；超上界直接抛 NetFilterError */
 const readQuantifier = (src, j) => {
   const c = src[j];
   if (c === "*" || c === "+") return { len: 1, unbounded: true, multi: true };
   if (c === "?") return { len: 1, unbounded: false, multi: false };
   if (c === "{") {
-    const m = /^\{(\d{1,5})(?:(,)(\d{0,5}))?\}/.exec(src.slice(j, j + 14));
+    const m = /^\{(\d+)(?:(,)(\d*))?\}/.exec(src.slice(j));
     if (!m) return null;
-    const unbounded = m[2] === "," && m[3] === "";
-    const multi = unbounded || (m[2] === "," ? Number(m[3]) > 1 : Number(m[1]) > 1);
-    return { len: m[0].length, unbounded, multi };
+    const min = Number(m[1]);
+    const hasComma = m[2] === ",";
+    const unbounded = hasComma && m[3] === "";
+    const max = hasComma ? (unbounded ? Number.POSITIVE_INFINITY : Number(m[3])) : min;
+    if (min > URL_REGEX_MAX_QUANTIFIER || (!unbounded && max > URL_REGEX_MAX_QUANTIFIER)) {
+      throw new NetFilterError(`url_regex 量词次数过大（上限 ${URL_REGEX_MAX_QUANTIFIER}）：请简化正则`);
+    }
+    const wideRange = hasComma && !unbounded && max - min >= 20;
+    const multi = unbounded || max > 1;
+    return { len: m[0].length, unbounded: unbounded || wideRange, multi };
   }
   return null;
 };

@@ -271,6 +271,7 @@ export const assertEvaluateNotUserControlled = (session) => {
  */
 export const runApprovedEvaluate = async (session, tab, { expression, via, signal, abortable }) => {
   assertEvaluateNotUserControlled(session);
+  if (signal?.aborted) throw abortError(signal);
   try {
     session.activityLog?.addAI({ kind: "select", tabId: tab.id ?? "", url: tab.url ?? "", summary: describeEvaluateForLog(expression, via) });
     session.host?.onChange?.(session.taskId);

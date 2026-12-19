@@ -10,7 +10,7 @@
  * - 渲染进程只能传 taskId / 下载 id / 查找词，**从不接受任意文件路径**：下载文件路径只取自该会话登记表里的 DownloadInfo；
  * - 右键菜单里的链接 URL 先过 checkUrl，被拦的地址不给「在新标签页打开」。
  */
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 import { checkUrl } from "./url-policy.mjs";
 
@@ -62,9 +62,9 @@ export const classifyShortcut = (input, platform) => {
   if (key === "=" || key === "+") return { kind: "zoom", action: "in" };
   if (key === "-" || key === "_") return { kind: "zoom", action: "out" };
   if (key === "0") return { kind: "zoom", action: "reset" };
-  if ((key === "f" || key === "F") && !input.shift) return { kind: "find" };
+  if ((key === "f" || key === "F") && !input.shift) return input.isAutoRepeat === true ? null : { kind: "find" };
   // Shift 按下时 key 是大写 "R"，两种写法都认；Shift = 强刷（忽略缓存）
-  if (key === "r" || key === "R") return { kind: "reload", force: input.shift === true };
+  if (key === "r" || key === "R") return input.isAutoRepeat === true ? null : { kind: "reload", force: input.shift === true };
   return null;
 };
 
@@ -237,6 +237,7 @@ export const registerUserFeatures = (deps) => {
   const devToolsEnabled = deps.devToolsEnabled !== false;
   const off = [];
   const bound = new WeakSet();
+  const clearZeroTimers = new WeakMap();
 
   /** 有返回值的通道（invoke）：非可信发送者直接 throw，渲染侧能看到被拒 */
   const handle = (name, fn) => {
@@ -297,6 +298,7 @@ export const registerUserFeatures = (deps) => {
   // ── 查找 ──
 
   const startFind = (tab, a) => {
+    clearZeroTimers.get(tab)?.();
     if (a.text === "") {
       tab.wc.stopFindInPage("clearSelection");
       return;
@@ -411,16 +413,21 @@ export const registerUserFeatures = (deps) => {
     // 每次 findInPage，Chromium 会先回一个 matches:0 的「占位」结果、紧接着才是真结果（真 Electron 实测）：
     // 0 命中延后一小会儿再推，期间来了新结果就取消——否则查找条每次都会闪一下「无结果」
     let zeroTimer = null;
+    const clearZero = () => {
+      if (zeroTimer) {
+        clearTimeout(zeroTimer);
+        zeroTimer = null;
+      }
+    };
+    clearZeroTimers.set(tab, clearZero);
+    wc.once?.("destroyed", clearZero);
     wc.on("found-in-page", (_event, result) => {
       const taskId = taskIdOf();
       if (!taskId) return;
       // 只推当前激活 tab 的结果（后台 tab 的残留查找不该改面板计数）
       const owner = findOwner(wc);
       if (owner && owner.session.activeTab !== tab) return;
-      if (zeroTimer) {
-        clearTimeout(zeroTimer);
-        zeroTimer = null;
-      }
+      clearZero();
       const payload = {
         taskId,
         activeMatchOrdinal: Number(result?.activeMatchOrdinal) || 0,
@@ -432,6 +439,9 @@ export const registerUserFeatures = (deps) => {
       }
       zeroTimer = setTimeout(() => {
         zeroTimer = null;
+        if (wc.isDestroyed?.()) return;
+        const curOwner = findOwner(wc);
+        if (!curOwner || curOwner.session.activeTab !== tab) return;
         sendToRenderer("browser:found", payload);
       }, FOUND_ZERO_DELAY_MS);
     });
@@ -452,7 +462,10 @@ export const registerUserFeatures = (deps) => {
   });
 
   on("browser:stopFind", (taskId) => {
-    activeTabOf(taskId)?.wc.stopFindInPage("clearSelection");
+    const tab = activeTabOf(taskId);
+    if (!tab) return;
+    clearZeroTimers.get(tab)?.();
+    tab.wc.stopFindInPage("clearSelection");
   });
 
   on("browser:openDevTools", (taskId) => {
@@ -465,7 +478,11 @@ export const registerUserFeatures = (deps) => {
   handle("browser:revealDownload", (taskId, id) => {
     const info = lookupDownload(taskId, id);
     if (!info) return { ok: false, error: "找不到这个下载" };
-    if (!existsSync(info.path)) return { ok: false, error: "文件已不在原位置" };
+    try {
+      lstatSync(info.path);
+    } catch {
+      return { ok: false, error: "文件已不在原位置" };
+    }
     deps.shell?.showItemInFolder(info.path);
     return { ok: true };
   });
@@ -473,10 +490,16 @@ export const registerUserFeatures = (deps) => {
   handle("browser:openDownload", async (taskId, id) => {
     const info = lookupDownload(taskId, id);
     if (!info) return { ok: false, error: "找不到这个下载" };
-    // 主进程再校验一次（渲染端按钮已按同一份白名单隐藏，这里防它被绕过）：只开已完成、存在、扩展名在白名单里的文件
+    // 主进程再校验一次（渲染端按钮已按同一份白名单隐藏，这里防它被绕过）：只开已完成、存在、扩展名在白名单里的普通文件
     if (info.state !== "completed") return { ok: false, error: "下载还没有完成" };
     if (!canOpenFile(info.path)) return { ok: false, error: "出于安全考虑，只能直接打开常见的文档 / 图片 / 文本 / 音视频文件；这类文件请在文件夹中显示后自行处理" };
-    if (!existsSync(info.path)) return { ok: false, error: "文件已不在原位置" };
+    let st;
+    try {
+      st = lstatSync(info.path);
+    } catch {
+      return { ok: false, error: "文件已不在原位置" };
+    }
+    if (!st.isFile()) return { ok: false, error: "出于安全考虑，只能直接打开普通文件（不支持符号链接或目录）" };
     const err = await deps.shell?.openPath(info.path);
     return err ? { ok: false, error: String(err) } : { ok: true };
   });

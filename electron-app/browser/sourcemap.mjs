@@ -13,6 +13,7 @@
 export const MAX_MAP_BYTES = 5 * 1024 * 1024;
 export const MAX_SEGMENTS = 2_000_000;
 export const MAX_SOURCES = 5000;
+const MAX_INT32 = 0x7fffffff;
 /** 栈还原单次最多处理的帧数（console 条目本身已限帧，这里是第二道） */
 export const MAX_RESOLVE_FRAMES = 20;
 
@@ -121,12 +122,29 @@ const ingestStandard = (raw, offset, b) => {
         nameIdx += f[4];
         name = nameIdx;
       }
-      if (gCol < 0 || src < 0 || src >= srcList.length || oLine < 0 || oCol < 0) {
+      const genCol = gCol + extraCol;
+      if (
+        gCol < 0 ||
+        genLine < 0 ||
+        genLine > MAX_INT32 ||
+        genCol < 0 ||
+        genCol > MAX_INT32 ||
+        src < 0 ||
+        src >= srcList.length ||
+        oLine < 0 ||
+        oLine > MAX_INT32 ||
+        oCol < 0 ||
+        oCol > MAX_INT32
+      ) {
+        b.skipped++;
+        continue;
+      }
+      if (b.n > 0 && (genLine < b.lastLine || (genLine === b.lastLine && genCol < b.lastCol))) {
         b.skipped++;
         continue;
       }
       if (b.n >= MAX_SEGMENTS) throw new SourceMapError(`mappings 过大（segment > ${MAX_SEGMENTS}）`);
-      b.push(genLine, gCol + extraCol, src + srcBase, oLine, oCol, name >= 0 && name < names.length ? name + nameBase : -1);
+      b.push(genLine, genCol, src + srcBase, oLine, oCol, name >= 0 && name < names.length ? name + nameBase : -1);
     }
   }
 };
@@ -159,6 +177,8 @@ const createBuilder = () => {
     names: [],
     skipped: 0,
     n: 0,
+    lastLine: -1,
+    lastCol: -1,
     push(a, c, s, l, o, name) {
       if (b.n >= cap) grow();
       gl[b.n] = a;
@@ -167,6 +187,8 @@ const createBuilder = () => {
       ol[b.n] = l;
       oc[b.n] = o;
       nm[b.n] = name;
+      b.lastLine = a;
+      b.lastCol = c;
       b.n++;
     },
     arrays: () => ({ gl, gc, sr, ol, oc, nm }),
@@ -204,9 +226,13 @@ export const parseSourceMap = (input, opts = {}) => {
       const off = sec?.offset;
       const map = sec?.map;
       if (!map || typeof map !== "object" || Array.isArray(map.sections)) continue; // 无内嵌 map（url 型）/ 嵌套 index：不跟随
-      const line = Number.isInteger(off?.line) && off.line >= 0 ? off.line : -1;
-      const col = Number.isInteger(off?.column) && off.column >= 0 ? off.column : -1;
+      const line = Number.isInteger(off?.line) && off.line >= 0 && off.line <= MAX_INT32 ? off.line : -1;
+      const col = Number.isInteger(off?.column) && off.column >= 0 && off.column <= MAX_INT32 ? off.column : -1;
       if (line < 0 || col < 0 || line < lastLine || (line === lastLine && col <= lastCol)) {
+        b.skipped++;
+        continue;
+      }
+      if (b.n > 0 && (line < b.lastLine || (line === b.lastLine && col < b.lastCol))) {
         b.skipped++;
         continue;
       }
@@ -321,10 +347,15 @@ export const decodeDataUrlMap = (url) => {
  * @param {string} scriptUrl
  */
 export const resolveMapUrl = (mapUrl, scriptUrl) => {
-  if (!isStr(mapUrl) || mapUrl === "" || mapUrl.length > 8192) return null;
-  if (/^data:/i.test(mapUrl)) return mapUrl;
+  if (!isStr(mapUrl) || mapUrl === "") return null;
+  if (/^data:/i.test(mapUrl)) {
+    return mapUrl.length <= MAX_MAP_BYTES * 2 + 128 ? mapUrl : null;
+  }
+  if (mapUrl.length > 8192) return null;
   try {
-    return new URL(mapUrl, isStr(scriptUrl) && scriptUrl !== "" ? scriptUrl : undefined).href;
+    const u = new URL(mapUrl, isStr(scriptUrl) && scriptUrl !== "" ? scriptUrl : undefined);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.href;
   } catch {
     return null;
   }

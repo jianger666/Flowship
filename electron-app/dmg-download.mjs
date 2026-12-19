@@ -62,7 +62,8 @@ export const streamResponseToFile = async ({
     throw err;
   }
 
-  const hasIdleTimeout = typeof idleTimeoutMs === "number" && idleTimeoutMs > 0;
+  const hasIdleTimeout =
+    typeof idleTimeoutMs === "number" && Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0;
   const idleController = hasIdleTimeout ? new AbortController() : null;
   let idleTimer = null;
   let idleErr = null;
@@ -112,10 +113,10 @@ export const streamResponseToFile = async ({
       cb(null, chunk);
     },
   });
-  const source = isWebStream(body) ? Readable.fromWeb(body) : Readable.from(body);
-  const effectiveSignal = idleController ? idleController.signal : signal;
-  armIdleTimer();
   try {
+    const source = isWebStream(body) ? Readable.fromWeb(body) : Readable.from(body);
+    const effectiveSignal = idleController ? idleController.signal : signal;
+    armIdleTimer();
     if (effectiveSignal) {
       await pipeline(source, counter, ws, { signal: effectiveSignal });
     } else {
@@ -123,6 +124,9 @@ export const streamResponseToFile = async ({
     }
     return received;
   } catch (err) {
+    if (ws && !ws.destroyed && typeof ws.destroy === "function") {
+      ws.destroy();
+    }
     if (idleErr) throw idleErr;
     if (signal?.aborted && signal.reason instanceof Error) throw signal.reason;
     throw err;

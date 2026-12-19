@@ -244,30 +244,33 @@ export const exportDataPackage = async (
     );
     const archive = new ZipArchive({ zlib: { level: 1 } });
     let failure: Error | null = null;
+    let aborted = false;
+    const fail = (err: unknown) => {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      failure = failure ?? normalized;
+      if (aborted) return;
+      aborted = true;
+      archive.abort();
+      output.destroy();
+    };
     archive.on("warning", (err: Error & { code?: string }) => {
       // 正在运行的 app 随时可能删掉某个文件（任务清理等）：跳过它继续，别整包失败
       if (err.code === "ENOENT") {
         skipped.push(err.message);
         return;
       }
-      failure = err;
-      archive.abort();
+      fail(err);
     });
-    archive.on("error", (err) => {
-      failure = failure ?? err;
-    });
+    archive.on("error", fail);
     archive.on("entry", () => {
       entryCount += 1;
     });
-    output.on("error", (err) => {
-      failure = failure ?? err;
-      archive.abort();
-    });
+    output.on("error", fail);
     output.on("close", () => (failure ? reject(failure) : resolve()));
     archive.pipe(output);
     archive.append(JSON.stringify(manifest, null, 2), { name: DATA_PACKAGE_MANIFEST });
     for (const f of files) archive.file(f.abs, { name: f.rel });
-    void archive.finalize();
+    void archive.finalize().catch(fail);
   }).catch(async (err) => {
     await fs.rm(tmpPath, { force: true }).catch(() => {});
     throw err;
@@ -285,11 +288,18 @@ export const exportDataPackage = async (
 interface TransferJob {
   extracting: boolean;
   uploading: boolean;
+  cancelling: boolean;
   extractedBytes: number;
 }
 const job = (): TransferJob => {
   const g = globalThis as typeof globalThis & { __flowshipDataTransferJob?: TransferJob };
-  g.__flowshipDataTransferJob ??= { extracting: false, uploading: false, extractedBytes: 0 };
+  g.__flowshipDataTransferJob ??= {
+    extracting: false,
+    uploading: false,
+    cancelling: false,
+    extractedBytes: 0,
+  };
+  g.__flowshipDataTransferJob.cancelling ??= false;
   return g.__flowshipDataTransferJob;
 };
 
@@ -317,15 +327,47 @@ const SETTINGS_SECRET_FILES = new Set(
   DATA_EXPORT_SCOPES.find((s) => s.id === "settings")?.paths ?? [],
 );
 
-/** 只收属于清单声明范围（allowedScopeIds）的条目：单文件范围必须全等、目录范围看第一段 */
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+
+const readStreamWithLimit = (stream: Readable, maxBytes: number): Promise<Buffer> =>
+  new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const done = (err?: Error, buf?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(buf!);
+    };
+    stream.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        const err = new Error("数据包的清单文件过大，已拒绝导入");
+        stream.destroy();
+        done(err);
+        return;
+      }
+      chunks.push(buf);
+    });
+    stream.on("end", () => done(undefined, Buffer.concat(chunks, total)));
+    stream.on("error", (err) =>
+      done(err instanceof Error ? err : new Error(String(err))),
+    );
+    stream.on("close", () => {
+      if (!settled) done(new Error("读取清单流异常中断"));
+    });
+  });
+
+/** 只收属于清单声明范围（allowedScopeIds）的条目：单文件范围必须全等、目录范围必须位于该目录下 */
 const isAllowedEntry = (rel: string, allowedScopeIds: readonly string[]): boolean => {
-  const top = rel.split("/")[0]!;
   for (const scope of DATA_EXPORT_SCOPES) {
     if (!allowedScopeIds.includes(scope.id)) continue;
     for (const p of scope.paths) {
       if (p.endsWith(".json")) {
         if (rel === p) return true;
-      } else if (top === p) {
+      } else if (rel.startsWith(`${p}/`)) {
         return true;
       }
     }
@@ -384,9 +426,16 @@ export const validateImportPackage = async (
     fileEntries.push({ rel, uncompressedSize: entry.uncompressedSize });
   }
   if (!manifestEntry) throw new Error("这不是 Flowship 导出的数据包（缺少清单文件）");
+  let manifestBuf: Buffer;
+  try {
+    manifestBuf = await readStreamWithLimit(manifestEntry.stream(), MAX_MANIFEST_BYTES);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("清单文件过大")) throw err;
+    throw new Error("数据包的清单文件已损坏");
+  }
   let manifest: DataPackageManifest;
   try {
-    manifest = JSON.parse((await manifestEntry.buffer()).toString("utf8")) as DataPackageManifest;
+    manifest = JSON.parse(manifestBuf.toString("utf8")) as DataPackageManifest;
   } catch {
     throw new Error("数据包的清单文件已损坏");
   }
@@ -427,6 +476,7 @@ export const saveImportUpload = async (body: Readable): Promise<ImportPackageSum
   const j = job();
   if (j.extracting) throw new Error("正在解压上一个数据包，请稍候");
   if (j.uploading) throw new Error("正在上传上一个数据包，请稍候");
+  if (j.cancelling) throw new Error("正在取消上一次导入，请稍候");
   j.uploading = true;
   try {
     const dir = dataTransferDir();
@@ -573,25 +623,41 @@ const runExtractJob = async (summary: ImportPackageSummary): Promise<void> => {
 
 /** 用户在确认框点了「安排导入」：开始后台解压（立即返回、进度走状态轮询） */
 export const beginImportExtract = async (): Promise<void> => {
-  if (job().extracting) throw new Error("正在解压，请稍候");
-  if (job().uploading) throw new Error("正在上传数据包，请稍候");
-  const state = await readImportState();
-  const summary = state.summary as ImportPackageSummary | undefined;
-  if (state.phase !== "staged" || !summary) throw new Error("还没有可导入的数据包");
-  if (!(await pathExists(incomingZipPath()))) throw new Error("上传的数据包不见了，请重新选择");
-  job().extracting = true;
-  job().extractedBytes = 0;
-  await writeImportState({ ...state, phase: "extracting", error: undefined });
+  const j = job();
+  if (j.extracting) throw new Error("正在解压，请稍候");
+  if (j.uploading) throw new Error("正在上传数据包，请稍候");
+  if (j.cancelling) throw new Error("正在取消导入，请稍候");
+  j.extracting = true;
+  j.extractedBytes = 0;
+  let summary: ImportPackageSummary;
+  try {
+    const state = await readImportState();
+    const s = state.summary as ImportPackageSummary | undefined;
+    if (state.phase !== "staged" || !s) throw new Error("还没有可导入的数据包");
+    if (!(await pathExists(incomingZipPath()))) throw new Error("上传的数据包不见了，请重新选择");
+    summary = s;
+    await writeImportState({ ...state, phase: "extracting", error: undefined });
+  } catch (err) {
+    j.extracting = false;
+    throw err;
+  }
   void runExtractJob(summary);
 };
 
-/** 取消还没生效的导入（staged / ready 都清；正在上传/解压时不让取消，避免和写盘竞态） */
+/** 取消还没生效的导入（staged / ready 都清；正在上传/解压/取消时不让并发操作，避免和写盘竞态） */
 export const cancelImport = async (): Promise<void> => {
-  if (job().extracting) throw new Error("正在解压，暂时不能取消");
-  if (job().uploading) throw new Error("正在上传数据包，暂时不能取消");
-  const prev = await readImportState();
-  await fs.rm(incomingZipPath(), { force: true });
-  await fs.rm(readyDir(), { recursive: true, force: true });
-  await fs.rm(pendingPath(), { force: true });
-  await writeImportState({ phase: "idle", lastResult: prev.lastResult });
+  const j = job();
+  if (j.extracting) throw new Error("正在解压，暂时不能取消");
+  if (j.uploading) throw new Error("正在上传数据包，暂时不能取消");
+  if (j.cancelling) throw new Error("正在取消导入，请稍候");
+  j.cancelling = true;
+  try {
+    const prev = await readImportState();
+    await fs.rm(incomingZipPath(), { force: true });
+    await fs.rm(readyDir(), { recursive: true, force: true });
+    await fs.rm(pendingPath(), { force: true });
+    await writeImportState({ phase: "idle", lastResult: prev.lastResult });
+  } finally {
+    j.cancelling = false;
+  }
 };

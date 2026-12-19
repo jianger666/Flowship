@@ -18,7 +18,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { ensureEvaluateApproval } from "../evaluate-approval.mjs";
+import { ensureEvaluateApproval, isEvaluateAuthorized } from "../evaluate-approval.mjs";
 import { redactUrlSecrets } from "../net-detail.mjs";
 import { fsErrorText } from "../path-scrub.mjs";
 import {
@@ -247,22 +247,26 @@ export const readTraceStream = async ({ tab, handle, writer, limits, isCancelled
   let decodedBytes = 0;
   let lastEndByte = 0;
   let truncated = false;
+  const feedText = (text) => {
+    if (!text) return;
+    const outBuf = Buffer.from(text, "utf8");
+    writer.write(outBuf);
+    const prevEnd = splitter.lastEventEnd;
+    const charsBefore = chars;
+    splitter.feed(text);
+    if (splitter.lastEventEnd !== prevEnd) {
+      lastEndByte = decodedBytes + Buffer.byteLength(text.slice(0, splitter.lastEventEnd - charsBefore + 1), "utf8");
+    }
+    chars += text.length;
+    decodedBytes += outBuf.length;
+  };
   try {
     for (;;) {
       if (isCancelled()) throw new BrowserError("CANCELLED", "性能录制已取消（标签页关闭 / 会话结束），没有保存文件");
       const r = await tab.send("IO.read", { handle, size: limits.readChunk }, null, 30_000);
       const buf = r?.base64Encoded ? Buffer.from(String(r.data ?? ""), "base64") : Buffer.from(String(r?.data ?? ""), "utf8");
       if (buf.length > 0) {
-        writer.write(buf);
-        const text = decoder.write(buf);
-        const prevEnd = splitter.lastEventEnd;
-        const charsBefore = chars;
-        splitter.feed(text);
-        if (splitter.lastEventEnd !== prevEnd) {
-          lastEndByte = decodedBytes + Buffer.byteLength(text.slice(0, splitter.lastEventEnd - charsBefore + 1), "utf8");
-        }
-        chars += text.length;
-        decodedBytes += Buffer.byteLength(text, "utf8");
+        feedText(decoder.write(buf));
       }
       if (analysisOn && writer.bytes > limits.heapSummaryMaxBytes) {
         analysisOn = false;
@@ -275,6 +279,18 @@ export const readTraceStream = async ({ tab, handle, writer, limits, isCancelled
       }
       if (r?.eof || (buf.length === 0 && r?.eof !== false)) break;
       await yieldLoop(); // 单次同步处理不超过一个 chunk（1MB 扫描 + 解析，毫秒级），块间让出事件循环
+    }
+    if (!truncated) {
+      const tail = decoder.end();
+      if (tail) {
+        feedText(tail);
+        if (analysisOn && writer.bytes > limits.heapSummaryMaxBytes) {
+          analysisOn = false;
+          degraded = true;
+        }
+        onProgress?.(writer.bytes);
+        if (writer.bytes > limits.traceMaxBytes) truncated = true;
+      }
     }
     if (truncated) {
       // 截到最后一个完整事件的边界再补 ]}：文件仍是合法 trace JSON，DevTools Performance 能打开
@@ -316,6 +332,8 @@ export const summarizeHeapFile = async ({ fs = nodeFs, filePath, topN, isCancell
       if (sum.stage === "done") break;
       await yieldLoop();
     }
+    const tail = decoder.end();
+    if (tail && sum.stage !== "done") sum.feed(tail, Math.max(40, topN * 2));
   } finally {
     await fh.close().catch(() => {});
   }
@@ -421,13 +439,16 @@ export const createHandlers = (deps) => {
     clearTimeout(tr.timer);
     // 正在读流落盘的：立刻同步关 fd 并删 tmp（读取循环下一轮会因 aborted / 写入器已关闭而退出），不等异步循环自己发现
     tr.writer?.abort();
+    // 若正在 finalizeTrace 里等 Tracing.tracingComplete：立即以 CANCELLED 打断等待，避免 stop_trace 挂死 60 秒占着动作队列
+    tr.complete?.reject?.(new BrowserError("CANCELLED", `性能录制已取消（${why}），没有保存文件`));
     // 还没进入 stop 的 trace：浏览器里的缓冲丢掉就行（尽力 Tracing.end，tab 已销毁会失败，忽略）；磁盘上此时没有文件
     if (!tr.finalizing) {
       tr.off();
+      tr.offDestroy?.();
       st.trace = null;
       void tr.tab.send("Tracing.end", {}, null, 3000).catch(() => {});
     }
-    // 已经在 finalize 的：读取循环每块检查 aborted，会 abort 写入器（删 tmp）并抛 CANCELLED，finally 里清状态
+    // 已经在 finalize 的：complete.reject 会立即打断等待（或读取循环每块检查 aborted），finally 里清状态
   };
 
   const finalizeTrace = (st, tr, auto) => {
@@ -436,11 +457,14 @@ export const createHandlers = (deps) => {
     tr.finalizing = (async () => {
       const started = tr.startedAt;
       try {
+        if (tr.aborted || st.disposed) throw new BrowserError("CANCELLED", "性能录制已取消（标签页关闭 / 会话结束），没有保存文件");
         try {
           await tr.tab.send("Tracing.end", {}, null, 20_000);
         } catch (err) {
+          if (tr.aborted || st.disposed) throw new BrowserError("CANCELLED", "性能录制已取消（标签页关闭 / 会话结束），没有保存文件");
           throw new BrowserError("INTERNAL", `结束性能录制失败：${errMsg(err)}`);
         }
+        if (tr.aborted || st.disposed) throw new BrowserError("CANCELLED", "性能录制已取消（标签页关闭 / 会话结束），没有保存文件");
         const done = await Promise.race([
           tr.complete.promise,
           new Promise((_, rej) => {
@@ -449,6 +473,7 @@ export const createHandlers = (deps) => {
             tr.complete.promise.finally(() => clearTimeout(t)).catch(() => {});
           }),
         ]);
+        if (tr.aborted || st.disposed) throw new BrowserError("CANCELLED", "性能录制已取消（标签页关闭 / 会话结束），没有保存文件");
         if (!done?.stream) throw new BrowserError("INTERNAL", "浏览器没有返回 trace 数据流（可能是该标签页不支持 Tracing）");
         const writer = newWriter(tr.session, "trace", ".json");
         tr.writer = writer;
@@ -483,9 +508,11 @@ export const createHandlers = (deps) => {
     ctx.check();
     await tab.ensureCdp();
     const complete = {};
-    complete.promise = new Promise((resolve) => {
+    complete.promise = new Promise((resolve, reject) => {
       complete.resolve = resolve;
+      complete.reject = reject;
     });
+    complete.promise.catch(() => {});
     const off = tab.onCdpEvent((method, params, sid) => {
       if (method === "Tracing.tracingComplete" && !sid) complete.resolve(params ?? {});
     });
@@ -578,11 +605,16 @@ export const createHandlers = (deps) => {
 
   // ── heap snapshot ──
 
-  const heapSnapshot = async (session, ctx, a) => {
+  const heapSnapshot = async (session, ctx, a, approvedVia) => {
     const st = stateOf(session);
     if (st.heapBusy) throw new BrowserError("BAD_ARGS", "上一个堆快照还在进行，等它结束再试");
     const tab = ctx.tab;
     ctx.check();
+    // R6-31：审批与真正执行之间隔着动作队列，期间批准被撤销 / 总闸被关就不能导出堆快照。
+    // 「永久开启」（prompt-always）批准时总闸要等 server 写设置后才变 true，这一刻看不到，沿用 net-rules 口径放行。
+    if (approvedVia !== "prompt-always" && !isEvaluateAuthorized(session)) {
+      throw new BrowserError("DENIED", "批准在堆快照执行之前已被撤销（或免审批总开关已关闭），没有导出堆快照；需要的话请重新发起并等用户批准");
+    }
     await tab.ensureCdp();
     const writer = newWriter(session, "heap", ".heapsnapshot");
     st.heapBusy = true;
@@ -657,13 +689,14 @@ export const createHandlers = (deps) => {
       throw new BrowserError("USER_CONTROL", "用户正在接管浏览器，AI 的动作被拒绝。请结束本轮、或调用 ask_user_to_act 请用户协助，等用户点「交还给 AI」后再继续");
     }
     const tab = session.getTab(a.tabId);
-    await ensureEvaluateApproval(session, {
+    const { via } = await ensureEvaluateApproval(session, {
       summary: "[性能·堆快照] 堆快照包含页面内存中的全部数据（含你手输的验证码 / 令牌），仅在本机任务目录保存",
       signal,
       tabId: tab.id,
       host: deps.hostLabel?.(tab.url),
       ...(Number.isFinite(deps.electron?.evaluatePromptTimeoutMs) && deps.electron.evaluatePromptTimeoutMs > 0 ? { timeoutMs: deps.electron.evaluatePromptTimeoutMs } : {}),
     });
+    return via;
   };
 
   // ── coverage ──
@@ -769,7 +802,7 @@ export const createHandlers = (deps) => {
     // stop_trace / coverage_stop 不依赖「当前 tab」：它们作用在开始时的那个 tab（可能已不是活动 tab）；但仍走 runAction 保证串行 / 接管校验。
     // runAction 的 needsTab 默认 true 会校验 tabId：这两个 action 在 tab 已关闭时也要能返回「没有进行中的…」的明确错误，所以不要求 tab
     const needsTab = a.action !== "stop_trace" && a.action !== "coverage_stop";
-    if (a.action === "heap_snapshot") await approveHeapSnapshot(session, a, signal);
+    const approvedVia = a.action === "heap_snapshot" ? await approveHeapSnapshot(session, a, signal) : null;
     return session.runAction({ op: "perf", tabId: a.tabId, needsTab, signal }, async (ctx) => {
       switch (a.action) {
         case "start_trace":
@@ -779,7 +812,7 @@ export const createHandlers = (deps) => {
         case "metrics":
           return metrics(session, ctx);
         case "heap_snapshot":
-          return heapSnapshot(session, ctx, a);
+          return heapSnapshot(session, ctx, a, approvedVia);
         case "coverage_start":
           return coverageStart(session, ctx, a);
         case "coverage_stop":

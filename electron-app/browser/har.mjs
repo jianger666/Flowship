@@ -18,6 +18,7 @@ import { STATUS_CODES } from "node:http";
 import nodePath from "node:path";
 import { isTextMime, NET_BODY_MAX, redactHeaders, redactUrlSecrets } from "./net-detail.mjs";
 import { opcodeName } from "./net-streams.mjs";
+import { ensureSafeDir } from "./safe-dir.mjs";
 import { redactAndClip } from "./text-redact.mjs";
 
 export const HAR_DIR_NAME = "browser-har";
@@ -190,15 +191,39 @@ export const buildHarEntry = ({ entry, detail, body, streamFrames }) => {
   return harEntry;
 };
 
+const trimOversizedEntry = (e) => {
+  if (!e || typeof e !== "object") return e;
+  const copy = { ...e };
+  delete copy._webSocketMessages;
+  delete copy._serverSentEvents;
+  if (copy.request && typeof copy.request === "object") {
+    const req = { ...copy.request };
+    delete req.postData;
+    copy.request = req;
+  }
+  if (copy.response && typeof copy.response === "object") {
+    const res = { ...copy.response };
+    if (res.content && typeof res.content === "object") {
+      const content = { ...res.content };
+      delete content.text;
+      content.comment = "单条记录超出 HAR 体积上限，已裁剪正文";
+      res.content = content;
+    }
+    copy.response = res;
+  }
+  return copy;
+};
+
 /**
  * 组装整份 HAR，并保证序列化后 ≤ maxBytes：超出时从**最旧**的条目开始丢（最近的请求最有价值），在 `log.comment` 注明。
  * @param {{ entries: any[], maxBytes?: number, comment?: string, creatorVersion?: string }} p
  * @returns {{ har: object, text: string, bytes: number, kept: number, omitted: number }}
  */
 export const buildHar = ({ entries, maxBytes = HAR_MAX_BYTES, comment, creatorVersion = "1" }) => {
-  const make = (list, omitted) => {
+  const make = (list, omitted, extraNote) => {
     const notes = [comment ?? "Flowship 内置浏览器导出：URL / 头 / body 已按脱敏规则处理（凭据以 [已隐藏] 代替），cookie 不导出"];
     if (omitted > 0) notes.push(`文件超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限，已丢弃最旧的 ${omitted} 条请求`);
+    if (extraNote) notes.push(extraNote);
     return {
       log: {
         version: "1.2",
@@ -217,7 +242,7 @@ export const buildHar = ({ entries, maxBytes = HAR_MAX_BYTES, comment, creatorVe
     keepFrom -= 1;
     total += sizes[keepFrom];
   }
-  if (keepFrom === entries.length && entries.length > 0) keepFrom = entries.length - 1; // 单条就超限：至少留最新一条（它的 body 已被 NET_BODY_MAX 约束，实际不会发生）
+  if (keepFrom === entries.length && entries.length > 0) keepFrom = entries.length - 1;
   let har = make(entries.slice(keepFrom), keepFrom);
   let text = JSON.stringify(har);
   while (byteLen(text) > maxBytes && keepFrom < entries.length - 1) {
@@ -226,16 +251,23 @@ export const buildHar = ({ entries, maxBytes = HAR_MAX_BYTES, comment, creatorVe
     har = make(entries.slice(keepFrom), keepFrom);
     text = JSON.stringify(har);
   }
+  if (byteLen(text) > maxBytes && entries.length > 0) {
+    const trimmed = trimOversizedEntry(entries[entries.length - 1]);
+    har = make([trimmed], entries.length - 1, "单条记录超出体积上限，已裁剪正文与流帧");
+    text = JSON.stringify(har);
+  }
+  if (byteLen(text) > maxBytes && entries.length > 0) {
+    har = make([], entries.length, "单条记录仍超出体积上限，已清空条目");
+    text = JSON.stringify(har);
+    return { har, text, bytes: byteLen(text), kept: 0, omitted: entries.length };
+  }
   return { har, text, bytes: byteLen(text), kept: har.log.entries.length, omitted: keepFrom };
 };
 
 // ───────────────────────── 落盘（fs 可注入） ─────────────────────────
 
 const ensureHarDir = (fs, dir) => {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = fs.lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("browser-har 不是普通目录（符号链接或文件），拒绝使用");
-  if (unixMode()) fs.chmodSync(dir, 0o700);
+  ensureSafeDir(dir, { fs, root: nodePath.dirname(dir), label: HAR_DIR_NAME });
 };
 
 /** 清理旧 HAR：只动目录里的普通 `.har` 文件；超过 keep 个（保留最新的）或比 maxAgeMs 旧的删掉。返回删除个数 */
@@ -280,13 +312,18 @@ export const writeHarFile = ({ fs = nodeFs, dir, base, text, now = Date.now(), m
   ensureHarDir(fs, dir);
   pruneHarDir({ fs, dir, now });
   let file = `${base}.har`;
-  for (let i = 2; i < 100; i += 1) {
+  let found = false;
+  for (let i = 2; i <= 100; i += 1) {
     try {
       fs.lstatSync(nodePath.join(dir, file));
     } catch {
+      found = true;
       break; // 不存在：就用它
     }
-    file = `${base}-${i}.har`;
+    if (i < 100) file = `${base}-${i}.har`;
+  }
+  if (!found) {
+    file = `${base}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.har`;
   }
   const finalPath = nodePath.join(dir, file);
   const tmp = nodePath.join(dir, `.${base}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);

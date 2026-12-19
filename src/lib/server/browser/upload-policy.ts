@@ -257,6 +257,21 @@ const realRoots = async (roots: string[], fs: UploadPolicyFs): Promise<string[]>
   return out;
 };
 
+const expandRootsWithRealpath = async (roots: readonly string[] | undefined, fs: UploadPolicyFs): Promise<string[]> => {
+  const out = new Set<string>();
+  for (const r of roots ?? []) {
+    if (typeof r !== "string" || r === "") continue;
+    out.add(r);
+    try {
+      const real = await fs.realpath(r);
+      if (real) out.add(real);
+    } catch {
+      // 路径不存在或无法 realpath 时保留原路径
+    }
+  }
+  return [...out];
+};
+
 /** 拒绝文案里给 AI 的「去哪放」提示：优先任务工作目录，其次临时目录 */
 const copyHint = (env: UploadPolicyEnv): string => {
   const first = env.allowedRoots.find((r) => r !== "");
@@ -275,9 +290,13 @@ export const checkUploadPaths = async (
   if (!Array.isArray(rawPaths) || rawPaths.length === 0) return fail("count", "paths 至少要有 1 个文件的绝对路径");
   if (rawPaths.length > MAX_UPLOAD_FILES) return fail("count", `一次最多上传 ${MAX_UPLOAD_FILES} 个文件，收到 ${rawPaths.length} 个；请分批上传`);
   const caseSensitive = env.platform === "linux";
-  const roots = await realRoots(env.allowedRoots, fs);
+  const [roots, dataRoots, allowedUnderData] = await Promise.all([
+    realRoots(env.allowedRoots, fs),
+    expandRootsWithRealpath(env.dataRoots, fs),
+    expandRootsWithRealpath(env.allowedUnderData, fs),
+  ]);
   const rootsAlso = [...new Set([...env.allowedRoots.filter((r) => r !== ""), ...roots])];
-  const sensOpts = { dataRoots: env.dataRoots, allowedUnderData: env.allowedUnderData };
+  const sensOpts = { dataRoots, allowedUnderData };
   const files: UploadFileInfo[] = [];
 
   for (const p of rawPaths) {
@@ -357,6 +376,13 @@ export const resolveUploadEnv = async (
   const dataRoots: string[] = [];
 
   try {
+    const root = source.dataRoot();
+    if (root) dataRoots.push(root);
+  } catch {
+    // 拿不到数据目录根时仍保留 isAppUserDataLike 兜底
+  }
+
+  try {
     const task = await source.getTask(taskId);
     if (task) {
       allowed.push(...source.workRepoPaths(task), ...task.repoPaths, source.worktreesDir(taskId));
@@ -367,9 +393,8 @@ export const resolveUploadEnv = async (
     const saves = path.join(source.taskDataDir(taskId), "browser-saves");
     allowed.push(uploads, workspace, saves);
     allowedUnderData.push(uploads, workspace, saves);
-    dataRoots.push(source.dataRoot());
   } catch {
-    // taskId 非法 / 任务读不到：只剩临时目录 + 下载目录，不因此整个拒绝服务
+    // taskId 非法 / 任务读不到：只剩临时目录 + 下载目录，不因此整个拒绝服务；dataRoots 仍保留
   }
 
   allowed.push(opts.tmpdir ?? os.tmpdir(), ...(opts.extraTmp ?? []));

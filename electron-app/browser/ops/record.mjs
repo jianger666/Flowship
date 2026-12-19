@@ -330,7 +330,8 @@ export const createHandlers = (deps) => {
     // 页内探针只认 open shadow root：焦点在 closed shadow root 里的密码框它看不见 → 再用 CDP 穿透复核主页面焦点（只升级不降级；出错 = unknown = 该帧不写盘）。
     // 仅「聚焦」的 closed 密码框能被挡；「可见但未聚焦」的 closed 密码框与既有截图同口径（浏览器自己的圆点渲染），见 §15 残余风险
     try {
-      return mergeVerdicts(merged, await probeFocusSecretCdp(tab, null));
+      const focus = await probeFocusSecretCdp(tab, null);
+      return focus === "safe" ? merged : focus === "secret" ? "secret" : "unknown";
     } catch {
       return "unknown";
     }

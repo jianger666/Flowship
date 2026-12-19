@@ -555,19 +555,22 @@ export const isCorsPreflight = (request) =>
  * mock → `Fetch.fulfillRequest` 的参数；请求带 Origin 且 mock 没写 ACAO 时回显它（否则跨域 fetch 会被 CORS 拦掉，模型会以为 mock 没生效）。
  * CORS 预检（OPTIONS + Access-Control-Request-Method）命中 mock 规则时回 204 + 放行头（与 Playwright 的 route.fulfill 同样处理），不返回 mock 的 body。
  */
+const SAFE_CORS_ORIGIN_RE = /^https?:\/\/[^\s]{1,200}$/i;
+
 export const buildFulfillParams = (mock, request, requestId) => {
   const origin = headerValue(request?.headers, "origin");
+  const validOrigin = typeof origin === "string" && SAFE_CORS_ORIGIN_RE.test(origin) ? origin : undefined;
   if (isCorsPreflight(request)) {
     const reqHeaders = headerValue(request.headers, "access-control-request-headers");
     const safe = (v, max) => (typeof v === "string" && !/[\u0000-\u001f\u007f]/.test(v) ? v.slice(0, max) : undefined);
     const h = [
-      { name: "Access-Control-Allow-Origin", value: safe(origin, 200) ?? "*" },
+      { name: "Access-Control-Allow-Origin", value: validOrigin ?? "*" },
       { name: "Access-Control-Allow-Methods", value: safe(headerValue(request.headers, "access-control-request-method"), 40) ?? "GET" },
       { name: "Access-Control-Max-Age", value: "600" },
       { name: "Vary", value: "Origin" },
     ];
     if (safe(reqHeaders, 500)) h.push({ name: "Access-Control-Allow-Headers", value: safe(reqHeaders, 500) });
-    if (safe(origin, 200)) h.push({ name: "Access-Control-Allow-Credentials", value: "true" });
+    if (validOrigin) h.push({ name: "Access-Control-Allow-Credentials", value: "true" });
     return { requestId, responseCode: 204, responseHeaders: h, body: "" };
   }
   // R6-39④：规则里的 Content-Type 头在 buildRuleDef 里已并入 contentType 并剔除；这里**再剔一次**作纵深——响应里恰好只有一个 Content-Type（系统生成的那个），
@@ -586,8 +589,8 @@ export const buildFulfillParams = (mock, request, requestId) => {
     headers.push({ name: "Cache-Control", value: "no-store" });
   }
   const hasAcao = headers.some((h) => h.name.toLowerCase() === "access-control-allow-origin");
-  if (!hasAcao && typeof origin === "string" && /^https?:\/\/[^\s]{1,200}$/i.test(origin)) {
-    headers.push({ name: "Access-Control-Allow-Origin", value: origin }, { name: "Access-Control-Allow-Credentials", value: "true" }, { name: "Vary", value: "Origin" });
+  if (!hasAcao && validOrigin) {
+    headers.push({ name: "Access-Control-Allow-Origin", value: validOrigin }, { name: "Access-Control-Allow-Credentials", value: "true" }, { name: "Vary", value: "Origin" });
   }
   return {
     requestId,
@@ -737,33 +740,53 @@ export const createPauseController = (deps) => {
       try {
         if (disposed || deps.isPaused()) return await continuePlain(entry);
         const request = params.request ?? {};
-        // R6-31 第一道：不再被允许生效的规则（批准已撤销 / 总闸已关的可执行 mock）当作不存在——原请求放行或交给别的规则
-        const allRules = deps.getRules();
-        const liveRules = typeof deps.ruleAllowed === "function" ? allRules.filter(allowed) : allRules;
-        if (liveRules.length !== allRules.length) {
-          const url = String(request.url ?? "").slice(0, MAX_MATCH_URL_CHARS);
-          let appUrl = false;
-          try {
-            appUrl = deps.isAppUrl?.(url) === true;
-          } catch {
-            appUrl = true;
-          }
-          if (/^https?:\/\//i.test(url) && !appUrl) {
-            for (const r of allRules) {
-              if (liveRules.includes(r)) continue;
-              let hit = false;
-              try {
-                hit = r.test(url) === true;
-              } catch {
-                hit = false;
+        const refusedIds = new Set();
+        const evaluateCurrent = (postDelay = false) => {
+          // R6-31：不再被允许生效的规则（批准已撤销 / 总闸已关的可执行 mock）当作不存在——原请求放行或交给别的规则
+          const allRules = deps.getRules();
+          const liveRules = typeof deps.ruleAllowed === "function" ? allRules.filter(allowed) : allRules;
+          if (liveRules.length !== allRules.length) {
+            const url = String(request.url ?? "").slice(0, MAX_MATCH_URL_CHARS);
+            let appUrl = false;
+            try {
+              appUrl = deps.isAppUrl?.(url) === true;
+            } catch {
+              appUrl = true;
+            }
+            if (/^https?:\/\//i.test(url) && !appUrl) {
+              for (const r of allRules) {
+                if (liveRules.includes(r) || refusedIds.has(r.id) || (postDelay && r.action === "delay")) continue;
+                let hit = false;
+                try {
+                  hit = r.test(url) === true;
+                } catch {
+                  hit = false;
+                }
+                if (hit) {
+                  refusedIds.add(r.id);
+                  refused(r);
+                }
               }
-              if (hit) refused(r);
             }
           }
-        }
-        const d = decideForRequest(liveRules, request, { isAppUrl: deps.isAppUrl });
+          return decideForRequest(liveRules, request, { isAppUrl: deps.isAppUrl });
+        };
+        let d = evaluateCurrent(false);
         if (d.untouched) return await continuePlain(entry);
-        // 命中的请求带上标记：network 列表里据此显示 `ruled`（Network.requestId 在 params.networkId）
+        if (d.delayMs > 0 && delayedPending < MAX_DELAYED_PENDING) {
+          arm(entry, d.delayMs + PAUSE_SAFETY_SLACK_MS);
+          entry.delaying = true;
+          delayedPending += 1;
+          await wait(entry, d.delayMs);
+          if (entry.done) return; // 期间被 flush / 兜底超时处理掉了
+          entry.delaying = false;
+          delayedPending = Math.max(0, delayedPending - 1);
+          // 等待期间用户接管了 / 规则被清空或单删了：按最新规则重判（不再重复 delay）
+          if (disposed || deps.isPaused()) return await continuePlain(entry);
+          d = evaluateCurrent(true);
+          if (d.untouched) return await continuePlain(entry);
+        }
+        // 延迟结束且确认执行前再记账：避免被 flush / 超时 / 单删 / 撤销的规则产生虚假 hits 与 ruled 标记
         if (d.ruled) {
           try {
             deps.onRuled?.({ sessionId: sessionId ?? null, networkId: typeof params.networkId === "string" ? params.networkId : undefined, ruled: d.ruled, ruleId: d.decisiveRuleId });
@@ -775,26 +798,11 @@ export const createPauseController = (deps) => {
         // R14：终结类规则命中了「带体且不能确认同源」的请求——decideForRequest 已改判 refuse（下面不会走到 failRequest / fulfillRequest 分支），这里留一行日志（不写 URL：query 里可能有凭据）
         if (d.verdict === "refuse") {
           log(`[net-rules] 请求 ${requestId} 命中 ${d.terminalAction} 规则 ${d.decisiveRuleId}，但它带请求体且无法确认同源：Chromium 对这类请求下终结命令（fulfillRequest / failRequest）会令浏览器进程崩溃（R14），已改为就地拒绝（continueRequest 改写到受限端口），请求本机失败、未放行真请求`);
+          return await refuse(entry);
         }
-        if (d.delayMs > 0 && delayedPending < MAX_DELAYED_PENDING) {
-          arm(entry, d.delayMs + PAUSE_SAFETY_SLACK_MS);
-          entry.delaying = true;
-          delayedPending += 1;
-          await wait(entry, d.delayMs);
-          if (entry.done) return; // 期间被 flush / 兜底超时处理掉了
-          entry.delaying = false;
-          delayedPending = Math.max(0, delayedPending - 1);
-          // 等待期间用户接管了 / 规则被清空了：不再改写
-          if (disposed || deps.isPaused()) return await continuePlain(entry);
-        }
-        if (d.verdict === "refuse") return await refuse(entry);
         if (d.verdict === "fail") return await settle(entry, "Fetch.failRequest", { requestId, errorReason: d.errorReason });
         if (d.verdict === "fulfill") {
-          // R6-31 第二道：fulfill 前再按「当下」重判一次——延迟等待期间批准可能被撤销、规则可能已被清掉。
-          // 决定性的 mock 规则已不在 / 不再被允许 → 不 fulfill，当作没有这条 mock 继续（set_headers 仍生效，其余原样放行）
-          const live = deps.getRules().find((r) => r.id === d.decisiveRuleId);
-          if (live && allowed(live)) return await settle(entry, "Fetch.fulfillRequest", buildFulfillParams(d.mock, request, requestId));
-          if (live) refused(live);
+          return await settle(entry, "Fetch.fulfillRequest", buildFulfillParams(d.mock, request, requestId));
         }
         if (d.extraHeaders.length > 0) {
           return await settle(entry, "Fetch.continueRequest", { requestId, headers: mergeRequestHeaders(request.headers, d.extraHeaders) });

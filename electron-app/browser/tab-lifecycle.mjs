@@ -118,10 +118,10 @@ export const matchKeepAlive = (url, list) => {
   } catch {
     return false;
   }
-  const host = u.hostname.toLowerCase();
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
   const port = u.port || (u.protocol === "https:" ? "443" : u.protocol === "http:" ? "80" : "");
   for (const raw of list) {
-    let entry = String(raw);
+    let entry = String(raw).toLowerCase();
     let exact = false;
     if (entry.startsWith(".")) {
       exact = true;
@@ -348,8 +348,8 @@ export const createTabLifecycleScheduler = (deps) => {
       let attempts = 0;
       for (const item of plan) {
         if (stopped || discarded.length >= MAX_DISCARDS_PER_TICK || attempts >= MAX_ATTEMPTS_PER_TICK) break;
-        // 设置现读：一轮里最坏要探测几十秒（每个标签最长几秒、最多尝试 12 个），用户这期间把「标签回收」关了就别再往下收（评审 r51 遗留 / r55）
-        if (normalizeTabSaverMode(getMode?.()) === "off") break;
+        // 设置现读：一轮里最坏要探测几十秒（每个标签最长几秒、最多尝试 12 个），用户这期间关掉或切换档位（如 aggressive → balanced）就立即中止旧计划
+        if (normalizeTabSaverMode(getMode?.()) !== mode) break;
         const snap = byKey.get(item.key);
         if (!snap || typeof snap.discard !== "function") continue;
         attempts += 1;

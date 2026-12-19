@@ -52,8 +52,9 @@ const cleanName = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f\u2028\u20
 const TOP = "Users|home|root|var|private|tmp|opt|mnt|Volumes|Library|Applications|System|usr|etc|srv|run|proc|dev|snap|nix";
 // 裸路径的字符类：排除空白 / 引号 / 常见结尾标点（含全角），避免把句号、括号一起吞掉；不含 `/` 与 `\`，每次迭代由分隔符起头，边界唯一
 const STOP = String.raw`\s'"\`<>|*?,;，。；：、（）「」`;
-const QUOTED_ABS_RE = new RegExp(String.raw`(['"\`])((?:\/(?:${TOP})\/|[A-Za-z]:[\\/]|~[\\/])[^'"\`\r\n]{0,400})\1`, "g");
-const POSIX_ABS_RE = new RegExp(String.raw`(?<![\w:/.~-])\/(?:${TOP})(?![\w.-])(?:\/[^${STOP}\/\\]+)+\/?`, "g");
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const QUOTED_ABS_RE = new RegExp(String.raw`(['"\`])((?:\/(?:${TOP})\/|[A-Za-z]:[\\/]|~[\\/])[^'"\`\r\n]{0,400})\1`, "gi");
+const POSIX_ABS_RE = new RegExp(String.raw`(?<![\w:/.~-])\/(?:${TOP})(?![\w.-])(?:\/[^${STOP}\/\\]+)+\/?`, "gi");
 const HOME_ABS_RE = new RegExp(String.raw`(?<![\w])~[\\/](?:[^${STOP}\/\\]+[\\/]?)+`, "g");
 const WIN_ABS_RE = new RegExp(String.raw`(?<![\w])[A-Za-z]:[\\/](?:[^${STOP}\/\\]+[\\/]?)*`, "g");
 // 精确替换之后留下的 `<userData>/data/tasks/<id>/x.log`：目录结构 + taskId 也没必要给，收成 `…/x.log`（裸 `<userData>` 保留，表示「那个根」）
@@ -97,10 +98,11 @@ export const scrubPaths = (text, { roots } = {}) => {
   let s = String(text ?? "");
   if (s === "") return s;
   const home = homeDir();
+  const homeLower = home.toLowerCase();
   for (const r of asRoots(roots)) {
-    const label = r === home ? "~" : "<userData>";
+    const label = home !== "" && r.toLowerCase() === homeLower ? "~" : "<userData>";
     for (const variant of new Set([r, r.replace(/\\/g, "/"), r.replace(/\//g, "\\")])) {
-      if (variant !== "" && s.includes(variant)) s = s.split(variant).join(label);
+      if (variant !== "") s = s.replace(new RegExp(escapeRegex(variant), "gi"), label);
     }
   }
   s = s.replace(LABELED_SUB_RE, (m) => tail(m));

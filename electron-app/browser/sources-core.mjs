@@ -65,17 +65,26 @@ export const sliceSourceWithLineNumbers = (source, o = {}) => {
       base = Math.min(Math.max(col - REDACT_LINE_CAP / 2, 0), line.length - REDACT_LINE_CAP);
       line = line.slice(base, base + REDACT_LINE_CAP);
     }
-    line = redactSensitiveText(line);
+    const rawLen = line.length;
+    const rawTarget = Math.min(Math.max(col - base, 0), rawLen);
+    const redacted = redactSensitiveText(line);
     let prefix = "";
     let suffix = "";
-    if (line.length > LINE_WINDOW) {
-      const center = Math.min(Math.max(col - base, 0), line.length);
-      const from = Math.min(Math.max(center - LINE_WINDOW / 2, 0), line.length - LINE_WINDOW);
+    if (redacted.length > LINE_WINDOW) {
+      const center =
+        redacted.length === rawLen || rawTarget === 0
+          ? Math.min(rawTarget, redacted.length)
+          : Math.min(redactSensitiveText(line.slice(0, rawTarget)).length, redacted.length);
+      const from = Math.min(Math.max(center - LINE_WINDOW / 2, 0), redacted.length - LINE_WINDOW);
       const to = from + LINE_WINDOW;
       prefix = from > 0 ? "…" : "";
-      suffix = to < line.length || fullLen > line.length ? "…" : "";
-      line = line.slice(from, to);
-      notes.push(`第 ${i} 行很长（${fullLen} 字符，疑似 minified），只显示第 ${from + base + 1}–${to + base} 列；要看别处请用 column 参数指定列`);
+      suffix = to < redacted.length || fullLen > rawLen ? "…" : "";
+      line = redacted.slice(from, to);
+      const colHint =
+        redacted.length === rawLen ? `第 ${from + base + 1}–${to + base} 列` : `脱敏后第 ${from + 1}–${to} 列`;
+      notes.push(`第 ${i} 行很长（${fullLen} 字符，疑似 minified），只显示${colHint}；要看别处请用 column 参数指定列`);
+    } else {
+      line = redacted;
     }
     const rendered = `${String(i).padStart(width, " ")} | ${prefix}${line}${suffix}`;
     if (used + rendered.length + 1 > maxChars) {
@@ -205,7 +214,10 @@ export const classifyIssue = (issue) => {
         .filter(Boolean);
       summary = reasons.length > 0 ? reasons.map((r) => COOKIE_REASONS[r] ?? `Cookie 策略问题（${r}）`).join("；") : "Cookie 策略问题";
       severity = reasons.some((r) => r.startsWith("Exclude")) ? "error" : "warning";
-      resource = typeof x.cookie?.name === "string" ? clip(x.cookie.name.replace(/[\r\n]/g, " "), 60) : undefined; // cookie 名（不含值）
+      resource =
+        typeof x.cookie?.name === "string"
+          ? clip(x.cookie.name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, " "), 60)
+          : undefined; // cookie 名（不含值）
       url = urlOf(x.cookieUrl);
       sig = `${reasons.join(",")}|${resource ?? ""}|${url ?? ""}`;
       break;

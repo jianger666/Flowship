@@ -5,11 +5,15 @@ import type { ChildProcess, spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  AgyRunAdapter,
   buildAgyAcpArgs,
   buildAgyPromptArgs,
   buildAgyStreamArgs,
   createAntigravityAgent,
+  extractAcpToolOutput,
   extractAgyEffort,
+  normalizeAcpToolArgs,
+  normalizeAcpToolName,
   promptOnceAntigravity,
   resolveAgyModelAndEffort,
   resumeAntigravityAgent,
@@ -510,6 +514,203 @@ describe("antigravity-agent-backend ACP real-time thinking & config", () => {
     expect(deltas.some((d) => d.text === "OLD_REPLAY_IGNORED")).toBe(false);
     agent.close();
   });
+
+  it("normalizes ACP read/execute/edit/search tool names, args, and unwraps { output } payloads", async () => {
+    expect(
+      normalizeAcpToolName({
+        kind: "read",
+        title: "File src/lib/server/antigravity-agent-backend.ts",
+      }),
+    ).toBe("read");
+    expect(
+      normalizeAcpToolArgs("read", {
+        kind: "read",
+        title: "File src/lib/server/antigravity-agent-backend.ts",
+      }),
+    ).toEqual({ path: "src/lib/server/antigravity-agent-backend.ts" });
+
+    expect(
+      normalizeAcpToolName({
+        kind: "execute",
+        title: 'rg -n -i "antigravity" src --max-count 10',
+      }),
+    ).toBe("shell");
+    expect(
+      normalizeAcpToolArgs("shell", {
+        kind: "execute",
+        title: 'rg -n -i "antigravity" src --max-count 10',
+      }),
+    ).toEqual({ command: 'rg -n -i "antigravity" src --max-count 10' });
+
+    expect(
+      normalizeAcpToolName({
+        kind: "edit",
+        title: "Edit src/app.ts",
+        locations: [{ path: "src/app.ts", line: 12 }],
+      }),
+    ).toBe("edit");
+    expect(
+      normalizeAcpToolArgs("edit", {
+        kind: "edit",
+        locations: [{ path: "src/app.ts", line: 12 }],
+      }),
+    ).toEqual({ path: "src/app.ts" });
+
+    expect(
+      normalizeAcpToolName({
+        kind: "search",
+        title: "Grep thinking_delta",
+      }),
+    ).toBe("grep");
+    expect(
+      normalizeAcpToolArgs("grep", {
+        kind: "search",
+        title: "Grep thinking_delta",
+        locations: [{ path: "src/lib/server" }],
+      }),
+    ).toEqual({ path: "src/lib/server", pattern: "thinking_delta" });
+
+    expect(
+      extractAcpToolOutput({
+        rawOutput: { output: "Command exited with code 0.\n\nCommand output: ok" },
+      }),
+    ).toBe("Command exited with code 0.\n\nCommand output: ok");
+    expect(
+      extractAcpToolOutput({
+        rawOutput: { stdout: "line1", stderr: "warn1" },
+      }),
+    ).toBe("line1\nwarn1");
+
+    // 端到端验证：ACP 流里发出真实 agy 形状的 read + execute 工具事件
+    const child = new FakeChildProcess();
+    attachJsonRpcServer(child, (msg) => {
+      const id = msg.id as number | undefined;
+      const method = msg.method as string | undefined;
+      if (method === "initialize") {
+        child.emitLine({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+      } else if (method === "session/new") {
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: { sessionId: "acp_tool_norm_1", configOptions: [] },
+        });
+      } else if (method === "session/prompt") {
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_tool_norm_1",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-read",
+              kind: "read",
+              title: "File src/lib/server/chat-runner.ts",
+              status: "in_progress",
+            },
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_tool_norm_1",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-read",
+              status: "completed",
+              rawOutput: { output: "Showing lines 1-180 of 5141" },
+            },
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_tool_norm_1",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-exec",
+              kind: "execute",
+              title: "git status --short",
+              status: "in_progress",
+            },
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_tool_norm_1",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-exec",
+              status: "completed",
+              rawOutput: { output: "Command exited with code 0.\n\nM src/app.ts" },
+            },
+          },
+        });
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_tool_norm_1",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Checked." },
+            },
+          },
+        });
+        child.emitLine({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }
+    });
+
+    const agent = await createAntigravityAgent(
+      { kind: "antigravity" },
+      {
+        resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
+        spawnProcess: makeSpawnMock(() => child),
+      },
+    );
+    const run = await agent.send("Check", {});
+    const toolMessages: Array<{
+      type: string;
+      call_id?: string;
+      name?: string;
+      args?: unknown;
+      status?: string;
+      result?: unknown;
+    }> = [];
+    for await (const msg of run.stream()) {
+      const m = msg as unknown as {
+        type: string;
+        call_id?: string;
+        name?: string;
+        args?: unknown;
+        status?: string;
+        result?: unknown;
+      };
+      if (m.type === "tool_call") toolMessages.push(m);
+    }
+    expect((await run.wait()).status).toBe("finished");
+
+    expect(toolMessages).toContainEqual({
+      type: "tool_call",
+      call_id: "tc-read",
+      name: "read",
+      args: { path: "src/lib/server/chat-runner.ts" },
+      status: "completed",
+      result: "Showing lines 1-180 of 5141",
+    });
+    expect(toolMessages).toContainEqual({
+      type: "tool_call",
+      call_id: "tc-exec",
+      name: "shell",
+      args: { command: "git status --short" },
+      status: "completed",
+      result: "Command exited with code 0.\n\nM src/app.ts",
+    });
+    agent.close();
+  });
 });
 
 describe("antigravity-agent-backend stream-json fallback & lifecycle", () => {
@@ -843,5 +1044,345 @@ describe("antigravity-agent-backend stream-json fallback & lifecycle", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("antigravity-agent-backend Flowship MCP bridge & user MCP parity", () => {
+  const localMcpUrl = (port: number): string =>
+    `${"http"}://127.0.0.1:${port}/mcp`;
+
+  it("starts Flowship MCP bridge when callerToken is provided, merges user mcpServers into session/new, and closes bridge on agent.close()", async () => {
+    const child = new FakeChildProcess();
+    let sessionNewParams: Record<string, unknown> | undefined;
+
+    attachJsonRpcServer(child, (msg) => {
+      const id = msg.id as number | undefined;
+      const method = msg.method as string | undefined;
+      if (method === "initialize") {
+        child.emitLine({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+      } else if (method === "session/new") {
+        sessionNewParams = msg.params as Record<string, unknown>;
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: { sessionId: "acp_mcp_1", configOptions: [] },
+        });
+      } else if (method === "session/prompt") {
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_mcp_1",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "MCP wired." },
+            },
+          },
+        });
+        child.emitLine({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }
+    });
+
+    const closeBridge = vi.fn(async () => {});
+    const startMcpBridge = vi.fn(async () => ({
+      serverConfig: {
+        type: "http" as const,
+        name: "flowship",
+        url: localMcpUrl(43210),
+        headers: [{ name: "Authorization", value: "Bearer fake-token" }],
+      },
+      toolNames: new Set(["browser_screenshot", "submit_work"]),
+      close: closeBridge,
+    }));
+
+    const agent = await createAntigravityAgent(
+      {
+        kind: "antigravity",
+        callerToken: "caller-tok-1",
+        taskId: "task-1",
+        systemToolNames: ["submit_work"],
+        mcpServers: {
+          userStdio: { command: "node", args: ["server.js"], env: { A: "1" } },
+          userHttp: {
+            url: localMcpUrl(43211),
+            headers: { "X-Token": "abc" },
+          },
+        },
+      },
+      {
+        resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
+        spawnProcess: makeSpawnMock(() => child),
+        startMcpBridge,
+      },
+    );
+
+    const run = await agent.send("Open Flowship browser", {});
+    expect((await run.wait()).status).toBe("finished");
+
+    expect(startMcpBridge).toHaveBeenCalledTimes(1);
+    expect(startMcpBridge).toHaveBeenCalledWith(
+      expect.objectContaining({
+        callerToken: "caller-tok-1",
+        taskId: "task-1",
+        systemToolNames: ["submit_work"],
+      }),
+    );
+    expect(sessionNewParams?.mcpServers).toEqual([
+      {
+        type: "http",
+        name: "flowship",
+        url: localMcpUrl(43210),
+        headers: [{ name: "Authorization", value: "Bearer fake-token" }],
+      },
+      {
+        name: "userStdio",
+        command: "node",
+        args: ["server.js"],
+        env: [{ name: "A", value: "1" }],
+      },
+      {
+        type: "http",
+        name: "userHttp",
+        url: localMcpUrl(43211),
+        headers: [{ name: "X-Token", value: "abc" }],
+      },
+    ]);
+
+    agent.close();
+    expect(closeBridge).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes merged mcpServers into session/resume and fallback session/load on resumeAntigravityAgent", async () => {
+    const child = new FakeChildProcess();
+    let resumeMcpServers: unknown;
+    let loadMcpServers: unknown;
+
+    attachJsonRpcServer(child, (msg) => {
+      const id = msg.id as number | undefined;
+      const method = msg.method as string | undefined;
+      const params = msg.params as Record<string, unknown> | undefined;
+      if (method === "initialize") {
+        child.emitLine({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+      } else if (method === "session/resume") {
+        resumeMcpServers = params?.mcpServers;
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: "Method not found" },
+        });
+      } else if (method === "session/load") {
+        loadMcpServers = params?.mcpServers;
+        child.emitLine({
+          jsonrpc: "2.0",
+          id,
+          result: { sessionId: "acp_resume_mcp", configOptions: [] },
+        });
+      } else if (method === "session/prompt") {
+        child.emitLine({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp_resume_mcp",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Resumed with MCP." },
+            },
+          },
+        });
+        child.emitLine({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }
+    });
+
+    const startMcpBridge = vi.fn(async () => ({
+      serverConfig: {
+        type: "http" as const,
+        name: "flowship",
+        url: localMcpUrl(43212),
+        headers: [{ name: "Authorization", value: "Bearer resume-tok" }],
+      },
+      toolNames: new Set(["browser_navigate"]),
+      close: vi.fn(async () => {}),
+    }));
+
+    const agent = await resumeAntigravityAgent(
+      "agy:acp_resume_mcp",
+      {
+        kind: "antigravity",
+        callerToken: "caller-tok-resume",
+        mcpServers: {
+          extra: { command: "npx", args: ["-y", "extra-mcp"] },
+        },
+      },
+      {
+        resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
+        spawnProcess: makeSpawnMock(() => child),
+        startMcpBridge,
+      },
+    );
+
+    const run = await agent.send("Continue", {});
+    expect((await run.wait()).status).toBe("finished");
+
+    const expected = [
+      {
+        type: "http",
+        name: "flowship",
+        url: localMcpUrl(43212),
+        headers: [{ name: "Authorization", value: "Bearer resume-tok" }],
+      },
+      {
+        name: "extra",
+        command: "npx",
+        args: ["-y", "extra-mcp"],
+        env: [],
+      },
+    ];
+    expect(resumeMcpServers).toEqual(expected);
+    expect(loadMcpServers).toEqual(expected);
+    agent.close();
+  });
+
+  it("does not start Flowship MCP bridge when readOnly is true or callerToken is absent", async () => {
+    const runCase = async (input: { readOnly?: boolean; callerToken?: string }) => {
+      const child = new FakeChildProcess();
+      let seenMcpServers: unknown;
+      attachJsonRpcServer(child, (msg) => {
+        const id = msg.id as number | undefined;
+        const method = msg.method as string | undefined;
+        if (method === "initialize") {
+          child.emitLine({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+        } else if (method === "session/new") {
+          seenMcpServers = (msg.params as Record<string, unknown>)?.mcpServers;
+          child.emitLine({
+            jsonrpc: "2.0",
+            id,
+            result: { sessionId: "acp_ro_1", configOptions: [] },
+          });
+        } else if (method === "session/set_config_option") {
+          child.emitLine({ jsonrpc: "2.0", id, result: { configOptions: [] } });
+        } else if (method === "session/prompt") {
+          child.emitLine({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "acp_ro_1",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "ok" },
+              },
+            },
+          });
+          child.emitLine({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+        }
+      });
+
+      const startMcpBridge = vi.fn(async () => ({
+        serverConfig: {
+          type: "http" as const,
+          name: "flowship",
+          url: localMcpUrl(43213),
+          headers: [],
+        },
+        toolNames: new Set<string>(),
+        close: vi.fn(async () => {}),
+      }));
+
+      const agent = await createAntigravityAgent(
+        {
+          kind: "antigravity",
+          readOnly: input.readOnly,
+          callerToken: input.callerToken,
+        },
+        {
+          resolveBinary: vi.fn(async () => "/usr/local/bin/agy"),
+          spawnProcess: makeSpawnMock(() => child),
+          startMcpBridge,
+        },
+      );
+      const run = await agent.send("hi", {});
+      expect((await run.wait()).status).toBe("finished");
+      agent.close();
+      expect(startMcpBridge).not.toHaveBeenCalled();
+      expect(seenMcpServers).toEqual([]);
+    };
+
+    await runCase({ readOnly: true, callerToken: "tok-ro" });
+    await runCase({ readOnly: false, callerToken: undefined });
+  });
+
+  it("strips MCP prefixes for Flowship tools in normalizeAcpToolName", () => {
+    expect(
+      normalizeAcpToolName({ name: "mcp__flowship__browser_screenshot" }),
+    ).toBe("browser_screenshot");
+    expect(
+      normalizeAcpToolName({ title: "flowship__submit_work" }),
+    ).toBe("submit_work");
+    expect(
+      normalizeAcpToolName({ name: "flowship:ask_user" }),
+    ).toBe("ask_user");
+    expect(
+      normalizeAcpToolName({ title: "flowship/desktop_click" }),
+    ).toBe("desktop_click");
+    // 已有精确工具名时，不被后续 update 的泛化 kind 覆盖
+    expect(
+      normalizeAcpToolName({ kind: "execute", title: "running" }, "submit_work"),
+    ).toBe("submit_work");
+    expect(
+      normalizeAcpToolName({ kind: "read" }, "browser_navigate"),
+    ).toBe("browser_navigate");
+  });
+
+  it("marks MCP isError and cancelled tool updates as error and pairs missing toolCallId cleanly", async () => {
+    const deltas: unknown[] = [];
+    const run = new AgyRunAdapter({
+      onCancel: () => {},
+      onDelta: ({ update }) => deltas.push(update),
+    });
+
+    // 无 toolCallId 的 start + update 应配对成同一个 callId，且 isError: true 标为 error
+    run.onAcpUpdate({
+      sessionUpdate: "tool_call",
+      name: "mcp__flowship__browser_click",
+      rawInput: { selector: "#btn" },
+      status: "in_progress",
+    });
+    run.onAcpUpdate({
+      sessionUpdate: "tool_call_update",
+      kind: "execute",
+      status: "completed",
+      rawOutput: { isError: true, content: [{ type: "text", text: "element not found" }] },
+    });
+
+    // cancelled 工具调用不能伪装成 completed
+    run.onAcpUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-cancel",
+      name: "mcp__flowship__wait",
+      status: "cancelled",
+    });
+
+    run.onAcpPromptComplete({ stopReason: "end_turn" });
+
+    const msgs: Array<{ type: string; call_id?: string; name?: string; status?: string; result?: unknown }> = [];
+    for await (const m of run.stream()) {
+      msgs.push(m as unknown as { type: string; call_id?: string; name?: string; status?: string; result?: unknown });
+    }
+    const clickEvents = msgs.filter((m) => m.name === "browser_click");
+    expect(clickEvents).toHaveLength(2);
+    expect(clickEvents[0]!.call_id).toBe(clickEvents[1]!.call_id);
+    expect(clickEvents[0]!.status).toBe("running");
+    expect(clickEvents[1]!.status).toBe("error");
+
+    const cancelEvents = msgs.filter((m) => m.call_id === "tc-cancel");
+    expect(cancelEvents).toHaveLength(2);
+    expect(cancelEvents[1]!.status).toBe("error");
+    expect(cancelEvents[1]!.result).toBe("已取消");
+    expect(
+      deltas.some(
+        (d) =>
+          (d as { type?: string; callId?: string }).type === "tool-call-started" &&
+          (d as { callId?: string }).callId === "tc-cancel",
+      ),
+    ).toBe(true);
   });
 });

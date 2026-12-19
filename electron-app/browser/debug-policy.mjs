@@ -339,9 +339,12 @@ export const livePause = (tab, opts) => {
 /** 入口闸门的兜底超时：自动 resume（120s）之后再留 30 秒宽限；超过仍未清除就视为暂停态已失效、不再拒绝 */
 export const PAUSE_GATE_STALE_MS = PAUSE_AUTO_RESUME_MS + 30_000;
 
+const CLEAN_CONTROL_RE = /[\r\n\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]+/g;
+
 /** 被拒绝时给模型的话：「怎么继续」写在最前，位置经脱敏 + 限长 */
 export const pausedMessage = (info) => {
-  const where = info?.url ? `${clipText(String(info.url), 120)}${Number.isFinite(info.line) ? `:${info.line}` : ""}` : "未知位置";
+  const safeUrl = info?.url ? clipText(redactSensitiveText(String(info.url)).replace(CLEAN_CONTROL_RE, " ").trim(), 120) : "";
+  const where = safeUrl ? `${safeUrl}${Number.isFinite(info.line) ? `:${info.line}` : ""}` : "未知位置";
   return `页面被调试器暂停（${where}），页面脚本被冻结、无法响应。请先用 browser_debug {action:"resume"}（或 step_over / step_into / step_out）继续运行，再做这一步`;
 };
 

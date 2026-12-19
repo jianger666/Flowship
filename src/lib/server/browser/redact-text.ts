@@ -337,13 +337,23 @@ export const redactSensitiveTextCounted = (input: string): RedactResult => {
     // `Authorization: Bearer [已隐藏]` 里的 value 只拿到 `Bearer`：上一步已经处理过，别再嵌套替换
     if (/^(?:bearer|basic)$/i.test(value)) return m;
     if (/authorization$/i.test(key) && AUTH_SCHEME_ONLY_RE.test(value)) return m;
-    // 前面的步骤已经替换过的值（含 `"Token [已隐藏]"` 这种带方案词的）原样保留：不重复计数、保证幂等
-    if (value.includes(REDACTED_TEXT)) return m;
+    // 前面的步骤已经替换过的值（仅完全等于 `[已隐藏]` 或 `"Scheme [已隐藏]"`）原样保留：不重复计数、保证幂等
+    if (isAlreadyRedactedValue(value)) return m;
     count += 1;
     const quote = value.startsWith('\\"') ? '\\"' : value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : "";
     return `${q1}${key}${q1}${sep}${quote}${REDACTED_TEXT}${quote}`;
   });
   return { text, count };
+};
+
+const REDACTED_AUTH_VALUE_RE = new RegExp(String.raw`^(?:${AUTH_SCHEMES})\s+\[已隐藏\]$`, "i");
+
+const isAlreadyRedactedValue = (value: string): boolean => {
+  let inner = value;
+  if (inner.startsWith('\\"') && inner.endsWith('\\"') && inner.length >= 4) inner = inner.slice(2, -2);
+  else if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) inner = inner.slice(1, -1);
+  inner = inner.trim();
+  return inner === REDACTED_TEXT || REDACTED_AUTH_VALUE_RE.test(inner);
 };
 
 export const redactSensitiveText = (input: string): string => redactSensitiveTextCounted(input).text;

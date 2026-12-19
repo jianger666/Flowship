@@ -99,12 +99,12 @@ const clipCell = (v: unknown): string => {
   return s.length > MAX_CELL_CHARS ? `${s.slice(0, MAX_CELL_CHARS)}…` : s;
 };
 
-const readTail = async (real: string, size: number, bytes: number): Promise<Buffer> => {
+export const readTail = async (real: string, size: number, bytes: number): Promise<Buffer> => {
   const fd = await fs.open(real, "r");
   try {
     const buf = Buffer.alloc(bytes);
-    await fd.read(buf, 0, bytes, size - bytes);
-    return buf;
+    const { bytesRead } = await fd.read(buf, 0, bytes, Math.max(0, size - bytes));
+    return bytesRead === bytes ? buf : buf.subarray(0, bytesRead);
   } finally {
     await fd.close();
   }

@@ -28,10 +28,8 @@ import { scheduleLiveTaskIds } from "@/lib/server/schedule-store";
 import { markLiveScheduleTasks } from "@/lib/task-list-poll";
 import { isValidReqId } from "@/lib/req-id";
 import { firstNonLocalRepoPath } from "@/lib/unc-path";
-import { ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE } from "@/lib/agent-provider";
 import { buildPlaceholderChatTitle } from "@/lib/task-display";
 import {
-  isAntigravityProvider,
   USER_ROLES,
   type NewTaskInput,
   type TaskMode,
@@ -152,12 +150,6 @@ export const POST = async (req: Request) => {
       typeof body.provider === "string" && body.provider.trim()
         ? body.provider.trim()
         : undefined;
-    if (mode === "task" && isAntigravityProvider(provider)) {
-      return NextResponse.json(
-        { error: ANTIGRAVITY_TASK_MODE_UNSUPPORTED_MESSAGE },
-        { status: 400 },
-      );
-    }
 
     // chat 模式未填 title 时补占位「对话 · MM-DD HH:mm」（侧栏窄、标题尽量短；
     // 用户发首条消息后由 chat-reply 用 deriveChatTitleFromMessage 覆盖、单一源见 task-display）

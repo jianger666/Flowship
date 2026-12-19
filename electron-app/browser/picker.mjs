@@ -18,6 +18,8 @@ export const OUTER_HTML_MAX = 4000;
 export const TEXT_MAX = 500;
 /** 元素截图 dataURL 体积上限（字节）；超了不带 */
 export const SCREENSHOT_MAX_BYTES = 200 * 1024;
+/** 拾取探针用的隔离世界名：DOM 脱敏与 htmlState 判定在隔离世界执行，避免被页面篡改原型链 */
+export const PICK_WORLD_NAME = "flowship-pick";
 
 /** 悬停高亮：清楚的蓝色（内容区半透明蓝、边框深蓝、padding 浅蓝、margin 更淡）；显示尺寸 / 选择器提示 */
 export const INSPECT_HIGHLIGHT_CONFIG = Object.freeze({
@@ -585,7 +587,43 @@ export const PICK_PROBE_SOURCE = `function () {
   };
 }`;
 
+/** 仅在主世界执行的最小只读 React Fiber 源读取：只读 __reactFiber$ / __reactInternalInstance$，不碰 DOM 脱敏或 htmlState */
+export const PICK_REACT_SOURCE = `function () {
+  var el = this;
+  try {
+    var keys = Object.keys(el);
+    var fk = null;
+    for (var k = 0; k < keys.length; k++) {
+      if (keys[k].indexOf("__reactFiber$") === 0 || keys[k].indexOf("__reactInternalInstance$") === 0) { fk = keys[k]; break; }
+    }
+    if (!fk) return null;
+    var fiber = el[fk];
+    var depth = 0;
+    var comp = "";
+    while (fiber && depth++ < 60) {
+      if (!comp && typeof fiber.type === "function") comp = fiber.type.displayName || fiber.type.name || "";
+      var ds = fiber._debugSource;
+      if (ds && ds.fileName) return { file: ds.fileName, line: ds.lineNumber, component: comp || undefined };
+      fiber = fiber._debugOwner || fiber.return;
+    }
+  } catch (e) {}
+  return null;
+}`;
+
 const jpegDataUrl = (b64) => (typeof b64 === "string" && b64 ? `data:image/jpeg;base64,${b64}` : null);
+
+/** 在主 frame 创建 / 复用拾取专用隔离世界，失败返回 null（调用方走 fallback 路径，绝不回退到主世界） */
+const isolatedContextFor = async (tab) => {
+  try {
+    let frameId = tab.mainFrameId;
+    if (!frameId) frameId = (await tab.send("Page.getFrameTree", {}))?.frameTree?.frame?.id;
+    if (!frameId) return null;
+    const r = await tab.send("Page.createIsolatedWorld", { frameId, worldName: PICK_WORLD_NAME });
+    return typeof r?.executionContextId === "number" ? r.executionContextId : null;
+  } catch {
+    return null;
+  }
+};
 
 /**
  * 截元素图：先 q70、超 200KB 再降到 q45 + 缩半重截一次，仍超就不带（返回 null）。
@@ -613,33 +651,50 @@ const captureElementScreenshot = async (tab, clip) => {
 };
 
 /**
- * 点选到节点后收集 PickedElement。任一步 CDP 失败的降级：
- * resolveNode 失败 → 整体抛错（调用方走「失败 → onEnd」）；探针没拿到结果（没执行 / 抛错 / 返回值不是对象）→ 退回
- * DOM.getOuterHTML 的最小结果（字符串级兜底脱敏，见 redactHtmlInputValues）；截图失败 → 不带截图。
+ * 点选到节点后收集 PickedElement：
+ * 1) 在隔离世界（PICK_WORLD_NAME）里解析节点并执行 PICK_PROBE_SOURCE，确保 DOM 脱敏与 htmlState="ok" 不被页面主世界篡改；
+ * 2) 若隔离世界创建或执行失败，绝不回退主世界赋 htmlState="ok"，而是确认节点存在后走 DOM.getOuterHTML + getBoxModel 的 fallback 路径
+ *    （htmlState="fallback" + PICK_HTML_FALLBACK_NOTE，出口强清 textarea 正文）；节点本身无法解析则抛错收尾；
+ * 3) 仅在隔离世界探针成功且未从 data-* 拿到 reactSource 时，才在主世界跑最小只读 PICK_REACT_SOURCE 补全 reactSource（经 normalizeReactSource 校验）。
  *
  * 「探针没拿到结果」与「探针主动置空 outerHTML」必须分开（R1-29 复审）：后者（htmlState === "withheld"，克隆与原节点配对失败等）
  * 是探针发现自己没法保证脱敏干净而选择不给——此时再去取原始 HTML 就把 fail-closed 整个抵消了，所以**不回退**，保持空串并带说明。
  * 探针返回了结果但没带 htmlState（不是我们的探针 / 老版本）同样不回退：回退条件只有「探针根本没有结果」一条。
  */
 const collectPicked = async (tab, backendNodeId) => {
-  const resolved = await tab.send("DOM.resolveNode", { backendNodeId });
-  const objectId = resolved?.object?.objectId;
-  if (!objectId) throw new Error("无法解析被选中的节点");
+  const contextId = await isolatedContextFor(tab);
   let raw = null;
-  try {
-    const r = await tab.send("Runtime.callFunctionOn", {
-      objectId,
-      functionDeclaration: PICK_PROBE_SOURCE,
-      returnByValue: true,
-      awaitPromise: false,
-    });
-    if (r?.exceptionDetails) throw new Error("探针执行异常");
-    raw = r?.result?.value ?? null;
-  } catch {
-    raw = null;
+  let isoResolved = false;
+  if (contextId !== null) {
+    let isoObjectId = null;
+    try {
+      const resolved = await tab.send("DOM.resolveNode", { backendNodeId, executionContextId: contextId });
+      isoObjectId = resolved?.object?.objectId ?? null;
+      if (!isoObjectId) throw new Error("无法解析被选中的节点");
+      isoResolved = true;
+      const r = await tab.send("Runtime.callFunctionOn", {
+        objectId: isoObjectId,
+        functionDeclaration: PICK_PROBE_SOURCE,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+      if (r?.exceptionDetails) throw new Error("探针执行异常");
+      raw = r?.result?.value ?? null;
+    } catch {
+      raw = null;
+    } finally {
+      if (isoObjectId) void tab.send("Runtime.releaseObject", { objectId: isoObjectId }).catch(() => {});
+    }
+  }
+  if (!isoResolved) {
+    // 确认节点仍然存在（隔离世界创建失败或节点在子 iframe 时走 fallback；节点已失效则抛错收尾）
+    const probeMain = await tab.send("DOM.resolveNode", { backendNodeId });
+    const mainObj = probeMain?.object?.objectId;
+    if (!mainObj) throw new Error("无法解析被选中的节点");
+    void tab.send("Runtime.releaseObject", { objectId: mainObj }).catch(() => {});
   }
   if (!raw || typeof raw !== "object") {
-    // 探针没拿到结果的最小降级：只有 outerHTML + 盒模型。HTML 是原始序列化串，整形出口会再按标签属性兜底脱敏
+    // 隔离世界创建或探针没拿到结果的最小降级：只有 outerHTML + 盒模型。HTML 是原始序列化串，整形出口会按标签属性兜底脱敏并清空 textarea 正文
     raw = { selector: "", outerHTML: "", text: "", rect: null, htmlState: "fallback", outerHTMLNote: PICK_HTML_FALLBACK_NOTE };
     try {
       const h = await tab.send("DOM.getOuterHTML", { backendNodeId });
@@ -657,17 +712,37 @@ const collectPicked = async (tab, backendNodeId) => {
       /* 保持空 */
     }
   } else {
-    // 探针在页面执行上下文里跑、返回值页面能伪造：说明文字只认主进程自己写的两条常量，探针带回来的 outerHTMLNote 一律丢掉
-    // （这段文字会进用户输入框 / 给 AI 看，不能由页面撰写）
+    // 说明文字只认主进程自己写的两条常量，探针带回来的 outerHTMLNote 一律丢掉
     delete raw.outerHTMLNote;
     if (raw.htmlState === "withheld") {
       // 探针主动置空：不回退、不信探针可能残留的任何 HTML，保持空串
       raw.outerHTML = "";
       raw.outerHTMLNote = PICK_HTML_WITHHELD_NOTE;
     }
+    // 隔离世界看不到主世界的 __reactFiber$：仅在未拿到 data-* 源时，到主世界跑最小只读探针补全 reactSource
+    if (!raw.reactSource) {
+      let mainObjectId = null;
+      try {
+        const mainResolved = await tab.send("DOM.resolveNode", { backendNodeId });
+        mainObjectId = mainResolved?.object?.objectId ?? null;
+        if (mainObjectId) {
+          const rr = await tab.send("Runtime.callFunctionOn", {
+            objectId: mainObjectId,
+            functionDeclaration: PICK_REACT_SOURCE,
+            returnByValue: true,
+            awaitPromise: false,
+          });
+          if (!rr?.exceptionDetails && rr?.result?.value) {
+            raw.reactSource = rr.result.value;
+          }
+        }
+      } catch {
+        /* React 源尽力而为，失败不影响拾取 */
+      } finally {
+        if (mainObjectId) void tab.send("Runtime.releaseObject", { objectId: mainObjectId }).catch(() => {});
+      }
+    }
   }
-  // 释放远程对象，避免在页面里挂着引用
-  void tab.send("Runtime.releaseObject", { objectId }).catch(() => {});
   const clip = clipFromRect(raw.rect, { scrollX: raw.scrollX, scrollY: raw.scrollY });
   const screenshot = await captureElementScreenshot(tab, clip);
   let url = raw.url;
