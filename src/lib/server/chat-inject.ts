@@ -739,14 +739,16 @@ const runChatReplyInject = async (
     );
   };
 
-  // 首条消息派生标题：占位「对话 · 时间」被用户首条消息前 ~24 字覆盖（first-message-wins、
-  // 对齐 codex / Cursor Agent Window）。放在启 agent 之前——这样后续 setTaskRunStatus
-  // 读到的 meta 已是新标题、publish 的 task 一次带上新名、侧栏不闪旧占位。
-  // （后落后：标题仍在 send / runChatSession 之前更新，与「写完 user_reply 再启 agent」等效。）
+  // 首条消息派生标题：占位「对话 · 时间」被用户首条消息前 10 字覆盖（超出加 "..."，不调模型、所有提供方统一）。
+  // 放在启 agent 之前——这样后续 setTaskRunStatus 读到的 meta 已是新标题、publish 的 task 一次带上新名、侧栏不闪旧占位。
+  // 同时清 titleAutoPending，避免后续兜底重复覆盖。
   if (text && isPlaceholderChatTitle(task.title)) {
     const derived = deriveChatTitleFromMessage(text);
     if (derived) {
-      const renamed = await updateTaskFields(task.id, { title: derived });
+      const renamed = await updateTaskFields(task.id, {
+        title: derived,
+        titleAutoPending: false,
+      });
       if (renamed) {
         publishTaskStreamEvent(task.id, { kind: "task", task: renamed.task });
         task.title = derived;

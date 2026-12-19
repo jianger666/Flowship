@@ -350,13 +350,15 @@ describe("deriveChatTitleFromMessage：首条消息带页面元素块时，侧�
     for (const leak of ["摘自网页", "选择器", "detail.tsx", "<button"]) expect(title).not.toContain(leak);
     expect(deriveChatTitleFromMessage("  帮我 看下\n这个页面  ")).toBe("帮我 看下 这个页面");
     expect(deriveChatTitleFromMessage("   ")).toBeNull();
-    // 只有首行标记的残片不算块：按原样走（不吞字）
-    expect(deriveChatTitleFromMessage(`${PICK_UNTRUSTED_NOTICE}\n剩下的话`)).toContain("剩下的话");
+    // 只有首行标记的残片不算块：按原样走（不吞字，按 10 字截断加 "..."）
+    expect(deriveChatTitleFromMessage(`${PICK_UNTRUSTED_NOTICE}\n剩下的话`)).toBe(
+      `${Array.from(PICK_UNTRUSTED_NOTICE).slice(0, 10).join("")}...`,
+    );
   });
 
-  it("用户的话很长：照旧截到 24 字加省略号", () => {
+  it("用户的话很长：截到 10 字加 '...'", () => {
     const title = deriveChatTitleFromMessage(joinPickBlocks([compose()], "字".repeat(60)))!;
-    expect(title).toBe(`${"字".repeat(24)}…`);
+    expect(title).toBe(`${"字".repeat(10)}...`);
   });
 });
 

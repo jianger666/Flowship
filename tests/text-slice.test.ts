@@ -36,10 +36,10 @@ describe("sliceHeadSafe / sliceTailSafe", () => {
 });
 
 describe("各截断点不劈 emoji", () => {
-  it("deriveChatTitleFromMessage：24 码元处恰是 emoji 中间", () => {
-    const text = "a".repeat(23) + EMOJI + "尾巴";
+  it("deriveChatTitleFromMessage：第 10 字处恰是 emoji", () => {
+    const text = "a".repeat(9) + EMOJI + "尾巴";
     const title = deriveChatTitleFromMessage(text);
-    expect(title).not.toBeNull();
+    expect(title).toBe(`${"a".repeat(9)}${EMOJI}...`);
     expect(hasLoneSurrogate(title!)).toBe(false);
   });
 

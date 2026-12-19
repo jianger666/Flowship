@@ -286,21 +286,23 @@ describe("startRestrictedGroupQuestion（群答疑旁路）", () => {
 
 describe("maybeGenerateChatTitle（标题生成）", () => {
   const runTitle = async (id: string) => {
-    maybeGenerateChatTitle(id, CURSOR_KEY, "帮我看看这个接口");
-    await sleep(300);
+    maybeGenerateChatTitle(id, CURSOR_KEY, "帮我看看这个接口的返回参数和性能");
+    await sleep(200);
   };
 
-  it("反例对：提供方还在 → 照常调 Agent.prompt 生成标题", async () => {
+  it("所有提供方均纯本地按首条消息截取（10 字 + '...'），永不调 Agent.prompt", async () => {
     await writeSettings([OTHER]);
     const id = alloc();
     await seedTask(id, "cp_other", { mode: "chat", titleAutoPending: true });
-    facadePrompt.mockResolvedValue({ result: "接口排期" } as never);
+    facadePrompt.mockResolvedValue({ result: "不该被调用" } as never);
     await runTitle(id);
-    expect(facadePrompt).toHaveBeenCalledTimes(1);
-    expect((facadePrompt.mock.calls[0]![1] as { providerId?: string }).providerId).toBe("cp_other");
+    expect(facadePrompt).not.toHaveBeenCalled();
+    expect(mockPrompt).not.toHaveBeenCalled();
+    expect((await readMetaV06(id))?.title).toBe("帮我看看这个接口的返...");
+    expect((await readMetaV06(id))?.titleAutoPending).toBeUndefined();
   });
 
-  it("悬空对话：Agent.prompt 从未被调用（首条消息不送去 Cursor 云端）", async () => {
+  it("悬空对话：Agent.prompt 从未被调用（首条消息不送去任何云端），标题本地截取", async () => {
     await writeSettings([OTHER]);
     const id = alloc();
     await seedTask(id, "cp_gone", { mode: "chat", titleAutoPending: true });
@@ -308,6 +310,7 @@ describe("maybeGenerateChatTitle（标题生成）", () => {
     await runTitle(id);
     expect(facadePrompt).not.toHaveBeenCalled();
     expect(mockPrompt).not.toHaveBeenCalled();
+    expect((await readMetaV06(id))?.title).toBe("帮我看看这个接口的返...");
   });
 });
 

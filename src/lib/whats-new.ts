@@ -15,9 +15,12 @@ export type WhatsNewBlock = {
 
 /**
  * 用户可见更新说明。key = 三段版本号（无 v 前缀）。
- * 下一条应对齐即将打的 tag；当前已发 1.11.4。
+ * 下一条应对齐即将打的 tag；当前已发 1.11.5。
  */
 export const WHATS_NEW: Record<string, string[]> = {
+  "1.11.5": [
+    "所有模型提供方（Cursor、Antigravity、自定义）的对话标题统一改为直接取首条消息，超出 10 字用「...」省略，不再额外调用模型生成标题",
+  ],
   "1.11.4": [
     "Antigravity 用量分组标题更简洁：优先显示分组短名，原「Claude 与 GPT 模型」统一显示为「其它模型」",
     "设置页「Antigravity CLI」标题去掉「（可选）」后缀",

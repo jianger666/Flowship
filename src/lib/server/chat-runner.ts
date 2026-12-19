@@ -2350,8 +2350,8 @@ export const runChatSession = async (
       );
     }
 
-    // 首轮成功后 fire-and-forget 用 SDK auto 生成短标题（搭车本轮 apiKey；
-    // 内部查 titleAutoPending 幂等、不阻塞主对话 consume）
+    // 首轮成功后 fire-and-forget 兜底按首条消息本地派生短标题（不调任何模型；
+    // 常规 chat-inject 路径已写标题并清 pending，此处内部查 titleAutoPending 幂等）
     if (firstMessage?.text.trim()) {
       maybeGenerateChatTitle(task.id, apiKey, firstMessage.text);
     }

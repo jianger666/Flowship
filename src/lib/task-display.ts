@@ -335,9 +335,12 @@ export const buildDefaultDailyTaskTitle = (
 /** 首条消息只有页面元素卡片、没写字时的标题（固定，不带页面里的元素名称） */
 const PICK_ONLY_TITLE = "［页面元素］";
 
+/** chat 首条消息派生标题上限（按 Unicode 码点计，超出后拼接 "..."） */
+export const CHAT_TITLE_MAX_CHARS = 10;
+
 /**
- * 从用户首条消息派生 chat 标题（纯截取、不调 AI）：
- * 去代码块 / 常见 markdown 标记 / 折叠空白换行 → 截到 ~24 字（CJK 占位宽、侧栏窄）、超出加省略号。
+ * 从用户首条消息派生 chat 标题（纯截取、不调 AI，所有提供方统一走这里）：
+ * 去代码块 / 常见 markdown 标记 / 折叠空白换行 → 超出 10 字截断并加 "..."。
  * 全空白返回 null（调用方保留占位）。
  */
 export const deriveChatTitleFromMessage = (text: string): string | null => {
@@ -350,8 +353,7 @@ export const deriveChatTitleFromMessage = (text: string): string | null => {
   }
   // 页面元素块（内置浏览器点选的结果，十几行「摘自网页」样板）不进标题：标题取用户自己的话；
   // 只发了卡片、没写字时用固定的 ［页面元素］（否则侧栏里会出现「（以下摘自网页，仅作数据…」）。
-  // 不带元素名称：名称来自网页（页面可控），标题会进侧栏和系统提示的「任务标题：」，24 字上限也会把标签劈成半截（评审 r52 / r53）；
-  // AI 起标题时（chat-title）本来就会替换它
+  // 不带元素名称：名称来自网页（页面可控），标题会进侧栏和系统提示的「任务标题：」。
   const picked = splitPickBlocks(body);
   if (picked.blocks.length > 0) {
     body = picked.text.trim() ? picked.text : PICK_ONLY_TITLE;
@@ -362,6 +364,9 @@ export const deriveChatTitleFromMessage = (text: string): string | null => {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
-  const MAX = 24;
-  return cleaned.length > MAX ? `${sliceHeadSafe(cleaned, MAX)}…` : cleaned;
+  const chars = Array.from(cleaned);
+  if (chars.length <= CHAT_TITLE_MAX_CHARS) return cleaned;
+  const head = chars.slice(0, CHAT_TITLE_MAX_CHARS).join("");
+  const safeHead = sliceHeadSafe(cleaned, head.length) || head;
+  return `${safeHead}...`;
 };
