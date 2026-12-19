@@ -25,7 +25,7 @@ export interface ProviderUsageBucket {
 
 export interface ProviderUsageGroup {
   id: string;
-  /** 展示用中文分组名（如「Gemini 模型」「Claude 与 GPT 模型」） */
+  /** 展示用中文分组名（如「Gemini 模型」「其它模型」） */
   label: string;
   rawLabel?: string;
   buckets: ProviderUsageBucket[];
@@ -51,7 +51,7 @@ export const translateUsageGroupLabel = (raw: string): string => {
   if (/^gemini\s+pro(?:\s+models?)?$/.test(lower)) return "Gemini Pro 模型";
   if (/^gemini\s+flash(?:\s+models?)?$/.test(lower)) return "Gemini Flash 模型";
   if (lower.includes("claude") && lower.includes("gpt")) {
-    return "Claude 与 GPT 模型";
+    return "其它模型";
   }
   if (/^claude(?:\s+models?)?$/.test(lower)) return "Claude 模型";
   if (/^gpt(?:\s+models?)?$/.test(lower)) return "GPT 模型";

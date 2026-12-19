@@ -1211,9 +1211,9 @@ export const parseAgyUsageOutput = (
       }
       if (buckets.length === 0) continue;
       const rawGroupLabel =
-        (typeof g.description === "string" && g.description.trim()) ||
         (typeof g.name === "string" && g.name.trim()) ||
         (typeof g.title === "string" && g.title.trim()) ||
+        (typeof g.description === "string" && g.description.trim()) ||
         (typeof g.id === "string" && g.id.trim()) ||
         `group-${gi}`;
       const groupId =

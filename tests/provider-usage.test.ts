@@ -22,9 +22,7 @@ describe("provider-usage helpers", () => {
 
   it("translates standard group and bucket labels to Chinese", () => {
     expect(translateUsageGroupLabel("Gemini Models")).toBe("Gemini 模型");
-    expect(translateUsageGroupLabel("Claude and GPT models")).toBe(
-      "Claude 与 GPT 模型",
-    );
+    expect(translateUsageGroupLabel("Claude and GPT models")).toBe("其它模型");
     expect(translateUsageGroupLabel("Custom Pool")).toBe("Custom Pool");
 
     expect(translateUsageBucketLabel("Weekly limit")).toBe("每周限额");
@@ -114,8 +112,38 @@ describe("antigravity usage parsing & execution", () => {
       label: "5 小时限额",
       remainingPercent: 99,
     });
-    expect(snap.groups[1].label).toBe("Claude 与 GPT 模型");
+    expect(snap.groups[1].label).toBe("其它模型");
     expect(snap.groups[1].buckets[0].remainingPercent).toBe(100);
+  });
+
+  it("prefers concise group name over verbose description listing models", () => {
+    const raw = JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              description:
+                "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly limit", remaining_fraction: 0.42 },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              description:
+                "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly limit", remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const snap = parseAgyUsageOutput(raw);
+    expect(snap.groups.map((g) => g.label)).toEqual(["Gemini 模型", "其它模型"]);
   });
 
   it("falls back to agy -p /usage --output-format json on older CLI versions", async () => {

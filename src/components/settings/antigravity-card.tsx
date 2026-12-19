@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * 「Antigravity CLI（可选）」配置节
+ * 「Antigravity CLI」配置节
  *
  * 100% 可选：不用 Antigravity 的用户无需安装 agy，也不影响 Cursor / 自定义提供方。
  * 交互参考 feishu-cli-card：
@@ -259,7 +259,7 @@ export const AntigravitySection = ({
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <div className="text-sm">Antigravity CLI（可选）</div>
+        <div className="text-sm">Antigravity CLI</div>
         <span className="text-xs text-muted-foreground">
           不用可忽略，仅使用 Antigravity 时需要安装并登录
         </span>
