@@ -962,8 +962,9 @@ export const buildReadOnlyToolDefs = (
   const grep = all.find((d) => (d as { name?: unknown }).name === "grep");
   if (!read || !grep) throw new Error("buildReadOnlyToolDefs: 缺少 read/grep 原生包装");
   return [
-    withModelBudget(withBypassGuard(read, checkBypassRead(cwd, taskId)), spill),
-    withModelBudget(withBypassGuard(grep, checkBypassSearchBase(cwd, taskId)), spill),
+    // read / grep 已在 buildNativeToolAliasWrappers 内包过 withModelBudget，不可再套一层（否则超限后会用截断预览覆盖落盘原文）。
+    withBypassGuard(read, checkBypassRead(cwd, taskId)),
+    withBypassGuard(grep, checkBypassSearchBase(cwd, taskId)),
     withModelBudget(withBypassGuard(globTool(cwd), checkBypassSearchBase(cwd, taskId)), spill),
     // 合 test MR：服务端执行（token 不出服务端），目标分支守卫见 bypass-merge-mr
     withModelBudget(buildMergeTestMrTool(), spill),

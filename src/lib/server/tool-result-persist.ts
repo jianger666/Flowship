@@ -718,7 +718,7 @@ export const OWN_TOOL_PLAIN_FAILURE_PREFIXES: Readonly<
   // Cursor 路径若把自有工具拆成扁平名落事件，这一位就认不出（读码推断，没在真 Cursor 路径里实测）——所以让文本前缀这条独立的判据也认它，和 schedule / ask_user / share_to_group / submit_work 同口径
   create_custom_action: ["label 不能为空", "主 skill「", "挂载失败：", CALLER_MISMATCH_TEXT],
   wait: ["参数错误："],
-  ask_user: [CALLER_MISMATCH_TEXT, "任务已被接管/通知失败、请重试"],
+  ask_user: [CALLER_MISMATCH_TEXT, "任务已被接管/通知失败、请重试", "提问未发出："],
   share_to_group: [CALLER_MISMATCH_TEXT],
   // submit_work 的失败文案全来自 flowship-tools.ts 的 mapSubmitWorkNotifyToToolText：
   // error / busy →「交卷未受理：…」、stale →「该 action 已结束/已被后续操作取代…」、no_notifier →「交卷未受理：任务当前没有活跃会话桥…」

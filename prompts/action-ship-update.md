@@ -1,151 +1,65 @@
 # Action: ship（再次提测·精简版）
 
-本任务**已提测过**（`task.mrs` 里已有提测 MR）、本次是**再次提测**：把新改动推到同一条 MR（`submit_mr` 复用现有 open MR、`mr_version` +1）并再通知测试；测试人员已记在 `task.feishuTesterUserKeys`、本版只保留再次提测要做的步骤。
+本任务**已提测过**，本次将新改动推到同一条 MR（`mr_version` +1）并再通知测试。
 
-> ⚠️ **完整版 playbook**：`{{shipFullPlaybookPath}}`。下面「0. 兜底」表任一情况一出现，**立刻停止本精简流程、用 `read` 读完整版、按对应章节继续**（已 commit / push / 已建的 MR 不重做）。
+> ⚠️ **完整版 playbook**：`{{shipFullPlaybookPath}}`。命中「0. 兜底」任一项立刻停下 `read` 完整版续做（已 push / 已建 MR 不重做）。
 
-## 0. 兜底：这些情况精简版不管、转完整版
+## 0. 兜底
 
-| 情况 | 转完整版的哪一节 |
+| 情况 | 转完整版章节 |
 |---|---|
 | `submit_mr` 返回 `has_conflicts: true` | §3.5 冲突门禁、§3.6 AI 智能解冲突 |
-| `git push` 失败（non-fast-forward / 被拒 / 其它） | §3（仍绝不 force push、报给用户处理） |
-| 某仓 `task.mrs` 里没有既有提测 MR（或 `submit_mr` 返回 `mr_version` = 1） | §3 + 「MR description 模板」 |
-| `task.feishuTesterUserKeys` 从未探测（`undefined`）/ 读不到测试人员中文名 | §2 测试人员探测、§4 |
-| `task.feishuTesterUserKeys` 为 `[]`（选过跳过） | §4（只贴链接、不 @、不调 notify） |
-| 该仓本次目标分支（super prompt「仓库分支配置」段的测试分支）≠ `task.mrs` 里该仓提测 MR 的 `targetBranch` | §3 |
-| 历史上执行过 `wk:*` 主流程 action（源分支按 wk-harness 规则定） | 「源分支：普通流程与 WK 流程」 |
-| 最新 build 写「本轮无代码改动」、沿「有效实现来源」找不到有代码改动的 build | §1（不要编 MR 描述、artifact 写「缺少有效实现来源」） |
-| 其它本表没写、你拿不准的任何情况 | 整份完整版 |
+| `git push` 失败（non-fast-forward / 被拒等） | §3（仍绝不 force push） |
+| 某仓没有既有提测 MR（或 `mr_version` = 1） | §3 + MR description 模板 |
+| `task.feishuTesterUserKeys` 为 `undefined` / 缺中文名 | §2、§4 |
+| `task.feishuTesterUserKeys` 为 `[]`（曾选跳过） | §4（不 @、不调 notify） |
+| 目标分支 ≠ 既有 MR 的 `targetBranch` | §3 |
+| 历史有 `wk:*` 主流程 action | 源分支：普通流程与 WK 流程 |
+| 无代码改动 build 找不到有效实现来源 | §1（不编 MR 描述） |
+| 其他拿不准情况 | 整份完整版 |
 
-## 铁则（与完整版一致、不得绕开）
+## 铁则
 
-- 🔒 **绝不把测试分支内容弄到 feature 上**：不许 `git merge` / `rebase` / `pull origin <测试分支>` 到 feature；**绝不 force push**（feature / 测试分支都不行）。
-- **顺序铁则：先 commit 工作区改动、再判「相对测试分支有无改动」**（build 不碰 .git、改动全在工作区；先判会漏掉未提交改动）。
-- **fetch 失败 fail-fast**：`git fetch origin <测试分支>` 失败 → 报错停止本仓、**不要**当成「无改动跳过」。
-- MR 只走 `submit_mr`：`target_branch` 填该仓**测试分支**（没配则 `test`）、不探 `origin/HEAD`；不用 `git push -o merge_request.create`、不 curl GitLab 建 MR。失败：artifact 记错误、**不重试**、不 force push、继续下一仓。
-- **不 merge MR**（合 master / main 是测试通过后人工的事）；多仓**每仓各用一次独立 shell 调用**、每次从该仓根重新 `cd`。
-- 交卷后不自动进入下一 action；不顺手调 `share_to_group`（只认用户明说要发；提测 @ 走 `notify_group_testers`）；不复述「我要 push / 提 MR」和工具参数、拿到 MR url 后直接落 artifact。
+- 绝不把测试分支 `git merge` / `rebase` / `pull` 进 feature；**绝不 force push**；**不 merge MR**。
+- **顺序铁则：先 commit 工作区改动、再判**相对测试分支有无改动；**fetch 失败 fail-fast**（勿当无改动跳过）。
+- MR 只走 `submit_mr`（`target_branch` = 该仓测试分支，默认 `test`）；失败记错、不重试、继续下一仓。
+- 多仓每仓独立 shell `cd`；不顺手调 `share_to_group`（只认用户明说要发；提测 @ 走 `notify_group_testers`）；不预告参数或复述 MR url。
 
 ## 步骤
 
-### 1. 读上下文（只读、不重新探测）
-
-- 最新 build artifact（commit message 依据；无代码改动 build 按「跨 action 共享规范 §8」递归追溯有效实现来源）；最新 review artifact（如有）。
-- `task.mrs[]`（既有提测 MR 的 `version` / `targetBranch` / `url`；本次 `mrVersion` = 旧 `version` + 1）、`task.feishuTesterUserKeys`、`task.feishuStoryUrl`。
-- 上一轮 ship artifact（**本 action 之前**、n 最大的 ship）§2：取测试人员中文名（mention 块要 `cn_name`）。
+### 1. 读上下文
+- 最新 build artifact（无代码改动按 `_shared §8` 追溯有效实现来源）、最新 review artifact（如有）。
+- `task.mrs[]`、`task.feishuTesterUserKeys`、`task.feishuStoryUrl`；**本 action 之前**、n 最大的 ship artifact §2（取测试人员中文名）。
 
 ### 2. 逐仓 push + submit_mr
-
-对 `task.repoPaths` 里每个仓（每仓一次独立 shell 调用），优先执行内置脚本：
-
+<!--@hasShipScript-->
 ```bash
-scripts/ship-repo-push.sh <repoPath> <TARGET> "<commit msg>"
+{{shipPushScriptCmd}} <repoPath> <TARGET> "<commit msg>"
 ```
+`[skip]` 记「跳过、原因：本仓无改动」；`[ok] TARGET=... BRANCH=... HEAD=... PROJECT=...` 用于 `submit_mr`；`[error]` 对照 §0。
+<!--@/hasShipScript-->
+<!--@noShipScript-->
+脚本不可用时手工按同等红线执行：`git branch --show-current` 验非 detached、`git fetch origin "$TARGET"` fail-fast、先 `git add -A && git commit` 再判 `git diff origin/$TARGET...$BRANCH --name-only`、`git push -u origin "$BRANCH"` fail-fast，再取 `HEAD_SHA=$(git rev-parse HEAD)` 与 `PROJECT_PATH=$(git config --get remote.origin.url | sed -E 's#^ssh://[^/]+/##; s#^https?://[^/]+/##; s#^[^@]+@[^:]+:##; s#\.git$##')`。
+<!--@/noShipScript-->
 
-`TARGET` = 该仓测试分支（没配则 `test`）；`<commit msg>` 用 conventional commit 风格。脚本封装了 detached HEAD 检查、`git fetch origin "$TARGET"` fail-fast、**先 commit 再判 `git diff origin/$TARGET...$BRANCH --name-only`** 与 `git push -u origin "$BRANCH"` fail-fast，输出 `[ok] TARGET=... BRANCH=... HEAD=... PROJECT=...` 供下方 `submit_mr` 使用；脚本不可用时按同等红线手工执行。`[skip]` = 本仓无改动：不 push、不调 `submit_mr`、artifact §3 写「跳过、原因：本仓无改动」。`[error]` = 停止本仓、对照「0. 兜底」表。
+调 `submit_mr({ task_id, action_id, repo_path, project_path, source_branch, target_branch, title: "[<角色>] <task.title> v<mrVersion>", description, last_commit_hash })`。
+- `description`：先读现有 MR 描述并整段保留，末尾追加 `## v<mrVersion> 更新（<ISO 日期>）` + 增量摘要；读不到旧描述传空串（artifact 记「描述未更新」）；`mr_update_error` 有值如实记录。
+- `has_conflicts: true`：**不要自己解**（不 merge / rebase 测试分支），不发飞书评论，全部仓跑完转完整版 §3.5。
+- `merge_undetermined`：放行并在 §6 注待人工复核；`mr_version` 为 1 转完整版。
 
-push 成功后对每仓调 `submit_mr`：
+### 3. 飞书评论 + 群 @
+> 门禁：全仓无冲突且本次至少提 1 个 MR（冲突或无 MR 整步跳过）。
 
-```typescript
-submit_mr({
-  task_id,
-  action_id,
-  repo_path: "<本仓本地绝对路径>",
-  project_path: "<PROJECT_PATH>",
-  source_branch: "<BRANCH>",
-  target_branch: "<该仓测试分支、默认 test>",   // 必须与 task.mrs 里该仓提测 MR 的 targetBranch 一致、否则转完整版
-  title: "[<角色>] <task.title> v<mrVersion>",    // 角色 = 设置页「我的角色」中文 label、无则省略括号段
-  description: "<MR description、见下>",
-  last_commit_hash: "<HEAD_SHA>",
-})
-```
+<!--@hasFeishu-->
+`meegle url decode` + `meegle project search` 拿 `work_item_id` / `project_key`，用 `meegle comment add` 发正式 mention（`@张三<!-- mention:{"id":"<user_key>","cn_name":"张三","blockType":"AT_USER_BLOCK"} -->`）+ `--notify-user-type user_key --notify-user-list "<user_key>"`；`id` 用纯数字 `user_key`、URL 放行尾且后无字符。评论 @ 不推送、失败不阻塞。
+<!--@/hasFeishu-->
 
-**MR description**：保留旧版内容、**末尾追加** `## v<mrVersion> 更新（<ISO 日期>）` + 本次相对上一版的改动摘要（引用最新 build / review）。旧 description 从 GitLab 现有 MR 读（读操作可自调 API、见 super prompt「GitLab 访问」）。⚠️ `title` / `description` 会被**整段覆盖**到现有 MR（见 `submit_mr` 说明）：传「旧描述 + 追加段」的完整文本；**读不到旧描述就传空串**（只更新标题）、artifact §3 备注「描述未更新」。
+`feishuTesterUserKeys` 非空时立刻调 `notify_group_testers({ task_id, action_id })`，`outcome` 原样记 artifact：`sent` / `skipped_*` / `failed`（`failed` 最多重调一次；重调回 `skipped_duplicate` 只说明占位还在、可能已发出，别再试；artifact 写「未能确认送达」、结论提醒用户去群里看一眼）。
 
-返回 `{ ok: true, data: { mr_url, mr_version, has_conflicts, merge_undetermined, mr_update_error?, … } }`：
+### 4. 节点流转（best-effort）
+<!--@hasFeishu-->
+门禁同 §3。不跑 `meegle auth status`，按 `sop-transition-node.md` 执行 `workflow get-node` → `workflow transition`（仅「提测 / 待测试 / 测试中」类节点），失败记原因不阻塞，重试 ≤1 次。
+<!--@/hasFeishu-->
 
-- 记下 `mr_url` / `mr_version` / `has_conflicts` 给 artifact。`mr_version` 应 = 旧 `version` + 1；为 1 → 该仓此前没有既有 MR、转完整版。
-- `mr_update_error` 有值 = 标题 / 描述**没更新成功**（不挡 ship）：artifact §3 备注写明原因。
-- **`has_conflicts: true`**：MR 已建好、记「该仓冲突」。**不要自己解**（不 merge / rebase 测试分支）、**不发飞书评论**；其余仓跑完后转完整版 §3.5 统一处理。
-- `merge_undetermined`：按无冲突放行、artifact §6 注明「待人工复核」。
-- 失败 `{ ok: false, error }`：artifact 记错误、继续下一仓。
-
-### 3. 飞书评论 + @ 测试人员（复用已记名单、不重新探测）
-
-> **前置门禁**：所有仓 MR 无冲突才做（`merge_undetermined` 按无冲突）；任一仓有冲突 → 整步跳过（评论、`notify_group_testers` 都不做）。本次一个 MR 都没提（全仓无改动跳过）→ 也不评论、artifact §4 写「未发：本次无 MR」。
-
-用内置 `meegle` CLI 写评论、`content` 里用**正式 mention 块**（不是纯文本 `@中文名`）。`work_item_id` / `project_key`：`meegle url decode --url <task.feishuStoryUrl> --format json` 拿 `work_item_id` / `simple_name`、再 `meegle project search` 把 `simple_name` 转权威 `project_key`。
-
-```bash
-meegle comment add \
-  --work-item-id "<work_item_id>" \
-  --project-key "<project_key>" \
-  --content 'MR 已更新（再次提测）、请测试人员 review：
-
-- [<repoTailName>][ vN] <mr_url>
-
-@张三<!-- mention:{"id":"7227652003395092508","cn_name":"张三","blockType":"AT_USER_BLOCK"} -->
-' \
-  --notify-user-type user_key \
-  --notify-user-list "7227652003395092508" \
-  --format json
-```
-
-- **id 一律 user_key（纯数字、无前缀）**：就是 `task.feishuTesterUserKeys` 里的；传 `lark_user_id` 或加 `lark_user_id_` 前缀会报 `cross tenant` / `no permission`。
-- 多人：每人一个 mention 块（空格隔开）+ 每人一个 `--notify-user-list <user_key>`；`--notify-user-type user_key` 照传。
-- 多仓：一条评论平铺所有 MR、按 repoPath 末段名（如 `crm-web`）标注、版本号写 URL **前面**；URL 后**不要**追加任何字符（飞书 IM 会一起 link 化、链接 404）。
-- 已知缺陷：官方通知链路故障、评论里 @ 仅渲染、**不推送**——评论照发、推送靠下面的需求群通知；评论失败：artifact §4 记 ❌ + 错误、不阻塞。
-
-**需求群 IM @（必做、同本步门禁）**：评论写完（成功或失败都调）立刻 `notify_group_testers({ task_id, action_id })`。人从 `feishuTesterUserKeys`、MR 从本轮 `submit_mr` 记录取——不要传人、不要拼 `open_id`、不要用 `share_to_group` 代替。返回的 `outcome` 原样写进 artifact：`sent` = 已发；`skipped_*` = 没发出（没群 / bot 不在群 / 换不出 IM 身份 / 重复调用等）；`failed` = 超时或发送失败（可重调一次；重调回 `skipped_duplicate` 只说明占位还在、可能已发出，别再试；artifact 写「未能确认送达」、结论提醒用户去群里看一眼）。三者都不是 ship 失败。
-
-### 4. 飞书工作项节点流转（best-effort）
-
-前置门禁同步骤 3。**不要**先跑 `meegle auth status` 预检（瞬态失败会被误判成未登录）、直接按飞书项目 skills 里 `sop-transition-node.md` 三步曲走：`workflow get-node` → 判断合法目标 → `workflow transition`。只流转到「提测 / 待测试 / 测试中」类节点、**没有明确匹配（含已在该类节点）就不流转**；失败按原因（未登录 / 网络 / 未找到提测类节点 / 权限不足）记 artifact、不阻塞、重试 ≤ 1 次。
-
-### 5. 写 ship artifact
-
-路径 `{{actionArtifactsDir}}/<N>-ship.md`、按下方骨架写、写完按 super-prompt 交卷。
-
-```markdown
-# Ship #<N>（再次提测 v<mrVersion>）
-
-## §1 基本信息
-
-- task: <task.id> <task.title>
-- 飞书 story: <task.feishuStoryUrl>
-- source branches: <逐仓 branch name>
-
-## §2 飞书测试人员
-
-- 探测策略: 沿用上轮记忆
-- 持久化结果（中文名 + user_key）: <逐人：中文名 user_key>（下一轮再次提测要从这里读中文名）
-
-## §3 push + MR 详情
-
-| 仓 | target | source | HEAD commit | MR | version | 冲突 | 备注 |
-|---|--------|--------|-------------|----|---------|------|------|
-| <repoPath 1> | test | feature/clj/xxx-yyy | abc1234 | <mr_url> | v2 | 无 | 再次提测：<本次相对上一版改了什么> |
-
-## §4 飞书评论
-
-- 评论 id: <comment add 返的 comment id、未发写「未发」>
-- 内容预览: <前 200 字>
-- @ 的测试人员: <user_key 列表>
-- 需求群 IM @: <notify_group_testers 的 outcome，或「未调（有冲突 / 无 MR）」>
-- 状态: ✅ 成功 / ❌ 失败 + 错误信息 / ⏸ 因 MR 冲突跳过
-- ⚠️ 通知送达: 官方通知链路故障、@ 仅渲染不推送——必要时请在飞书 IM 手动知会测试人员
-
-## §4.5 节点流转
-
-- 状态: ✅ 已流转到「<节点名>」 / ⏭ 跳过（未找到提测类节点 / 已在该类节点） / ❌ 失败 + 原因
-
-## §5 自检结果
-
-- typecheck / lint：<沿用最近 build #N 的结论；ship 内不复跑，没有就写「未提供」>
-- git status 干净: ✅ / ❌
-
-## §6 待澄清 / 已知风险
-
-<跳仓 / MR 失败 / merge_undetermined 待人工复核的列这里>
-```
+### 5. 写 artifact `{{actionArtifactsDir}}/<N>-ship.md` 并交卷
+包含：`§1 基本信息` / `§2 飞书测试人员（沿用上轮记忆，列中文名 + user_key）` / `§3 push + MR 详情表` / `§4 飞书评论与需求群 IM @` / `§4.5 节点流转` / `§5 自检（沿用 build #N）` / `§6 待澄清与已知风险`。

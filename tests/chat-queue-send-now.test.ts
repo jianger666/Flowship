@@ -4,10 +4,17 @@
 import { describe, expect, it, vi } from "vitest";
 
 // 「答完保持连接」开关：默认关（多数用例与它无关），需要时在用例里打开
-const { keepAliveEnabledNow } = vi.hoisted(() => ({
+const { keepAliveEnabledNow, shouldKeepAliveTurn } = vi.hoisted(() => ({
   keepAliveEnabledNow: vi.fn(() => false),
+  shouldKeepAliveTurn: vi.fn(
+    (opts: { enabled?: boolean; foreignContentTurn?: boolean }) =>
+      opts.enabled === true && !opts.foreignContentTurn,
+  ),
 }));
-vi.mock("@/lib/server/keep-alive", () => ({ keepAliveEnabledNow }));
+vi.mock("@/lib/server/keep-alive", () => ({
+  keepAliveEnabledNow,
+  shouldKeepAliveTurn,
+}));
 
 import type { QueuedChatMsg } from "@/lib/server/chat-queue";
 import {

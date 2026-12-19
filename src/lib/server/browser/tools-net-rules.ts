@@ -157,25 +157,23 @@ export const createNetRulesTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
     name: "browser_network_rules",
     label: "浏览器·网络规则",
     description:
-      "拦截 / 改写当前标签页的网络请求（高级调试）：action=block 屏蔽、set_headers 加请求头、mock 返回假响应、fail 制造失败、delay 延迟，list 查看、clear 清除（可带 rule_id）；pattern 用 * 通配匹配整个 URL（以 http(s):// 或 * 开头、不能含空格）。" +
-      `每个标签页最多 20 条、不落盘、用户接管时自动暂停，请求头的值不会出现在任何输出里，Flowship 自身页面永不受影响，被处理的请求在 browser_network 里带 ⚑ 标记；${MOCK_LIMIT_SHORT}。`,
+      `拦截/改写当前标签页网络请求（block/set_headers/mock/fail/delay/list/clear）。每标签页≤20条、不落盘、接管时暂停、头值不会出现在任何输出里、Flowship 自身页面永不受影响、命中标 ⚑；${MOCK_LIMIT_SHORT}。`,
     parameters: TBObject({
       action: TBEnum([...NET_RULE_TOOL_ACTIONS]),
       pattern: TBOptional(
-        TBString({ description: "block / set_headers / mock / fail / delay 必填：匹配整个 URL 的通配，* = 任意字符，如 *://api.example.com/v1/* 或 https://x.com/*.png；不含空格，≤500 字符" }),
+        TBString({ description: "URL 通配（* = 任意，不含空格，≤500 字符）" }),
       ),
       headers: TBOptional(
         TBArray(TBObject({ name: TBString(), value: TBString() }), {
-          description:
-            "set_headers 必填：要加 / 覆盖的请求头 [{name, value}]（也认 {头名: 值}）；mock 时是额外的响应头。禁改 Host / Content-Length / Transfer-Encoding / Connection / Cookie / Proxy-* / Sec-* 等；值不会出现在任何输出里",
+          description: "set_headers/mock 头 [{name,value}]；禁改 Host/Cookie/Sec-* 等",
         }),
       ),
-      status: TBOptional(TBNumber({ description: "mock：状态码 200–599，默认 200" })),
-      body: TBOptional(TBString({ description: "mock：响应体（≤1MB；对象会自动 JSON 序列化）" })),
-      content_type: TBOptional(TBString({ description: "mock：Content-Type，缺省按 body 猜（JSON / 纯文本）" })),
+      status: TBOptional(TBNumber({ description: "mock 状态码 200–599" })),
+      body: TBOptional(TBString({ description: "mock 响应体（≤1MB）" })),
+      content_type: TBOptional(TBString({ description: "mock Content-Type" })),
       error_reason: TBOptional(TBEnum([...NET_RULE_FAIL_REASONS])),
-      delay_ms: TBOptional(TBNumber({ description: "delay 必填：延迟毫秒数 1–30000" })),
-      rule_id: TBOptional(TBString({ description: "clear：只删这一条（list 里的 r1 / r2 …）；缺省清空本标签页全部规则" })),
+      delay_ms: TBOptional(TBNumber({ description: "延迟 ms（1–30000）" })),
+      rule_id: TBOptional(TBString({ description: "clear 指定规则 id（缺省清空）" })),
       tab_id: TBOptional(TBString()),
     }),
     handler: guarded(async (args, ctx) => {

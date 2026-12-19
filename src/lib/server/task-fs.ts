@@ -2223,6 +2223,40 @@ export const setTaskRemoveSourceBranchOnMerge = async (
  * 时产生 ENOENT unhandled rejection（高负载全量测试实锤随机红灯）。best-effort 语义
  * 的单一源就该在这里兜：ENOENT（任务已删、锚点无处可落）静默，其他错误 warn。
  */
+export const setTaskDeliveredContextDocsSig = async (
+  id: string,
+  sig: string | undefined,
+  finalGuard?: () => boolean,
+): Promise<void> => {
+  try {
+    await withTaskLock(id, async () => {
+      if (finalGuard && !finalGuard()) return;
+      const meta = await readMetaV06(id);
+      if (!meta) return;
+      if (meta.deliveredContextDocsSig === sig) return;
+      meta.deliveredContextDocsSig = sig;
+      if (finalGuard) {
+        const prepared = await prepareMetaWrite(meta);
+        const guard = (): boolean => !finalGuard || finalGuard();
+        if (!guard()) {
+          await prepared.abort();
+          return;
+        }
+        await prepared.commit(guard);
+      } else {
+        await writeMeta(meta);
+      }
+    });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      console.warn(
+        `[task-fs] setTaskDeliveredContextDocsSig 失败（best-effort、忽略）task=${id}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+};
+
 export const setTaskSessionAgentId = async (
   id: string,
   agentId: string | undefined,
@@ -2239,6 +2273,8 @@ export const setTaskSessionAgentId = async (
       // 胖会话水位重启不丢；清锚点（undefined）不断水位，下一次 create 会重置。
       if (meta.sessionAgentId !== agentId) {
         meta.sessionAgentId = agentId;
+        // P2-2: 会话锚点变化时同步清空旧会话的已投递文档签名，防止新旧会话签名错配
+        meta.deliveredContextDocsSig = undefined;
         if (agentId !== undefined) meta.sessionInputTokens = 0;
       }
       if (finalGuard) {
@@ -3738,6 +3774,75 @@ export const refreshRepoBranches = async (
  * 关闭「两写之间被 post-check/stop/advance 插队 → task.mrs 有、action 审计缺、
  * mrVersion 不一致」的半状态窗口。caller/action lease 合进 finalGuard。
  */
+/**
+ * A8：Chat 模式专用 MR 落库（不要求 running action_id；与 upsertMRWithActionSideEffect 共享同一份 meta.mrs upsert 规则）。
+ */
+export const upsertChatMR = async (
+  taskId: string,
+  mr: {
+    repoPath: string;
+    targetBranch: string;
+    url: string;
+    title: string;
+    branch: string;
+    status: MRRecord["status"];
+    lastCommitHash?: string;
+    hasConflicts?: boolean;
+    mergeStatus?: string;
+  },
+  isOwner?: () => boolean,
+): Promise<{ task: Task; mr: MRRecord } | null> =>
+  withTaskLock(taskId, async () => {
+    if (isOwner && !isOwner()) return null;
+    const meta = await readMetaV06(taskId);
+    if (!meta) return null;
+    const now = Date.now();
+    const { repoPath } = mr;
+    const mrIdx = meta.mrs.findIndex(
+      (m) =>
+        m.repoPath === repoPath &&
+        mrTargetBranchOf(m, meta.repoTestBranches) === mr.targetBranch,
+    );
+    let nextMR: MRRecord;
+    if (mrIdx >= 0) {
+      const old = meta.mrs[mrIdx]!;
+      nextMR = {
+        ...old,
+        targetBranch: mr.targetBranch,
+        url: mr.url,
+        title: mr.title,
+        branch: mr.branch,
+        status: mr.status,
+        lastCommitHash: mr.lastCommitHash ?? old.lastCommitHash,
+        hasConflicts: mr.hasConflicts ?? old.hasConflicts,
+        mergeStatus: mr.mergeStatus ?? old.mergeStatus,
+        version: old.version + 1,
+      };
+      meta.mrs = [
+        ...meta.mrs.slice(0, mrIdx),
+        nextMR,
+        ...meta.mrs.slice(mrIdx + 1),
+      ];
+    } else {
+      nextMR = {
+        repoPath,
+        targetBranch: mr.targetBranch,
+        url: mr.url,
+        title: mr.title,
+        branch: mr.branch,
+        status: mr.status,
+        lastCommitHash: mr.lastCommitHash,
+        hasConflicts: mr.hasConflicts,
+        mergeStatus: mr.mergeStatus,
+        version: 1,
+        createdAt: now,
+      };
+      meta.mrs = [...meta.mrs, nextMR];
+    }
+    await writeMeta(meta);
+    return { task: await hydrateTask(meta), mr: nextMR };
+  });
+
 export const upsertMRWithActionSideEffect = async (
   taskId: string,
   actionId: string,

@@ -421,17 +421,19 @@ describe("B · 固定文件损坏 → fail-closed", () => {
 // ---------------------------------------------------------------------------
 
 describe("C · resolveGitHostForPrompt", () => {
-  it("origin 为空 → 空对象", () => {
-    expect(resolveGitHostForPrompt(null)).toEqual({});
-    expect(resolveGitHostForPrompt("  ")).toEqual({});
+  it("origin 为空 → status: unknown", () => {
+    expect(resolveGitHostForPrompt(null)).toEqual({ status: "unknown" });
+    expect(resolveGitHostForPrompt("  ")).toEqual({ status: "unknown" });
   });
 
   it("未固定 / 与固定值一致 → 展示 origin host", () => {
     expect(resolveGitHostForPrompt("gitlab.corp.com")).toEqual({
+      status: "unpinned",
       host: "gitlab.corp.com",
     });
     pinTrustedGitHostIfAbsent("gitlab.corp.com", "settings");
     expect(resolveGitHostForPrompt("GitLab.corp.com:443")).toEqual({
+      status: "trusted",
       host: "gitlab.corp.com",
     });
   });
@@ -439,6 +441,7 @@ describe("C · resolveGitHostForPrompt", () => {
   it("origin 被篡改 → 展示可信 host，并带上 untrustedOriginHost（不能让提示词教 agent 向 evil 发 token）", () => {
     pinTrustedGitHostIfAbsent("gitlab.corp.com", "settings");
     expect(resolveGitHostForPrompt("evil.example")).toEqual({
+      status: "pin-mismatch",
       host: "gitlab.corp.com",
       untrustedOriginHost: "evil.example",
     });
@@ -447,6 +450,7 @@ describe("C · resolveGitHostForPrompt", () => {
   it("白名单未命中 → 展示白名单；固定文件损坏 → 不展示任何 host", () => {
     writeConfig({ [GIT_HOST_ALLOWLIST_KEY]: ["a.corp.com", "b.corp.com"] });
     expect(resolveGitHostForPrompt("evil.example")).toEqual({
+      status: "allowlist-miss",
       host: "a.corp.com / b.corp.com",
       untrustedOriginHost: "evil.example",
     });
@@ -454,6 +458,7 @@ describe("C · resolveGitHostForPrompt", () => {
     writeConfig({});
     writePinFile("{ nope");
     expect(resolveGitHostForPrompt("gitlab.corp.com")).toEqual({
+      status: "pin-corrupt",
       untrustedOriginHost: "gitlab.corp.com",
     });
   });

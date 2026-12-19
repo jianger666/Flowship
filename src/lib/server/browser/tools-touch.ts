@@ -162,18 +162,18 @@ export const createTouchTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
       name: "browser_touch",
       label: "浏览器·触屏手势",
       description:
-        "触屏手势 tap / long_press / swipe / pinch（双指缩放）：目标用 ref（元素中心）或视口坐标 x、y；移动端页面 / 手势交互用它，普通点击仍用 browser_click。动作期间自动开触屏模拟、结束恢复，不会输入文字；tap 触发下载时同样会先弹保存框等用户选位置，超时先 browser_downloads list 确认、不要重复 tap。",
+        "触屏手势（tap/long_press/swipe/pinch，普通点击用 browser_click），目标用 ref 或视口坐标 x,y；触发下载超时先查 browser_downloads 勿重触。",
       parameters: TBObject({
         action: TBEnum([...TOUCH_TOOL_ACTIONS]),
         ref: TBOptional(REF_SCHEMA),
-        x: TBOptional(TBNumber({ description: "视口 CSS 像素，与 y 成对；swipe / pinch 为起点 / 中心" })),
+        x: TBOptional(TBNumber({ description: "视口 CSS px（与 y 成对）" })),
         y: TBOptional(TBNumber()),
-        duration_ms: TBOptional(TBNumber({ description: "long_press 默认 600（100-3000）；swipe 默认 300、pinch 默认 400（50-3000）" })),
-        to_x: TBOptional(TBNumber({ description: "swipe 终点 x，与 to_y 成对（或改用 direction）" })),
+        duration_ms: TBOptional(TBNumber({ description: "持续 ms（50-3000）" })),
+        to_x: TBOptional(TBNumber({ description: "swipe 终点 x（与 to_y 成对）" })),
         to_y: TBOptional(TBNumber()),
-        direction: TBOptional(TBEnum([...TOUCH_SWIPE_DIRECTIONS], { description: "swipe 手指移动方向（up = 手指上划 = 内容下滚）" })),
-        distance: TBOptional(TBNumber({ description: "swipe 配 direction 用，默认 300（1-4000），到视口边缘截止" })),
-        scale: TBOptional(TBNumber({ description: "pinch 缩放倍数 0.2-5；>1 放大（两指张开），<1 缩小" })),
+        direction: TBOptional(TBEnum([...TOUCH_SWIPE_DIRECTIONS], { description: "手指移动方向" })),
+        distance: TBOptional(TBNumber({ description: "滑动距离 1-4000" })),
+        scale: TBOptional(TBNumber({ description: "pinch 倍数 0.2-5" })),
       }),
       handler: guarded(async (args, ctx) => {
         const ref = optRef(args, "ref");

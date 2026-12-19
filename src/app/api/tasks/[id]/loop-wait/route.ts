@@ -195,7 +195,11 @@ export const GET = async (req: Request, { params }: Ctx) => {
             case "message": {
               // 用户回来了：整段保活的空闲计时从零开始（否则有人说话也会按上次的空闲被收尾）
               markLoopWaitActivity(id);
-              const tail = keepAliveExplicitlyOff()
+              const turnedOff = keepAliveExplicitlyOff();
+              if (turnedOff) {
+                markEndedIfOurs();
+              }
+              const tail = turnedOff
                 ? "（「答完保持连接」已关：回复完就正常结束本轮，不要再去跑这条命令。）"
                 : LOOP_REPLY_REMINDER;
               write(

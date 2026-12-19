@@ -254,6 +254,7 @@ describe("buildRunRecord", () => {
         runKind: "chat-followup",
         promptBytes: 1234,
         promptBudgetDropped: ["skills"],
+        promptBudgetCompressed: ["rules"],
         model: { id: "m", params: [{ id: "thinking", value: "true" }] },
       },
       run: { id: "r1", requestId: "q1" },
@@ -287,7 +288,7 @@ describe("buildRunRecord", () => {
       [
         "acceptMs", "agentId", "appNap", "cadence", "firstDeltaMs", "firstDeltaType", "firstToolMs",
         "idleBeforeMs", "kind", "mcp", "model", "modelParams", "outcome", "platform", "prep",
-        "promptBudgetDropped", "promptBytes", "proc", "requestId", "runId", "stepMsMax",
+        "promptBudgetCompressed", "promptBudgetDropped", "promptBytes", "proc", "requestId", "runId", "stepMsMax",
         "stepMsSum", "steps", "store", "tags", "taskId", "thinkingMs", "thinkingSegments",
         "tokens", "toolCount", "toolErrors", "tools", "totalMs", "ts", "ttftMs", "v",
         "version", "warmedAgoMs",

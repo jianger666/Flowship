@@ -148,12 +148,18 @@ export const probePreviewUrl: PreviewProbe = async (url) => {
   }
 };
 
+import { isBrowserBridgeAvailable } from "./browser/bridge";
+
 export type PreviewToolState = "starting" | "running" | "exited";
 
-const HINT: Record<PreviewToolState, string> = {
+const runningHint = (): string =>
+  isBrowserBridgeAvailable()
+    ? "已可访问：用浏览器工具（browser_navigate）打开 url 看页面；改了代码一般会热更新，不用重起。"
+    : "已可访问：服务已就绪；改了代码一般会热更新，不用重起。当前会话无内置浏览器桥，可直接把 url 发给用户查看。";
+
+const HINT_STATIC: Record<Exclude<PreviewToolState, "running">, string> = {
   starting:
     "还在启动（没探到地址，或地址还连不上）：用 `wait` 等几十秒后再 `preview` action=status；超过 2 分钟仍没好，看 log_tail 判断是编译慢还是报错 / 端口被占。",
-  running: "已可访问：用浏览器工具（browser_navigate）打开 url 看页面；改了代码一般会热更新，不用重起。",
   exited:
     "进程已退出：看 exit_code 和 log_tail 找原因（依赖没装 / 端口被占 / 命令配错）；能自己修的修完后 action=start 重起，要改设置页里的预览命令就告诉用户。",
 };
@@ -180,7 +186,7 @@ const describeSlot = async (
     command: slot.command,
     work_dir: slot.workDir,
     log_tail: slot.logTail.slice(-LOG_TAIL_LINES).map((l) => (l.length > LOG_LINE_MAX_CHARS ? `${l.slice(0, LOG_LINE_MAX_CHARS)}…` : l)),
-    hint: HINT[state],
+    hint: state === "running" ? runningHint() : HINT_STATIC[state],
   };
 };
 

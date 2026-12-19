@@ -140,11 +140,7 @@ export const CURSOR_SUBAGENT_READONLY_TOOLS: ToolName[] = [
  */
 export const CURSOR_SUBAGENT_DESCRIPTION =
   SUBAGENT_TOOL_DESCRIPTION +
-  "本会话里 explore 除了读 / 搜本地文件，还能联网搜索、抓取网页（仍不写文件、不跑命令）。" +
-  "同一轮里可以并行发起多个本工具调用（并行执行）。" +
-  "每次成功返回的末尾会给出这个子代理的 id；之后想让同一个子代理接着做（追问、补充、让它改刚才的结果），" +
-  "再调本工具并传 resume=<该 id>：它记得之前的全部上下文，不用重讲背景；此时 model / effort / subagentType 沿用原来的、不要再填。" +
-  "只能接着本会话里派出的子代理；换了话题或需要不同模型就另起一个新的（不传 resume）。";
+  " explore 除了读 / 搜本地文件，还能联网搜索、抓取网页（只读）。支持并行调用。返回值末尾含子代理 id，传 resume=<id> 可接续（勿再填 model/effort/subagentType）。";
 
 /** Cursor 专用入参 schema：共享 schema + resume（pi 的 `task` 没有这个字段，共享 schema 保持与它一致） */
 export const CURSOR_SUBAGENT_INPUT_JSON_SCHEMA = {
@@ -194,15 +190,9 @@ export const cursorSubagentBackgroundNote = (limits: {
   /** null = 不限制运行时长（默认）；数值 = 每个最长跑这么多毫秒 */
   maxRuntimeMs: number | null;
 }): string =>
-  "run_in_background=true：派出后立刻返回（给你一个后台任务 id），子代理在后台干活，做完后系统会把它的输出作为一条消息发给你——" +
-  "适合与你接下来的工作无关、耗时较长的独立子任务，这样你可以继续回应用户或做别的事；" +
-  "你自己要拿到它的结果才能往下走的任务不要放后台（直接等它返回）。" +
-  `同时最多 ${limits.maxConcurrent} 个后台子代理，` +
-  (limits.maxRuntimeMs === null
-    ? "不限制运行时长（会一直跑到它自己结束，或用户停止会话）。"
-    : `每个最长跑 ${Math.round(limits.maxRuntimeMs / 60000)} 分钟。`) +
-  "你正在前台等的子代理，遇到用户插话时会自动转到后台继续跑——所以不必为了「怕用户插话」而特意放后台。" +
-  "后台结果到达前不要编造它的内容；用户问起进度就如实说「还在跑」。";
+  `run_in_background=true：立即返回 id，完成后回推结果（最多 ${limits.maxConcurrent} 个并行，${
+    limits.maxRuntimeMs === null ? "不限制运行时长" : `每个最长跑 ${Math.round(limits.maxRuntimeMs / 60000)} 分钟`
+  }；前台遇到用户插话会自动转到后台，结果到达前勿编造）。`;
 
 /** 开了后台运行的会话用的入参 schema：基础 schema + run_in_background */
 export const CURSOR_SUBAGENT_INPUT_JSON_SCHEMA_WITH_BACKGROUND = {
@@ -1095,12 +1085,17 @@ export const createCursorSubagentLink = (
                 : reason,
             );
           }
-          const text = (res.result ?? streamed).trim() || "(子任务无输出)";
+          const rawText = (res.result ?? streamed).trim() || "(子任务无输出)";
+          const FOREGROUND_RESULT_MAX_CHARS = 24_000;
+          const text =
+            rawText.length > FOREGROUND_RESULT_MAX_CHARS
+              ? `${rawText.slice(0, 6_000)}\n\n…（子代理输出共 ${rawText.length} 字符，已保留前 6000 与后 18000 字符）…\n\n${rawText.slice(-18_000)}`
+              : rawText;
           // 只有成功才登记 / 给 id：失败、取消的子代理状态不确定，不鼓励接着做
           const childId = startedChild.agentId ?? resumed?.id;
           // 两步各自兜底：setAgentId 抛了也不能跳过 finish，否则记录会一直停在 running
           recSafe(() => rec?.setAgentId(childId)); // 有的 SDK 版本 send 之后才有 agentId
-          recSafe(() => rec?.finish({ status: "done", result: text }));
+          recSafe(() => rec?.finish({ status: "done", result: rawText }));
           if (!childId) return text;
           rememberChild(
             parentKey,

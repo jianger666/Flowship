@@ -510,24 +510,29 @@ export const fetchWithGitToken = async (
  */
 export const resolveGitHostForPrompt = (
   originHost: string | null | undefined,
-): { host?: string; untrustedOriginHost?: string } => {
-  if (typeof originHost !== "string" || !originHost.trim()) return {};
+): {
+  status: "trusted" | "unpinned" | "allowlist-miss" | "pin-mismatch" | "pin-corrupt" | "invalid" | "unknown";
+  host?: string;
+  untrustedOriginHost?: string;
+} => {
+  if (typeof originHost !== "string" || !originHost.trim()) return { status: "unknown" };
   const ev = evaluate(originHost);
   switch (ev.kind) {
     case "allowlist-hit":
     case "pin-match":
-      return { host: ev.host };
+      return { status: "trusted", host: ev.host };
     case "unpinned":
       if (NON_GITLAB_PUBLIC_HOSTS.has(splitGitHost(ev.host).hostname)) {
-        return {};
+        return { status: "unknown" };
       }
-      return { host: ev.host };
+      return { status: "unpinned", host: ev.host };
     case "allowlist-miss":
-      return { host: ev.allow.join(" / "), untrustedOriginHost: originHost.trim() };
+      return { status: "allowlist-miss", host: ev.allow.join(" / "), untrustedOriginHost: originHost.trim() };
     case "pin-mismatch":
-      return { host: ev.pinned, untrustedOriginHost: originHost.trim() };
+      return { status: "pin-mismatch", host: ev.pinned, untrustedOriginHost: originHost.trim() };
     case "pin-corrupt":
+      return { status: "pin-corrupt", untrustedOriginHost: originHost.trim() };
     case "invalid":
-      return { untrustedOriginHost: originHost.trim() };
+      return { status: "invalid", untrustedOriginHost: originHost.trim() };
   }
 };

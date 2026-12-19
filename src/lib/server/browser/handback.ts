@@ -175,7 +175,8 @@ export const defaultHandbackDeps: HandbackDeps = {
     if ("danglingProvider" in boot) return { kind: "failed", reason: boot.danglingProvider };
 
     const body = { text, bootArgs: boot, clientItemId };
-    const options = { userReplyMetaExtra: meta, scheduledTrigger: true, agentContext };
+    // A10: 使用独立 triggerSource="browser_handback"，复用非抢占调度语义，但不冒充定时备忘（scheduledTrigger）
+    const options = { userReplyMetaExtra: meta, triggerSource: "browser_handback" as const, agentContext };
     const res =
       task.mode === "chat"
         ? await (await import("../chat-inject")).handleChatReplyInject(taskId, body, options)

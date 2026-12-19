@@ -49,12 +49,27 @@ export type PromptBudgetResult = {
   compressed: string[];
   perSectionBytes: Record<string, number>;
   totalBytes: number;
+  /** 估算 token 数（启发式，按 CJK/ASCII 权重分开计，仅作预算参考） */
+  estimatedTokens: number;
   overBudget: boolean;
   budget: number;
 };
 
 export const promptBytesOf = (s: string): number =>
   Buffer.byteLength(s, "utf-8");
+
+/** 轻量模型无关 token 估算（避免引入重分词器；CJK≈0.65 tok/char、ASCII≈0.25 tok/char）。 */
+export const estimatePromptTokens = (s: string): number => {
+  if (!s) return 0;
+  let cjk = 0;
+  let ascii = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjk += 1;
+    else ascii += 1;
+  }
+  return Math.ceil(cjk * 0.65 + ascii * 0.28);
+};
 
 const genericPlaceholder = (name: string): string =>
   `（${name} 已因 prompt 预算裁剪，需要时按任务元信息按需读取原文）`;
@@ -68,7 +83,6 @@ export const applyPromptBudget = (
   const compressed: string[] = [];
   const dropped: DroppedSection[] = [];
 
-  // 当前形态：先全量
   const cur = new Map<
     string,
     { tier: PromptSectionTier; content: string; bytes: number; def: PromptSection; isCompressed: boolean }
@@ -87,37 +101,50 @@ export const applyPromptBudget = (
     for (const v of cur.values()) t += v.bytes;
     return t;
   };
+  const finalize = (total: number): PromptBudgetResult => {
+    let estimatedTokens = 0;
+    for (const [name, v] of cur) {
+      contents[name] = v.content;
+      perSectionBytes[name] = v.bytes;
+      estimatedTokens += estimatePromptTokens(v.content);
+    }
+    return {
+      contents,
+      dropped,
+      compressed,
+      perSectionBytes,
+      totalBytes: total,
+      estimatedTokens,
+      overBudget: total > budget,
+      budget,
+    };
+  };
 
   let total = totalOf();
-  if (total <= budget) {
-    for (const [name, v] of cur) {
-      contents[name] = v.content;
-      perSectionBytes[name] = v.bytes;
-    }
-    return { contents, dropped, compressed, perSectionBytes, totalBytes: total, overBudget: false, budget };
-  }
+  if (total <= budget) return finalize(total);
 
-  // 压缩阶段：L0 永不压缩；L1/L2/L3 有压缩版就上
-  for (const [name, v] of cur) {
-    const def = v.def;
-    if (def.tier === 0) continue;
-    if (def.compressedContent === undefined) continue;
-    const cb =
-      def.compressedBytes ?? promptBytesOf(def.compressedContent);
-    if (cb >= v.bytes) continue;
-    v.content = def.compressedContent;
-    v.bytes = cb;
-    v.isCompressed = true;
-    compressed.push(name);
+  // B3: 渐进压缩——按 tier 从低到高（L3 → L2 → L1）、同 tier 按「可省字节」从大到小，
+  // 每次只压缩一段，一旦落入预算立刻停手，避免仅超 1 字节就把规则与全部资料同时压扁。
+  const compressCandidates = [...cur.entries()]
+    .filter(([, v]) => v.def.tier !== 0 && v.def.compressedContent !== undefined)
+    .map(([name, v]) => {
+      const cb = v.def.compressedBytes ?? promptBytesOf(v.def.compressedContent!);
+      return { name, v, cb, saving: v.bytes - cb };
+    })
+    .filter((item) => item.saving > 0)
+    .sort((a, b) => {
+      if (a.v.tier !== b.v.tier) return b.v.tier - a.v.tier;
+      return b.saving - a.saving;
+    });
+  for (const item of compressCandidates) {
+    if (total <= budget) break;
+    item.v.content = item.v.def.compressedContent!;
+    item.v.bytes = item.cb;
+    item.v.isCompressed = true;
+    compressed.push(item.name);
+    total -= item.saving;
   }
-  total = totalOf();
-  if (total <= budget) {
-    for (const [name, v] of cur) {
-      contents[name] = v.content;
-      perSectionBytes[name] = v.bytes;
-    }
-    return { contents, dropped, compressed, perSectionBytes, totalBytes: total, overBudget: false, budget };
-  }
+  if (total <= budget) return finalize(total);
 
   // 删除阶段：L3 先（按当前字节从大到小）、再 L2；L0/L1 永不进池
   const candidates = [...cur.entries()]
@@ -141,17 +168,5 @@ export const applyPromptBudget = (
     total -= dropped[dropped.length - 1].savedBytes;
   }
 
-  for (const [name, v] of cur) {
-    contents[name] = v.content;
-    perSectionBytes[name] = v.bytes;
-  }
-  return {
-    contents,
-    dropped,
-    compressed,
-    perSectionBytes,
-    totalBytes: total,
-    overBudget: total > budget,
-    budget,
-  };
+  return finalize(total);
 };

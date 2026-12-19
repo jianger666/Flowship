@@ -156,16 +156,15 @@ export const createRecordTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
     name: "browser_record",
     label: "浏览器·录制",
     description:
-      "录制页面画面（高级调试）：start 开始（最长 60 秒 / 600 帧 / 150MB 自动停，面板上有提示条、用户可随时停）、stop 返回帧数与导航 / AI / 用户动作时间线、export 导出帧目录或 mp4（需 ffmpeg）、export_activity 导出本会话活动日志。" +
-      "密码 / 验证码输入框可见时暂停写帧（时间线记 redacted-gap），文件只存任务目录；stop / export 会给出目录或文件路径，可用文件类工具读取帧 / mp4（画面可能含页面内容）。",
+      "录制页面画面（≤60 秒/600帧/150MB；用户可随时停，密码/验证码框可见时自动遮断并记 redacted-gap）：start/stop/export（frames 或 mp4）/export_activity，产物存任务目录。",
     parameters: TBObject({
       action: TBEnum([...RECORD_TOOL_ACTIONS]),
-      max_frames: TBOptional(TBNumber({ description: "start：最多帧数，1–600，默认 600" })),
-      quality: TBOptional(TBNumber({ description: "start：jpeg 质量 20–90，默认 60" })),
-      every_nth: TBOptional(TBNumber({ description: "start：每 N 个画面取 1 帧，1–60，默认 6（≈10fps）" })),
-      format: TBOptional(TBString({ description: "export：frames（默认）/ mp4；export_activity：json（默认）/ markdown" })),
-      rec_id: TBOptional(TBString({ description: "export：录制编号（rec-…），默认最近一个" })),
-      tab_id: TBOptional(TBString({ description: "start 的目标标签页，默认当前" })),
+      max_frames: TBOptional(TBNumber({ description: "最多帧数 1–600" })),
+      quality: TBOptional(TBNumber({ description: "jpeg 质量 20–90" })),
+      every_nth: TBOptional(TBNumber({ description: "抽帧步长 1–60（默认 6）" })),
+      format: TBOptional(TBString({ description: "export: frames/mp4；export_activity: json/markdown" })),
+      rec_id: TBOptional(TBString({ description: "录制编号（默认最近）" })),
+      tab_id: TBOptional(TBString()),
     }),
     handler: guarded(async (args, ctx) => {
       const action = argEnum(args, "action", RECORD_TOOL_ACTIONS);

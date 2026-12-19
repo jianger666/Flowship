@@ -1808,6 +1808,21 @@ const injectGroupMessage = async (args: {
   }
 
   // 2) 普通消息注入——chat 模式走 chat-inject（自带排队）、task 模式走 question 注入链
+  // 属主 / 关联回执喂会话（restrictToQuestion:false + correlatedAnswer 上下文）/ 并入活会话的非属主
+  // （restrictToQuestion:false，由注入链的 groupNonOwner 做状态机级拦点）走会话注入；
+  // 其余非属主一律走只读旁路（restrictToQuestion:true，原语义不动）。
+  const useOwnerInject = isOwner || feedIntoSession || sameSessionNonOwner;
+  // 「别人写的内容在驱动」的轮次：以所有者语义注入（不带 groupNonOwner、提示词不加约束），但 AI 读到的指令性内容出自别人——
+  // - 关联回执喂会话：回执是对方机器人 / 同事写的，只是被登记命中了；
+  // - 所有者空 @ 指向了别人的消息：这条 @ 里除了「@」没有任何所有者自己写的字。
+  // 这两种以前**没有任何标记**，等于一次无限制的所有者轮：desktop_* / 写所有者备注 / 新建定时 / 自动推进全放行。
+  // 现在登记 scope=desktop 的标记（系统工具照常放行，只恒拒那几个；与「同权」的群成员轮同一套，见 non-owner-turn-guard）。
+  // task 型靠 send 起点登记；chat 型没有这个机制（chat 里非属主本来就被拒，见 GROUP_CHAT_NOT_OWNER，唯一的外来内容就是所有者空 @ 引用别人），
+  // 由 chat-inject 在送达前补登中途标记、run 收尾清（见 ChatInjectOptions.foreignContentTurn；忙时照常排队、出队送达那一刻再登记标记）。
+  // （ownerQuotesOthers 在函数开头已算好：pendingAsk 分支也要用）
+  const foreignContentTurn =
+    task.mode !== "chat" && (feedIntoSession || ownerQuotesOthers);
+  const foreignContentChatTurn = task.mode === "chat" && ownerQuotesOthers;
   const metaExtra = {
     source: "feishu_group",
     feishuMessageId: messageId,
@@ -1816,6 +1831,11 @@ const injectGroupMessage = async (args: {
     // 群问答 UI 聚合键：提问人稳定 id（sender_name 经常拿不到，只能看到“群成员”）；
     // restrictedRunTag = 这轮旁路回答汇总事件的配对键（属主通道没有，进不了群问答卡）
     groupSenderOpenId: requester.openId,
+    // P2-1: 仅当内容确由属主本人发出且非引用/外来内容轮次时显式标记 isOwner: true，
+    // 避免历史重建把属主群发言误判为外来数据（缺此字段的旧事件仍按 fail-closed 视为非属主）
+    ...(isOwner && !args.refSource && !ownerQuotesOthers && !foreignContentTurn && !foreignContentChatTurn
+      ? { isOwner: true as const }
+      : {}),
     // 提问人是机器人才写（真人不写）：答疑旁路据此挑回复规矩、UI 打「机器人」徽标
     ...(args.requesterIsBot ? { groupSenderIsBot: true as const } : {}),
     ...(restrictedRunTag ? { restrictedRunTag } : {}),
@@ -1833,21 +1853,6 @@ const injectGroupMessage = async (args: {
       : {}),
     ...(args.refSource ? { refSourceMessageId: args.refSource.messageId } : {}),
   };
-  // 属主 / 关联回执喂会话（restrictToQuestion:false + correlatedAnswer 上下文）/ 并入活会话的非属主
-  // （restrictToQuestion:false，由注入链的 groupNonOwner 做状态机级拦点）走会话注入；
-  // 其余非属主一律走只读旁路（restrictToQuestion:true，原语义不动）。
-  const useOwnerInject = isOwner || feedIntoSession || sameSessionNonOwner;
-  // 「别人写的内容在驱动」的轮次：以所有者语义注入（不带 groupNonOwner、提示词不加约束），但 AI 读到的指令性内容出自别人——
-  // - 关联回执喂会话：回执是对方机器人 / 同事写的，只是被登记命中了；
-  // - 所有者空 @ 指向了别人的消息：这条 @ 里除了「@」没有任何所有者自己写的字。
-  // 这两种以前**没有任何标记**，等于一次无限制的所有者轮：desktop_* / 写所有者备注 / 新建定时 / 自动推进全放行。
-  // 现在登记 scope=desktop 的标记（系统工具照常放行，只恒拒那几个；与「同权」的群成员轮同一套，见 non-owner-turn-guard）。
-  // task 型靠 send 起点登记；chat 型没有这个机制（chat 里非属主本来就被拒，见 GROUP_CHAT_NOT_OWNER，唯一的外来内容就是所有者空 @ 引用别人），
-  // 由 chat-inject 在送达前补登中途标记、run 收尾清（见 ChatInjectOptions.foreignContentTurn；忙时照常排队、出队送达那一刻再登记标记）。
-  // （ownerQuotesOthers 在函数开头已算好：pendingAsk 分支也要用）
-  const foreignContentTurn =
-    task.mode !== "chat" && (feedIntoSession || ownerQuotesOthers);
-  const foreignContentChatTurn = task.mode === "chat" && ownerQuotesOthers;
   // 所有者本人的群消息：经 agentContext（只给 agent 看、不进气泡的服务端可信通道）带一行尾注，说明「这是所有者说的 + 回复会发到该群」。
   // chat 型 / task 型 / 一次性 agent / 排队重放 / 唤醒后送达都走 inject 的同一个 agentContext，所以 _super.md 与一次性提示词里
   // 不再常驻「群消息怎么读」。非属主的尾注另走送达时现读开关的约束段 / 声明（buildAgentMessage），不在这里。

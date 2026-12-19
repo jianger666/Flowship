@@ -21,35 +21,30 @@ const src = (rel: string): string =>
   rel.endsWith(".tsx") ? readFileSync(path.resolve(import.meta.dirname, "..", rel), "utf-8") : readSource(rel);
 
 describe("到点消息走普通用户消息的路径，但不抢用户的东西（scheduledTrigger）", () => {
-  it("chat-inject：定时触发不认领「隐式跳过待答提问」（用惰性句柄）", () => {
+  it("chat-inject：定时触发 / browser_handback 不认领「隐式跳过待答提问」（用惰性句柄）", () => {
     const s = src("src/lib/server/chat-inject.ts");
-    expect(s).toMatch(/options\.scheduledTrigger\s*\?\s*INERT_ASK_SKIP\s*:\s*beginAskSkip\(task\)/);
+    expect(s).toMatch(/options\.scheduledTrigger === true \|\|\s*options\.triggerSource === "scheduled" \|\|\s*options\.triggerSource === "browser_handback"/);
+    expect(s).toMatch(/isNonBlockingTrigger\s*\?\s*INERT_ASK_SKIP\s*:\s*beginAskSkip\(task\)/);
   });
 
-  it("task-question-inject：定时触发不 snapshot 产物 / 不认领跳过 / 不唤醒阶段", () => {
+  it("task-question-inject：定时触发 / browser_handback 不 snapshot 产物 / 不认领跳过 / 不唤醒阶段", () => {
     const s = src("src/lib/server/task-question-inject.ts");
-    // `guarded` = questionOnly（只读旁路）|| 群里非属主并入活会话（groupNonOwner）——两者都不 ack / 不 askSkip / 不唤醒，
-    // 比原先只认 questionOnly 的口径更宽（questionOnly 仍包含在内）；定时触发这一项照旧
     expect(s).toMatch(/const guarded = questionOnly \|\| nonOwner;/);
-    expect(s).toMatch(/const ackAction =\s*guarded \|\| options\.scheduledTrigger\s*\?\s*undefined/);
+    expect(s).toMatch(/const isScheduledMemo =\s*options\.scheduledTrigger === true \|\| options\.triggerSource === "scheduled";/);
+    expect(s).toMatch(/const isNonBlockingTrigger = isScheduledMemo \|\| isHandbackTrigger;/);
+    expect(s).toMatch(/const ackAction = guarded \|\| isNonBlockingTrigger\s*\?\s*undefined/);
     expect(s).toMatch(
-      /const askSkip =\s*guarded \|\| options\.correlatedAnswer \|\| options\.scheduledTrigger\s*\?\s*null/,
+      /const askSkip =\s*guarded \|\| options\.correlatedAnswer \|\| isNonBlockingTrigger\s*\?\s*null/,
     );
-    expect(s).toMatch(/const canResume =\s*!guarded &&\s*!options\.scheduledTrigger &&/);
+    expect(s).toMatch(/const canResume =\s*!guarded &&\s*!isNonBlockingTrigger &&/);
   });
 
-  it("task-question-inject：scheduledTrigger 一路传到两个最终封装文本的地方（有会话 send / 一次性 agent），脚注才不会掉回「用户的插话」", () => {
+  it("task-question-inject：isScheduledMemo 一路传到两个最终封装文本的地方（有会话 send / 一次性 agent），脚注才不会掉回「用户的插话」", () => {
     const s = src("src/lib/server/task-question-inject.ts");
-    // deliverTaskQuestion(... , timing, options.scheduledTrigger === true, <groupNonOwner>, branchGuarded)
-    // 末位新增了「群里非属主」参数（nonOwner ? {...} : undefined）与「分支守卫已守过」标记（branchGuarded）；
-    // scheduledTrigger 仍紧挨在 timing 之后
     expect(s).toMatch(
-      /\btiming,\s*options\.scheduledTrigger === true,\s*nonOwner\s*\?\s*\{[\s\S]*?\}\s*:\s*undefined,\s*branchGuarded,\s*\),/,
+      /\btiming,\s*isScheduledMemo,\s*nonOwner\s*\?\s*\{[\s\S]*?\}\s*:\s*undefined,\s*branchGuarded,\s*keepAliveOn,\s*\),/,
     );
-    // startOneShotQuestion(... , opGen, options.scheduledTrigger === true, options.foreignContentTurn === true)
-    // 末位新增了「内容来自别人」标记（foreignContentTurn，见该选项的注释：这一轮要登记 scope=desktop 标记）；
-    // scheduledTrigger 仍紧挨在 opGen 之后——它决定一次性 agent 的脚注是「定时到点」还是「用户的插话」
-    expect(s).toMatch(/\bopGen,\s*options\.scheduledTrigger === true,\s*options\.foreignContentTurn === true,\s*\);/);
+    expect(s).toMatch(/\bopGen,\s*isScheduledMemo,\s*options\.foreignContentTurn === true,\s*keepAliveOn,\s*\);/);
     const runner = src("src/lib/server/task-runner.ts");
     // 两处 user_message 封装都带 scheduled
     const userMessageCalls = runner.match(/buildAgentMessage\(\{\s*kind: "user_message",[\s\S]*?\}\)/g) ?? [];

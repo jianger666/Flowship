@@ -231,16 +231,15 @@ export const createPerfTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
     name: "browser_perf",
     label: "浏览器·性能",
     description:
-      "性能分析（高级调试）：start_trace / stop_trace 录制并给出 LCP、CLS、INP、长任务、最慢请求摘要，metrics 看堆 / DOM / 布局指标，heap_snapshot 存堆快照并列构造函数占用前 N，coverage_start / coverage_stop 统计 JS / CSS 未使用比例。" +
-      "原始数据写入任务目录、仅供用户在 DevTools 打开（含未脱敏 URL，勿读取），同一会话同时只能录一个 trace、最长 60 秒。",
+      "性能分析：start_trace/stop_trace（最长 60 秒，摘要 LCP/CLS/INP）、metrics、heap_snapshot、coverage_start/stop。原始文件含未脱敏 URL，勿读取。",
     parameters: TBObject({
       action: TBEnum([...PERF_TOOL_ACTIONS]),
-      preset: TBOptional(TBEnum([...PERF_TRACE_PRESETS], { description: "start_trace：类别预设 default（综合）/ loading（加载）/ runtime（脚本执行），默认 default" })),
-      top_n: TBOptional(TBNumber({ description: "heap_snapshot / coverage_stop：列前几名，1–30" })),
-      gc: TBOptional(TBBoolean({ description: "heap_snapshot：先强制 GC 再取快照，默认 false" })),
-      js: TBOptional(TBBoolean({ description: "coverage_start：统计 JS，默认 true" })),
-      css: TBOptional(TBBoolean({ description: "coverage_start：统计 CSS，默认 true" })),
-      tab_id: TBOptional(TBString({ description: "start_trace / metrics / heap_snapshot / coverage_start 的目标标签页，默认当前" })),
+      preset: TBOptional(TBEnum([...PERF_TRACE_PRESETS], { description: "trace 预设（默认 default）" })),
+      top_n: TBOptional(TBNumber({ description: "前 N 名（1–30）" })),
+      gc: TBOptional(TBBoolean({ description: "快照前 GC" })),
+      js: TBOptional(TBBoolean({ description: "统计 JS" })),
+      css: TBOptional(TBBoolean({ description: "统计 CSS" })),
+      tab_id: TBOptional(TBString()),
     }),
     handler: guarded(async (args, ctx) => {
       const action = argEnum(args, "action", PERF_TOOL_ACTIONS);

@@ -162,7 +162,10 @@ describe("Round 9 / Batch 10 fixes", () => {
   it("P3-2: task-prompts.ts 不再包含重复的内置 CLI 安装位置注释", async () => {
     const src = await fs.readFile(path.join(ROOT, "src/lib/server/task-prompts.ts"), "utf8");
     const matches = src.match(/内置 CLI 安装位置写进 prompt：/g) ?? [];
-    expect(matches.length).toBe(1);
+    // 重构后 GitLab 指令已收口至 context-blocks.ts（单源），task-prompts.ts 不再重复保留该段注释
+    expect(matches.length).toBeLessThanOrEqual(1);
+    const blocks = await fs.readFile(path.join(ROOT, "src/lib/server/prompts/context-blocks.ts"), "utf8");
+    expect(blocks.match(/内置 meegle\/lark-cli 在/g)?.length ?? 0).toBe(1);
   });
 
   it("P2-2: _shared.md + _super.md 总字节数收敛至 <= 18 KB", async () => {

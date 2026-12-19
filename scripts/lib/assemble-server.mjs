@@ -366,6 +366,13 @@ export const assembleServerLayout = async (rootDir, destDir) => {
     path.join(rootDir, "scripts", "pg-exec.mjs"),
     path.join(destDir, "scripts", "pg-exec.mjs"),
   );
+  // ship-repo-push.sh：提测推仓辅助脚本（action-ship / action-ship-update 用绝对路径调用）
+  if (await exists(path.join(rootDir, "scripts", "ship-repo-push.sh"))) {
+    await cp(
+      path.join(rootDir, "scripts", "ship-repo-push.sh"),
+      path.join(destDir, "scripts", "ship-repo-push.sh"),
+    );
+  }
   // 这两个脚本模块加载时就 require、Next 没有任何 import 会把它们带进 standalone
   await addRuntimePackage(rootDir, destDir, "ssh2");
   await addRuntimePackage(rootDir, destDir, "pg");

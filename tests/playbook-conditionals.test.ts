@@ -30,7 +30,36 @@ const {
 } = await import("@/lib/server/task-prompts");
 
 const PROMPTS_DIR = path.join(process.cwd(), "prompts");
-const KNOWN_FLAGS = new Set(["wk", "direct", "mr"]);
+const KNOWN_FLAGS = new Set([
+  "wk",
+  "direct",
+  "mr",
+  "hasFeishu",
+  "hasMultiRepo",
+  "testersPending",
+  "testersAutoProbe",
+  "hasPlan",
+  "hasPrevBuild",
+  "hasReview",
+  "isWorktree",
+  "isDirectRun",
+  "hasShipScript",
+  "noShipScript",
+]);
+const PURE_PLAYBOOK_FLAGS = new Set([
+  "wk",
+  "direct",
+  "mr",
+  "hasFeishu",
+  "hasMultiRepo",
+  "testersPending",
+  "testersAutoProbe",
+  "hasPlan",
+  "hasPrevBuild",
+  "hasReview",
+  "isWorktree",
+  "isDirectRun",
+]);
 
 const makeAction = (over: Partial<ActionRecord> = {}): ActionRecord =>
   ({
@@ -197,14 +226,29 @@ describe("playbookConditionFlags（本次任务该开哪些块）", () => {
     expect(() => playbookConditionFlags(noActions, makeAction())).not.toThrow();
   });
 
-  it("KNOWN_FLAGS（结构扫描认的开关名）= playbookConditionFlags 实际能产出的全部开关（加 / 改名一边另一边必红）", () => {
+  it("KNOWN_FLAGS（结构扫描认的开关名）= playbookConditionFlags 实际能产出的全部开关 + ship 脚本开关（加 / 改名一边另一边必红）", () => {
     const emitted = new Set<string>();
-    const tasks = [makeTask(), makeTask({ reqId: "REQ-2026-001" }), wkTask()];
+    const tasks = [
+      makeTask(),
+      makeTask({ reqId: "REQ-2026-001" }),
+      wkTask(),
+      makeTask({ feishuStoryUrl: "https://project.feishu.cn/x/story/detail/1", repoPaths: ["/w/a", "/w/b"], isolateWorktree: true }),
+      makeTask({
+        feishuStoryUrl: "https://project.feishu.cn/x/story/detail/1",
+        actions: [
+          makeAction({ id: "a1", type: "plan", status: "completed" }),
+          makeAction({ id: "a2", type: "build", status: "completed" }),
+          makeAction({ id: "a3", type: "review", status: "completed" }),
+        ],
+      }),
+    ];
     const actions = [
       makeAction(),
       makeAction({ devPushMode: "direct" }),
       makeAction({ devPushMode: "mr" }),
       makeAction({ type: "ship" }),
+      makeAction({ type: "build" }),
+      makeAction({ type: "review" }),
       makeAction({ type: "plan" }),
     ];
     for (const t of tasks) {
@@ -212,7 +256,8 @@ describe("playbookConditionFlags（本次任务该开哪些块）", () => {
         for (const f of playbookConditionFlags(t, a)) emitted.add(f);
       }
     }
-    expect(emitted).toEqual(KNOWN_FLAGS);
+    expect(emitted).toEqual(PURE_PLAYBOOK_FLAGS);
+    expect(new Set([...PURE_PLAYBOOK_FLAGS, "hasShipScript", "noShipScript"])).toEqual(KNOWN_FLAGS);
   });
 });
 
@@ -245,7 +290,9 @@ describe("dev 推送方式：playbook 条件块与 [DEV_PUSH_MODE] 指令同源�
       expect(buildNextActionDirective({ action, userInstruction: "" })).not.toContain(
         "[DEV_PUSH_MODE]",
       );
-      expect([...playbookConditionFlags(makeTask(), action)]).toEqual([]);
+      const flags = playbookConditionFlags(makeTask(), action);
+      expect(flags.has("direct")).toBe(false);
+      expect(flags.has("mr")).toBe(false);
     }
   });
 });
@@ -302,7 +349,7 @@ describe("prompts/*.md 里的条件块标记结构", () => {
 
   it("凡是带 `<!--@` 的行：要么是严格的标记行，要么只在行内代码里提到（写成 `<!--@mr -->` / 尾随文字的错标记不会被运行时识别、也躲得过上面的扫描）", async () => {
     const files = (await fs.readdir(PROMPTS_DIR)).filter((f) => f.endsWith(".md"));
-    const strict = /^<!--@\/?(?:wk|direct|mr)-->\r?$/;
+    const strict = /^<!--@\/?(?:wk|direct|mr|hasFeishu|hasMultiRepo|testersPending|testersAutoProbe|hasPlan|hasPrevBuild|hasReview|isWorktree|isDirectRun|hasShipScript|noShipScript)-->\r?$/;
     for (const f of files) {
       const text = await fs.readFile(path.join(PROMPTS_DIR, f), "utf8");
       text.split("\n").forEach((line, i) => {
@@ -322,7 +369,16 @@ describe("prompts/*.md 里的条件块标记结构", () => {
         ),
       );
     expect(await names("action-dev.md")).toEqual(new Set(["wk", "direct", "mr"]));
-    expect(await names("action-ship.md")).toEqual(new Set(["wk"]));
+    expect(await names("action-ship.md")).toEqual(
+      new Set(["wk", "hasMultiRepo", "testersPending", "testersAutoProbe", "hasShipScript", "noShipScript", "hasFeishu"]),
+    );
+    expect(await names("action-ship-update.md")).toEqual(
+      new Set(["hasShipScript", "noShipScript", "hasFeishu"]),
+    );
+    expect(await names("action-build.md")).toEqual(
+      new Set(["isWorktree", "isDirectRun", "hasPlan", "hasReview", "hasPrevBuild"]),
+    );
+    expect(await names("action-review.md")).toEqual(new Set(["hasPlan"]));
   });
 });
 
@@ -427,23 +483,19 @@ describe("loadActionPrompt：WK 源分支段只给走 wk 的任务", () => {
     expect(raw).toContain("expected_git_branch");
   });
 
-  it("没有条件块的 playbook（plan / build / review）：条件过滤是恒等变换（不论开哪些开关），loadActionPrompt 输出无残留标记", async () => {
-    for (const type of ["plan", "build", "review"] as const) {
-      const raw = await fs.readFile(
-        path.join(PROMPTS_DIR, `action-${type}.md`),
-        "utf8",
-      );
-      expect(raw).not.toMatch(/^<!--@/m);
-      // 恒等：开全 / 全关 / 只开一个，结果都与原文逐字节相同
-      for (const flags of [new Set(["wk", "direct", "mr"]), new Set<string>(), new Set(["mr"])]) {
-        expect(applyPlaybookConditionals(raw, flags)).toBe(raw);
-      }
+  it("plan 无条件块（恒等变换）；build / review / ship / dev 经 loadActionPrompt 后无残留标记", async () => {
+    const rawPlan = await fs.readFile(path.join(PROMPTS_DIR, "action-plan.md"), "utf8");
+    expect(rawPlan).not.toMatch(/^<!--@/m);
+    for (const flags of [new Set(["wk", "direct", "mr"]), new Set<string>(), new Set(["mr"])]) {
+      expect(applyPlaybookConditionals(rawPlan, flags)).toBe(rawPlan);
+    }
+    for (const type of ["plan", "build", "review", "ship", "dev"] as const) {
       const out = await loadActionPrompt(
         makeAction({ type }),
         makeTask({ reqId: "REQ-2026-001" }),
       );
-      expect(out).not.toContain("<!--@");
-      expect(out.length).toBeGreaterThan(1000);
+      expect(out, type).not.toContain("<!--@");
+      expect(out.length, type).toBeGreaterThan(1000);
     }
   });
 });

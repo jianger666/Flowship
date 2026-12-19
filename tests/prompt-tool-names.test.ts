@@ -151,6 +151,8 @@ const NOT_TOOL_NAMES: Record<string, string> = {
   create_file: "Cursor SDK 内置的「写文件」类工具名（sdk-message-handler.ts 的 WRITE_TOOL_NAMES 白名单），不是 Flowship 注册的工具；_shared.md 还特意写明工具名「不带 `_file` 后缀」",
   set_config_option: "Antigravity CLI ACP 协议 JSON-RPC 方法名（`session/set_config_option`，antigravity-agent-backend.ts），不是 Flowship 工具",
   set_model: "Antigravity CLI ACP 协议 JSON-RPC 方法名（`session/set_model`，antigravity-agent-backend.ts），不是 Flowship 工具",
+  browser_handback: "触发源枚举值（triggerSource: \"browser_handback\"，browser/handback.ts / chat-inject.ts / task-question-inject.ts），不是工具名",
+  browser_advanced: "pi 动态工具分组名（DynamicToolGroup 枚举值，dynamic-tool-loading.ts），不是工具名",
 };
 
 /** 一个 TS 源文件里全部字符串 / 模板字面量的文本与起始行号（`${}` 表达式不算；注释和标识符都不是字面量——注释里点名工具不算在教模型） */

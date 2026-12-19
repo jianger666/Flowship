@@ -1832,12 +1832,24 @@ const createAcpSessionAdapter = (opts: {
             cancelKillTimer = null;
           }
           const msg = err instanceof Error ? err.message : String(err);
-          // 旧版 agy 若不支持 `acp` 子命令，自动降级为 stream-json
+          // 旧版 agy 若不支持 `acp` 子命令：formal Task 强依赖 submit_work / Flowship 工具，直接 fail-fast 报错；
+          // 其它模式降级到 stream-json 时显式告警，避免静默失去工具能力（A8）。
           if (!sessionReady && isUnsupportedAcpSubcommandError(msg) && !run.isEnded()) {
             closeMcpBridge();
             if (run.isCancelled()) {
               run.onAcpPromptComplete({ stopReason: "cancelled" });
               return;
+            }
+            if (opts.input.callerToken && !opts.input.systemToolNames) {
+              run.onError(
+                "当前 agy CLI 不支持 ACP 子命令，无法挂载 Flowship 工具（submit_work / ask_user / submit_mr 等）；请升级 agy CLI 或切换到其它模型后端。",
+              );
+              return;
+            }
+            if (opts.input.callerToken) {
+              console.warn(
+                "[antigravity-agent-backend] agy CLI 不支持 ACP，已降级到 stream-json：本会话将无法使用 Flowship 平台工具（ask_user / wait / schedule / submit_mr / browser_* / desktop_*）及用户 MCP。",
+              );
             }
             streamFallbackAdapter = createStreamJsonSessionAdapter({
               ...opts,

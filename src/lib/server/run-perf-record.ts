@@ -235,6 +235,7 @@ export interface RunPerfRecord {
   cadence?: CadenceSnapshot;
   promptBytes?: number;
   promptBudgetDropped?: string[];
+  promptBudgetCompressed?: string[];
 
   /** 受理前各阶段耗时（resume / mcp / create / prompt / checkpoint#send …） */
   prep?: Record<string, number>;
@@ -396,6 +397,7 @@ export interface BuildRecordInput {
     runKind: string;
     promptBytes?: number;
     promptBudgetDropped?: string[];
+    promptBudgetCompressed?: string[];
     model?: {
       id: string;
       params?: ReadonlyArray<{ id: string; value: string }>;
@@ -474,6 +476,7 @@ export const buildRunRecord = (i: BuildRecordInput): RunPerfRecord => {
     cadence: snap.cadence,
     promptBytes: num(ctx.promptBytes),
     promptBudgetDropped: nonEmpty(ctx.promptBudgetDropped),
+    promptBudgetCompressed: nonEmpty(ctx.promptBudgetCompressed),
     prep: stages,
     tags: nonEmpty(i.prep?.tags),
     mcp: i.prep?.mcp,

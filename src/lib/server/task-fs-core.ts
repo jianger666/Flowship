@@ -240,6 +240,8 @@ export interface TaskMetaV06 {
   isolateWorktree?: boolean;
   /** V0.11.1：最近一次 agent 会话的 agentId（服务重启后 Agent.resume 续会话、详见 types.ts） */
   sessionAgentId?: string;
+  /** A4：当前持久化 sessionAgentId 最后一次成功投递的 contextDocs 签名 */
+  deliveredContextDocsSig?: string;
   /**
    * 保命轮换水位（2026-09-03 OOM 根治）：当前 SDK 会话累计 input token。
    * - recordTurnUsage 每轮累加；setTaskSessionAgentId 换到新 agentId 时清零
@@ -1992,6 +1994,7 @@ export const assembleTask = (
   disabledMcpServers: meta.disabledMcpServers,
   isolateWorktree: meta.isolateWorktree,
   sessionAgentId: meta.sessionAgentId,
+  deliveredContextDocsSig: meta.deliveredContextDocsSig,
   // 保命轮换水位透传（2026-09-03 OOM 根治、meta 落盘、见 session-rotate.ts）
   sessionInputTokens: meta.sessionInputTokens,
   // 计算字段（不落盘）：agent 实际工作目录——隔离 task = worktree cwd、否则 = 原仓库 cwd。
@@ -2077,6 +2080,7 @@ export const hydrateTaskSummary = (meta: TaskMetaV06): TaskSummary => {
     provider: meta.provider,
     uiLayout: meta.uiLayout,
     sessionAgentId: meta.sessionAgentId,
+  deliveredContextDocsSig: meta.deliveredContextDocsSig,
     actionCount: meta.actions.length,
     lastActionType: lastAction?.type,
     lastActionStatus: lastAction?.status,

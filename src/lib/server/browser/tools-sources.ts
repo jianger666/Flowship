@@ -133,10 +133,9 @@ export const createSourcesTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
         (r.truncated ? "内容已截断（见下方提示），可用 start_line / end_line 继续取。" : "") +
         `${(r.notes ?? []).map((n) => clipEntry(n, 200)).join("；")}`,
     );
-    // 先脱敏后截断：主进程已脱敏一遍，这里再来一遍并保证 server 侧的截断不劈开凭据
-    // 上限 = 参数 max_chars 的最大值（100000）略放宽：字符数上限已在主进程按 max_chars 卡过，这里只防万一
-    const body = truncateWithNote(redactSensitiveText(String(r.text ?? "")), 102_000);
-    b.untrusted(`${clipRedacted(r.url, 300)}\n${body.text}`);
+    // 先脱敏后截断：上限对齐 ToolResultBuilder（60000）与 browser_read，避免 wrapUntrusted 在 40000 处二次截断
+    const body = truncateWithNote(redactSensitiveText(String(r.text ?? "")), 50_000);
+    b.untrusted(`${clipRedacted(r.url, 300)}\n${body.text}`, { maxChars: 55_000 });
     if (r.original) b.untrusted(originalLines(r.original).join("\n"));
   };
 
@@ -182,24 +181,23 @@ export const createSourcesTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
     name: "browser_sources",
     label: "浏览器·源码与问题",
     description:
-      "查看页面已加载的脚本 / 样式表并取带行号的源码、经 sourcemap 还原原始位置，或汇总浏览器报告的问题（CSP / 混合内容 / Cookie / 弃用 API 等）：action = list / get / sourcemap / issues。" +
-      "先 list 看 id 与 url，get 用 script_id 或 url 取源码片段（可 start_line / end_line / column，original:true 附原始位置），源码里的凭据会被遮蔽。",
+      "查看页面脚本/样式表、取带行号源码、sourcemap 还原或浏览器问题（list/get/sourcemap/issues）。源码凭据会自动遮蔽。",
     parameters: TBObject({
       action: TBEnum([...SOURCES_TOOL_ACTIONS]),
-      kind: TBOptional(TBEnum([...SOURCES_KINDS], { description: "list：all（默认）/ script / style" })),
-      url: TBOptional(TBString({ description: "list：url 包含过滤；get / sourcemap：资源 url（精确或唯一包含匹配，多个匹配会列出候选）" })),
-      script_id: TBOptional(TBString({ description: "get / sourcemap：list 给出的 id（样式表是 css:xx）" })),
-      start_line: TBOptional(TBNumber({ description: "get：起始行（1 起，默认 1）" })),
-      end_line: TBOptional(TBNumber({ description: "get：结束行（含；默认到 start_line+199）" })),
-      column: TBOptional(TBNumber({ description: "get / sourcemap：列（1 起）。minified 单行很长时按这个列取窗口；original:true 时用它做映射" })),
-      max_chars: TBOptional(TBNumber({ description: "get：输出字符上限（默认 20000，最大 100000），超出会注明已截断" })),
-      original: TBOptional(TBBoolean({ description: "get：true = 同时给出 start_line:column 经 sourcemap 还原的原始位置与源码片段（map 加载失败会注明原因）" })),
-      line: TBOptional(TBNumber({ description: "sourcemap：要还原的生成代码行（1 起），配合 column" })),
-      source: TBOptional(TBString({ description: "sourcemap：反查用的原始源文件名（与 original_line 一起给，得到生成位置）" })),
-      original_line: TBOptional(TBNumber({ description: "sourcemap：原始源文件里的行（1 起）" })),
-      original_column: TBOptional(TBNumber({ description: "sourcemap：原始源文件里的列（1 起）" })),
-      types: TBOptional(TBArray(TBEnum([...SOURCES_ISSUE_TYPES]), { description: "issues：只看这些类型（csp / mixed_content / cookie / deprecation / heavy_ad / quirks / cors / blocked / other）" })),
-      limit: TBOptional(TBNumber({ description: "list：最多列出的条数（默认 100，最新在后）；issues：最多条数（默认 30）" })),
+      kind: TBOptional(TBEnum([...SOURCES_KINDS], { description: "list 过滤" })),
+      url: TBOptional(TBString({ description: "list 子串过滤；get/sourcemap 资源 url" })),
+      script_id: TBOptional(TBString({ description: "list 返回的 id（样式表 css:xx）" })),
+      start_line: TBOptional(TBNumber({ description: "起始行（1 起）" })),
+      end_line: TBOptional(TBNumber({ description: "结束行（默认 +199）" })),
+      column: TBOptional(TBNumber({ description: "列（1 起）" })),
+      max_chars: TBOptional(TBNumber({ description: "输出上限（默认 20000，最大 50000）" })),
+      original: TBOptional(TBBoolean({ description: "get 附 sourcemap 还原" })),
+      line: TBOptional(TBNumber({ description: "生成代码行（1 起）" })),
+      source: TBOptional(TBString({ description: "反查原始源文件名" })),
+      original_line: TBOptional(TBNumber({ description: "原始行（1 起）" })),
+      original_column: TBOptional(TBNumber({ description: "原始列（1 起）" })),
+      types: TBOptional(TBArray(TBEnum([...SOURCES_ISSUE_TYPES]), { description: "issues 类型过滤" })),
+      limit: TBOptional(TBNumber({ description: "条数上限" })),
       tab_id: TBOptional(TBString()),
     }),
     handler: guarded(async (args, ctx) => {
@@ -221,7 +219,8 @@ export const createSourcesTools = (kit: BrowserToolKit): FlowshipToolDef[] => {
         put("startLine", argNum(args, "start_line"));
         put("endLine", argNum(args, "end_line"));
         put("column", argNum(args, "column"));
-        put("maxChars", argNum(args, "max_chars"));
+        const rawMaxChars = argNum(args, "max_chars");
+        put("maxChars", rawMaxChars !== undefined ? Math.min(Math.max(Math.floor(rawMaxChars), 1), 50_000) : undefined);
         if (argBool(args, "original")) opArgs.original = true;
       } else if (action === "sourcemap") {
         put("line", argNum(args, "line"));

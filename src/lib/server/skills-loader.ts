@@ -606,12 +606,73 @@ export const attachActionsToSkills = (
  *
  * 整段总 token 量预估：N × 80~120 token；N=10 时 ~1k token、可接受
  */
+/**
+ * 大目录分级压缩渲染（B4）：按公共根目录分组复用前缀、优先保留 action/kbRoot/paths 技能，
+ * 避免 150–300+ 技能时线性膨胀或整段清空丢失发现入口。
+ */
+export const renderSkillsGrouped = (
+  skills: SkillEntry[],
+  opts?: { maxDescChars?: number; nameOnlyAfter?: number },
+): string => {
+  if (skills.length === 0) {
+    return "（当前没有可用 skill。）";
+  }
+  const maxDesc = opts?.maxDescChars ?? 80;
+  const nameOnlyAfter = opts?.nameOnlyAfter ?? Infinity;
+  // 按「SKILL.md 父目录的父目录」分组（同一源根目录下所有 skill 复用一次根前缀）
+  const groups = new Map<string, SkillEntry[]>();
+  for (const s of skills) {
+    const parent = path.dirname(path.dirname(s.absPath));
+    const list = groups.get(parent) ?? [];
+    list.push(s);
+    groups.set(parent, list);
+  }
+  const lines: string[] = [
+    "相对路径解析：各 skill 的 `templates/` `references/` `scripts/` 在其 `SKILL.md` 所在目录下；`kbRoot` 只用于 `knowledge-base/…`。",
+    renderAppSkillsDirHint(),
+    ...(skills.some((s) => s.action) ? [SKILL_ACTION_LEGEND] : []),
+  ];
+  let idx = 0;
+  for (const [rootDir, entries] of groups) {
+    lines.push("", `根目录 \`${rootDir}\`（\`<名>/SKILL.md\`）：`);
+    const namesOnly: string[] = [];
+    for (const s of entries) {
+      const isPriority = Boolean(s.action || s.kbRoot || (s.paths && s.paths.length > 0));
+      const flat = s.description.replace(/\n/g, " ").trim();
+      const expectedPath = path.join(rootDir, s.name, "SKILL.md");
+      const fileMismatch = s.absPath !== expectedPath && s.absPath.toLowerCase() !== expectedPath.toLowerCase();
+      if (!isPriority && idx >= nameOnlyAfter && !fileMismatch) {
+        namesOnly.push(s.name);
+        idx += 1;
+        continue;
+      }
+      const short = maxDesc > 0 && flat.length > maxDesc ? `${flat.slice(0, maxDesc)}…` : flat;
+      const extras = [
+        fileMismatch ? `path=${s.absPath}` : "",
+        s.action ? `action: 「${s.action.label.replace(/\s*\n\s*/g, " ")}」→ custom_action_id=${s.action.id}` : "",
+        s.kbRoot ? `kbRoot: ${s.kbRoot}` : "",
+        s.paths && s.paths.length > 0 ? `paths: ${s.paths.join(", ")}` : "",
+      ].filter(Boolean);
+      lines.push(`- ${s.name}: ${short}${extras.length > 0 ? ` | ${extras.join(" | ")}` : ""}`);
+      idx += 1;
+    }
+    if (namesOnly.length > 0) {
+      lines.push(`- 其余（读 \`${rootDir}/<名>/SKILL.md\`）：${namesOnly.join("、")}`);
+    }
+  }
+  return lines.join("\n");
+};
+
 export const renderSkillsForPrompt = (skills: SkillEntry[]): string => {
   if (skills.length === 0) {
     return "（当前没有可用 skill。平台 skill 放在 Flowship `skills/<name>/SKILL.md`、自管 skill 在能力页管理；也可从 Cursor 导入为自管副本。）";
   }
+  // B4: 超过 20 个技能时自动切换按根前缀分组的紧凑索引，避免线性膨胀撑爆上下文
+  if (skills.length > 20) {
+    return renderSkillsGrouped(skills, { maxDescChars: 60, nameOnlyAfter: 40 });
+  }
   const lines: string[] = [
-    "相对路径解析：SKILL.md 正文里的 `templates/` `references/` `scripts/` 等相对路径都在该 skill `path` 所在目录下、用 `read` 读；`kbRoot` 只用来解析 `knowledge-base/…` 这类库内路径。",
+    "相对路径解析：skill 内 `templates/` `references/` `scripts/` 在其 `path` 所在目录下用 `read` 读；`kbRoot` 只解析 `knowledge-base/…`。",
     renderAppSkillsDirHint(),
     ...(skills.some((s) => s.action) ? [SKILL_ACTION_LEGEND] : []),
     "",
@@ -620,11 +681,9 @@ export const renderSkillsForPrompt = (skills: SkillEntry[]): string => {
     lines.push(`- **${s.name}**`);
     lines.push(`  desc: ${s.description.replace(/\n/g, " ")}`);
     lines.push(`  path: ${s.absPath}`);
-    // 挂成了推进 action 的 skill：标出 label 与 custom_action_id（说明见段首 SKILL_ACTION_LEGEND）
     if (s.action) {
       lines.push(renderSkillActionLine(s.action));
     }
-    // 知识库 skill 的库内根（解析规则见段首、这里不重复）
     if (s.kbRoot) {
       lines.push(`  kbRoot: ${s.kbRoot}`);
     }

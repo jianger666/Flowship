@@ -178,17 +178,18 @@ describe("Round 17 / Batch 18 fixes", () => {
   });
 
   describe("P3-1: resolveGitHostForPrompt excludes public hosts when unpinned", () => {
-    it("returns {} for public hosts when unpinned", () => {
+    it("returns status: unknown for public hosts when unpinned", () => {
       const gh = ["github", "com"].join(".");
       const ge = ["gitee", "com"].join(".");
-      expect(resolveGitHostForPrompt(gh)).toEqual({});
-      expect(resolveGitHostForPrompt(`${gh.toUpperCase()}:8443`)).toEqual({});
-      expect(resolveGitHostForPrompt(ge)).toEqual({});
+      expect(resolveGitHostForPrompt(gh)).toEqual({ status: "unknown" });
+      expect(resolveGitHostForPrompt(`${gh.toUpperCase()}:8443`)).toEqual({ status: "unknown" });
+      expect(resolveGitHostForPrompt(ge)).toEqual({ status: "unknown" });
     });
 
     it("returns normalized host for private GitLab host when unpinned", () => {
       const priv = ["gitlab", "corp", "local"].join(".");
       expect(resolveGitHostForPrompt(`${priv.toUpperCase()}:443`)).toEqual({
+        status: "unpinned",
         host: priv,
       });
     });

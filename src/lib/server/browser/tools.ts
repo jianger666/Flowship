@@ -566,13 +566,13 @@ const clipRedacted = (s: unknown, n = 500): string => clipEntry(redactSensitiveT
 
 // ----------------- 工具定义 -----------------
 
-const REF_SCHEMA = TBString({ description: "snapshot 里的 ref，如 e12" });
+const REF_SCHEMA = TBString({ description: "snapshot ref" });
 
 const navigateTool: FlowshipToolDef = {
   name: "browser_navigate",
   label: "浏览器·打开网页",
   description:
-    "在内置浏览器里打开网址，或后退 / 前进 / 刷新（用 action）。打开后用 browser_snapshot 查看页面；直达文件 URL 会弹保存框等用户选位置，要等选完才返回，超时先查 browser_downloads、勿重复打开。",
+    "在内置浏览器打开网址或 back/forward/reload；直达文件会弹保存框，超时先查 browser_downloads 勿重触。",
   parameters: TBObject({
     url: TBOptional(TBString()),
     action: TBOptional(TBEnum(["back", "forward", "reload"])),
@@ -679,22 +679,22 @@ const screenshotTool: FlowshipToolDef = {
   name: "browser_screenshot",
   label: "浏览器·截图",
   description:
-    "对当前页面（或某个 ref 元素）截图，返回图片；只在需要视觉判断（布局 / 图表 / 验证码是否出现）时用，日常操作用 browser_snapshot。默认 jpeg（体积小），可用 format / quality / max_width / scale / clip / omit_background 调整，annotate=true 会在图上标出视口内可交互元素的 ref 编号并附 legend（需先 browser_snapshot）。",
+    "截取页面（或 ref 元素）图片，仅视觉判断时用（日常用 snapshot）。annotate=true 标记视口内 ref。",
   parameters: TBObject({
     ref: TBOptional(REF_SCHEMA),
     full_page: TBOptional(TBBoolean()),
-    format: TBOptional(TBEnum(["png", "jpeg", "webp"], { description: "输出格式，默认 jpeg；annotate 不支持 webp" })),
-    quality: TBOptional(TBNumber({ description: "1–100，仅 jpeg / webp（默认 70）" })),
-    max_width: TBOptional(TBNumber({ description: "输出像素宽上限 100–4096（默认 1280；显式传 scale 时默认 4096）" })),
-    scale: TBOptional(TBNumber({ description: "缩放倍数 0.1–3" })),
+    format: TBOptional(TBEnum(["png", "jpeg", "webp"], { description: "默认 jpeg；annotate 禁 webp" })),
+    quality: TBOptional(TBNumber({ description: "1–100（默认 70）" })),
+    max_width: TBOptional(TBNumber({ description: "像素宽上限 100–4096" })),
+    scale: TBOptional(TBNumber({ description: "缩放 0.1–3" })),
     clip: TBOptional(
       TBObject(
         { x: TBNumber(), y: TBNumber(), width: TBNumber(), height: TBNumber() },
-        { description: "视口 CSS 像素的局部区域（原点在视口左上角，宽高 ≤8192）；与 full_page / ref / annotate 互斥" },
+        { description: "视口 CSS px 区域（与 full_page/ref/annotate 互斥）" },
       ),
     ),
-    omit_background: TBOptional(TBBoolean({ description: "透明背景，仅 png" })),
-    annotate: TBOptional(TBBoolean({ description: "画出 ref 编号（≤80 个，只含视口内元素）；不能与 full_page / ref / clip 同用" })),
+    omit_background: TBOptional(TBBoolean({ description: "透明背景（仅 png）" })),
+    annotate: TBOptional(TBBoolean({ description: "标 ref 编号（≤80，互斥 full_page/ref/clip）" })),
   }),
   handler: guarded(async (args, ctx) => {
     const ref = optRef(args, "ref");
@@ -740,7 +740,7 @@ const clickTool: FlowshipToolDef = {
   name: "browser_click",
   label: "浏览器·点击",
   description:
-    "点击 browser_snapshot 里的某个元素（ref），可选右键 / 中键 / 双击，modifiers 可带 Control / Meta / Shift / Alt（如 Meta 或 Control+点击链接 = 在新标签页打开）。点下载按钮 / 链接会弹保存框等用户选位置，要等选完才返回（超时已放宽）；仍超时先查 browser_downloads、勿重复点击（会再弹框或下出两份）。",
+    "点击元素（ref），可选右键/中键/双击与 modifiers；触发下载会弹保存框，超时先查 browser_downloads 勿重触。",
   parameters: TBObject({
     ref: REF_SCHEMA,
     button: TBOptional(TBEnum(["left", "right", "middle"])),
@@ -781,7 +781,7 @@ const hoverTool: FlowshipToolDef = {
 const typeTool: FlowshipToolDef = {
   name: "browser_type",
   label: "浏览器·输入文字",
-  description: "向输入框（ref）输入文字，默认先清空；submit=true 输入后按回车（提交触发下载会弹保存框等选位置，超时先查 browser_downloads、勿重复提交）。密码框也可以直接输入（口令用用户给你的，别猜）。",
+  description: "向输入框（ref）输入文字（默认清空，submit=true 按回车；密码框也可以直接输入，口令仅用用户提供的）。触发下载超时先查 browser_downloads 勿重触。",
   parameters: TBObject({
     ref: REF_SCHEMA,
     text: TBString(),
@@ -806,7 +806,7 @@ const typeTool: FlowshipToolDef = {
 const pressKeyTool: FlowshipToolDef = {
   name: "browser_press_key",
   label: "浏览器·按键",
-  description: "按键或组合键，如 Enter、Escape、Control+a、Meta+Enter；可指定先聚焦某个元素（ref）；Enter 激活下载链接 / 提交表单触发下载会弹保存框等选位置，超时先查 browser_downloads、勿重复按键。",
+  description: "按键或组合键（如 Enter/Escape/Control+a）；可选先聚焦 ref。触发下载超时先查 browser_downloads 勿重触。",
   parameters: TBObject({ key: TBString(), ref: TBOptional(REF_SCHEMA) }),
   handler: guarded(async (args, ctx) => {
     const key = reqStr(args, "key");
@@ -1146,29 +1146,29 @@ const networkTool: FlowshipToolDef = {
   name: "browser_network",
   label: "浏览器·网络请求",
   description:
-    "读取页面网络请求（默认最近 50 条，行首 #数字是请求 id），可按 filter / type（含 WebSocket、EventSource）/ status（404、4xx、failed）/ method / url_regex / failed_only / since_id 过滤；传 request_id 看单条详情（头 / 状态 / 发起者，WebSocket 与 SSE 条目给帧列表），加 include_body=true 读请求 / 响应体（需设置「允许 AI 读取网络响应内容」）。" +
-    "action=export_har 把网络记录导出成已脱敏的 HAR 文件（写到任务目录）。",
+    "查看网络请求列表（#id 可查详情，支持 filter/type/status/method/url_regex/failed_only/since_id）；request_id 看详情（include_body=true 含体，需开启「允许 AI 读取网络响应内容」）；action=export_har 导出脱敏 HAR。",
   parameters: TBObject({
     filter: TBOptional(TBEnum(["all", "failed", "xhr"])),
     limit: TBOptional(TBNumber()),
     clear: TBOptional(TBBoolean()),
-    request_id: TBOptional(TBNumber({ description: "列表里 # 后的请求 id" })),
-    include_body: TBOptional(TBBoolean({ description: "与 request_id 同用；文本类，各 ≤20000 字符" })),
-    frame_limit: TBOptional(TBNumber({ description: "与 request_id 同用、只对 WebSocket / SSE 条目：看最近几帧（1–200，默认 50）；帧内容需同时 include_body=true" })),
-    type: TBOptional(TBString({ description: "资源类型：XHR / Fetch / Document / Script / Stylesheet / Image / WebSocket / EventSource …；逗号分隔可多选，也认 ws / sse / js / css / img" })),
-    status: TBOptional(TBString({ description: "404（精确）| 4xx（一类）| failed（网络层失败：被拦截 / 连不上，没有响应；不含 4xx / 5xx）" })),
-    method: TBOptional(TBString({ description: "HTTP 方法，如 POST 或 POST,PUT" })),
-    url_regex: TBOptional(TBString({ description: "对（已脱敏的）URL 匹配的正则，≤100 字符、不区分大小写；不支持回溯引用 / 环视 / 嵌套量词" })),
-    failed_only: TBOptional(TBBoolean({ description: "只要失败的（含 4xx / 5xx 与网络层失败）" })),
-    since_id: TBOptional(TBNumber({ description: "只要 id 大于它的请求（增量轮询：用上次结果里提示的 since_id）" })),
+    request_id: TBOptional(TBNumber({ description: "列表 #id" })),
+    include_body: TBOptional(TBBoolean({ description: "含文本 body（整条详情合并 ≤20000 字符）" })),
+    frame_limit: TBOptional(TBNumber({ description: "WS/SSE 最近帧数（1–200）" })),
+    type: TBOptional(TBString({ description: "类型过滤（如 XHR/Fetch/ws/sse，逗号分隔）" })),
+    status: TBOptional(TBString({ description: "404 | 4xx | failed" })),
+    method: TBOptional(TBString({ description: "HTTP 方法（如 POST,PUT）" })),
+    url_regex: TBOptional(TBString({ description: "脱敏 URL 正则（≤100 字符）" })),
+    failed_only: TBOptional(TBBoolean({ description: "仅失败（4xx/5xx/网络失败）" })),
+    since_id: TBOptional(TBNumber({ description: "仅 id 大于此值" })),
     action: TBOptional(TBEnum(["list", "export_har"])),
-    include_bodies: TBOptional(TBBoolean({ description: "只对 export_har：是否带请求 / 响应体（默认带；受设置「允许 AI 读取网络响应内容」控制）" })),
+    include_bodies: TBOptional(TBBoolean({ description: "export_har 是否含 body（受开关控制）" })),
   }),
   handler: guarded(async (args, ctx) => {
     const filterArgs = parseNetworkFilterArgs(args);
     // E2·S3 B1：导出 HAR（工具数量克制：放在 browser_network 的 action 里）
     if (argEnum(args, "action", ["list", "export_har"] as const) === "export_har") {
       const bodies = argBool(args, "include_bodies");
+      if (bodies !== false && !getBrowserSettingsSync().networkBodyRead) return errorOut(NETWORK_BODY_DISABLED);
       const limit = Math.min(Math.max(Math.floor(argNum(args, "limit") ?? 500), 1), 500);
       return run<HarExportResult>(ctx, {
         op: "net_export",
@@ -1741,25 +1741,25 @@ const saveTool: FlowshipToolDef = {
   name: "browser_save",
   label: "浏览器·保存页面",
   description:
-    "把当前页面存成文件，放进本任务（本对话）自己的数据目录（路径由系统决定、不能指定；不写用户的「下载」目录，删除任务时一并清掉）：kind=pdf（可调 landscape / scale / page_ranges / paper_format / margins / print_background / header / footer）/ screenshot（png，full_page 默认整页）/ html。需要把页面留档或交给用户时用，回复里把结果里的完整路径告诉用户。",
+    "将当前页面留档至本任务数据目录（不写用户的「下载」目录；kind=pdf/screenshot/html，pdf 可调 landscape/scale/page_ranges/paper_format/margins/print_background；把返回的完整路径告诉用户）。",
   parameters: TBObject({
     kind: TBEnum(["pdf", "screenshot", "html"]),
-    full_page: TBOptional(TBBoolean({ description: "仅 screenshot：是否整页（缺省 true）" })),
-    name_hint: TBOptional(TBString({ description: "文件名提示（会被清洗，只留字母数字中文和 ._- 空格）" })),
+    full_page: TBOptional(TBBoolean({ description: "screenshot 整页（默认 true）" })),
+    name_hint: TBOptional(TBString({ description: "文件名提示" })),
     // ── E2·C5：仅 kind=pdf（主进程 pdf-options.mjs 是权威校验，这里只做形状检查）──
-    landscape: TBOptional(TBBoolean({ description: "仅 pdf：横向（缺省竖向）" })),
-    scale: TBOptional(TBNumber({ description: "仅 pdf：缩放 0.1–2（缺省 1）" })),
-    page_ranges: TBOptional(TBString({ description: "仅 pdf：页码范围，如 \"1-3,5\"（页码从 1 开始，缺省全部）" })),
-    paper_format: TBOptional(TBString({ description: "仅 pdf：纸张 letter / legal / tabloid / a0–a6（缺省沿用页面 CSS 的 @page，没有则 Letter）" })),
+    landscape: TBOptional(TBBoolean({ description: "pdf 横向" })),
+    scale: TBOptional(TBNumber({ description: "pdf 缩放 0.1–2" })),
+    page_ranges: TBOptional(TBString({ description: "pdf 页码如 \"1-3,5\"" })),
+    paper_format: TBOptional(TBString({ description: "pdf 纸张 letter/legal/tabloid/a0–a6" })),
     margins: TBOptional(TBObject({
       top: TBOptional(TBNumber()),
       right: TBOptional(TBNumber()),
       bottom: TBOptional(TBNumber()),
       left: TBOptional(TBNumber()),
-    }, { description: "仅 pdf：页边距，单位英寸，每边 0–3" })),
-    print_background: TBOptional(TBBoolean({ description: "仅 pdf：打印背景色 / 图（缺省 true）" })),
-    header: TBOptional(TBString({ description: "仅 pdf：页眉，纯文字，可含 <span class=\"title|url|date|pageNumber|totalPages\"></span> 占位；其它标签会被剥掉（≤ 2000 字符）" })),
-    footer: TBOptional(TBString({ description: "仅 pdf：页脚，规则同 header" })),
+    }, { description: "pdf 页边距（英寸 0–3）" })),
+    print_background: TBOptional(TBBoolean({ description: "pdf 背景（默认 true）" })),
+    header: TBOptional(TBString({ description: "pdf 页眉（≤2000 字符，支持 title/url/date/pageNumber/totalPages span）" })),
+    footer: TBOptional(TBString({ description: "pdf 页脚（同 header）" })),
   }),
   handler: guarded(async (args, ctx) => {
     const kind = argEnum(args, "kind", SAVE_KIND_VALUES);
@@ -2122,7 +2122,7 @@ const parseEmulateE2Args = (args: Record<string, unknown>, out: Record<string, u
 const emulateTool: FlowshipToolDef = {
   name: "browser_emulate",
   label: "浏览器·设备模拟",
-  description: `模拟设备 / 环境（作用于当前标签页，多次调用叠加，reset=true 清空），测响应式布局 / 暗色 / 弱网 / 无障碍 / 打印样式。device 预设：${EMULATE_DEVICES.join("、")}；disable_javascript 会让页面脚本全停，用完务必 reset。`,
+  description: `模拟设备/环境（叠加生效，reset=true 清空）。device 预设：${EMULATE_DEVICES.join("/")}；disable_javascript 用完必 reset。`,
   parameters: TBObject({
     reset: TBOptional(TBBoolean()),
     device: TBOptional(TBString()),

@@ -131,6 +131,12 @@ export const validateSubmitMr = async (
       error: `仓库 ${a.repoPath} 为只读仓、不允许提 MR`,
     };
   }
+  if ((task.nonGitRepoPaths ?? []).includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `目录 ${a.repoPath} 为非 git 目录、不允许提 MR`,
+    };
+  }
   // 2) action_id 必须是本 task 的 ship / dev / custom action（防把 MR 挂到错 action / 非提交阶段）
   //    ship = 提测（→测试分支）、dev = 联调提 PR（→dev 分支）、custom = 任意自定义 action（→target 不限、由 playbook 决定）、
   //    三者共用 submit_mr 同一通道（custom 对所有自定义 action 一视同仁、详见下方 target 校验）
@@ -215,6 +221,60 @@ export const validateSubmitMr = async (
   }
   // 5) project_path 必须 == server 从该仓真实 git remote 反解出的（防越权提到任意 project）
   //    derived 为 null 也拒绝——读不到 remote 时放行 = 闸门可被绕过（审查发现）
+  const derived = await deriveProjectPathFromRepo(a.repoPath);
+  if (!derived) {
+    return {
+      ok: false,
+      error: `读不到该仓 remote、无法核对 project_path、拒绝（${a.repoPath}）`,
+    };
+  }
+  if (a.projectPath !== derived) {
+    return {
+      ok: false,
+      error: `project_path「${a.projectPath}」跟该仓真实 remote 反解「${derived}」不一致、拒绝（防越权提到其它 GitLab project）`,
+    };
+  }
+  return { ok: true };
+};
+
+/**
+ * A8: Chat 模式专用的 submit_mr 授权校验（不要求 running action_id，但保留全部仓范围、只读仓、
+ * 源分支非保护分支、远端 project_path 一致性硬校验，fail-closed）。
+ */
+export const validateChatSubmitMr = async (
+  task: Task,
+  a: Extract<ChatTaskAction, { kind: "submit_mr" }>,
+): Promise<{ ok: true } | { ok: false; error: string }> => {
+  if (!task.repoPaths.includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `repo_path ${a.repoPath} 不属于本对话（合法仓：${task.repoPaths.join(", ") || "无"}）`,
+    };
+  }
+  if ((task.readonlyRepoPaths ?? []).includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `仓库 ${a.repoPath} 为只读仓、不允许提 MR`,
+    };
+  }
+  if ((task.nonGitRepoPaths ?? []).includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `目录 ${a.repoPath} 为非 git 目录、不允许提 MR`,
+    };
+  }
+  if (!a.sourceBranch.trim() || !a.targetBranch.trim() || a.sourceBranch === a.targetBranch) {
+    return {
+      ok: false,
+      error: `source_branch / target_branch 非法或相同：「${a.sourceBranch}」→「${a.targetBranch}」`,
+    };
+  }
+  if (isProtectedSourceBranch(a.sourceBranch)) {
+    return {
+      ok: false,
+      error: `source_branch 不能是保护分支「${a.sourceBranch}」（禁止从 master/main/develop/release/* /test/dev 等开 MR）`,
+    };
+  }
   const derived = await deriveProjectPathFromRepo(a.repoPath);
   if (!derived) {
     return {

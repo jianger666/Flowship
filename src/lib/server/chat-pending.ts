@@ -755,6 +755,8 @@ export type AgentMessage = {
   // 以为该收摊了、半路放下手上的活；所以换成「答完 / 调整完，接着把当前阶段做完、照常交卷」的脚注。
   // 不与 scheduled / ackContext / 群非属主三类同时出现（注入链只在属主自己的、action 运行中的消息上置位）。
   midRun?: boolean;
+  /** A5：本轮已开启「答完保持连接」时置 true，避免脚注再追加矛盾的「自然结束本轮回复」 */
+  keepAliveActive?: boolean;
   // user_message：这条是需求群里**非属主**发来的、**且提示词开关开着**——脚注换成「只答疑」约束段
   //（见 group-non-owner-prompt）。取代而不是追加默认脚注：默认脚注里「修改要求才动手改」与约束互相打架，
   // 且约束必须是整条消息的最后一段。开关关 / 属主消息都不传。
@@ -910,18 +912,17 @@ export const buildAgentMessage = (msg: AgentMessage): string => {
         "（这是系统按你之前设的定时自动触发的消息、**不是用户的插话**：不要走「纯疑问 / 修改要求」的二分类、也不要当成用户在改需求。按上面你自己留的话做；不要调 submit_work / submit_mr 推进任务链——进度停在原地。处理完自然结束本轮回复。）",
       );
     } else if (msg.ackContext) {
-      // 提测 / 联调：多一段「重新交卷 ≠ 再对外做一遍」；其它动作类型为空串
       const externalNote = buildExternalEffectNote(msg.ackContext.actionType);
-      // 「〈产出审阅中〉」字面量必须保留——_super.md 的 [USER_MESSAGE] 统一处理 + 各 action 的 [USER_MESSAGE] 条款都按这个词识别「要不要先交卷」
-      //（审计揪过：文案与 prompt 字面对不上、agent 可能漏交卷）
+      const endClause = msg.keepAliveActive ? "，再按本轮保活指令挂住" : "，然后结束回复";
       lines.push(
-        `〈产出审阅中〉你有一份产出正在等用户审阅（action_id=${msg.ackContext.actionId}${msg.ackContext.artifactPath ? `、artifact=${msg.ackContext.artifactPath}` : ""}）。先判断这条消息的性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改意见**才动 artifact / 代码（明确的小改动直接改，其余先 ask_user 复述确认）。无论问还是改：做完该做的（问类查清、改类改完）后，先调 submit_work（同 action_id）重新交卷，拿到 \`[SUBMITTED]\` 后再把答案 / 改动说明说给用户，然后结束回复。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${externalNote ? `\n${externalNote}` : ""}`,
+        `〈产出审阅中〉你有一份产出正在等用户审阅（action_id=${msg.ackContext.actionId}${msg.ackContext.artifactPath ? `、artifact=${msg.ackContext.artifactPath}` : ""}）。先判断这条消息的性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改意见**才动 artifact / 代码（明确的小改动直接改，其余先 ask_user 复述确认）。无论问还是改：做完该做的（问类查清、改类改完）后，先调 submit_work（同 action_id）重新交卷，拿到 \`[SUBMITTED]\` 后再把答案 / 改动说明说给用户${endClause}。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${externalNote ? `\n${externalNote}` : ""}`,
       );
     } else if (msg.midRun) {
       lines.push(MID_RUN_USER_MESSAGE_FOOTNOTE);
     } else {
+      const endClause = msg.keepAliveActive ? "处理完按本轮保活指令挂住。" : "处理完自然结束本轮回复。";
       lines.push(
-        "（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（明确的小改动直接改并说明改了什么，其余先向用户复述确认）。不要调 submit_work / submit_mr 推进任务链——进度停在原地、等用户自己推进（用户点名要跑某个 action 才用 advance_next 登记）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。处理完自然结束本轮回复。）",
+        `（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（明确的小改动直接改并说明改了什么，其余先向用户复述确认）。不要调 submit_work / submit_mr 推进任务链——用户点名要跑某个 action 或你判断大改动需要正式走一步时用 advance_next 登记（对外动作须用户明说）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${endClause}）`,
       );
       if (msg.groupBotEtiquette) {
         lines.push(

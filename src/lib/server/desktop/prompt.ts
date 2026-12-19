@@ -10,6 +10,7 @@
  */
 
 import { isDesktopBridgeAvailable } from "../browser/bridge";
+import { readSettingsSnapshot } from "../settings-fs";
 
 /** 这一节的正文（不含可用性判断；单测直接断言它） */
 export const DESKTOP_PROMPT_SECTION = [
@@ -28,5 +29,10 @@ export const DESKTOP_PROMPT_SECTION = [
   "- 收尾：**事情做完（或不再需要操作电脑）马上调用 desktop_end_session**：撤遮罩，并把自动解锁的电脑立刻锁回去（后台模式则只是结束后台操作）。你不收尾的话，3 分钟没动作 / 超过 15 分钟也会自动结束，但在那之前自动解锁的电脑会一直开着。",
 ].join("\n");
 
-/** 按可用性返回这一节；不可用返回空串（调用方拼接时跳过） */
-export const desktopPromptSection = (): string => (isDesktopBridgeAvailable() ? DESKTOP_PROMPT_SECTION : "");
+/** 按可用性（bridge 可用且设置页未显式关闭）返回这一节；不可用返回空串 */
+export const desktopPromptSection = (): string => {
+  const snap = readSettingsSnapshot();
+  return isDesktopBridgeAvailable() && (!snap || snap.computerUse !== false)
+    ? DESKTOP_PROMPT_SECTION
+    : "";
+};

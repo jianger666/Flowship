@@ -38,6 +38,15 @@ export interface OneShotMemory {
   cwd: string;
   /** 上一轮告诉过它的需求群 chat_id（没绑 = null）：变了要在这一轮补一句 */
   boundChatId: string | null;
+  /** 上一轮送达时的运行来源：scheduled ↔ normal 切换必须重发对应边界（A9） */
+  scheduled?: boolean;
+  /** 上一轮送达时的自定义 action 清单签名 */
+  customActionRosterSig?: string;
+  /** 上一轮送达时的上下文文档签名 */
+  contextDocsSig?: string;
+  /** 上一轮送达时已注入哪些能力安全边界 */
+  hasBrowser?: boolean;
+  hasDesktop?: boolean;
   /** 已经接力了几轮（首轮 = 1） */
   turns: number;
   savedAt: number;

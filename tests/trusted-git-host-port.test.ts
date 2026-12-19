@@ -329,6 +329,7 @@ describe("C · 提示词 / 非法端口", () => {
   it("origin 同主机不同端口 → 视作被篡改：展示可信 host（带端口），并带 untrustedOriginHost", () => {
     pinTrustedGitHostIfAbsent("gitlab.corp.com", "settings");
     expect(resolveGitHostForPrompt("gitlab.corp.com:8443")).toEqual({
+      status: "pin-mismatch",
       host: "gitlab.corp.com",
       untrustedOriginHost: "gitlab.corp.com:8443",
     });

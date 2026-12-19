@@ -675,10 +675,24 @@ export const formatRepoSectionForPrompt = (
   const hasGit = originals.some((_, i) => !isNonGitAt(i));
   // 混合：不能再用「公共父下挂 N 个 git 子目录」模板（父会漂到 $HOME）
   const mixed = repoPaths.length > 1 && hasNonGit && hasGit;
+  // 全部是非 git 目录（单/多目录都别误写成 git 仓库）
+  const allNonGit = hasNonGit && !hasGit;
   const cwd = opts?.agentCwd ?? getEffectiveCwd(repoPaths);
 
   if (repoPaths.length === 1) {
-    return `仓库根目录（agent cwd）：\`${cwd}\``;
+    return allNonGit
+      ? `非 git 目录（agent cwd，无分支 / 无 git）：\`${cwd}\``
+      : `仓库根目录（agent cwd）：\`${cwd}\``;
+  }
+
+  if (allNonGit) {
+    const shortNames = getRepoShortNames(repoPaths, cwd);
+    return [
+      `**agent cwd**：\`${cwd}\``,
+      "",
+      `**绑定 ${repoPaths.length} 个非 git 目录**（无分支 / 无 git，不要在这些目录里跑 git 分支命令）：`,
+      ...repoPaths.map((p, i) => `  - \`${shortNames[i]}\` → \`${p}\``),
+    ].join("\n");
   }
 
   if (mixed) {

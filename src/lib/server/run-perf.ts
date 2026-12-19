@@ -53,6 +53,7 @@ import {
 import { recordTurnUsage } from "./task-fs";
 import { publish } from "./task-stream";
 import { appendTimingLog } from "./timing-log";
+import { resolveToolResultStatus } from "./tool-result-persist";
 import { normalizeTurnUsage } from "@/lib/token-usage";
 
 export type RunPerfCtx = {
@@ -120,11 +121,9 @@ const toolStatus = (toolCall: ToolCallLike): "success" | "error" | "unknown" => 
   const status = toolCall.result?.status;
   if (status === "error") return "error";
   if (status === "success") {
-    // MCP 协议层 success 但业务 isError=true，按 error 记（仍不碰 content）
-    if (toolCall.type === "mcp" && toolCall.result?.value?.isError === true) {
-      return "error";
-    }
-    return "success";
+    const name = normalizeToolName(toolCall);
+    const resolved = resolveToolResultStatus(status, name, toolCall.result);
+    return resolved === "interrupted" ? "unknown" : resolved;
   }
   return "unknown";
 };

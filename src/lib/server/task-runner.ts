@@ -250,14 +250,35 @@ import {
   annotateSkillsWithActions,
   buildGitlabAccessDirective,
   buildLarkCliAuthMissingRule,
-  buildNextActionDirective,
+  buildNextActionBody,
   buildResumeActionInstruction,
   buildSuperPromptWithBudget,
   buildTaskUpdateHint,
   captureTaskFieldsSnapshot,
+  findProjectRulesFile,
+  formatProjectRulesSection,
   loadActionPrompt,
   renderCustomActionRosterLine,
+  renderReadonlyRepoDirective,
+  renderScriptRepoDirective,
+  selectProjectRulesFiles,
+  type ResumeActionWakeReason,
 } from "./task-prompts";
+import {
+  BROWSER_SAFETY_SECTION,
+  DESKTOP_SAFETY_SECTION,
+  normalizeGitlabAccessState,
+  shortStableHash,
+  type BackendContextKind,
+} from "./prompts/context-blocks";
+import { formatRepoSectionForPrompt } from "@/lib/path-utils";
+import { isBrowserBridgeAvailable, isDesktopBridgeAvailable } from "./browser/bridge";
+import {
+  contextDocsSignature,
+  formatDeliveredContextDocsSig,
+  matchesDeliveredContextDocsSig,
+} from "@/lib/context-docs-signature";
+import { renderContextDocsSection } from "./context-docs-prompt";
 import {
   applyPromptBudget,
   PROMPT_BUDGET_BYTES,
@@ -1392,26 +1413,24 @@ const advanceTaskCore = async (
     // V0.6.6 热更：agent 会话期间用户可能在详情页改了 role / title / feishuStoryUrl
     // diff 启动快照、有变才拼一段 [TASK_UPDATED] 注入；注入后把快照推进到当前值、避免下次重复告知同一变更
     //（resume 场景没有旧快照可 diff、跳过 hint——resume 后的快照即当前值）
+    // A4: 计算差量但不提前推进快照；只有 sendResult === "sent" 才提交，防止发送失败吞掉变更。
+    const nextSnapshot = captureTaskFieldsSnapshot(taskAfterAppend);
     const taskUpdateHint = existingSession
       ? buildTaskUpdateHint(taskAfterAppend, existingSession.startSnapshot)
       : undefined;
-    if (existingSession) {
-      existingSession.startSnapshot = captureTaskFieldsSnapshot(taskAfterAppend);
-    }
     // V0.6.27：续接载荷附本 action 的完整 playbook——super prompt 只注入了启动时那个
     // action 的指令、续接的新 action（哪怕同类型）以载荷这份为准
     const actionPlaybook = await loadActionPrompt(action, taskAfterAppend);
     await abortIfTaskOpStale(task.id, opGen);
+    // B1: buildAgentMessage 作为唯一信封（负责 [NEXT_ACTION] 头与附件块），内层只传正文
     const sendResult = await sendToTaskSession(
       taskAfterAppend,
       buildAgentMessage({
         kind: "next_action",
-        text: buildNextActionDirective({
+        text: buildNextActionBody({
           action,
           userInstruction,
           skillDirective,
-          attachedImagePaths,
-          attachedFilePaths,
           branchCheckoutHint,
           taskUpdateHint,
           actionPlaybook,
@@ -1427,6 +1446,9 @@ const advanceTaskCore = async (
     );
     // stale ≠ 无会话——绝不能降级 force-new（会再起一个 agent 覆盖后继）
     if (sendResult === "sent") {
+      if (existingSession) {
+        existingSession.startSnapshot = nextSnapshot;
+      }
       // 续接 run 的共享写由 consume 的 observer handle 门控；
       // owner 号立即释放——不许挂着违反 I4（owner 要么属活 op、要么 null）。
       releaseTaskOpIf(opHandle);
@@ -1528,6 +1550,8 @@ export interface ResumeCurrentActionInput {
    * 不能被降成 desktop（第十五轮评审 P3-2）。
    */
   foreignContentScope?: NonOwnerTurnScope;
+  /** A3：写入 running 前锁定的唤醒原因（review / interrupted / rotate） */
+  wakeReason?: ResumeActionWakeReason;
 }
 
 export const resumeCurrentActionWithMessage = async (
@@ -1769,6 +1793,10 @@ const resumeCurrentActionCore = async (
       input.userMessage,
       input.imagePaths,
       input.attachmentPaths,
+      {
+        wakeReason: input.wakeReason ?? (action.status === "awaiting_ack" ? "review" : "interrupted"),
+        omitNoKeepAliveLine: true,
+      },
     ),
     branchCheckoutHint,
     apiKey: input.apiKey,
@@ -2035,6 +2063,8 @@ interface StartAgentInput {
   foreignContentTurn?: boolean;
   /** 配合 {@link foreignContentTurn}：登记的标记范围，缺省 `desktop`（压缩续接会原样沿用旧标记的范围，见 ResumeCurrentActionInput.foreignContentScope） */
   foreignContentScope?: NonOwnerTurnScope;
+  /** A3：写入 running 前锁定的唤醒原因（review / interrupted / rotate） */
+  wakeReason?: ResumeActionWakeReason;
 }
 
 // ----------------- V0.11.1：会话桥工厂（handler + notifier、create / resume 共用） -----------------
@@ -2894,6 +2924,12 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
           .then(annotateSkillsWithActions);
         const identityPromise = resolveUserIdentityForPrompt();
         identityPromise.catch(() => {});
+        const companyEnvPromise = import("./company-env-fs")
+          .then((m) => m.loadCompanyEnvBriefSection())
+          .catch((err) => {
+            console.warn("[task-runner] loadCompanyEnvBriefSection failed", err);
+            return "";
+          });
 
         // create→send 受理段进 per-task 串行链（与 one-shot / follow-up send 互斥）。
         // stream 消费（consumeSessionRun）留链外——否则 follow-up send 全排到整轮 run 结束。
@@ -3109,17 +3145,21 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
             // settings 配了 gitToken 才注入「GitLab 访问」段（token 走环境变量，agent 不读 config.json）。
             // host 展示可信 host：origin 被篡改成别的地址时，别让提示词教 agent 把 token 发过去。
             const gitTrust = resolveGitHostForPrompt(effectiveGitHost);
+            const gitlabState = normalizeGitlabAccessState(gitTrust);
             // 判定用回落后的 sessionGitToken：入口没带（飞书群推进）但设置页配了，env 已同步、该段也该注入
             const gitlabAccessSection =
               sessionGitToken && sessionGitToken.trim().length > 0
                 ? buildGitlabAccessDirective(gitTrust.host, dataRoot(), {
+                    status: gitTrust.status,
                     untrustedOriginHost: gitTrust.untrustedOriginHost,
                   })
                 : "";
-            const { loadCompanyEnvBriefSection } = await import(
-              "./company-env-fs"
-            );
-            const companyEnvBriefSection = await loadCompanyEnvBriefSection();
+            const companyEnvBriefSection = await companyEnvPromise;
+            const taskBackendKind: BackendContextKind = isCursorProvider(createdProviderId)
+              ? "cursor"
+              : isAntigravityProvider(createdProviderId)
+                ? "antigravity"
+                : "pi";
             const superPromptBuilt = await buildSuperPromptWithBudget(
               task,
               skills,
@@ -3140,8 +3180,9 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
               buildLarkCliAuthMissingRule(),
               companyEnvBriefSection,
               undefined, // budget：用默认
-              // 「账号级 User Rules 忽略声明」只有 Cursor 后端带；「项目规则（必读）」Cursor 全列、pi / 自定义后端只补 resource-loader 够不着的（多仓）——见 buildSuperPromptWithBudget
+              // 「账号级 User Rules 忽略声明」只有 Cursor 后端带；「项目规则（必读）」Cursor 与 Antigravity 全列、pi 只补够不着的（多仓）
               isCursorProvider(createdProviderId),
+              { backendKind: taskBackendKind, gitlabState },
             );
             const superPrompt = superPromptBuilt.prompt;
             await failpoint("start.afterPrompt");
@@ -5621,6 +5662,8 @@ export const deliverTaskQuestion = async (
   },
   /** 调用方已在更早处守过分支（见 guardTaskBranchForUserTurn）、这里别再守一遍 */
   skipBranchGuard?: boolean,
+  /** P1-6: 调用方显式传入保活态，不再嗅探正文子串 */
+  keepAliveActive?: boolean,
 ): Promise<SendTaskSessionResult> =>
   sendToTaskSession(
     task,
@@ -5631,6 +5674,7 @@ export const deliverTaskQuestion = async (
       attachmentPaths,
       ackContext,
       scheduled,
+      keepAliveActive: keepAliveActive === true,
       ...(groupNonOwner?.markerOnly
         ? {} // 只打标记、不动提示词（见参数说明）
         : groupNonOwner?.guard
@@ -5719,6 +5763,8 @@ export const startOneShotQuestion = (
    * （scope=desktop）——desktop_* / 写所有者备注 / 新建定时 / 自动推进恒拒（见 non-owner-turn-guard）。
    */
   foreignContent?: boolean,
+  /** P1-6: 调用方显式传入保活态，不再嗅探正文子串 */
+  keepAliveActive?: boolean,
 ): void => {
   const prevRunStatus = task.runStatus === "running" ? "idle" : task.runStatus;
   // 同步捕获（路由可提前传入）；V2：纳入 startingTasks
@@ -5738,8 +5784,24 @@ export const startOneShotQuestion = (
       clean: boolean;
       turnsBefore: number;
       boundChatId: string | null;
+      scheduled: boolean;
+      customActionRosterSig: string;
+      contextDocsSig: string;
+      hasBrowser: boolean;
+      hasDesktop: boolean;
       want: { providerId: string; modelKey: string; cwd: string } | null;
-    } = { sent: false, clean: false, turnsBefore: 0, boundChatId: null, want: null };
+    } = {
+      sent: false,
+      clean: false,
+      turnsBefore: 0,
+      boundChatId: null,
+      scheduled: false,
+      customActionRosterSig: "",
+      contextDocsSig: "",
+      hasBrowser: false,
+      hasDesktop: false,
+      want: null,
+    };
     // instanceId 在受理段分配，catch/consume 共用——
     // 绝不再从全局 runningTasks 读（表已被 B 换掉时会误拿 B 的号）
     let oneshotInstanceId: number | undefined;
@@ -6006,17 +6068,56 @@ export const startOneShotQuestion = (
             abortStaleQuietly();
             return null;
           }
+          const workPaths = getTaskWorkRepoPaths(task);
+          const repoSummary = formatRepoSectionForPrompt(workPaths, {
+            agentCwd: effectiveCwd,
+            nonGitRepoPaths: task.nonGitRepoPaths,
+            originalRepoPaths: task.repoPaths,
+          });
+          const readonlySet = new Set(task.readonlyRepoPaths ?? []);
+          const scriptSet = new Set(task.scriptRepoPaths ?? []);
+          const nonGitSet = new Set(task.nonGitRepoPaths ?? []);
+          const roleRows = task.repoPaths.flatMap((p, idx) => {
+            const tags: string[] = [];
+            if (nonGitSet.has(p)) tags.push("非 git 目录");
+            if (readonlySet.has(p)) tags.push("🔒 只读");
+            if (scriptSet.has(p)) tags.push("📜 脚本仓");
+            return tags.length > 0 ? [`  - \`${workPaths[idx] ?? p}\`：${tags.join("、")}`] : [];
+          });
+          const oneshotBackendKind: BackendContextKind = isCursorProvider(oneshotProviderId)
+            ? "cursor"
+            : isAntigravityProvider(oneshotProviderId)
+              ? "antigravity"
+              : "pi";
+          const foundProjectRules = workPaths
+            .map((p) => findProjectRulesFile(p))
+            .filter((f): f is string => f !== null);
+          const oneshotProjectRules = formatProjectRulesSection(
+            selectProjectRulesFiles(foundProjectRules, effectiveCwd, oneshotBackendKind === "cursor", oneshotBackendKind),
+          );
+          const readonlyDirLine = renderReadonlyRepoDirective(task);
+          const scriptDirLine = renderScriptRepoDirective(task);
           const backgroundLines = [
             "# 任务背景（按需 read / grep、先查再答）",
             `- 任务 ID（调 ask_user / set_owner_note 等 Flowship 工具要传的 task_id）：${task.id}`,
             `- 任务事件日志（完整历史）：${getEventsLogPath(task.id)}`,
             `- 产出文档目录（方案 / 实现 / 复核等 artifact）：${getActionsDir(task.id)}`,
-            `- 工作目录：${effectiveCwd}`,
+            `- ${repoSummary}`,
+            ...(task.repoPaths.length === 0
+              ? ["- ⚠️ 当前未绑定工作目录、cwd 是用户主目录——写文件/执行有副作用命令前必须先向用户确认。"]
+              : []),
+            ...(roleRows.length > 0 ? ["- 目录角色映射：", ...roleRows] : []),
+            ...(readonlyDirLine ? [`- ${readonlyDirLine}`] : []),
+            ...(scriptDirLine ? [`- ${scriptDirLine}`] : []),
           ];
-          // 答疑链路也有群能力（用户拍板：输入条喊一声就能往需求群@人）：
-          // one-shot 挂 ask_user / schedule / wait / advance_next / preview / set_owner_note（见 one-shot-tools 的清单），
-          // share_to_group 没挂，发群只走 shell lark-cli。
-          // 这里只读取已绑群号（绝不建群），让模型知道往哪发、怎么发真@、卡住怎么问。
+          const hasBrowserTools = isBrowserBridgeAvailable();
+          const hasDesktopTools = isDesktopBridgeAvailable();
+          const capabilitySafetyLines = [
+            ...(hasBrowserTools ? [BROWSER_SAFETY_SECTION] : []),
+            ...(hasDesktopTools ? [DESKTOP_SAFETY_SECTION] : []),
+          ];
+          const oneshotDocsSection = renderContextDocsSection(task);
+          const currentDocsSig = contextDocsSignature(task.contextDocs);
           let boundChatId: string | null = null;
           try {
             const { getBoundGroupChatId } = await import("./feishu-group");
@@ -6024,50 +6125,51 @@ export const startOneShotQuestion = (
           } catch {
             boundChatId = null;
           }
+          // A9: 代码问答不展开整段发群操作教程（仅保留极简群号提示 + 关键安全红线）
+          const mentionsGroup = /群|@|飞书|通知|提醒|发消息|回复/i.test(questionText);
           const groupLines = [
             "# 本任务的需求群（发群@人走这里，不要说没入口）",
             boundChatId
               ? `- 已绑需求群 chat_id：${boundChatId}`
               : "- 还没绑需求群：不要编 chat_id，直接告诉用户点顶栏「需求群」建/进群，建好再发",
-            ...(boundChatId
+            ...(boundChatId && mentionsGroup
               ? [
                   "- 要@人必须发真@：先用 `lark-cli im +chat-members-list --chat-id " + boundChatId + " --page-all` 查 open_id（先默认身份，报缺 scope 再加 `--as user` 试一次），拿到 ou_xxx 后用 `lark-cli im +messages-send --chat-id " + boundChatId + " --text '... <at user_id=\"ou_xxx\">名字</at> ...'` 发 text 消息。分享卡片的 at 只认真人、@机器人不会亮，@机器人一律走这条 text 链路",
                   LARK_CLI_GROUP_SCOPE_QRCODE_BULLET,
-                  "- 回复顺序（先快后慢）：①零权限兜底放最前（直接给 ou_xxx，群成员详情里能看到，拿到就直接发，不用等审批）；②用户登录授权（免审，完成后回来告诉我，我再跑 --device-code 收尾，同一轮不要提前收尾）；③后台开 scope 放最后。更不许发纯文本名字凑合（对方收不到提醒等于没问）。用户说开了/给了再重跑",
+                  "- 回复顺序（先快后慢）：①零权限兜底放最前（直接给 ou_xxx）；②用户登录授权（免审，完成后再跑 --device-code 收尾）；③后台开 scope 放最后。禁发纯文本名字假 @。",
                 ]
-              : []),
+              : boundChatId
+                ? ["- 需在群里 @ 人时先用 `lark-cli im +chat-members-list` 查 open_id，再发 `<at user_id=\"ou_xxx\">` 真 @ 文本（缺权限时给出链接/二维码，禁纯文本假 @）。"]
+                : []),
           ];
-          // 属主在需求群里 @ 机器人时，「这是所有者说的 + 回复会发到该群」由 group-route 经 agentContext 拼在 questionText 后面，
-          // 随 buildAgentMessage 自然带到这里——不在提示词里常驻一段「群消息怎么读」（见 group-non-owner-prompt 的 OWNER_GROUP_NOTE）。
+          const keepAliveOnFlag = keepAliveActive === true;
           const askedText = buildAgentMessage({
             kind: "user_message",
             text: questionText,
             imagePaths,
             attachmentPaths,
             scheduled,
+            keepAliveActive: keepAliveOnFlag,
           });
-          // V0.13.x 放开「只读答疑」（用户拍板「纯答疑限制太死」）——疑问就答、
-          // 要改就改，只是不推进任务链（本 agent 没有 action 上下文）。
           const sectionTitle = scheduled ? "# 定时触发的消息" : "# 用户的话";
-          // 当前可推进的自定义 action 清单（每轮现读；空 / 读不出来 = 整行不加，定时轮没挂 advance_next 也不读）：
-          // 点名要跑哪个时 custom_action_id 直接抄括号里的 id，不用再去翻 skills 目录猜
           const customActionRosterLine = scheduled ? "" : await renderCustomActionRosterLine();
-          // 定时版没有「疑问 / 小改动」二分类，并明说这条通道没有 schedule 工具（见该常量注释）
+          const currentRosterSig = shortStableHash(customActionRosterLine);
+          // A5 / A9: 统一、无矛盾的独立答疑边界；keepAlive 开启时不再写「自然结束回复」
+          const endRule = keepAliveOnFlag
+            ? "- 不要提交 commit / 提 MR；回答后按本轮「答完保持连接」指令挂住。"
+            : "- 不要提交 commit / 提 MR；处理完自然结束回复。";
           const boundaryLines: readonly string[] = scheduled
             ? SCHEDULE_ONE_SHOT_BOUNDARY_LINES
             : [
-                "- 是疑问 → 直接回答；是小改动要求 → 直接改（改完说明改了什么）",
-                "- 用户要方案 / 要做的是大改动（整段功能 / 跨多文件重构）→ 主导权在你：你判断该正式走一步了，就调 `advance_next` 登记（plan 出方案 / build 实现 / review 复核），本轮说完收尾后系统代用户推进；拿不准、或想先跟用户对齐范围，就在回复里问。用户随时也能自己点「推进」。别在本轮里硬扛大改动",
-                "- `advance_next` 的规矩：你判断用户有这个意思才登记；提测（ship）/ 联调推送（dev）/ 往群里发消息这类对外动作，用户明说才登记，你自己觉得该做就先问；登记 ≠ 现在去做，登记后正常收尾",
-                "- 用户点名要跑某个 action（「上线审查一下」「提测」「复核一下」；自定义 action = skills 目录里带 `.flowship-action.json` 的 skill，json 里的 `label` 就是名字）→ 不在这里替它干活：这条消息本身在让你做就直接 `advance_next` 登记（`instruction` 把链接 / 要求原样带上；自定义的 `custom_action_id` 填 label 或 skill 名即可）。疑问 / 否定 / 顺嘴提到不算点名",
+                "- 是疑问 → 直接回答；是小改动要求 → 直接改（纯疑问 / 否定 / 致谢只读不改；修改要求就直接动手，模糊且影响范围才用 `ask_user` 问清楚）。",
+                "- **用户点名要跑某个 action（「上线审查一下」 / 提测 / 联调等）或要做大改动** → 主导权在你：你判断该正式走一步了，就调 `advance_next` 登记（`instruction` 写全要点，自定义 `custom_action_id` 填 label 或 skill 名即可），用户随时也能自己点「推进」。提测（ship）/ 联调推送（dev）/ 往群里发消息这类对外动作，用户明说才登记，否则先问。",
                 ...(customActionRosterLine ? [customActionRosterLine] : []),
-                "- 这个任务当前没有进行中的 action：交卷（submit_work）/ 提 MR（submit_mr）这类工具这里没有。但遇到不确定、要用户选方案 / 补信息时，用 `ask_user` 弹答题卡（task_id 填上方任务 ID；一次打包问完，每项带 options 让用户点选或直接回文字；别只在正文里列 A/B 让用户打字回）——返回 [ASK_SUBMITTED] 后按文案用前台 shell 挂 curl 等答案，拿到答案在同一轮继续。定时（schedule）、等待（wait）、推进（advance_next）、项目预览（preview，起 dev server 看页面效果；起服务只能走它、别用 shell 自己起）、所有者备注（set_owner_note）可以用",
-                "- 不要提交 commit / 提 MR、处理完自然结束回复",
+                "- 本任务无进行中 action：交卷（submit_work）/ 提 MR（submit_mr）这类工具这里没有。可用 `ask_user`（弹答题卡）、`schedule`、`wait`、`advance_next`、项目预览（preview，禁 shell 自启 dev server）、`set_owner_note`（参数以 schema 为准）。",
+                endRule,
               ];
-          // 首轮 / 接不回新起的：走统一 prompt-budget 预算裁剪，防长对话/超长输入撑爆上下文
           const introLine = scheduled
             ? `你在任务「${task.title}」里工作。下面是系统按会话里设过的定时自动触发的一条消息（不是用户刚说的话）：按其中你当时留的话处理，不要当成用户在提问或改需求。`
-            : `你在任务「${task.title}」里工作。用户在任务页说了句话、按内容处理：疑问就答、修改要求就直接动手；要「之后再做 / 定期看」的事，用 schedule 工具设定时。`;
+            : `你在任务「${task.title}」里工作。用户在任务页说了句话、按内容处理（需要之后再查可用 schedule 工具设定时）。`;
           const mkSec = (
             name: string,
             tier: PromptSection["tier"],
@@ -6083,6 +6185,13 @@ export const startOneShotQuestion = (
           const fullSections: PromptSection[] = [
             mkSec("intro", 0, introLine),
             mkSec("background", 0, backgroundLines.join("\n")),
+            ...(oneshotProjectRules ? [mkSec("projectRules", 0, oneshotProjectRules)] : []),
+            ...(capabilitySafetyLines.length > 0
+              ? [mkSec("capabilitySafety", 1, capabilitySafetyLines.join("\n\n"))]
+              : []),
+            ...(oneshotDocsSection
+              ? [mkSec("contextDocs", 3, oneshotDocsSection, "（上下文文档因 prompt 预算精简，按 task 元信息读取）")]
+              : []),
             mkSec(
               "groupLines",
               2,
@@ -6093,6 +6202,9 @@ export const startOneShotQuestion = (
             mkSec("boundary", 0, ["# 边界", ...boundaryLines].join("\n")),
           ];
           const fullBudget = applyPromptBudget(fullSections, PROMPT_BUDGET_BYTES);
+          const fullDocsDelivered =
+            !fullBudget.dropped.some((d) => d.name === "contextDocs") &&
+            !fullBudget.compressed.includes("contextDocs");
           if (fullBudget.dropped.length > 0 || fullBudget.overBudget) {
             console.warn(
               `[task-runner] startOneShotQuestion 触发预算裁剪 task=${task.id} total=${fullBudget.totalBytes}/${fullBudget.budget} dropped=${fullBudget.dropped.map((d) => d.name).join(",") || "none"}`,
@@ -6102,18 +6214,58 @@ export const startOneShotQuestion = (
             .map((s) => fullBudget.contents[s.name] ?? "")
             .filter(Boolean)
             .join("\n\n");
-          // 接着上一轮聊：任务背景与边界规则在首轮已注入，普通追问不再重复堆砌整段 boundaryLines（定时消息保留其专属边界）；
-          // 需求群在两轮之间绑定 / 换过才把群能力那段补发一遍
-          const followPrompt = [
-            scheduled
-              ? "系统又按会话里设过的定时自动触发了一条消息（不是用户刚说的话）：按其中你当时留的话处理，不要当成用户在提问或改需求。"
-              : "用户在任务页接着说了一句话（还是同一段对话，任务背景与边界同前）、按内容处理：疑问就答、修改要求就直接动手；要「之后再做 / 定期看」的事，用 schedule 工具设定时。",
-            "",
-            ...(resumedFrom && resumedFrom.boundChatId !== boundChatId ? [...groupLines, ""] : []),
-            sectionTitle,
-            askedText,
-            ...(scheduled ? ["", "# 边界", ...boundaryLines] : []),
-          ].join("\n");
+          // A9: 恢复会话时逐项比对来源/清单/资料/能力/群绑定；scheduled ↔ normal 切换或任一变化必须补发更新
+          const modeChanged = resumedFrom !== null && resumedFrom.scheduled !== (scheduled === true);
+          const rosterChanged =
+            resumedFrom !== null &&
+            !scheduled &&
+            resumedFrom.customActionRosterSig !== currentRosterSig;
+          const docsChanged =
+            resumedFrom !== null &&
+            !matchesDeliveredContextDocsSig(resumedFrom.contextDocsSig ?? "", currentDocsSig);
+          const capsChanged =
+            resumedFrom !== null &&
+            ((hasBrowserTools && !resumedFrom.hasBrowser) ||
+              (hasDesktopTools && !resumedFrom.hasDesktop));
+          const groupChanged =
+            resumedFrom !== null && (resumedFrom.boundChatId !== boundChatId || (boundChatId !== null && mentionsGroup));
+          // P2-3: followPrompt 同样经过预算裁剪，避免 docsChanged 时绕过 100KB 上限并误记完整签名
+          const followSections: PromptSection[] = [
+            mkSec(
+              "followIntro",
+              0,
+              scheduled
+                ? "系统又按会话里设过的定时自动触发了一条消息（不是用户刚说的话）：按其中你当时留的话处理，不要当成用户在提问或改需求。"
+                : "用户在任务页接着说了一句话（还是同一段对话，任务背景与边界同前；如有更新以下方为准）：",
+            ),
+            ...(groupChanged ? [mkSec("followGroup", 2, groupLines.join("\n"), "（需求群说明因 prompt 预算裁剪，需要发群时查已绑 chat_id）")] : []),
+            ...(docsChanged
+              ? [
+                  mkSec(
+                    "contextDocs",
+                    3,
+                    oneshotDocsSection || "（任务上下文文档已全部清空，请勿继续引用旧文档。）",
+                    "（上下文文档因 prompt 预算精简，按 task 元信息读取）",
+                  ),
+                ]
+              : []),
+            ...(capsChanged ? [mkSec("followCaps", 1, capabilitySafetyLines.join("\n\n"))] : []),
+            mkSec("followQuestion", 0, `${sectionTitle}\n${askedText}`),
+            ...(scheduled || modeChanged
+              ? [mkSec("followBoundary", 0, ["# 边界（以本轮为准，覆盖先前轮次边界）", ...boundaryLines].join("\n"))]
+              : rosterChanged && customActionRosterLine
+                ? [mkSec("followRoster", 0, customActionRosterLine)]
+                : []),
+          ];
+          const followBudget = applyPromptBudget(followSections, PROMPT_BUDGET_BYTES);
+          const followDocsFullDelivered =
+            !docsChanged ||
+            (!followBudget.dropped.some((d) => d.name === "contextDocs") &&
+              !followBudget.compressed.includes("contextDocs"));
+          const followPrompt = followSections
+            .map((s) => followBudget.contents[s.name] ?? "")
+            .filter(Boolean)
+            .join("\n\n");
           if (
             isTaskOpStale(task.id, admissionOpGen) ||
             !isTaskOpCurrent(oneshotOpHandle)
@@ -6188,6 +6340,16 @@ export const startOneShotQuestion = (
           turn.sent = true;
           turn.turnsBefore = resumedFrom?.turns ?? 0;
           turn.boundChatId = boundChatId;
+          turn.scheduled = scheduled === true;
+          turn.customActionRosterSig = currentRosterSig;
+          // P2-NEW-2 / P2-3 / P3-1: 裁剪后写入 truncated:<sig>（未变时保留 resume，变更后重新走预算投递）
+          turn.contextDocsSig = resumedFrom
+            ? docsChanged
+              ? formatDeliveredContextDocsSig(currentDocsSig, followDocsFullDelivered)
+              : (resumedFrom.contextDocsSig ?? "")
+            : formatDeliveredContextDocsSig(currentDocsSig, fullDocsDelivered);
+          turn.hasBrowser = hasBrowserTools;
+          turn.hasDesktop = hasDesktopTools;
 
           // send resolve 后插桩；失主则 cancel + 关本地、不注册 runningTasks
           await failpoint("oneshot.afterSend");
@@ -6301,6 +6463,11 @@ export const startOneShotQuestion = (
               agentId: live.agentId,
               ...turn.want,
               boundChatId: turn.boundChatId,
+              scheduled: turn.scheduled,
+              customActionRosterSig: turn.customActionRosterSig,
+              contextDocsSig: turn.contextDocsSig,
+              hasBrowser: turn.hasBrowser,
+              hasDesktop: turn.hasDesktop,
               turns: turn.turnsBefore + 1,
               savedAt: Date.now(),
             },

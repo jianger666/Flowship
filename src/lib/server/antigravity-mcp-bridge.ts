@@ -56,7 +56,7 @@ export interface AcpMcpEnvVar {
 }
 
 export interface AcpMcpHttpServer {
-  type: "http";
+  type: "http" | "sse";
   name: string;
   url: string;
   headers: AcpMcpHttpHeader[];
@@ -247,7 +247,7 @@ export const buildAcpMcpServers = (
       }
       seenNames.add(keyLower);
       out.push({
-        type: "http",
+        type: rawCfg.type === "sse" ? "sse" : "http",
         name,
         url: trimmedUrl,
         headers,

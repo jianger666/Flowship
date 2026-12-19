@@ -22,7 +22,7 @@ import {
   publishBootProgress,
 } from "@/lib/server/boot-progress";
 import { saveImageAttachments } from "@/lib/server/task-artifacts";
-import { contextDocsSignature } from "@/lib/context-docs-signature";
+import { contextDocsSignature, matchesDeliveredContextDocsSig } from "@/lib/context-docs-signature";
 import {
   deriveChatTitleFromMessage,
   isPlaceholderChatTitle,
@@ -172,6 +172,11 @@ export interface ChatInjectOptions {
    * 「忙 → 下个 tick 重试 + 待投递合并 + 10 分钟窗口」处理，见下面 `scheduledTrigger` 那段）。
    */
   scheduledTrigger?: boolean;
+  /**
+   * 显式触发来源（A10）：`browser_handback` 共享非抢占调度语义（不顶掉提问、忙时 409），
+   * 但不会被伪装成系统自设的定时备忘。
+   */
+  triggerSource?: "user" | "scheduled" | "browser_handback";
   /**
    * 只给 agent 看的上下文（拼在用户原文**后面**、不进事件气泡、不参与指纹）。
    * 用途：飞书单聊里回复 / 引用了某条消息时，被引用的那条以引用块交给 agent。
@@ -527,7 +532,11 @@ const runChatReplyInject = async (
   // 答题卡和顶部「AI 在等你回答」悬浮条会一直挂着）。认领同步、赶在下面所有 await 之前——
   // 它是与「答题」互斥的那一步（谁先摘到 pendingAsk 谁说了算，见 ask-skip 文件头）
   // 定时触发是系统消息、不是用户的回答 → 用惰性句柄，绝不顶掉待答提问
-  const askSkip = options.scheduledTrigger ? INERT_ASK_SKIP : beginAskSkip(task);
+  const isNonBlockingTrigger =
+    options.scheduledTrigger === true ||
+    options.triggerSource === "scheduled" ||
+    options.triggerSource === "browser_handback";
+  const askSkip = isNonBlockingTrigger ? INERT_ASK_SKIP : beginAskSkip(task);
   if (askSkip.claimed) skipRef.handle = askSkip;
 
   // 事件 = 用户原文；agent = 跳过上下文 + skill 指引 + 原文（与 ATTACHED_* 一样不进气泡）
@@ -538,7 +547,7 @@ const runChatReplyInject = async (
   // 浏览器交还本身都不附（见 shouldAttachBrowserNote）。
   // 摘要拼进 agentText：入队时存的就是 agentText，所以排队重放不会丢（markSeen 在拉取时已推进）。bridge 不可用 → null，零开销。
   const browserNote =
-    !options.scheduledTrigger && shouldAttachBrowserNote(options.userReplyMetaExtra)
+    !isNonBlockingTrigger && shouldAttachBrowserNote(options.userReplyMetaExtra)
       ? await buildBrowserActivityNote(task.id)
       : null;
   // 拼法与 task 的注入链共用同一份（lib/server/user-turn）：前缀 + skill 指引 + 原文 + 上下文尾巴
@@ -638,7 +647,7 @@ const runChatReplyInject = async (
     // 窗口耗尽仍按「一次性 → 错过 / 周期 → 记一次失败」结算。软拒绝不手动 release——外层 finally 统一释放认领
     // 文案不断言原因（第四轮评审）：走到这里的有「会话在跑」，也有「队列非空、无会话」的启动路径（会话正在起 / 起会话位被占），
     // 后者并不是「正在处理上一条消息」；调度器靠 code 判断，不看文案
-    if (options.scheduledTrigger) {
+    if (isNonBlockingTrigger) {
       return errorResponse("会话这会儿正忙（在处理上一条消息或正在启动）、稍后再送", 409, {
         code: TASK_INJECT_BUSY_CODE,
       });
@@ -792,35 +801,41 @@ const runChatReplyInject = async (
     typeof bootArgs.apiKey === "string" &&
     isValidModel(bootArgs.model)
   ) {
-    // 冷路径（空闲回收 / 重启后恢复）~1.5–2.3s：别让用户对着气泡干等，报真实阶段。
-    // 会话还热着（内存里有）的续聊没有阶段可说（0.3–0.7s 就受理），不进这个分支
-    publishBootProgress(task.id, "resume", BOOT_TEXT_RESUME);
-    // 发送前快照只看 task.repoPaths、与会话无关——和 resume 同时开跑，把 ~0.4s 藏进 resume 的
-    // 1.4–2.6s 里（原先两者串行、冷发送白等一遍）。「快照在 agent.send 之前」的不变式不变：
-    // unchanged 分支仍在 send 前 await 它。
-    // 永不 reject：resume 失败 / 让位 / 走了别的分支时没人 await 它，不能留 unhandled rejection；
-    // 用不上就白打一次（只读 git、不碰真实 index / 工作区，无副作用）。
-    // 失败按「不带 checkpointed」降级（与 captureChatCheckpoint「失败不挡发消息」的约定一致）
-    earlyCapture = sendTimed("checkpoint#early", tryCaptureCheckpoint()).catch(
-      (err): CaptureCheckpointResult => {
-        console.warn(
-          `[chat-reply] 并行快照失败 task=${task.id}:`,
-          err instanceof Error ? err.message : err,
-        );
-        return { ok: false, repoSnapshots: [], elapsedMsByRepo: {}, warnings: [] };
-      },
-    );
-    ownerInstanceId = await sendTimed(
-      "resumeChatSession",
-      resumeChatSession(
-        task,
-        {
-          apiKey: bootArgs.apiKey,
-          model: bootArgs.model,
+    // A4: 若已持久化上次成功投递的资料签名且与当前磁盘不一致，直接跳过无效 resume、重建会话
+    const currentDocsSig = contextDocsSignature(task.contextDocs);
+    const hasSignedDocs = currentDocsSig !== "[]";
+    const persistedSig = task.deliveredContextDocsSig;
+    const docsMatchBeforeResume =
+      persistedSig !== undefined
+        ? matchesDeliveredContextDocsSig(persistedSig, currentDocsSig)
+        : !hasSignedDocs;
+    if (docsMatchBeforeResume) {
+      publishBootProgress(task.id, "resume", BOOT_TEXT_RESUME);
+      earlyCapture = sendTimed("checkpoint#early", tryCaptureCheckpoint()).catch(
+        (err): CaptureCheckpointResult => {
+          console.warn(
+            `[chat-reply] 并行快照失败 task=${task.id}:`,
+            err instanceof Error ? err.message : err,
+          );
+          return { ok: false, repoSnapshots: [], elapsedMsByRepo: {}, warnings: [] };
         },
-        { claimRun: true },
-      ),
-    );
+      );
+      ownerInstanceId = await sendTimed(
+        "resumeChatSession",
+        resumeChatSession(
+          task,
+          {
+            apiKey: bootArgs.apiKey,
+            model: bootArgs.model,
+          },
+          { claimRun: true },
+        ),
+      );
+    } else {
+      console.log(
+        `[chat-reply] task=${task.id} 恢复前检测到上下文文档已变更（或旧会话无签名），跳过 resume 直接重建`,
+      );
+    }
   }
   const resumedAsOwner = ownerInstanceId !== null;
 
@@ -938,7 +953,10 @@ const runChatReplyInject = async (
     // 热会话（12 分钟内）/ 保活挂着的轮次里新加或改了文档，AI 根本看不到、也没有「下一句懒重启」帮它生效。
     const contextDocsUnchanged =
       runContextDocs === null ||
-      runContextDocs === contextDocsSignature(task.contextDocs);
+      matchesDeliveredContextDocsSig(
+        runContextDocs,
+        contextDocsSignature(task.contextDocs),
+      );
     const canRestart = hasBootArgs;
     // 保命轮换（2026-09-03 OOM 根治）：当前 SDK 会话累计 input 超水位 → 不续接、
     // 走下面懒重启分支关旧建新（起手 prompt 注入近 12 轮摘要、与 resume 失败降级同路）。

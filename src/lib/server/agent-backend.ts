@@ -41,7 +41,10 @@ import {
   type SubagentLink,
 } from "./cursor-subagent";
 import type { CustomAgentInput } from "./custom-agent-backend";
-import { withFlowshipSdkCustomTools } from "./flowship-tools";
+import { isBrowserBridgeAvailable, isDesktopBridgeAvailable } from "./browser/bridge";
+import { getBrowserSettingsSync } from "./browser/settings";
+import { isComputerUseEnabledSync } from "./desktop/tools";
+import { buildSdkCustomTools, withFlowshipSdkCustomTools } from "./flowship-tools";
 import { withCursorJsonlStore } from "./sdk-agent-store";
 import { interruptWaits } from "./session-wait";
 import { readSettingsFile } from "./settings-fs";
@@ -197,6 +200,98 @@ const stripFacadeExtras = <T extends FacadeExtras>(
  * `disallowedTools` 不持久化，create / resume 每次都要传——两条路径都经过这里。
  * 返回的 link 要在 agent 创建后 `attach(agent)`，把父 run 的取消联动到子 run。
  */
+const cursorToolCapabilitySignature = (): string => {
+  let adv = true;
+  try {
+    adv = getBrowserSettingsSync().advancedTools === true;
+  } catch {
+    adv = false;
+  }
+  return [
+    isBrowserBridgeAvailable() ? "1" : "0",
+    isDesktopBridgeAvailable() ? "1" : "0",
+    isComputerUseEnabledSync() ? "1" : "0",
+    adv ? "1" : "0",
+  ].join(":");
+};
+
+/**
+ * Cursor SDK 1.0.37 支持通过 SendOptions.local.customTools 逐轮替换工具表。
+ * 当用户在设置中切换 computerUse / browserAdvancedTools 或桥接状态变化时，
+ * 下一轮 send 自动刷新工具集合，无需重建会话。
+ */
+export const __wrapAgentWithLiveToolsForTest = <A extends object>(
+  agent: A,
+  refresh: {
+    initialSig: string;
+    callerToken: string;
+    subagentTool: Parameters<typeof withFlowshipSdkCustomTools>[2];
+    opts: Parameters<typeof withFlowshipSdkCustomTools>[3];
+    getSig?: () => string;
+    buildTools?: (
+      callerToken: string,
+      opts: Parameters<typeof withFlowshipSdkCustomTools>[3],
+    ) => Record<string, unknown>;
+  },
+): A => {
+  let lastSig = refresh.initialSig;
+  const readSig = refresh.getSig ?? cursorToolCapabilitySignature;
+  const makeTools = refresh.buildTools ?? buildSdkCustomTools;
+  return new Proxy(agent, {
+    get(target, prop, receiver) {
+      if (prop === "send") {
+        const origSend = Reflect.get(target, prop, target) as (
+          prompt: string,
+          sendOpts?: Record<string, unknown>,
+        ) => unknown;
+        return (prompt: string, sendOpts?: Record<string, unknown>) => {
+          const sig = readSig();
+          const localObj =
+            sendOpts?.local && typeof sendOpts.local === "object"
+              ? (sendOpts.local as Record<string, unknown>)
+              : undefined;
+          if (sig !== lastSig && !localObj?.customTools) {
+            const prevSig = lastSig;
+            const customTools = {
+              ...makeTools(refresh.callerToken, refresh.opts),
+              ...(refresh.subagentTool ?? {}),
+            };
+            const mergedOpts = {
+              ...(sendOpts ?? {}),
+              local: {
+                ...(localObj ?? {}),
+                customTools,
+              },
+            };
+            // P2-1: 仅在 origSend 成功后才提交 lastSig；同步抛错或 reject 时回滚，确保下次重试仍带上新工具表
+            lastSig = sig;
+            try {
+              const out = origSend.call(target, prompt, mergedOpts);
+              if (out && typeof (out as PromiseLike<unknown>).then === "function") {
+                return Promise.resolve(out).catch((err) => {
+                  if (lastSig === sig) lastSig = prevSig;
+                  throw err;
+                });
+              }
+              return out;
+            } catch (err) {
+              if (lastSig === sig) lastSig = prevSig;
+              throw err;
+            }
+          }
+          return sendOpts === undefined
+            ? origSend.call(target, prompt)
+            : origSend.call(target, prompt, sendOpts);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+};
+
+const wrapAgentWithLiveTools = __wrapAgentWithLiveToolsForTest;
+
 const attachFlowshipTools = <
   T extends {
     local?: CursorCreateInput["local"];
@@ -211,8 +306,12 @@ const attachFlowshipTools = <
   background?: { taskId?: string; enabled?: boolean },
   /** 只挂这些名字的系统工具（不传 = 全挂），见 AgentCreateInput.systemToolNames */
   systemToolNames?: readonly string[],
-): { input: T; subagent: SubagentLink | undefined } => {
-  if (!callerToken) return { input, subagent: undefined };
+): {
+  input: T;
+  subagent: SubagentLink | undefined;
+  wrapLiveTools: (<A extends object>(agent: A) => A) | undefined;
+} => {
+  if (!callerToken) return { input, subagent: undefined, wrapLiveTools: undefined };
   // 本 agent 实例的 `wait` 等待 scope：run 被取消 / 会话被关时（懒重启、错误收尾、超时……）
   // 经 subagent 的取消联动按它叫醒——按实例不按 taskId，新旧实例同属一个任务时不互相误伤
   const waitScope = `wait-scope:${randomUUID()}`;
@@ -240,20 +339,34 @@ const attachFlowshipTools = <
         }
       : {}),
   });
+  const toolOpts = {
+    taskId: background?.taskId,
+    waitScope,
+    ...(systemToolNames ? { systemToolNames } : {}),
+  };
+  const extraTools = { [CURSOR_SUBAGENT_TOOL_NAME]: subagent.tool };
+  const initialSig = cursorToolCapabilitySignature();
   return {
     input: {
       ...input,
       local: withFlowshipSdkCustomTools(
         input.local,
         callerToken,
-        { [CURSOR_SUBAGENT_TOOL_NAME]: subagent.tool },
+        extraTools,
         // taskId 给 `wait`：停止 / 插话 / 「跳过等待」按它唤醒（background.taskId 在两条路径都会传）；
         // waitScope：本实例被取消 / 关闭时按它唤醒
-        { taskId: background?.taskId, waitScope, ...(systemToolNames ? { systemToolNames } : {}) },
+        toolOpts,
       ),
       disallowedTools: withNativeTaskDisabled(input.disallowedTools),
     },
     subagent,
+    wrapLiveTools: (agent) =>
+      wrapAgentWithLiveTools(agent, {
+        initialSig,
+        callerToken,
+        subagentTool: extraTools,
+        opts: toolOpts,
+      }),
   };
 };
 
@@ -416,7 +529,10 @@ export const Agent = {
     );
     const withTools = await withCursorJsonlStore(attached.input);
     const agent = await CursorAgent.create(withTools);
-    return attached.subagent ? attached.subagent.attach(agent) : agent;
+    // 必须在 subagent.attach 之前包 live-tools Proxy，确保 WeakMap（parentModel / displayLookup / sessionControl）
+    // 以最终返回给调用方的 wrapped 对象引用为键，避免后台子代理/回收保护/徽标失配
+    const liveAgent = attached.wrapLiveTools ? attached.wrapLiveTools(agent) : agent;
+    return attached.subagent ? attached.subagent.attach(liveAgent) : liveAgent;
   },
 
   async resume(
@@ -478,9 +594,13 @@ export const Agent = {
     );
     const withToolsResume = await withCursorJsonlStore(attachedResume.input);
     const agent = await CursorAgent.resume(agentId, withToolsResume);
-    return attachedResume.subagent
-      ? attachedResume.subagent.attach(agent)
+    // 同 create：先包 live-tools Proxy 再 attach，保持 WeakMap 引用一致
+    const liveResumeAgent = attachedResume.wrapLiveTools
+      ? attachedResume.wrapLiveTools(agent)
       : agent;
+    return attachedResume.subagent
+      ? attachedResume.subagent.attach(liveResumeAgent)
+      : liveResumeAgent;
   },
 
   async prompt(

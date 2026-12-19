@@ -52,9 +52,11 @@ import type { McpServerConfig, ModelSelection } from "@cursor/sdk";
 import {
   clearTaskSessionAgentIdIf,
   getTask,
+  setTaskDeliveredContextDocsSig,
   setTaskRunStatus,
   setTaskRunStatusIfRunOwner,
   setTaskSessionAgentId,
+  upsertChatMR,
 } from "./task-fs";
 import { getEventsLogPath, readEventsTail } from "./task-fs-core";
 import {
@@ -92,7 +94,15 @@ import {
   getPendingAsk,
   isRegisteredCallerTokenRevoked,
   setChatAwaitingNotifier,
+  setChatTaskActionHandler,
+  unsetChatTaskActionHandlerIf,
+  type ChatTaskActionHandler,
 } from "./chat-pending";
+import { createMR, getMRMergeStatus } from "./gitlab-client";
+import { shouldUpdateExistingMrOnReuse, validateChatSubmitMr } from "./submit-mr-guard";
+import { assertTrustedGitHost } from "./trusted-git-host";
+import { deriveHostFromRepo } from "./submit-mr-guard";
+import { tryClaimSideEffect, releaseSideEffect } from "./action-side-effects";
 import { failpoint } from "./failpoints";
 import { ensureLoopWaitCurl } from "./loop-wait";
 import {
@@ -106,8 +116,21 @@ import {
   mediaDisplayReminder,
   shouldAppendMediaReminder,
 } from "./media-display-prompt";
+import {
+  BROWSER_SAFETY_SECTION,
+  DESKTOP_SAFETY_SECTION,
+  buildCompanyEnvSafetyFallback,
+  buildGitlabSafetyFallback,
+  inferGitlabAccessStateFromSection,
+  normalizeGitlabAccessState,
+  resolveBackendContextKind,
+  type BackendContextKind,
+  type GitlabAccessState,
+} from "./prompts/context-blocks";
+import { signedContextDocs } from "@/lib/context-docs-signature";
 import { browserPromptSection } from "./browser/prompt";
 import { desktopPromptSection } from "./desktop/prompt";
+import path from "node:path";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
 import { supersedePendingAsks } from "./ask-supersede";
 import { renderContextDocsSection } from "./context-docs-prompt";
@@ -162,7 +185,7 @@ import {
 } from "./trusted-git-host";
 import { readSettingsFile } from "./settings-fs";
 import { keepAliveEnabledNow, shouldKeepAliveTurn } from "./keep-alive";
-import { contextDocsSignature } from "@/lib/context-docs-signature";
+import { contextDocsSignature, formatDeliveredContextDocsSig } from "@/lib/context-docs-signature";
 import { formatAttachmentsBlock } from "./attachment-block";
 import { enrichMcpServersWithOAuth } from "./mcp-oauth";
 import { filterHealthyMcp, invalidateMcpProbeCache } from "./mcp-probe";
@@ -313,6 +336,8 @@ interface RunningChatRecord {
    * （与切模型 / MCP / workdir 同一套懒重启语义）。
    */
   contextDocsSignature: string;
+  /** P2-NEW-2 / P3-1: 实际投递进首包 prompt 的文档签名（被预算裁剪/压缩时为 `truncated:<sig>`，与旧版空串 `""` 区分） */
+  deliveredContextDocsSig?: string;
   /** 本会话是否已在起手或前序轮次注入过 mediaDisplayReminder（避免每轮线性堆积） */
   sentMediaReminder?: boolean;
   /** 上一轮注入的 keepAlive 状态签名（仅在开关或 curl 变化时按需注入，避免长对话每轮重复堆砌） */
@@ -392,6 +417,9 @@ interface RunningChatRecord {
    * finished 分支据这个字段发现「表里的 token 已不是我的」（isRegisteredCallerTokenRevoked 为真；没登记过 = undefined 不算作废）、按停止的本意把会话关掉，见 finalizeChatRunIfCurrent。
    */
   callerToken?: string;
+  taskActionHandler?: ChatTaskActionHandler;
+  /** P1-1: 首包 send 成功返回后才置 true；Antigravity onAgentIdResolved 据此决定是否落盘 deliveredContextDocsSig */
+  initialSendSucceeded?: boolean;
 }
 
 /**
@@ -876,6 +904,7 @@ const closeChatSession = (
     }
   }
   setChatAwaitingNotifier(taskId, null);
+  if (rec.taskActionHandler) unsetChatTaskActionHandlerIf(taskId, rec.taskActionHandler);
   // 关会话会把后台子代理一并取消；它们的取消是异步收尾的、逐个报「清单变了」——
   // 万一哪个取消迟迟不落定，界面的「后台工作中」条就会一直挂着。会话摘表后清单一定是空，这里补推一帧保证它收掉
   const hadBackgroundJobs =
@@ -1472,7 +1501,14 @@ const buildInitialPrompt = (
   keepAlive = false,
   /** 保活等待通道的 curl（不给 = 退回 `wait(until_message=true)` 模式，见 keepAliveSection） */
   loopWaitCurl?: string,
+  /** 扩展上下文参数（放在末尾以保持既有调用签名与单测兼容） */
+  extraOpts?: {
+    backendKind?: BackendContextKind;
+    gitlabState?: GitlabAccessState;
+    onBudgetResult?: (meta: { contextDocsFullDelivered: boolean }) => void;
+  },
 ): string => {
+  const backendKind = resolveBackendContextKind(extraOpts?.backendKind, isCursorBackend);
   const eventsLogPath = getEventsLogPath(task.id);
 
   const headerLines: string[] = [
@@ -1486,7 +1522,7 @@ const buildInitialPrompt = (
   }
   headerLines.push(
     "",
-    chatTurnProtocolSection(),
+    chatTurnProtocolSection({ keepAlive }),
     "",
     "## 你能用的工具",
     "",
@@ -1503,7 +1539,7 @@ const buildInitialPrompt = (
     "下面是用户在能力页配置的规则、每条都必须遵守：",
     "",
     rulesSection,
-    ...(isCursorBackend ? ["", CURSOR_ACCOUNT_RULES_NOTE] : []),
+    ...(backendKind === "cursor" ? ["", CURSOR_ACCOUNT_RULES_NOTE] : []),
   ].join("\n");
 
   const skillsBlock = [
@@ -1533,9 +1569,23 @@ const buildInitialPrompt = (
       .map((repoPath) => findProjectRulesFile(repoPath))
       .filter((file): file is string => file !== null);
     const projectRules = formatProjectRulesSection(
-      selectProjectRulesFiles(found, getEffectiveCwd(task.repoPaths), isCursorBackend),
+      selectProjectRulesFiles(found, getEffectiveCwd(task.repoPaths), backendKind === "cursor", backendKind),
     );
     if (projectRules) cwdLines.push("", projectRules);
+  }
+  // A6: 逐路径标注只读仓 / 脚本仓 / 非 git 目录，杜绝只解释角色却不指出哪个路径对应哪个角色
+  const readonlySet = new Set(task.readonlyRepoPaths ?? []);
+  const scriptSet = new Set(task.scriptRepoPaths ?? []);
+  const nonGitSet = new Set(task.nonGitRepoPaths ?? []);
+  const roleRows = (task.repoPaths ?? []).flatMap((p) => {
+    const tags: string[] = [];
+    if (nonGitSet.has(p)) tags.push("非 git 目录");
+    if (readonlySet.has(p)) tags.push("🔒 只读");
+    if (scriptSet.has(p)) tags.push("📜 脚本仓");
+    return tags.length > 0 ? [`- \`${p}\`：${tags.join("、")}`] : [];
+  });
+  if (roleRows.length > 0) {
+    cwdLines.push("", "**目录角色映射**：", ...roleRows);
   }
   const readonlyDirective = renderReadonlyRepoDirective(task);
   if (readonlyDirective) cwdLines.push("", readonlyDirective);
@@ -1572,44 +1622,70 @@ const buildInitialPrompt = (
     tier: PromptSection["tier"],
     content: string,
     droppedPlaceholder?: string,
+    compressedContent?: string,
   ): PromptSection => ({
     name,
     tier,
     content,
     bytes: promptBytesOf(content),
+    ...(compressedContent && promptBytesOf(compressedContent) < promptBytesOf(content)
+      ? { compressedContent, compressedBytes: promptBytesOf(compressedContent) }
+      : {}),
     ...(droppedPlaceholder ? { droppedPlaceholder } : {}),
   });
+
+  // A1: 从结构化状态生成 GitLab 安全回退，绝不丢可信主机或异常 origin 警告
+  const inferredGitlabState: GitlabAccessState =
+    extraOpts?.gitlabState ?? inferGitlabAccessStateFromSection(gitlabAccessSection);
+  const gitlabFallback = gitlabAccessSection.trim()
+    ? buildGitlabSafetyFallback(inferredGitlabState, { dropped: true })
+    : "";
+  const companyFallback = companyEnvBriefSection.trim()
+    ? buildCompanyEnvSafetyFallback({
+        companyEnvSection: companyEnvBriefSection,
+        sshExecPath: path.join(process.cwd(), "scripts", "ssh-exec.mjs"),
+        pgExecPath: path.join(process.cwd(), "scripts", "pg-exec.mjs"),
+      })
+    : "";
+  const docNames = (task.contextDocs ?? []).map((d) =>
+    d.type === "text" ? `【${d.title}】(text)` : `【${d.title}】(${d.type}: ${d.content.trim()})`,
+  );
 
   const sections: PromptSection[] = [
     sec("header", 0, headerLines.join("\n")),
     sec("rulesSection", 1, rulesBlock),
     sec("skillsSection", 2, skillsBlock, "（Skills 索引因 prompt 预算裁剪，按需查 skills 目录）"),
     sec("mediaDisplay", 0, mediaDisplayPromptSection()),
+    // A6: 浏览器 / 电脑操作安全边界升为 L1（可压缩至精简安全版，永不整段删除）
     ...(browserBlock
-      ? [sec("browserPrompt", 2, browserBlock, "（内置浏览器说明因 prompt 预算裁剪，以工具 schema 为准）")]
+      ? [sec("browserPrompt", 1, browserBlock, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
       : []),
     ...(desktopBlock
-      ? [sec("desktopPrompt", 2, desktopBlock, "（电脑操作说明因 prompt 预算裁剪，以工具 schema 为准）")]
+      ? [sec("desktopPrompt", 1, desktopBlock, DESKTOP_SAFETY_SECTION, DESKTOP_SAFETY_SECTION)]
       : []),
     sec("cwdSection", 0, cwdLines.join("\n")),
     ...(gitlabAccessSection.trim()
-      ? [sec("gitlabAccess", 2, gitlabAccessSection.trim(), "（GitLab 访问说明因 prompt 预算裁剪）")]
+      ? [sec("gitlabAccess", 2, gitlabAccessSection.trim(), gitlabFallback, buildGitlabSafetyFallback(inferredGitlabState))]
       : []),
     ...(larkCliAuthSection.trim()
-      ? [sec("larkCliAuth", 2, larkCliAuthSection.trim(), "（lark-cli 鉴权说明因 prompt 预算裁剪）")]
+      ? [sec("larkCliAuth", 2, larkCliAuthSection.trim(), "（lark-cli 鉴权说明因 prompt 预算裁剪，遇未登录/缺权限按 lark-shared skill 处理）")]
       : []),
     ...(companyEnvBriefSection.trim()
-      ? [sec("companyEnvBrief", 2, companyEnvBriefSection.trim(), "（公司环境说明因 prompt 预算裁剪）")]
+      ? [sec("companyEnvBrief", 2, companyEnvBriefSection.trim(), companyFallback, companyFallback)]
       : []),
     sec("eventsLog", 0, eventsLogLines.join("\n")),
     ...(contextDocsSection
-      ? [sec("contextDocs", 3, contextDocsSection, "（上下文文档因 prompt 预算裁剪，按需用 read 读取）")]
+      ? [sec("contextDocs", 3, contextDocsSection, `（上下文文档已因预算精简，定位索引：${docNames.join("；")}）`)]
       : []),
     sec("openingStance", 0, openingStanceBlock),
     ...(keepAliveBlock ? [sec("keepAlive", 0, keepAliveBlock)] : []),
   ];
 
   const budgeted = applyPromptBudget(sections, PROMPT_BUDGET_BYTES);
+  const contextDocsFullDelivered =
+    !budgeted.dropped.some((d) => d.name === "contextDocs") &&
+    !budgeted.compressed.includes("contextDocs");
+  extraOpts?.onBudgetResult?.({ contextDocsFullDelivered });
   if (budgeted.dropped.length > 0 || budgeted.overBudget) {
     console.warn(
       `[chat-runner] buildInitialPrompt 触发预算裁剪 task=${task.id} total=${budgeted.totalBytes}/${budgeted.budget} dropped=${budgeted.dropped.map((d) => d.name).join(",") || "none"} overBudget=${budgeted.overBudget}`,
@@ -1971,15 +2047,17 @@ export const runChatSession = async (
     rulesPromise.catch(() => {});
     const identityPromise = resolveUserIdentityForPrompt();
     identityPromise.catch(() => {});
-    const gitlabAccessPromise = (async (): Promise<string> => {
+    const companyEnvPromise = import("./company-env-fs").then((m) => m.loadCompanyEnvBriefSection());
+    companyEnvPromise.catch(() => {});
+    const gitlabAccessPromise = (async (): Promise<{ section: string; state?: GitlabAccessState }> => {
       // 绑仓 + settings 有 gitToken 才注入「GitLab 访问」（纯聊天不需要）
-      if (task.repoPaths.length === 0) return "";
+      if (task.repoPaths.length === 0) return { section: "" };
       const settingsResult = await readSettingsFile();
       const settings =
         settingsResult.status === "ok" ? settingsResult.settings : null;
       const gitToken =
         typeof settings?.gitToken === "string" ? settings.gitToken.trim() : "";
-      if (!gitToken) return "";
+      if (!gitToken) return { section: "" };
       // host 一律按任务仓库 remote 现推（不再读 settings.gitHost）；
       // 脚本仓不参与推导（不 ship、origin 可能挂在别的实例）
       const effectiveHost =
@@ -1987,14 +2065,16 @@ export const runChatSession = async (
           task.repoPaths,
           task.scriptRepoPaths,
         )) ?? undefined;
-      // 可信时机：本会话 agent 还没拿到任何 prompt（首条 send 要 await 本 promise），
-      // 此刻读到的 origin 还没被它动过——固定为 PAT 的可信 host（已固定则不改，见 trusted-git-host.ts）。
       if (effectiveHost) pinTrustedGitHostIfAbsent(effectiveHost, "session");
-      // host 展示可信 host：origin 被篡改时别让提示词教 agent 把 token 发过去
       const gitTrust = resolveGitHostForPrompt(effectiveHost);
-      return buildGitlabAccessDirective(gitTrust.host, dataRoot(), {
-        untrustedOriginHost: gitTrust.untrustedOriginHost,
-      });
+      const state = normalizeGitlabAccessState(gitTrust);
+      return {
+        section: buildGitlabAccessDirective(gitTrust.host, dataRoot(), {
+          status: gitTrust.status,
+          untrustedOriginHost: gitTrust.untrustedOriginHost,
+        }),
+        state,
+      };
     })();
     gitlabAccessPromise.catch(() => {});
     // 与 create 并行：新会话才需要切片；resume 成功走 send，根本不进这里
@@ -2060,7 +2140,17 @@ export const runChatSession = async (
           const live = runningChats.get(task.id);
           if (live && live.instanceId === myInstanceId && live.agent === agent) {
             live.agentId = resolvedId;
-            void setTaskSessionAgentId(task.id, resolvedId);
+            const guard = (): boolean =>
+              runningChats.get(task.id)?.instanceId === myInstanceId;
+            void setTaskSessionAgentId(task.id, resolvedId, guard);
+            // P1-1 / P2-NEW-2 / P3-1: 仅当首包已成功送达后才落盘 deliveredContextDocsSig（被预算裁剪/压缩时写 truncated:<sig>，与空串 "" 区分）
+            if (live.initialSendSucceeded) {
+              void setTaskDeliveredContextDocsSig(
+                task.id,
+                live.deliveredContextDocsSig ?? live.contextDocsSignature,
+                guard,
+              );
+            }
           }
         },
       }),
@@ -2097,9 +2187,9 @@ export const runChatSession = async (
     const skills = await skillsPromise;
     const rulesSection = await rulesPromise;
     const userIdentityLine = await identityPromise;
-    const gitlabAccessSection = await gitlabAccessPromise;
-    const { loadCompanyEnvBriefSection } = await import("./company-env-fs");
-    const companyEnvBriefSection = await loadCompanyEnvBriefSection();
+    const gitlabAccessResolved = await gitlabAccessPromise;
+    const gitlabAccessSection = gitlabAccessResolved.section;
+    const companyEnvBriefSection = await companyEnvPromise;
     const historyInject = await historyPromise;
     // 设置页「答完保持连接」：新会话起手就告诉模型答完挂着等（见 turn-discipline 的 keepAliveSection）。
     // 外来内容轮 / 定时轮不保活（与 sendChatMessage 同一个口径，见下面 keepAlivePrompt 的注释）：
@@ -2109,6 +2199,13 @@ export const runChatSession = async (
       foreignContentTurn,
       text: firstMessage?.text ?? "",
     });
+    const initialLoopWaitCurl = keepAliveOn ? ensureLoopWaitCurl(task.id) : undefined;
+    const chatBackendKind: BackendContextKind = isCursorProvider(providerId)
+      ? "cursor"
+      : isAntigravityProvider(providerId)
+        ? "antigravity"
+        : "pi";
+    let contextDocsFullDelivered = true;
     const initialPrompt = buildInitialPrompt(
       task,
       skills,
@@ -2121,9 +2218,22 @@ export const runChatSession = async (
       isCursorProvider(providerId),
       historyInject,
       keepAliveOn,
-      // 保活通道：起手句就要带上 shell curl（每轮 prompt 里那条命令都要能用）
-      keepAliveOn ? ensureLoopWaitCurl(task.id) : undefined,
+      initialLoopWaitCurl,
+      {
+        backendKind: chatBackendKind,
+        gitlabState: gitlabAccessResolved.state,
+        onBudgetResult: ({ contextDocsFullDelivered: full }) => {
+          contextDocsFullDelivered = full;
+        },
+      },
     );
+    const liveBeforeSend = runningChats.get(task.id);
+    if (liveBeforeSend && liveBeforeSend.instanceId === myInstanceId) {
+      liveBeforeSend.deliveredContextDocsSig = formatDeliveredContextDocsSig(
+        liveBeforeSend.contextDocsSignature,
+        contextDocsFullDelivered,
+      );
+    }
     const perfPromptMs = Date.now() - perfPromptStart;
 
     // 素材收割四个 await 期间同样可能被 forceClear 换实例 / stop——send 前再复查一次。
@@ -2221,10 +2331,23 @@ export const runChatSession = async (
     // Antigravity 的 agy:pending-... 占位 ID 不落盘，等 stdout 拿到真实 conversation_id 后由 onAgentIdResolved 同步并落盘
     cur.agentId = agent.agentId;
     cur.agent = agent;
+    cur.initialSendSucceeded = true;
+    // A5 / New Bug #1: 首包已注入 mediaDisplayPromptSection 和（若开启）keepAliveSection，发送成功后同步初始化去重状态，
+    // 防止第一条追问就重复注入媒体提醒与整段保活说明。
+    cur.sentMediaReminder = true;
+    cur.lastKeepAliveKey = keepAliveOn ? (initialLoopWaitCurl ?? "wait") : "";
     // X3：首包已受理——记序号并按首条消息文本认出这一轮是不是定时触发（冷启动路径的定时 run 同样要回收）
     markChatRunAccepted(cur, firstMessage?.text ?? "");
     if (!isPendingAntigravityAgentId(agent.agentId)) {
-      void setTaskSessionAgentId(task.id, agent.agentId);
+      const guard = (): boolean =>
+        runningChats.get(task.id)?.instanceId === myInstanceId;
+      void setTaskSessionAgentId(task.id, agent.agentId, guard);
+      // A4 / P2-2 / P2-NEW-2 / P3-1: 仅在首包 send 成功且本实例仍为 current 时落盘 deliveredContextDocsSig（被预算裁剪/压缩时写 truncated:<sig>）
+      void setTaskDeliveredContextDocsSig(
+        task.id,
+        cur.deliveredContextDocsSig ?? cur.contextDocsSignature,
+        guard,
+      );
     }
 
     // 首轮成功后 fire-and-forget 用 SDK auto 生成短标题（搭车本轮 apiKey；
@@ -2350,6 +2473,115 @@ const registerChatNotifier = (
     },
     callerToken,
   );
+  // A8: 注册 Chat 专用 submit_mr handler（修复 Chat 可见 submit_mr 却恒返回「没注册 handler」）。
+  // 严格遵守授权模型：callerStillValid、非属主轮次硬拒、validateChatSubmitMr（仓范围/只读/非保护分支/project 对账）、
+  // assertTrustedGitHost（可信主机）、removeSourceBranch: false。
+  const chatActionHandler: ChatTaskActionHandler = async (action, ctx) => {
+      if (action.kind !== "submit_mr") {
+        return { ok: false, error: `Chat 模式不支持该操作：${action.kind}` };
+      }
+      if (!ctx.callerStillValid() || runningChats.get(task.id)?.instanceId !== instanceId) {
+        return { ok: false, error: "会话已过期或被替换，拒绝提交 MR" };
+      }
+      if (isGroupNonOwnerTurnActive(task.id)) {
+        return { ok: false, error: "群里非属主触发的轮次禁止提交 MR" };
+      }
+      const fresh = await getTask(task.id);
+      if (!fresh) return { ok: false, error: "对话已不存在" };
+      const check = await validateChatSubmitMr(fresh, action);
+      if (!check.ok) return { ok: false, error: check.error };
+      const settingsRes = await readSettingsFile();
+      const gitToken =
+        settingsRes.status === "ok" && typeof settingsRes.settings?.gitToken === "string"
+          ? settingsRes.settings.gitToken.trim()
+          : "";
+      if (!gitToken) {
+        return { ok: false, error: "未配置 GitLab Personal Access Token，请先在设置页配置" };
+      }
+      const rawHost = await deriveHostFromRepo(action.repoPath);
+      let gitHost: string;
+      try {
+        gitHost = assertTrustedGitHost(rawHost);
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      const claimKey = `chat-mr:${action.repoPath}:${action.targetBranch}`;
+      const mrClaim = tryClaimSideEffect(task.id, claimKey, "mr");
+      if (!mrClaim) {
+        return { ok: false, error: "同一仓库与目标分支正在提交 MR，请稍后重试" };
+      }
+      try {
+        if (!ctx.callerStillValid() || isGroupNonOwnerTurnActive(task.id)) {
+          return { ok: false, error: "会话已失效或无权限，已中止提交 MR" };
+        }
+        const result = await createMR({
+          config: { host: gitHost, token: gitToken },
+          projectPath: action.projectPath,
+          sourceBranch: action.sourceBranch,
+          targetBranch: action.targetBranch,
+          title: action.title,
+          description: action.description,
+          removeSourceBranch: false,
+          updateExistingOnReuse: shouldUpdateExistingMrOnReuse(fresh, action),
+        });
+        if (!result.ok) return { ok: false, error: result.error };
+        const mergeRaw = await getMRMergeStatus({
+          config: { host: gitHost, token: gitToken },
+          projectPath: action.projectPath,
+          iid: result.iid,
+        }).catch(() => null);
+        const mergeCheck =
+          mergeRaw && mergeRaw.ok
+            ? {
+                hasConflicts: mergeRaw.hasConflicts,
+                mergeStatus: mergeRaw.detailedStatus,
+                undetermined: mergeRaw.undetermined,
+              }
+            : { hasConflicts: false, mergeStatus: "unknown", undetermined: true };
+        const saved = await upsertChatMR(
+          task.id,
+          {
+            repoPath: action.repoPath,
+            targetBranch: action.targetBranch,
+            url: result.url,
+            title: action.title,
+            branch: action.sourceBranch,
+            status: "open",
+            lastCommitHash: action.lastCommitHash,
+            hasConflicts: mergeCheck.hasConflicts,
+            mergeStatus: mergeCheck.mergeStatus,
+          },
+          () => ctx.callerStillValid() && runningChats.get(task.id)?.instanceId === instanceId,
+        );
+        if (saved) publish(task.id, { kind: "task", task: saved.task });
+        return {
+          ok: true,
+          data: {
+            mr_url: result.url,
+            mr_iid: result.iid,
+            mr_version: saved?.mr.version ?? 1,
+            has_conflicts: mergeCheck.hasConflicts,
+            merge_status: mergeCheck.mergeStatus,
+            ...(saved
+              ? {}
+              : {
+                  persisted: false,
+                  warning: "MR 已创建，但会话已失效、未能写入本对话记录",
+                }),
+            ...(mergeCheck.undetermined ? { merge_undetermined: true } : {}),
+            ...(result.updated !== undefined ? { mr_updated: result.updated } : {}),
+            ...(result.updateError ? { mr_update_error: result.updateError } : {}),
+          },
+        };
+      } finally {
+        releaseSideEffect(mrClaim);
+      }
+    };
+  const liveRec = runningChats.get(task.id);
+  if (liveRec && liveRec.instanceId === instanceId) {
+    liveRec.taskActionHandler = chatActionHandler;
+  }
+  setChatTaskActionHandler(task.id, chatActionHandler, callerToken);
 };
 
 /**
@@ -2529,7 +2761,10 @@ export const resumeChatSession = async (
       disabledMcpServers: task.disabledMcpServers ?? [],
       repoPaths: [...(task.repoPaths ?? [])],
       providerId,
-      contextDocsSignature: contextDocsSignature(task.contextDocs),
+      // A4: 恢复会话必须使用「上次真正成功投递」的签名，绝不能拿当前磁盘签名伪装成已送达
+      contextDocsSignature:
+        task.deliveredContextDocsSig ??
+        (signedContextDocs(task.contextDocs).length === 0 ? contextDocsSignature([]) : ""),
       // 与下面 registerChatNotifier 登记的是同一个 token（R19-2：finished 收尾据它发现 stop 已摘走表里的 token）
       callerToken,
       // claim 态没有真 run，stop（cancelChatRun 见 runActive 走 cancel）
@@ -4242,10 +4477,6 @@ export const sendChatMessage = async (
       loopWaitCurl,
       { omitMediaReminder, omitKeepAlive },
     );
-    if (!omitMediaReminder && shouldAppendMediaReminder(text)) {
-      rec.sentMediaReminder = true;
-    }
-    rec.lastKeepAliveKey = keepAliveKey;
     const perfTracker = createRunPerfTracker({
       taskId: task.id,
       agentId: rec.agent.agentId,
@@ -4275,6 +4506,11 @@ export const sendChatMessage = async (
       SDK_SEND_TIMEOUT_MS,
       "agent.send",
     );
+    // A4 / A5: 仅在 send 真正成功后才提交已投递标记，失败重试绝不吞掉提醒或保活指令
+    if (!omitMediaReminder && shouldAppendMediaReminder(text)) {
+      rec.sentMediaReminder = true;
+    }
+    rec.lastKeepAliveKey = keepAliveKey;
     // 立刻挂到共享取消闭包：此后 stop 到达（如置 running 的 await 期间）能直接 cancel 本 run
     acceptedRun = run;
     perfTracker.attachRun(run);

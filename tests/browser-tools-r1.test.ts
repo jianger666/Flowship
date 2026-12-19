@@ -440,7 +440,8 @@ describe("R1-34：常驻浏览器工具的 description + schema 体量预算", (
     const off = getBrowserTools({ taskId: TASK });
     expect(e2Names(off)).toEqual(["browser_clipboard", "browser_permissions", "browser_storage", "browser_touch"]);
     const total = (ts: FlowshipToolDef[]): number => ts.reduce((n, t) => n + t.name.length + t.description.length + JSON.stringify(t.parameters).length, 0);
-    expect(total(dflt) - total(off), "高级组体量").toBeGreaterThan(6000);
+    // 工具描述精简后高级调试组由 ~6.6k 压缩至 ~4.5k 字符，关掉仍省 4k+ 字符
+    expect(total(dflt) - total(off), "高级组体量").toBeGreaterThan(4000);
   });
 
   it("精简没丢关键信息：emulate 预设名齐全；mouse 讲了坐标系与越界；fill_form 指向 ask_user_to_act；wait_for 讲了网络空闲的坑；network 讲了开关要求", () => {

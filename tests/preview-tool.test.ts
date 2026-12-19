@@ -39,6 +39,11 @@ const st = vi.hoisted(() => ({
   yieldNext: null as null | { reason: string; occupied?: boolean },
   /** start 之后 slot 的演进：startPreview 之后每次 getPreviewStatus 调用前依次弹一个改动 */
   onPoll: [] as Array<() => void>,
+  browserBridgeAvailable: true,
+}));
+
+vi.mock("@/lib/server/browser/bridge", () => ({
+  isBrowserBridgeAvailable: () => st.browserBridgeAvailable,
 }));
 
 vi.mock("@/lib/server/chat-gate", () => ({ getChatLifecycle: () => st.lifecycle }));
@@ -147,6 +152,7 @@ beforeEach(() => {
   st.beforeOwnerStop = null;
   st.yieldNext = null;
   st.onPoll = [];
+  st.browserBridgeAvailable = true;
 });
 
 describe("launchTaskPreview：与 UI 同一套准入", () => {
@@ -237,6 +243,12 @@ describe("preview 工具 · start", () => {
     expect(String(r.hint)).toContain("browser_navigate");
     expect(r.log_tail).toEqual(["VITE ready"]);
     expect(st.startCalls).toHaveLength(1);
+
+    st.browserBridgeAvailable = false;
+    const rNoBridge = await dispatchPreviewTool({ taskId: TASK_ID, action: "status" }, { probe: reachable });
+    const noBridgeHint = String((rNoBridge.previews as Array<{ hint?: string }>)[0]?.hint ?? "");
+    expect(noBridgeHint).not.toContain("browser_navigate");
+    expect(noBridgeHint).toContain("无内置浏览器");
   });
 
   it("地址打出来了但还连不上（编译中）→ state=starting、reachable=false，不当成 running", async () => {

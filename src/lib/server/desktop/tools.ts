@@ -46,6 +46,7 @@ import type {
   FlowshipToolResult,
 } from "../flowship-tools";
 import { DESKTOP_CAPABILITY, getBrowserBridge, isDesktopBridgeAvailable } from "../browser/bridge";
+import { readSettingsSnapshot } from "../settings-fs";
 import { escapeUntrustedMarkers, UNTRUSTED_TAG } from "../browser/content";
 import { desktopKeyTypesCharacter } from "../browser/redact-args";
 import { getBrowserSettingsSync } from "../browser/settings";
@@ -575,6 +576,10 @@ interface AppWindow {
   height?: unknown;
 }
 
+const MAX_RENDERED_APPS = 50;
+const MAX_RENDERED_WINDOWS_PER_APP = 15;
+const MAX_APPS_TEXT_CHARS = 12_000;
+
 const renderApps = (raw: unknown, out: Out): void => {
   const r = isRecord(raw) ? raw : {};
   const apps = Array.isArray(r.apps) ? r.apps.filter(isRecord) : [];
@@ -582,15 +587,41 @@ const renderApps = (raw: unknown, out: Out): void => {
     out.trusted("没有读到运行中的应用。");
     return;
   }
-  out.trusted(`运行中的应用（${apps.length} 个；窗口的位置 / 大小是屏幕坐标，仅供参考——点击仍以截图里的像素为准）：`);
-  for (const app of apps) {
-    out.trusted(`- ${out.wrap(app.name)}${app.frontmost === true ? "（前台）" : ""}`);
-    const windows = Array.isArray(app.windows) ? (app.windows as AppWindow[]).filter(isRecord) : [];
-    for (const w of windows) {
-      const size = typeof w.width === "number" && typeof w.height === "number" ? ` ${fmt(w.width)}×${fmt(w.height)}` : "";
-      out.trusted(`  · ${out.wrap(w.title)}${size}`);
+  const lines: string[] = [
+    `运行中的应用（${apps.length} 个；窗口位置仅供参考，点击以截图为准）：`,
+  ];
+  let chars = lines[0].length;
+  let truncated = false;
+  const shownApps = apps.slice(0, MAX_RENDERED_APPS);
+  for (const app of shownApps) {
+    const appLine = `- ${out.wrap(app.name)}${app.frontmost === true ? "（前台）" : ""}`;
+    if (chars + appLine.length > MAX_APPS_TEXT_CHARS) {
+      truncated = true;
+      break;
     }
+    lines.push(appLine);
+    chars += appLine.length + 1;
+    const windows = Array.isArray(app.windows) ? (app.windows as AppWindow[]).filter(isRecord) : [];
+    const shownWins = windows.slice(0, MAX_RENDERED_WINDOWS_PER_APP);
+    for (const w of shownWins) {
+      const size = typeof w.width === "number" && typeof w.height === "number" ? ` ${fmt(w.width)}×${fmt(w.height)}` : "";
+      const winLine = `  · ${out.wrap(w.title)}${size}`;
+      if (chars + winLine.length > MAX_APPS_TEXT_CHARS) {
+        truncated = true;
+        break;
+      }
+      lines.push(winLine);
+      chars += winLine.length + 1;
+    }
+    if (windows.length > shownWins.length && !truncated) {
+      lines.push(`  · …另有 ${windows.length - shownWins.length} 个窗口已省略`);
+    }
+    if (truncated) break;
   }
+  if (truncated || apps.length > shownApps.length) {
+    lines.push(`…（应用/窗口列表过长，已截断，共 ${apps.length} 个应用）`);
+  }
+  out.trusted(lines.join("\n"));
 };
 
 const renderEndSession = (raw: unknown, out: Out): void => {
@@ -614,7 +645,7 @@ const renderEndSession = (raw: unknown, out: Out): void => {
 // ----------------- 工具定义 -----------------
 
 const NO_SHOT = TBOptional(
-  TBBoolean({ description: "false = 这次动作之后不要附截图（连续几步确定不会变的动作时用来加快；默认 true）" }),
+  TBBoolean({ description: "false = 动作后不附截图（默认 true）" }),
 );
 
 const noShotRequested = (args: Record<string, unknown>): boolean => boolArg(args, "screenshot") === false;
@@ -626,10 +657,10 @@ const click: FlowshipToolDef = {
   name: "desktop_click",
   label: "电脑 · 点击",
   description:
-    "点击屏幕上的某个位置：x、y 是「最近一张截图」里的像素坐标（左上角 (0,0)）。button：left（默认）/ right / middle；count：1（默认）/ 2（双击）/ 3（三连击）。成功后默认附带新截图。",
+    "点击屏幕像素坐标 (x, y)（以最近截图为准，左上角 (0,0)）。button 默认 left；count 1-3。",
   parameters: TBObject({
-    x: TBNumber({ description: "最近一张截图里的横坐标（像素）" }),
-    y: TBNumber({ description: "最近一张截图里的纵坐标（像素）" }),
+    x: TBNumber({ description: "横坐标（像素）" }),
+    y: TBNumber({ description: "纵坐标（像素）" }),
     button: TBOptional(TBEnum(["left", "right", "middle"])),
     count: TBOptional(TBNumber({ description: "点击次数 1–3：2 = 双击" })),
     screenshot: NO_SHOT,
@@ -654,10 +685,10 @@ const click: FlowshipToolDef = {
 const move: FlowshipToolDef = {
   name: "desktop_move",
   label: "电脑 · 移动鼠标",
-  description: "把鼠标移到 (x, y)（最近一张截图里的像素坐标），用来悬停出菜单 / 提示。不点击。",
+  description: "移动鼠标到截图坐标 (x, y) 悬停（不点击）。",
   parameters: TBObject({
-    x: TBNumber({ description: "最近一张截图里的横坐标（像素）" }),
-    y: TBNumber({ description: "最近一张截图里的纵坐标（像素）" }),
+    x: TBNumber({ description: "横坐标（像素）" }),
+    y: TBNumber({ description: "纵坐标（像素）" }),
     screenshot: NO_SHOT,
   }),
   handler: guarded(async (args, ctx) => {
@@ -675,7 +706,7 @@ const move: FlowshipToolDef = {
 const drag: FlowshipToolDef = {
   name: "desktop_drag",
   label: "电脑 · 拖动",
-  description: "按住鼠标从 (from_x, from_y) 拖到 (to_x, to_y)（都是最近一张截图里的像素坐标）：拖文件 / 选文字 / 拉滑块 / 调窗口大小。",
+  description: "从 (from_x, from_y) 拖到 (to_x, to_y)（截图像素坐标）。",
   parameters: TBObject({
     from_x: TBNumber(),
     from_y: TBNumber(),
@@ -703,8 +734,7 @@ const drag: FlowshipToolDef = {
 const scroll: FlowshipToolDef = {
   name: "desktop_scroll",
   label: "电脑 · 滚动",
-  description:
-    "在 (x, y)（缺省屏幕中央）滚动鼠标滚轮：dy > 0 向下、dy < 0 向上；dx > 0 向右、dx < 0 向左。单位是「格」，单次最多 50 格。",
+  description: "在 (x, y)（缺省屏幕中央）滚动滚轮：dy>0 向下、dx>0 向右，单位「格」（≤50）。",
   parameters: TBObject({
     x: TBOptional(TBNumber({ description: "滚动位置的横坐标（最近一张截图里的像素）；要和 y 一起给，缺省屏幕中央" })),
     y: TBOptional(TBNumber({ description: "滚动位置的纵坐标" })),
@@ -731,7 +761,7 @@ const scroll: FlowshipToolDef = {
 const typeTool: FlowshipToolDef = {
   name: "desktop_type",
   label: "电脑 · 输入文字",
-  description: `向当前获得焦点的输入框打字（支持中文 / emoji；文字里的换行会按回车键）。先点中输入框再调用；submit:true 表示打完再按一下回车。一次最多 ${MAX_TYPE_CHARS} 字符。`,
+  description: `向当前聚焦输入框打字（支持中文/emoji，换行按回车，≤${MAX_TYPE_CHARS} 字符）；submit:true 后按回车。`,
   parameters: TBObject({
     text: TBString({ description: "要输入的文字" }),
     submit: TBOptional(TBBoolean({ description: "打完后再按一下回车（发送 / 搜索 / 提交）" })),
@@ -757,7 +787,7 @@ const keyTool: FlowshipToolDef = {
   name: "desktop_key",
   label: "电脑 · 按键",
   description:
-    "按一个键或组合键，写法如 \"enter\"、\"escape\"、\"tab\"、\"cmd+c\"、\"ctrl+shift+t\"、\"alt+f4\"、\"f5\"、\"up\"；backspace 向前删一个字（⌫）、delete 向后删（⌦），plus / minus / space 表示 + - 空格，mod 是平台主修饰键（mac 的 cmd、Windows 的 ctrl）。repeat 可重复按（最多 20 次），一次只能按一个组合键。",
+    "按单键或组合键（如 \"enter\"、\"cmd+c\"、\"ctrl+shift+t\"、\"backspace\"/\"delete\"、\"mod\"）；repeat 1-20，单次一个组合。",
   parameters: TBObject({
     keys: TBString({ description: "如 enter、cmd+c、ctrl+shift+t" }),
     repeat: TBOptional(TBNumber({ description: "重复次数 1–20，默认 1" })),
@@ -786,7 +816,7 @@ const keyTool: FlowshipToolDef = {
 const openApp: FlowshipToolDef = {
   name: "desktop_open_app",
   label: "电脑 · 打开应用",
-  description: "打开某个应用，或把它切到前台：name 写应用名，如「微信」「Safari」「记事本」「Chrome」。已经在运行就切到前台。成功后默认附带新截图。",
+  description: "打开应用或切到前台（如「微信」「Safari」）。",
   parameters: TBObject({
     name: TBString({ description: "应用名" }),
     screenshot: NO_SHOT,
@@ -809,7 +839,7 @@ const openApp: FlowshipToolDef = {
 const FOREGROUND = TBOptional(
   TBBoolean({
     description:
-      "true = 锁屏时要用真实屏幕：先自动解锁并盖上遮罩（需要用户开了「锁屏时也能用」、解锁条件就绪）。默认 false：Windows 锁屏时走不解锁的后台模式；macOS / 电脑没锁屏时没有区别",
+      "true = 锁屏时解锁改用真实屏幕（需开启「锁屏时也能用」且解锁就绪）；默认 false（Windows 锁屏走后台模式）",
   }),
 );
 
@@ -817,7 +847,7 @@ const screenshot: FlowshipToolDef = {
   name: "desktop_screenshot",
   label: "电脑 · 截图",
   description:
-    "给整个主屏幕截一张图（没有进行中的会话就先开始会话：电脑锁屏且用户设置允许时，macOS 会自动解锁并盖上遮罩，Windows 默认不解锁、直接截锁屏前已打开的应用窗口）。之后所有点击 / 拖动 / 滚动的坐标都是这张图里的像素（左上角 (0,0)）；屏幕变了就重新截图，别凭记忆点。foreground:true 表示锁屏时要解锁电脑、改用真实屏幕（只在后台模式画不出目标应用、或需要打开新应用时才用）。",
+    "截取主屏幕（必要时开启会话；锁屏后台模式画不出目标或需开新应用时再设 foreground:true）。所有坐标以此图左上角 (0,0) 为准。",
   parameters: TBObject({ foreground: FOREGROUND }),
   handler: guarded(async (args, ctx) =>
     run(ctx, {
@@ -833,7 +863,7 @@ const screenshot: FlowshipToolDef = {
 const apps: FlowshipToolDef = {
   name: "desktop_apps",
   label: "电脑 · 应用列表",
-  description: "列出运行中的应用和它们的窗口（标题、位置、大小；前台应用有标记）。窗口坐标是屏幕坐标，仅供参考，点击仍以截图为准。",
+  description: "列出运行中的应用与窗口（坐标仅供参考，点击以截图为准）。",
   parameters: TBObject({}),
   handler: guarded(async (_args, ctx) =>
     run(ctx, { op: "desktop_apps", args: {}, startsSession: true, render: renderApps }),
@@ -843,8 +873,7 @@ const apps: FlowshipToolDef = {
 const status: FlowshipToolDef = {
   name: "desktop_status",
   label: "电脑 · 状态",
-  description:
-    "查看电脑操作现在能不能用：总开关、系统权限、电脑是否锁屏、锁屏时能不能用（后台模式 / 自动解锁）、会话是否在进行。只读，不会开会话、也不会唤醒或解锁电脑。拿不准能不能用时先调它。",
+  description: "只读查看电脑操作状态（开关、权限、锁屏/解锁能力、会话状态），不会开会话或解锁。",
   parameters: TBObject({}),
   handler: guarded(async (_args, ctx) =>
     run(ctx, { op: "desktop_status", args: {}, startsSession: false, timeoutMs: STATUS_TIMEOUT_MS, render: renderStatus }),
@@ -854,8 +883,7 @@ const status: FlowshipToolDef = {
 const endSession: FlowshipToolDef = {
   name: "desktop_end_session",
   label: "电脑 · 结束操作",
-  description:
-    "结束这次电脑操作：撤掉屏幕遮罩；如果电脑是为了这次任务自动解锁的，会立刻锁回去（锁屏后台模式下电脑本来就一直锁着，只是结束后台操作）。事情做完（或不需要再操作电脑）就调用。",
+  description: "结束电脑操作：撤遮罩，并把自动解锁的电脑立刻锁回。用完即调。",
   parameters: TBObject({}),
   handler: guarded(async (_args, ctx) =>
     run(ctx, { op: "desktop_end_session", args: {}, startsSession: false, timeoutMs: END_SESSION_TIMEOUT_MS, render: renderEndSession }),
@@ -880,11 +908,25 @@ const DESKTOP_TOOLS: readonly FlowshipToolDef[] = [
  * 本会话该有的 desktop_* 工具。条件见文件头；不满足返回 []（AI 根本看不到这些工具，比「调用时报不可用」省 token）。
  * 返回的是共享的常量定义（handler 不捕获会话状态，任务一律取调用时的 ctx.taskId）。
  */
-export const getDesktopTools = (opts: { taskId?: string; readOnly?: boolean }): FlowshipToolDef[] => {
+/** 同步判断设置页是否显式关掉了「电脑操作」总开关；快照未加载时放行（兼容单测 / 冷启动） */
+export const isComputerUseEnabledSync = (): boolean => {
+  const snap = readSettingsSnapshot();
+  return !snap || snap.computerUse !== false;
+};
+
+export const getDesktopTools = (opts: {
+  taskId?: string;
+  readOnly?: boolean;
+  /** 仅 Cursor 路径传 true（支持 SendOptions.local.customTools 逐轮刷新）：关闭总开关时只挂 status / end_session，省下操作类工具且保留状态查询与锁回收尾 */
+  controlOnlyWhenDisabled?: boolean;
+}): FlowshipToolDef[] => {
   if (!opts.taskId || opts.readOnly === true) return [];
   if (!isDesktopBridgeAvailable()) return [];
   // 会话创建时必经这里：停止联动 + 会话事件（解锁 / 锁回 / 用户接管 → 任务流 + 飞书）只装一次
   installBrowserStopHook();
   ensureDesktopSessionEventsRegistered();
+  if (opts.controlOnlyWhenDisabled && !isComputerUseEnabledSync()) {
+    return [status, endSession];
+  }
   return [...DESKTOP_TOOLS];
 };

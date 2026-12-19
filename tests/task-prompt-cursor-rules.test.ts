@@ -509,7 +509,8 @@ describe("接线与模板", () => {
     const call = src.slice(at, at + 1800);
     // 位置：作为调用的最后一个实参（前面只允许逗号 / 注释行，后面只允许尾逗号和收口括号）。极性：不能被取反——
     // 取反后 Cursor 反而不带声明和项目规则、pi 反而带，而「包含这段子串」的断言照样绿（审代码 r28 P2-4）
-    expect(call).toMatch(/,\s*(?:\/\/[^\n]*\n\s*)*isCursorProvider\(createdProviderId\),?\s*\)/);
+    // 允许末尾追加可选 extraOpts（backendKind / gitlabState），isCursorProvider(createdProviderId) 仍须原样不取反
+    expect(call).toMatch(/,\s*(?:\/\/[^\n]*\n\s*)*isCursorProvider\(createdProviderId\)\s*,\s*\{[^}]*backendKind:[^}]*\}\s*,?\s*\)/);
     expect(call).not.toMatch(/!\s*isCursorProvider\(/);
   }, 20_000);
 

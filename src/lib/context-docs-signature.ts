@@ -43,3 +43,22 @@ export const contextDocsSignature = (
   JSON.stringify(
     signedContextDocs(docs).map((d) => [d.id, d.title, d.content, d.type]),
   );
+
+/**
+ * 标记「该版本文档已按预算裁剪占位投递」（与未投递的 "" 及全量投递的原签名区分开）：
+ * - 文档未变且冷恢复时可保留 resume，避免 >100KB 文档任务每次重启都丢掉会话历史；
+ * - 一旦文档内容/增删发生变化，签名立刻失配并触发重建/补发。
+ */
+export const CONTEXT_DOCS_TRUNCATED_PREFIX = "truncated:";
+
+export const formatDeliveredContextDocsSig = (
+  rawSig: string,
+  fullDelivered: boolean,
+): string => (fullDelivered ? rawSig : `${CONTEXT_DOCS_TRUNCATED_PREFIX}${rawSig}`);
+
+export const matchesDeliveredContextDocsSig = (
+  persistedSig: string,
+  currentSig: string,
+): boolean =>
+  persistedSig === currentSig ||
+  persistedSig === `${CONTEXT_DOCS_TRUNCATED_PREFIX}${currentSig}`;

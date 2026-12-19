@@ -68,6 +68,15 @@ import {
 } from "@/lib/server/models-dev-catalog";
 import { mcpDisplayName } from "@/lib/mcp-tool-name";
 import {
+  collectAvailableDynamicGroups,
+  collectUsedDynamicGroupsFromMessages,
+  createLoadToolGroupDef,
+  detectPreActivatedGroups,
+  formatDynamicToolLoadingHint,
+  resolveActiveToolNames,
+  type DynamicToolGroup,
+} from "./dynamic-tool-loading";
+import {
   catalogFromModelOptions,
   currentEffortValue,
   formatModelCatalog,
@@ -108,7 +117,6 @@ import {
   type SubagentRunHandle,
 } from "./subagent-transcript";
 import { withModelBudget, type ModelBudgetSpill } from "./tool-output-budget";
-import { loadSkillsForTask } from "./skills-loader";
 import { injectSdkRgPath } from "./sdk-platform-bin";
 import { CANCEL_WAIT_GRACE_MS } from "./run-wait";
 
@@ -156,16 +164,12 @@ const piAgentDir = (): string => path.join(dataRoot(), "pi-agent");
  */
 /** @internal 导出仅供单测（验证项目目录不被信任） */
 export const buildResourceLoader = async (cwd: string) => {
-  const owned = new Set(
-    (await loadSkillsForTask([cwd]).catch(() => [])).map((s) => s.name),
-  );
   // 项目目录一律「不受信任」：pi 对受信项目会自动执行 `<cwd>/.pi/extensions/*.ts`
   // （在 Flowship server 进程内、无沙箱），并用 `.pi/SYSTEM.md` 替换系统提示词、
   // `.pi/settings.json` 追加 packages——被绑定的仓库里只要有人放一个文件就是 RCE，
-  // 不需要任何提示注入。untrusted 后只剩 agentDir（我们自己的 pi-agent 数据目录）的
-  // 全局资源；项目 skill 由上面 fe 自管 loader（含 .agents/skills）负责，不受影响。
-  // loader 与 session 必须共用同一个 settingsManager：createAgentSession 缺省会自己
-  // `SettingsManager.create(cwd, agentDir)` 出一个默认受信的，读到项目 settings。
+  // 不需要任何提示注入。
+  // skills 统一由 Flowship skills-loader 注入（含多仓 .agents/skills 与团队库），
+  // 设置 noSkills: true 避免 pi 再扫描/重复渲染 <available_skills>，同时省掉冗余的 loadSkillsForTask([cwd]) 扫盘。
   const settingsManager = SettingsManager.create(cwd, piAgentDir(), {
     projectTrusted: false,
   });
@@ -173,10 +177,7 @@ export const buildResourceLoader = async (cwd: string) => {
     cwd,
     agentDir: piAgentDir(),
     settingsManager,
-    skillsOverride: (base) => ({
-      skills: base.skills.filter((s) => !owned.has(s.name)),
-      diagnostics: base.diagnostics,
-    }),
+    noSkills: true,
   });
   await loader.reload();
   return { resourceLoader: loader, settingsManager };
@@ -962,6 +963,9 @@ export const PI_CANCEL_SETTLE_GRACE_MS = CANCEL_WAIT_GRACE_MS;
 export class PiRunAdapter {
   id: string;
   requestId: string;
+  /** P1-2: 对齐 Cursor SDK Run.status，确保 run-perf 据真实终态记 outcome（finished / error / cancelled），不被 turn-ended 误记成 ok */
+  status: "running" | "finished" | "error" | "cancelled" = "running";
+  private statusListeners = new Set<(status: "finished" | "error" | "cancelled") => void>();
   private buffer: SDKMessage[] = [];
   /**
    * stream() 在「没有新消息、也没结束」时挂在这里等唤醒（push / settle 触发）——取代原先 16ms 一拍的轮询：
@@ -993,6 +997,7 @@ export class PiRunAdapter {
   private unsub: (() => void) | null = null;
   private onDelta?: SendOptions["onDelta"];
   private onStep?: SendOptions["onStep"];
+  private startTokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } | null = null;
 
   constructor(
     private session: AgentSession,
@@ -1002,6 +1007,20 @@ export class PiRunAdapter {
     this.requestId = this.id;
     this.onDelta = opts.onDelta;
     this.onStep = opts.onStep;
+    try {
+      const stats = this.session.getSessionStats?.();
+      if (stats?.tokens) {
+        this.startTokens = {
+          input: stats.tokens.input ?? 0,
+          output: stats.tokens.output ?? 0,
+          cacheRead: stats.tokens.cacheRead ?? 0,
+          cacheWrite: stats.tokens.cacheWrite ?? 0,
+          total: stats.tokens.total ?? 0,
+        };
+      }
+    } catch {
+      this.startTokens = null;
+    }
     this.endPromise = new Promise<RunWaitResult>((resolve) => {
       this.endResolve = resolve;
     });
@@ -1042,9 +1061,61 @@ export class PiRunAdapter {
     }
   }
 
+  /** P1-2: 对齐 @cursor/sdk Run.onDidChangeStatus，让 run-perf 监听真实终态 */
+  onDidChangeStatus(listener: (status: "finished" | "error" | "cancelled") => void): () => void {
+    this.statusListeners.add(listener);
+    if (this.ended && this.status !== "running") {
+      try {
+        listener(this.status);
+      } catch {
+        /* noop */
+      }
+    }
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
   private settle(result: RunWaitResult): void {
     if (this.ended) return;
     this.ended = true;
+    this.status = result.status;
+    // P2-4: startTokens 采集失败时跳过增量上报，避免把整段历史累计 token 当成本轮增量
+    if (this.startTokens) {
+      try {
+        const endTokens = this.session.getSessionStats?.()?.tokens;
+        if (endTokens) {
+          const base = this.startTokens;
+          const inputTokens = Math.max(0, (endTokens.input ?? 0) - base.input);
+          const outputTokens = Math.max(0, (endTokens.output ?? 0) - base.output);
+          const cacheReadTokens = Math.max(0, (endTokens.cacheRead ?? 0) - base.cacheRead);
+          const cacheWriteTokens = Math.max(0, (endTokens.cacheWrite ?? 0) - base.cacheWrite);
+          const totalTokens = Math.max(0, (endTokens.total ?? 0) - base.total) || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+          if (totalTokens > 0) {
+            this.fireDelta({
+              type: "turn-ended",
+              usage: {
+                inputTokens,
+                outputTokens,
+                cacheReadTokens,
+                cacheWriteTokens,
+                totalTokens,
+              },
+            } as unknown as InteractionUpdate);
+          }
+        }
+      } catch {
+        /* 用量上报失败不影响主流程 */
+      }
+    }
+    for (const listener of [...this.statusListeners]) {
+      try {
+        listener(result.status);
+      } catch {
+        /* noop */
+      }
+    }
+    this.statusListeners.clear();
     if (this.cancelEscapeTimer) {
       clearTimeout(this.cancelEscapeTimer);
       this.cancelEscapeTimer = null;
@@ -1367,42 +1438,146 @@ export const NON_OWNER_TURN_PI_TOOL_NAMES: readonly string[] = [
   ...NON_OWNER_TURN_ALLOWED_TOOLS,
 ];
 
+interface DynamicToolLoadingState {
+  allToolNames: readonly string[];
+  availableGroups: ReadonlySet<DynamicToolGroup>;
+  activatedGroups: Set<DynamicToolGroup>;
+  applyActiveTools: () => void;
+}
+
+/** P2-5: create / resume 共用的 pi 动态工具装配 helper，消除重复逻辑并支持从历史恢复已激活组 */
+const preparePiDynamicTools = (
+  customTools: ToolDefinition[],
+  readOnly: boolean,
+  taskId: string | undefined,
+  initialMessages?: ReadonlyArray<unknown>,
+): {
+  dynamic: DynamicToolLoadingState | undefined;
+  sessionCustomTools: ToolDefinition[];
+  allToolNames: string[];
+} => {
+  const availableGroups = readOnly
+    ? new Set<DynamicToolGroup>()
+    : collectAvailableDynamicGroups(customTools.map((t) => t.name));
+  const initialActivated =
+    !readOnly && availableGroups.size > 0 && initialMessages
+      ? collectUsedDynamicGroupsFromMessages(initialMessages, availableGroups)
+      : new Set<DynamicToolGroup>();
+  const dynamic: DynamicToolLoadingState | undefined =
+    !readOnly && availableGroups.size > 0
+      ? {
+          allToolNames: [],
+          availableGroups,
+          activatedGroups: initialActivated,
+          applyActiveTools: () => {},
+        }
+      : undefined;
+  const sessionCustomTools: ToolDefinition[] = dynamic
+    ? [
+        ...customTools,
+        (() => {
+          const loader = createLoadToolGroupDef({
+            availableGroups,
+            taskId,
+            onActivate: (groups) => {
+              for (const g of groups) dynamic.activatedGroups.add(g);
+              dynamic.applyActiveTools();
+              const activated = [...dynamic.activatedGroups];
+              const tools = resolveActiveToolNames(
+                dynamic.allToolNames,
+                dynamic.activatedGroups,
+              ).filter((n) => n.startsWith("browser_") || n.startsWith("desktop_"));
+              return { activated, tools };
+            },
+          }) as unknown as ToolDefinition;
+          return taskId ? withNonOwnerTurnDeny(loader, taskId) : loader;
+        })(),
+      ]
+    : customTools;
+  const allToolNames = readOnly
+    ? [...RESTRICTED_READONLY_TOOL_NAMES]
+    : [...NATIVE_TOOLS, ...sessionCustomTools.map((t) => t.name)];
+  if (dynamic) dynamic.allToolNames = allToolNames;
+  return { dynamic, sessionCustomTools, allToolNames };
+};
+
 const buildAdapter = async (
   session: AgentSession,
   agentId: string,
   onClose?: () => void,
   taskId?: string,
+  dynamic?: DynamicToolLoadingState,
 ): Promise<PiAgentAdapter> => {
   /** 非 null = 当前工具集被收窄过，值是收窄前的完整工具名（下次非属主标记不在时按它切回） */
   let restoreToolNames: string[] | null = null;
-  const applyTurnToolSet = (): void => {
-    if (!taskId) return;
+  let lastActiveKey = "";
+  let sentDynamicHint = false;
+  const syncDynamicActiveTools = (): void => {
+    if (!dynamic) return;
+    const desired = resolveActiveToolNames(dynamic.allToolNames, dynamic.activatedGroups);
+    const key = desired.join("\0");
+    if (key === lastActiveKey) return;
+    session.setActiveToolsByName(desired);
+    lastActiveKey = key;
+  };
+  if (dynamic) {
+    dynamic.applyActiveTools = () => {
+      if (taskId && isNonOwnerTurnActive(taskId)) return;
+      syncDynamicActiveTools();
+    };
+  }
+  const applyTurnToolSet = (prompt: string): boolean => {
     try {
-      const narrow = isNonOwnerTurnActive(taskId);
+      const narrow = taskId ? isNonOwnerTurnActive(taskId) : false;
       if (narrow && !restoreToolNames) {
-        restoreToolNames = session.getActiveToolNames();
+        restoreToolNames = dynamic
+          ? resolveActiveToolNames(dynamic.allToolNames, dynamic.activatedGroups)
+          : session.getActiveToolNames();
         session.setActiveToolsByName([...NON_OWNER_TURN_PI_TOOL_NAMES]);
+        lastActiveKey = NON_OWNER_TURN_PI_TOOL_NAMES.join("\0");
+        return true;
       } else if (!narrow && restoreToolNames) {
-        const full = restoreToolNames;
+        const full = dynamic
+          ? resolveActiveToolNames(dynamic.allToolNames, dynamic.activatedGroups)
+          : restoreToolNames;
         restoreToolNames = null;
         session.setActiveToolsByName(full);
+        lastActiveKey = full.join("\0");
+        return false;
+      } else if (!narrow && dynamic) {
+        for (const g of detectPreActivatedGroups(prompt, dynamic.availableGroups)) {
+          dynamic.activatedGroups.add(g);
+        }
+        syncDynamicActiveTools();
+        return false;
       }
+      return narrow;
     } catch (err) {
       console.warn(
-        `[custom-agent] 按轮次切换工具集失败（task=${taskId}）：`,
+        `[custom-agent] 按轮次切换工具集失败（task=${taskId ?? "none"}）：`,
         err instanceof Error ? err.message : err,
       );
+      return false;
     }
   };
   return {
     agentId,
     send(prompt: string, opts: SendOptions): Promise<PiRunAdapter> {
-      applyTurnToolSet();
+      const narrow = applyTurnToolSet(prompt);
+      let effectivePrompt = prompt;
+      // P2-5: 仅在 pi 启用延迟加载、非受限轮且尚有未激活组时注入一次发现提示
+      if (!narrow && dynamic && !sentDynamicHint) {
+        const hint = formatDynamicToolLoadingHint(dynamic.availableGroups, dynamic.activatedGroups);
+        if (hint) {
+          effectivePrompt = `${prompt}\n\n${hint}`;
+          sentDynamicHint = true;
+        }
+      }
       const run = new PiRunAdapter(session, opts);
       const unsub = session.subscribe((ev) => run.onEvent(ev));
       run.bindUnsubscribe(unsub);
       // fire-and-forget 触发回合；错误走 onPromptError → wait 返回 error
-      void session.prompt(prompt).catch((err) => run.onPromptError(err));
+      void session.prompt(effectivePrompt).catch((err) => run.onPromptError(err));
       return Promise.resolve(run);
     },
     close(): void {
@@ -1452,6 +1627,11 @@ export const createCustomAgent = async (
           mcp.toolDefs,
           input.taskId,
         );
+    const { dynamic, sessionCustomTools, allToolNames } = preparePiDynamicTools(
+      customTools,
+      readOnly,
+      input.taskId,
+    );
     const { session } = await createAgentSession({
       cwd,
       agentDir: piAgentDir(),
@@ -1459,10 +1639,8 @@ export const createCustomAgent = async (
       modelRuntime: runtime,
       model,
       thinkingLevel,
-      tools: readOnly
-        ? [...RESTRICTED_READONLY_TOOL_NAMES]
-        : [...NATIVE_TOOLS, ...customTools.map((t) => t.name)],
-      customTools,
+      tools: allToolNames,
+      customTools: sessionCustomTools,
       // 会话文件落盘前脱敏（截图 base64 / desktop_type 等明文入参），见 pi-session-persist.ts；不得直接 SessionManager.create
       sessionManager: createPersistedPiSession(cwd, piSessionDir()),
     });
@@ -1473,6 +1651,7 @@ export const createCustomAgent = async (
       agentId,
       mcp.closeAll,
       readOnly ? undefined : input.taskId,
+      dynamic,
     );
   } catch (err) {
     closeMcpQuietly(mcp);
@@ -1536,6 +1715,12 @@ export const resumeCustomAgent = async (
           mcp.toolDefs,
           input.taskId,
         );
+    const { dynamic, sessionCustomTools, allToolNames } = preparePiDynamicTools(
+      customTools,
+      readOnly,
+      input.taskId,
+      sessionManager.buildSessionContext().messages,
+    );
     const { session } = await createAgentSession({
       cwd,
       agentDir: piAgentDir(),
@@ -1543,10 +1728,8 @@ export const resumeCustomAgent = async (
       modelRuntime: runtime,
       model,
       thinkingLevel,
-      tools: readOnly
-        ? [...RESTRICTED_READONLY_TOOL_NAMES]
-        : [...NATIVE_TOOLS, ...customTools.map((t) => t.name)],
-      customTools,
+      tools: allToolNames,
+      customTools: sessionCustomTools,
       sessionManager,
     });
     // 只读旁路（readOnly）本来就只有 read/grep/glob、不参与「非属主轮收窄」
@@ -1555,6 +1738,7 @@ export const resumeCustomAgent = async (
       agentId,
       mcp.closeAll,
       readOnly ? undefined : input.taskId,
+      dynamic,
     );
   } catch (err) {
     closeMcpQuietly(mcp);

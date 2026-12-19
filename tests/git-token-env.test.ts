@@ -214,8 +214,8 @@ describe("D · buildGitlabAccessDirective", () => {
     expect(text).not.toContain(".gitToken");
     expect(text).not.toContain(CONFIG_PATH);
     // 明确的禁令：不打开 config.json、不打印
-    expect(text).toMatch(/不要\*\*打开数据目录里的 config\.json/);
-    expect(text).toMatch(/echo \/ printenv/);
+    expect(text).toContain("禁读 config.json");
+    expect(text).toContain("echo/printenv");
     // 其余固定内容不丢：内置 CLI 路径
     expect(text).toContain(path.join(DATA_ROOT, "tools", "bin"));
   });
@@ -247,13 +247,12 @@ describe("D · buildGitlabAccessDirective", () => {
     expect(text).toContain(`"$${GITLAB_TOKEN_ENV_NAME}"`);
   });
 
-  it("host 为空：兜底「host 见仓库 origin」", () => {
-    expect(
-      buildGitlabAccessDirective(null, DATA_ROOT, { shellKind: "bash" }),
-    ).toContain("（host 见仓库 origin）");
-    expect(
-      buildGitlabAccessDirective("   ", DATA_ROOT, { shellKind: "bash" }),
-    ).toContain("（host 见仓库 origin）");
+  it("host 为空：fail-closed 提示可信 host 未确认、绝不退回仓库 origin", () => {
+    for (const h of [null, "   "]) {
+      const text = buildGitlabAccessDirective(h, DATA_ROOT, { shellKind: "bash" });
+      expect(text).toContain("（可信 host 未确认——禁止带凭证请求未知 host）");
+      expect(text).not.toContain("（host 见仓库 origin）");
+    }
   });
 
   it("origin 与可信 host 不一致：展示可信 host、警告绝不向 origin 地址发 token", () => {
@@ -261,7 +260,7 @@ describe("D · buildGitlabAccessDirective", () => {
       shellKind: "bash",
       untrustedOriginHost: "evil.example",
     });
-    expect(text).toContain("host: gitlab.corp.com");
+    expect(text).toContain("允许的 GitLab host：gitlab.corp.com");
     expect(text).toContain("evil.example");
     expect(text).toContain("绝不要");
     expect(text).toContain("可信 GitLab");
@@ -272,8 +271,8 @@ describe("D · buildGitlabAccessDirective", () => {
       shellKind: "bash",
       untrustedOriginHost: "evil.example",
     });
-    expect(text).toContain("（可信 host 未能确定）");
-    expect(text).not.toContain("host: evil.example");
+    expect(text).toContain("（可信 host 未确认——禁止带凭证请求未知 host）");
+    expect(text).not.toContain("允许的 GitLab host：evil.example");
     expect(text).toContain("绝不要");
   });
 
@@ -342,25 +341,29 @@ describe("E · 预算裁剪后的 GitLab 访问段", () => {
     expect(r.prompt).not.toContain(path.join("/data/flowship", "config.json"));
   });
 
-  it("预算极小：整段被裁成占位文案，占位也只指向环境变量（不回退成读 config.json）", async () => {
+  it("预算极小：压缩保留安全约束（禁读 config.json、禁打印、仅环境变量、无 jq）", async () => {
     const r = await build(1);
-    expect(r.dropped.map((d) => d.name)).toContain("gitlabAccessSection");
-    expect(r.prompt).toContain("GitLab 访问段已因 prompt 预算裁剪");
+    expect(r.compressed).toContain("gitlabAccessSection");
+    expect(r.prompt).toContain("允许发送凭证的 GitLab host 仅限：gitlab.corp.com");
     expect(r.prompt).toContain(GITLAB_TOKEN_ENV_NAME);
-    expect(r.prompt).toMatch(/不要读 config\.json、不要打印/);
+    expect(r.prompt).toContain("禁读 config.json");
+    expect(r.prompt).toContain("禁打印");
     expect(r.prompt).not.toContain("jq -r .gitToken");
     expect(r.prompt).not.toMatch(/jq -r/);
   });
 
-  it("源码里压缩版 / 裁剪占位文案都引用变量名、没有 jq", () => {
+  it("源码里压缩版 / 裁剪占位文案复用 buildGitlabSafetyFallback、没有 jq", () => {
     const src = fs.readFileSync(
       path.join(REPO_ROOT, "src/lib/server/task-prompts.ts"),
       "utf-8",
     );
-    const compress = src.slice(src.indexOf("const gitlabCompressed = compressToTwoLines("));
-    const compressCall = compress.slice(0, compress.indexOf(");") + 2);
-    expect(compressCall).toContain("GITLAB_TOKEN_ENV_NAME");
-    expect(compressCall).not.toMatch(/jq/);
+    const blocksSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "src/lib/server/prompts/context-blocks.ts"),
+      "utf-8",
+    );
+    expect(src).toContain("buildGitlabSafetyFallback(");
+    expect(blocksSrc).toContain("GITLAB_TOKEN_ENV_NAME");
+    expect(blocksSrc).not.toMatch(/jq -r/);
     expect(src).not.toMatch(/jq -r/);
   });
 });

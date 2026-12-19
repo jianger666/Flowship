@@ -25,8 +25,7 @@ import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
 import { mediaDisplayPromptSection } from "./media-display-prompt";
 import { browserPromptSection } from "./browser/prompt";
 import { desktopPromptSection } from "./desktop/prompt";
-import { detectAgentShellKind, type AgentShellKind } from "./agent-shell";
-import { GITLAB_TOKEN_ENV_NAME } from "./git-token-env";
+import { type AgentShellKind } from "./agent-shell";
 import { formatRepoSectionForPrompt, repoTail } from "@/lib/path-utils";
 import { resolveFlowLock } from "@/lib/flow-mutex";
 import { resolveReqId } from "@/lib/req-id";
@@ -46,12 +45,25 @@ import {
   renderAppSkillsDirHint,
   renderSkillActionLine,
   renderSkillsForPrompt,
+  renderSkillsGrouped,
   SKILL_ACTION_LEGEND,
   type SkillEntry,
 } from "./skills-loader";
 import { formatCustomActionRosterItems } from "./advance-chain";
-import { readAppRulesForPrompt } from "./cursor-config";
-import { listAppRules } from "./app-rules";
+import { readAppRulesSnapshot, type AppRulesSnapshot } from "./cursor-config";
+import {
+  buildActionGitBoundaryBlock,
+  buildCompanyEnvSafetyFallback,
+  buildGitlabAccessDirectiveFromState,
+  buildGitlabSafetyFallback,
+  inferGitlabAccessStateFromSection,
+  normalizeGitlabAccessState,
+  resolveBackendContextKind,
+  resolveShipConflictPlaybookPath,
+  resolveShipPushScriptPath,
+  type BackendContextKind,
+  type GitlabAccessState,
+} from "./prompts/context-blocks";
 import {
   applyPromptBudget,
   PROMPT_BUDGET_BYTES,
@@ -113,36 +125,17 @@ export const buildGitlabAccessDirective = (
   opts: {
     untrustedOriginHost?: string;
     shellKind?: AgentShellKind;
+    status?: GitlabAccessState["status"];
   } = {},
 ): string => {
-  const untrusted = opts.untrustedOriginHost?.trim() ?? "";
-  const host =
-    typeof gitHost === "string" && gitHost.trim().length > 0
-      ? gitHost.trim()
-      : untrusted
-        ? "（可信 host 未能确定）"
-        : "（host 见仓库 origin）";
-  const shellKind = opts.shellKind ?? detectAgentShellKind();
-  const isPowerShell = shellKind === "PowerShell";
-  // bash / zsh / Git Bash 用 `$VAR`；PowerShell 的 curl 是 Invoke-WebRequest 别名，要写 curl.exe
-  const tokenRef = isPowerShell
-    ? `$env:${GITLAB_TOKEN_ENV_NAME}`
-    : `"$${GITLAB_TOKEN_ENV_NAME}"`;
-  const curlExample = isPowerShell
-    ? `curl.exe -s -H "PRIVATE-TOKEN: $env:${GITLAB_TOKEN_ENV_NAME}" "https://<host>/api/v4/projects/<url 编码的 project 路径>/merge_requests/<iid>"`
-    : `curl -s -H "PRIVATE-TOKEN: $${GITLAB_TOKEN_ENV_NAME}" "https://<host>/api/v4/projects/<url 编码的 project 路径>/merge_requests/<iid>"`;
-  const untrustedWarning = untrusted
-    ? `⚠️ 仓库 origin 指向的 GitLab 地址（${untrusted}）与 Flowship 绑定的可信 GitLab 不一致（origin 可能被改动）：**绝不要**向该地址发任何带 token 的请求；GitLab API 只对上面的 host 发起，并把这个异常告诉用户。`
-    : "";
-  // 内置 CLI 安装位置写进 prompt：agent shell 是登录壳、PATH 可能被 rc / 沙箱重置——
-  // `meegle` 报 command not found 时 agent 没有回退信息、会去 app bundle 里瞎翻浪费几轮
-  //（2026-07-16 用户实测）。跨平台统一此目录、Windows 下带 .exe 后缀。
-  const toolsBin = path.join(dataRootPath, "tools", "bin");
-  return [
-    "## GitLab 访问",
-    `- 系统已配置 GitLab（host: ${host}）；API 凭证已放进环境变量 \`${GITLAB_TOKEN_ENV_NAME}\`（PRIVATE-TOKEN header）——命令里直接引用 \`${tokenRef}\`，如 \`${curlExample}\`；**不要**打开数据目录里的 config.json 找 token（里面还有其它密钥），**不要** echo / printenv / env / set 打印该变量，也别把它写进文件、脚本、commit 或 MR 描述（命令文本和输出会落进事件日志与会话存储）。${untrustedWarning}`,
-    `- 读操作（查 MR / diff / pipeline）随便用；写操作只做任务明确要求的；绝不 merge MR / 删远程分支。内置 meegle / lark-cli 在 \`${toolsBin}\`——shell 直调报 command not found 就用该目录绝对路径、不要去别处找；不必预先跑 auth status 探测。`,
-  ].join("\n");
+  const state = normalizeGitlabAccessState({
+    status: opts.status,
+    host: gitHost,
+    untrustedOriginHost: opts.untrustedOriginHost,
+  });
+  return buildGitlabAccessDirectiveFromState(state, dataRootPath, {
+    shellKind: opts.shellKind,
+  });
 };
 
 import { LARK_CLI_AUTH_MISSING_SECTION } from "./prompts/lark-cli-rules";
@@ -173,6 +166,11 @@ export type SuperPromptBudgetInfo = {
  */
 export const renderSkillsCompressed = (skills: SkillEntry[]): string => {
   if (skills.length === 0) return renderSkillsForPrompt(skills);
+  // P1-4: 超过 20 个技能时必须复用分组渲染且比 fullSkills 更紧（maxDescChars:24 / nameOnlyAfter:12），
+  // 防止压缩体积反超 fullSkills 导致 applyPromptBudget 跳过压缩直接整段裁剪
+  if (skills.length > 20) {
+    return renderSkillsGrouped(skills, { maxDescChars: 24, nameOnlyAfter: 12 });
+  }
   const lines: string[] = [
     "相对路径解析：SKILL.md 正文里的 `templates/` `references/` `scripts/` 等相对路径都在该 skill `path` 所在目录下、用 `read` 读；`kbRoot` 只用来解析 `knowledge-base/…` 这类库内路径。",
     renderAppSkillsDirHint(),
@@ -231,54 +229,54 @@ export const renderCustomActionRosterLine = async (): Promise<string> => {
   }
 };
 
-/** rules 压缩版：全文→标题列表+按需读路径（拿不到列表就退回截断） */
-const renderRulesCompressed = async (full: string): Promise<string> => {
-  try {
-    const rules = await listAppRules();
-    if (rules.length === 0) return full;
-    return [
-      "（自管规则全文已因 prompt 预算压缩为标题列表，需要哪条用 read 读对应 .mdc 全文）",
-      "",
-      ...rules.map(
-        (r) => `- ${r.name}：${r.bodyPreview || "（空预览）"}（\`${r.absPath}\`）`,
-      ),
-    ].join("\n");
-  } catch {
-    return `${full.slice(0, 2000)}\n（…已因 prompt 预算压缩截断，需要全文读能力页规则配置）`;
-  }
-};
-
-/** contextDocs 压缩版：只留标题索引、正文一律不 inline */
-const renderContextDocsCompact = (task: Task): string => {
-  const docs = task.contextDocs ?? [];
-  // 0 份：完整版就是空串（bytes=0、预算阶段会跳过），压缩版也给空串——别落进下面「共 N 份」的通用模板
-  if (docs.length === 0) return "";
-  const items = docs.map((doc, i) => {
-    const len = doc.content.trim().length;
-    const label =
-      doc.type === "text"
-        ? `text、${len} 字（正文已压缩未注入）`
-        : doc.type === "image"
-          ? "image、用户截图"
-          : doc.type;
-    return `${i + 1}. **【${doc.title}】**（${label}）`;
-  });
+/** rules 压缩版：严格派生自同一份已过滤快照（绝不另调 listAppRules，防止禁用规则复活） */
+const renderRulesCompressed = (snapshot: AppRulesSnapshot): string => {
+  if (snapshot.entries.length === 0) return snapshot.fullText;
   return [
-    `## 用户提供的上下文文档（${docs.length} 份，正文已因预算压缩、只留索引）`,
+    "（自管规则全文已因 prompt 预算压缩为标题列表，需要哪条用 read 读对应 .mdc 全文）",
     "",
-    ...items,
-    "",
-    "→ 需要正文时：text 找用户索取原文或按 task 元信息按需读；url/path 用 MCP / read 拉；截断标记含义读 skill `context-docs-handler`。",
+    ...snapshot.entries.map(
+      (r) => `- ${r.name}：${r.bodyPreview || "（空预览）"}（\`${r.absPath}\`）`,
+    ),
   ].join("\n");
 };
 
-/** actionHistory 压缩版：只留 id/type/status/artifact 索引、用户指令略去 */
-const renderActionHistoryCompact = (task: Task): string => {
-  if (task.actions.length <= 1) return "（这是 task 的第一个 action、无历史）";
+/** contextDocs 压缩版：保留 id / 标题 / 类型 / 安全定位（path / url / image），防止裁剪后找不回原文 */
+const renderContextDocsCompact = (task: Task): string => {
+  const docs = task.contextDocs ?? [];
+  if (docs.length === 0) return "";
+  const items = docs.map((doc, i) => {
+    const raw = doc.content.trim();
+    if (doc.type === "text") {
+      return `${i + 1}. **【${doc.title}】**（id=\`${doc.id}\`，text，${raw.length} 字；全文未内联，按任务资料向用户索取或查对应文档）`;
+    }
+    if (doc.type === "image") {
+      return `${i + 1}. **【${doc.title}】**（id=\`${doc.id}\`，image）：\`${raw}\`（用 \`read\` 查看）`;
+    }
+    if (doc.type === "path") {
+      return `${i + 1}. **【${doc.title}】**（id=\`${doc.id}\`，path）：\`${raw}\`（用 \`read\` 查看）`;
+    }
+    return `${i + 1}. **【${doc.title}】**（id=\`${doc.id}\`，${doc.type}）：${raw}`;
+  });
+  return [
+    `## 用户提供的上下文文档（${docs.length} 份，正文已因预算压缩、保留索引与定位）`,
+    "",
+    ...items,
+    "",
+    "→ 截断或冲突处理见 skill `context-docs-handler`。",
+  ].join("\n");
+};
+
+/** actionHistory 压缩版：只留 id/type/status/artifact 索引、用户指令略去（当前 action 不重复） */
+const renderActionHistoryCompact = (task: Task, currentActionId?: string): string => {
+  const past = currentActionId
+    ? task.actions.filter((a) => a.id !== currentActionId)
+    : task.actions;
+  if (past.length === 0) return "（这是 task 的第一个 action、无历史）";
   const lines: string[] = [
     "以下是已完成 / 进行中的历史 action（已因预算压缩、只留索引，用户指令已略去）：",
   ];
-  for (const a of task.actions) {
+  for (const a of past) {
     const artifactBit = a.artifactPath ? ` artifact=\`${a.artifactPath}\`` : "";
     lines.push(`  - \`${a.id}\` n=${a.n} type=${a.type} status=${a.status}${artifactBit}`);
   }
@@ -328,17 +326,30 @@ const renderSuperPromptTemplate = (
     return v;
   });
 
-const loadFileSafe = async (rel: string): Promise<string> => {
+// 仅替换模板显式声明的变量（custom skill 正文专用：未知 {{CUSTOM_FIELD}} 原样保留，不误改代码/模板示例）
+export const fillKnownTemplateVars = (
+  template: string,
+  vars: Record<string, string | undefined>,
+): string =>
+  template.replace(/\{\{(\w+)\}\}/g, (match, key: string) => {
+    if (!(key in vars)) return match;
+    const v = vars[key];
+    return v && v.trim().length > 0 ? v.trim() : NULL_PLACEHOLDER;
+  });
+
+const loadFileRequired = async (rel: string): Promise<string> => {
   const fpath = path.join(PROMPTS_DIR, rel);
   try {
     return await fs.readFile(fpath, "utf-8");
   } catch (err) {
-    return `（prompt 文件 ${rel} 未找到：${err instanceof Error ? err.message : String(err)}）`;
+    throw new Error(
+      `必需的 prompt 模板文件缺失或不可读：${rel}（${err instanceof Error ? err.message : String(err)}）`,
+    );
   }
 };
 
 const loadSharedPrompt = async (task: Task): Promise<string> => {
-  const tpl = await loadFileSafe(SHARED_PROMPT_FILE);
+  const tpl = await loadFileRequired(SHARED_PROMPT_FILE);
   const filled = fillTemplate(tpl, {
     // V0.10：隔离 task 的 repoPath 占位符 = worktree cwd（agent 实际干活的地方）
     repoPath: getTaskCwd(task),
@@ -453,15 +464,51 @@ export const resolveDevPushMode = (
  *   取 OR 是保守口径：宁可多带这一段、也不让走 WK 的任务读不到源分支规则。
  */
 export const playbookConditionFlags = (
-  task: Pick<Task, "actions" | "reqId">,
-  action: Pick<ActionRecord, "type" | "devPushMode">,
+  task: Pick<Task, "actions" | "reqId"> &
+    Partial<
+      Pick<
+        Task,
+        | "feishuStoryUrl"
+        | "feishuTesterUserKeys"
+        | "repoPaths"
+        | "isolateWorktree"
+        | "nonGitRepoPaths"
+      >
+    >,
+  action: Pick<ActionRecord, "type" | "devPushMode"> & Partial<Pick<ActionRecord, "id">>,
 ): Set<string> => {
   const flags = new Set<string>();
+  const actions = task.actions ?? [];
+  const hasFeishu = !!(task.feishuStoryUrl && task.feishuStoryUrl.trim().length > 0);
   if (action.type === "dev") {
     flags.add(resolveDevPushMode(action));
   }
-  if (resolveReqId(task) || resolveFlowLock(task.actions ?? []) === "wk") {
+  if (resolveReqId(task) || resolveFlowLock(actions) === "wk") {
     flags.add("wk");
+  }
+  if (hasFeishu) flags.add("hasFeishu");
+  if ((task.repoPaths?.length ?? 0) > 1) flags.add("hasMultiRepo");
+  if (action.type === "ship") {
+    const testersPending = task.feishuTesterUserKeys === undefined;
+    if (testersPending) {
+      flags.add("testersPending");
+      if (hasFeishu) flags.add("testersAutoProbe");
+    }
+  }
+  if (action.type === "build" || action.type === "review") {
+    if (actions.some((a) => a.type === "plan" && a.status !== "cancelled" && a.status !== "error")) {
+      flags.add("hasPlan");
+    }
+    if (actions.some((a) => a.type === "build" && a.id !== action.id && a.status !== "cancelled" && a.status !== "error")) {
+      flags.add("hasPrevBuild");
+    }
+  }
+  if (action.type === "build") {
+    if (actions.some((a) => a.type === "review" && a.status !== "cancelled" && a.status !== "error")) {
+      flags.add("hasReview");
+    }
+    if (isWorktreeTask(task as Task)) flags.add("isWorktree");
+    else flags.add("isDirectRun");
   }
   return flags;
 };
@@ -477,6 +524,7 @@ export const loadActionPrompt = async (
   action: ActionRecord,
   task: Task,
 ): Promise<string> => {
+  const shipPushScriptPath = resolveShipPushScriptPath();
   const vars = {
     taskId: task.id,
     taskTitle: task.title,
@@ -484,7 +532,10 @@ export const loadActionPrompt = async (
     actionArtifactsDir: getActionsDir(task.id),
     eventsLogPath: getEventsLogPath(task.id),
     shipFullPlaybookPath: path.join(PROMPTS_DIR, ACTION_PROMPT_FILE.ship),
+    shipConflictPlaybookPath: resolveShipConflictPlaybookPath(),
+    shipPushScriptCmd: shipPushScriptPath ? `"${shipPushScriptPath}"` : "",
   };
+  const gitBoundary = buildActionGitBoundaryBlock(task, action);
   // 自定义 action：主 skill 正文当 playbook（ACTION.md 只是挂载壳）、不走 prompts/action-*.md
   if (action.type === "custom") {
     return loadCustomActionPlaybook(action, vars);
@@ -492,11 +543,17 @@ export const loadActionPrompt = async (
   const file = shouldUseShipUpdatePlaybook(task, action)
     ? SHIP_UPDATE_PROMPT_FILE
     : ACTION_PROMPT_FILE[action.type];
+  const flags = playbookConditionFlags(task, action);
+  if (action.type === "ship") {
+    if (shipPushScriptPath) flags.add("hasShipScript");
+    else flags.add("noShipScript");
+  }
   const tpl = applyPlaybookConditionals(
-    await loadFileSafe(file),
-    playbookConditionFlags(task, action),
+    await loadFileRequired(file),
+    flags,
   );
-  return fillTemplate(tpl, vars);
+  const rendered = fillTemplate(tpl, vars);
+  return gitBoundary ? `${rendered.trimEnd()}\n\n${gitBoundary}` : rendered;
 };
 
 // 自定义 action 的 playbook 渲染：主 skill 的 SKILL.md 正文（填模板变量）+ 产出要求 + git 边界。
@@ -523,7 +580,8 @@ const loadCustomActionPlaybook = async (
   if (!skill) {
     return `（自定义 action「${def.label}」挂载的主 skill「${def.skill}」未找到、可能已删或未导入。仍需产出 artifact——按用户指令尽力执行、并在 artifact 说明 skill 缺失。）`;
   }
-  const parts = [fillTemplate(skill.body, vars)];
+  // B5: 自定义技能正文仅替换平台显式声明的占位符，保留 {{CUSTOM_FIELD}} 等字面量
+  const parts = [fillKnownTemplateVars(skill.body, vars)];
   // 正文是「贴」进来的、agent 不知道它出自哪个文件——而正文里的 templates/ references/
   // scripts/ 都是相对 skill 目录的。不给这行绝对路径、agent 读不到团队模板只能自己编
   //（2026-07-28 实测：wk 系 action 章节全自拟、团队文档门禁全红）。
@@ -624,34 +682,48 @@ export const buildSuperPromptWithBudget = async (
    * 它只从 cwd 往上找，所以单仓（cwd = 仓库根）不补，多仓（各仓根都在公共父目录下面）照样要列（审代码 r28 P2-3）。
    */
   isCursorBackend = true,
+  extraOpts?: {
+    backendKind?: BackendContextKind;
+    gitlabState?: GitlabAccessState;
+  },
 ): Promise<SuperPromptBudgetInfo> => {
-  const template = await loadFileSafe(SUPER_PROMPT_FILE);
+  const backendKind = resolveBackendContextKind(extraOpts?.backendKind, isCursorBackend);
+  const template = await loadFileRequired(SUPER_PROMPT_FILE);
   const sharedRules = await loadSharedPrompt(task);
-  // app 自管 rules（能力页 Rules tab、启用中的全文常驻注入）
-  const rulesSection = await readAppRulesForPrompt();
+  // app 自管 rules（一次扫描，同时驱动全文注入与压缩索引，杜绝禁用规则复活）
+  const rulesSnapshot = await readAppRulesSnapshot();
+  const rulesSection = rulesSnapshot.fullText;
 
   // 只加载当前 action 的 playbook（后续 action 的指令随 [NEXT_ACTION] 载荷下发）
-  const currentType = firstNextAction.action.type;
+  const currentAction = firstNextAction.action;
+  const currentType = currentAction.type;
   const currentActionPlaybook = [
     `### Action: ${currentType}`,
     "",
-    await loadActionPrompt(firstNextAction.action, task),
+    await loadActionPrompt(currentAction, task),
   ].join("\n");
 
-  // 当前已存在的 action history（agent 起 Run 时能看到之前的工作）
-  const actionHistorySection = renderActionHistorySection(task);
+  // 当前已存在的 action history（排除当前 action 指令重复，只留过往或状态索引）
+  const actionHistorySection = renderActionHistorySection(task, currentAction.id);
 
   // 第一个 [NEXT_ACTION ...] 指令（含用户指令、附件、branch checkout hint）
   const firstActionDirective = buildNextActionDirective(firstNextAction);
 
   const fullSkills = renderSkillsForPrompt(skills);
+  const compressedSkills = renderSkillsCompressed(skills);
   const fullContextDocs = renderContextDocsSection(task);
+  const compactContextDocs = renderContextDocsCompact(task);
+  const compactActionHistory = renderActionHistoryCompact(task, currentAction.id);
   const repoSection = renderRepoSection(task);
   const repoBranchSection = renderRepoBranchSection(task);
-  const cursorAccountRulesNote = isCursorBackend ? CURSOR_ACCOUNT_RULES_NOTE : "";
-  const projectRulesSection = await renderProjectRulesSection(task, isCursorBackend);
+  const cursorAccountRulesNote = backendKind === "cursor" ? CURSOR_ACCOUNT_RULES_NOTE : "";
+  const projectRulesSection = await renderProjectRulesSection(task, backendKind === "cursor", backendKind);
   const docCount = task.contextDocs?.length ?? 0;
-  const skillNames = skills.map((s) => s.name);
+  // P1-4: 整段裁剪占位优先保留全部挂成 action 的技能名，再补其余技能名
+  const orderedSkillNames = [
+    ...skills.filter((s) => Boolean(s.action)).map((s) => s.name),
+    ...skills.filter((s) => !s.action).map((s) => s.name),
+  ];
 
   const tinyFixed = [
     task.id,
@@ -666,19 +738,28 @@ export const buildSuperPromptWithBudget = async (
     buildWindowsToolDisciplineDirective(),
   ].join("\n");
 
-  const gitlabCompressed = compressToTwoLines(
-    gitlabAccessSection,
-    `GitLab token 在环境变量 ${GITLAB_TOKEN_ENV_NAME}（命令里直接引用、不要读 config.json、不要打印），host 见仓库 origin`,
-  );
+  // A1: 从结构化状态生成 GitLab 安全回退，绝不退回「host 见仓库 origin」
+  const inferredGitlabState: GitlabAccessState =
+    extraOpts?.gitlabState ?? inferGitlabAccessStateFromSection(gitlabAccessSection);
+  const gitlabFallback = gitlabAccessSection.trim()
+    ? buildGitlabSafetyFallback(inferredGitlabState, { dropped: true })
+    : "";
+  const companyFallback = companyEnvBriefSection.trim()
+    ? buildCompanyEnvSafetyFallback({
+        companyEnvSection: companyEnvBriefSection,
+        sshExecPath: path.join(process.cwd(), "scripts", "ssh-exec.mjs"),
+        pgExecPath: path.join(process.cwd(), "scripts", "pg-exec.mjs"),
+      })
+    : "";
+  const gitlabCompressed = gitlabAccessSection.trim()
+    ? buildGitlabSafetyFallback(inferredGitlabState)
+    : undefined;
   const larkCompressed = compressToTwoLines(
     larkCliAuthSection,
     "需要完整版读 lark-shared skill",
   );
-  const companyCompressed = compressToTwoLines(
-    companyEnvBriefSection,
-    "需要完整版读公司环境配置文件",
-  );
-  const rulesCompressed = await renderRulesCompressed(rulesSection);
+  const companyCompressed = companyEnvBriefSection.trim() ? companyFallback : undefined;
+  const rulesCompressed = renderRulesCompressed(rulesSnapshot);
 
   const sections: PromptSection[] = [
     // L0：永不碰（只计字节）
@@ -701,15 +782,15 @@ export const buildSuperPromptWithBudget = async (
     // L2：先压缩、还超才删
     {
       name: "skillsSection", tier: 2, content: fullSkills, bytes: promptBytesOf(fullSkills),
-      compressedContent: renderSkillsCompressed(skills), compressedBytes: promptBytesOf(renderSkillsCompressed(skills)),
-      droppedPlaceholder: `（可用 skill 共 ${skills.length} 个，已因 prompt 预算整段裁剪：${skillNames.join("、") || "无"}；命中场景时用 read 读对应 SKILL.md 拿完整指令）`,
+      compressedContent: compressedSkills, compressedBytes: promptBytesOf(compressedSkills),
+      droppedPlaceholder: `（可用 skill 共 ${skills.length} 个，已因 prompt 预算整段裁剪：${orderedSkillNames.slice(0, 60).join("、")}${orderedSkillNames.length > 60 ? ` 等共 ${orderedSkillNames.length} 个` : ""}；命中场景时用 read 读对应 SKILL.md 拿完整指令）`,
     },
     {
       name: "gitlabAccessSection", tier: 2, content: gitlabAccessSection, bytes: promptBytesOf(gitlabAccessSection),
-      ...(gitlabCompressed !== undefined
+      ...(gitlabCompressed !== undefined && promptBytesOf(gitlabCompressed) < promptBytesOf(gitlabAccessSection)
         ? { compressedContent: gitlabCompressed, compressedBytes: promptBytesOf(gitlabCompressed) }
         : {}),
-      droppedPlaceholder: `（GitLab 访问段已因 prompt 预算裁剪：GitLab API 凭证在环境变量 ${GITLAB_TOKEN_ENV_NAME}，命令里直接引用即可，不要读 config.json、不要打印；host 见仓库 origin）`,
+      droppedPlaceholder: gitlabFallback,
     },
     {
       name: "larkCliAuthSection", tier: 2, content: larkCliAuthSection, bytes: promptBytesOf(larkCliAuthSection),
@@ -720,21 +801,21 @@ export const buildSuperPromptWithBudget = async (
     },
     {
       name: "companyEnvBriefSection", tier: 2, content: companyEnvBriefSection, bytes: promptBytesOf(companyEnvBriefSection),
-      ...(companyCompressed !== undefined
+      ...(companyCompressed !== undefined && promptBytesOf(companyCompressed) < promptBytesOf(companyEnvBriefSection)
         ? { compressedContent: companyCompressed, compressedBytes: promptBytesOf(companyCompressed) }
         : {}),
-      droppedPlaceholder: "（公司环境声明已因 prompt 预算裁剪，需要时读公司环境配置文件）",
+      droppedPlaceholder: companyFallback,
     },
     // L3：先砍
     {
       name: "contextDocsSection", tier: 3, content: fullContextDocs, bytes: promptBytesOf(fullContextDocs),
-      compressedContent: renderContextDocsCompact(task), compressedBytes: promptBytesOf(renderContextDocsCompact(task)),
-      droppedPlaceholder: `## 用户提供的上下文文档（共 ${docCount} 份，已因 prompt 预算整段裁剪）\n\n→ 需要时向用户索取原文，或按 task 元信息中的标题用 read/MCP 按需拉取。`,
+      compressedContent: compactContextDocs, compressedBytes: promptBytesOf(compactContextDocs),
+      droppedPlaceholder: docCount > 0 ? compactContextDocs : "",
     },
     {
       name: "actionHistorySection", tier: 3, content: actionHistorySection, bytes: promptBytesOf(actionHistorySection),
-      compressedContent: renderActionHistoryCompact(task), compressedBytes: promptBytesOf(renderActionHistoryCompact(task)),
-      droppedPlaceholder: `（历史 action 共 ${task.actions.length} 个，已因 prompt 预算整段裁剪；需要时用 read 读 ${getActionsDir(task.id)} 下的 <n>-<type>.md）`,
+      compressedContent: compactActionHistory, compressedBytes: promptBytesOf(compactActionHistory),
+      droppedPlaceholder: `（历史 action 共 ${Math.max(0, task.actions.length - 1)} 个，已因 prompt 预算整段裁剪；需要时用 read 读 ${getActionsDir(task.id)} 下的 <n>-<type>.md）`,
     },
   ];
 
@@ -789,12 +870,15 @@ export const buildSuperPromptWithBudget = async (
 
 // 起 Run 时把已有 action history 一并 inject、agent 知道之前做过啥
 // 首次启动 task（actions 只有刚 append 的那一条）时返回「无历史」段
-const renderActionHistorySection = (task: Task): string => {
-  if (task.actions.length <= 1) {
+const renderActionHistorySection = (task: Task, currentActionId?: string): string => {
+  const past = currentActionId
+    ? task.actions.filter((a) => a.id !== currentActionId)
+    : task.actions;
+  if (past.length === 0) {
     return "（这是 task 的第一个 action、无历史）";
   }
   const lines: string[] = ["以下是已完成 / 进行中的历史 action（按时间正序）："];
-  for (const a of task.actions) {
+  for (const a of past) {
     const artifactBit = a.artifactPath ? ` artifact=\`${a.artifactPath}\`` : "";
     lines.push(`  - \`${a.id}\` n=${a.n} type=${a.type} status=${a.status}${artifactBit}`);
     if (a.userInstruction && a.userInstruction.trim().length > 0) {
@@ -907,8 +991,12 @@ export const selectProjectRulesFiles = (
   existingAgentsFiles: string[],
   cwd: string,
   isCursorBackend: boolean,
-): string[] =>
-  isCursorBackend ? existingAgentsFiles : existingAgentsFiles.filter((f) => !isAutoLoadedByPi(f, cwd));
+  backendKind?: BackendContextKind,
+): string[] => {
+  const kind = resolveBackendContextKind(backendKind, isCursorBackend);
+  // 只有 pi 的 resource-loader 会从 cwd 及其祖先目录自动加载 AGENTS.md；Cursor 与 Antigravity 都要显式列出
+  return kind === "pi" ? existingAgentsFiles.filter((f) => !isAutoLoadedByPi(f, cwd)) : existingAgentsFiles;
+};
 
 /**
  * 「项目规则（必读）」段的文案（task / chat 同一份；一个文件都没有 = 空串、整段不注入，同 gitlabAccessSection 的约定）。
@@ -933,13 +1021,19 @@ export const formatProjectRulesSection = (files: string[]): string => {
  * chat 侧用同样的 selectProjectRulesFiles / formatProjectRulesSection（chat-runner 的 buildInitialPrompt）。
  * 默认 isCursorBackend = true：保持旧行为（旧调用方没传 = 按 Cursor 列全部）。
  */
-export const renderProjectRulesSection = async (task: Task, isCursorBackend = true): Promise<string> => {
+export const renderProjectRulesSection = async (
+  task: Task,
+  isCursorBackend = true,
+  backendKind?: BackendContextKind,
+): Promise<string> => {
   const found: string[] = [];
   for (const repoPath of getTaskWorkRepoPaths(task)) {
     const file = findProjectRulesFile(repoPath); // 没有 / 读不到 = null：不列（fail-open，不为此挡住起 Run）
     if (file) found.push(file);
   }
-  return formatProjectRulesSection(selectProjectRulesFiles(found, getTaskCwd(task), isCursorBackend));
+  return formatProjectRulesSection(
+    selectProjectRulesFiles(found, getTaskCwd(task), isCursorBackend, backendKind),
+  );
 };
 
 /**
@@ -1043,14 +1137,35 @@ export const renderRepoBranchSection = (task: Task): string => {
 // V0.6.6 热更：agent 长生期间用户可能在详情页编辑 title / feishuStoryUrl、
 // 用 agent 启动时的快照 diff 出「变了哪几项」、reused 推进时注入告知。
 // 注：model 是 SDK Run 启动时绑定的硬约束、改了只能换新 agent、不在热更之列。
+import { signedContextDocs } from "@/lib/context-docs-signature";
+
 export interface TaskFieldsSnapshot {
   title: string;
   feishuStoryUrl?: string;
+  reqId?: string;
+  repoFlagsKey?: string;
+  /** A4：启动/上次成功投递时的上下文文档快照（排除 owner note） */
+  contextDocs?: Array<{ id: string; title: string; type: string; content: string }>;
 }
+
+const repoFlagsKeyOf = (task: Task): string =>
+  JSON.stringify([
+    [...(task.readonlyRepoPaths ?? [])].sort(),
+    [...(task.scriptRepoPaths ?? [])].sort(),
+    [...(task.nonGitRepoPaths ?? [])].sort(),
+  ]);
 
 export const captureTaskFieldsSnapshot = (task: Task): TaskFieldsSnapshot => ({
   title: task.title,
   feishuStoryUrl: task.feishuStoryUrl,
+  reqId: task.reqId ?? "",
+  repoFlagsKey: repoFlagsKeyOf(task),
+  contextDocs: signedContextDocs(task.contextDocs).map((d) => ({
+    id: d.id,
+    title: d.title,
+    type: d.type,
+    content: d.content,
+  })),
 });
 
 // diff 当前 task vs 启动快照、只把变了的字段拼成一段 [TASK_UPDATED]；无变化返 undefined（不注入）
@@ -1066,6 +1181,36 @@ export const buildTaskUpdateHint = (
   const newUrl = task.feishuStoryUrl ?? "";
   if (oldUrl !== newUrl) {
     lines.push(newUrl ? `- 飞书链接已更新为 ${newUrl}` : "- 飞书链接已清空");
+  }
+  if (snapshot.reqId !== undefined && (task.reqId ?? "") !== snapshot.reqId) {
+    lines.push(
+      task.reqId?.trim()
+        ? `- REQ-ID 已更新为 \`${task.reqId.trim()}\``
+        : "- REQ-ID 已清空",
+    );
+  }
+  if (snapshot.repoFlagsKey !== undefined && repoFlagsKeyOf(task) !== snapshot.repoFlagsKey) {
+    lines.push("- 仓库角色属性（只读 / 脚本仓 / 非 git 目录）已更新，请以最新配置为准");
+  }
+  if (snapshot.contextDocs !== undefined) {
+    const prevById = new Map(snapshot.contextDocs.map((d) => [d.id, d]));
+    const nextDocs = signedContextDocs(task.contextDocs);
+    const nextIds = new Set(nextDocs.map((d) => d.id));
+    for (const d of nextDocs) {
+      const old = prevById.get(d.id);
+      if (!old) {
+        const loc = d.type === "text" ? `（text，${d.content.trim().length} 字）` : `（${d.type}：${d.content.trim()}）`;
+        lines.push(`- 新增上下文文档【${d.title}】${loc}`);
+      } else if (old.title !== d.title || old.type !== d.type || old.content !== d.content) {
+        const loc = d.type === "text" ? `（text，${d.content.trim().length} 字）` : `（${d.type}：${d.content.trim()}）`;
+        lines.push(`- 更新上下文文档【${d.title}】${loc}（请以最新版本为准）`);
+      }
+    }
+    for (const old of snapshot.contextDocs) {
+      if (!nextIds.has(old.id)) {
+        lines.push(`- 移除上下文文档【${old.title}】（请勿再将其作为依据）`);
+      }
+    }
   }
   if (lines.length === 0) return undefined;
   return [
@@ -1110,6 +1255,61 @@ const buildDevDirective = (action: ActionRecord): string | undefined => {
 export const ACTION_TURN_NO_KEEPALIVE_LINE =
   "- 本轮是 **action 执行轮**：做完就按流程交卷、结束本轮，**不要**调 `wait(until_message=true)`——保持连接只用于对话轮。";
 
+/**
+ * 构造 `[NEXT_ACTION]` 的正文部分（不含外层 `[NEXT_ACTION ...]` 头与附件段）。
+ * 复用推进路径用它配合 `buildAgentMessage({ kind: "next_action", ... })` 作为唯一信封，彻底消除双头/双附件（B1）。
+ */
+export const buildNextActionBody = (input: {
+  action: ActionRecord;
+  userInstruction: string;
+  skillDirective?: string;
+  branchCheckoutHint?: string;
+  taskUpdateHint?: string;
+  actionPlaybook?: string;
+}): string => {
+  const {
+    action,
+    userInstruction,
+    skillDirective,
+    branchCheckoutHint,
+    taskUpdateHint,
+    actionPlaybook,
+  } = input;
+  const lines: string[] = [];
+  if (taskUpdateHint && taskUpdateHint.trim().length > 0) {
+    lines.push(taskUpdateHint.trim(), "");
+  }
+  if (skillDirective && skillDirective.trim().length > 0) {
+    lines.push(skillDirective.trim(), "");
+  }
+  if (userInstruction.trim().length > 0) {
+    lines.push(userInstruction.trim(), "");
+  } else {
+    lines.push("（用户没填具体指令、按本 action 标准流程执行）", "");
+  }
+  const devDirective = buildDevDirective(action);
+  if (devDirective) {
+    lines.push(devDirective, "");
+  }
+  if (branchCheckoutHint && branchCheckoutHint.trim().length > 0) {
+    lines.push("---", "", branchCheckoutHint.trim(), "");
+  }
+  if (actionPlaybook && actionPlaybook.trim().length > 0) {
+    lines.push(
+      "---",
+      "",
+      `## 本 action（${action.type}）的执行指令（以这份为准、覆盖你 context 里其它 action 的指令段）`,
+      "",
+      actionPlaybook.trim(),
+      "",
+    );
+  }
+  if (!userInstruction.includes(ACTION_TURN_NO_KEEPALIVE_LINE)) {
+    lines.push(ACTION_TURN_NO_KEEPALIVE_LINE, "");
+  }
+  return lines.join("\n");
+};
+
 export const buildNextActionDirective = (input: {
   action: ActionRecord;
   userInstruction: string;
@@ -1141,11 +1341,9 @@ export const buildNextActionDirective = (input: {
     artifactPath: action.artifactPath ?? undefined,
   });
   const lines: string[] = [head, ""];
-  // 任务字段热更（仅 reused 路径会传、有变化才有值）放最前、让 agent 先校准上下文再读指令
   if (taskUpdateHint && taskUpdateHint.trim().length > 0) {
     lines.push(taskUpdateHint.trim(), "");
   }
-  // `/` 引用的 skill 指引：紧贴用户指令之前（先 read skill 再执行指令）
   if (skillDirective && skillDirective.trim().length > 0) {
     lines.push(skillDirective.trim(), "");
   }
@@ -1154,7 +1352,6 @@ export const buildNextActionDirective = (input: {
   } else {
     lines.push("（用户没填具体指令、按本 action 标准流程执行）", "");
   }
-  // V0.x：联调推送方式指令（仅 dev action 有值）——直推 / 提 PR 二选一、从 action.devPushMode 算
   const devDirective = buildDevDirective(action);
   if (devDirective) {
     lines.push(devDirective, "");
@@ -1176,7 +1373,6 @@ export const buildNextActionDirective = (input: {
   if (branchCheckoutHint && branchCheckoutHint.trim().length > 0) {
     lines.push("---", "", branchCheckoutHint.trim(), "");
   }
-  // 续接路径：附本 action 的完整 playbook（你启动时注入的是别的 action 的指令、以这份为准）
   if (actionPlaybook && actionPlaybook.trim().length > 0) {
     lines.push(
       "---",
@@ -1187,57 +1383,105 @@ export const buildNextActionDirective = (input: {
       "",
     );
   }
-  // 放末尾（离生成点最近）：万一上下文里还留着上一轮对话的「答完挂着」，这句话把它盖掉
-  lines.push(ACTION_TURN_NO_KEEPALIVE_LINE, "");
+  if (!userInstruction.includes(ACTION_TURN_NO_KEEPALIVE_LINE)) {
+    lines.push(ACTION_TURN_NO_KEEPALIVE_LINE, "");
+  }
   return lines.join("\n");
 };
 
+export type ResumeActionWakeReason = "review" | "interrupted" | "rotate";
+
 /**
- * 「输入条唤醒当前 action」指令（V0.11.9、原「重启当前阶段」按钮退役后的替身）
- *
- * 场景：action 停在 error / cancelled、会话接不回、用户在底部输入条说话——
- * 起新 agent **原地续同一个 action**（不 append 新 action、链不分叉）、用户这条消息就是最新指示。
+ * 「输入条唤醒当前 action」指令（V0.11.9）。
+ * A3：严格区分 `review`（待审阅产出追问/修改，绝不伪装成中断重跑，复用〈产出审阅中〉+ 对外副作用提示）
+ * 与 `interrupted` / `rotate`（半路断开续做）。
  */
 export const buildResumeActionInstruction = (
   task: Task,
   action: ActionRecord,
-  // 断线前 agent 正等用户回答、但用户还没答完的那组问题（断点续传重问用）
   pendingQuestions: AskUserQuestion[],
-  // 用户唤醒时说的话（输入条内容、非空）
   userMessage: string,
   imagePaths?: string[],
-  // 用户随消息附的文件 / 目录绝对路径（v1.1.x 任务输入条也能附路径）
   attachmentPaths?: string[],
+  opts?: {
+    wakeReason?: ResumeActionWakeReason;
+    /** 被外层 buildNextActionDirective 嵌入时不再重复追加不保活行 */
+    omitNoKeepAliveLine?: boolean;
+  },
 ): string => {
-  const lines: string[] = [
-    "[RESUME_ACTION]",
-    "当前 action 之前中断了（agent 断开 / 报错 / 被停止）、现在被用户唤醒。不要追加新 action、不要从零重做，继续完成同一个 action。",
-    "你可能是被换上来接手的新模型——先把下面的上下文完整读一遍、确认理解了断点和已有产物，再动手。",
-    "",
-    "严格按顺序执行：",
-    `1. 先读取事件日志，确认断点和用户最近反馈：\`${getEventsLogPath(task.id)}\``,
-    "2. 再检查相关仓库当前工作区，摸清已有的半成品。",
-  ];
+  const wakeReason: ResumeActionWakeReason = opts?.wakeReason ?? "interrupted";
+  const lines: string[] = [];
 
-  let step = 3;
-  if (action.artifactPath) {
+  if (wakeReason === "review") {
+    const externalNote =
+      action.type === "ship" || action.type === "dev"
+        ? `\n${action.type === "ship" ? "提测" : "联调"}外部动作限制：push / MR / 评论 / 群通知上一轮已经做完，这里的「重新交卷」只是刷新记录，**不等于要再${action.type === "ship" ? "提测" : "联调"}一遍**。纯疑问只查清后答复；只改代码就只改本地工作区并写明「仅本地改动、未推送」；只有用户明确要求再${action.type === "ship" ? "提测 / 更新 MR / 通知" : "联调"}时，才先重新交卷拿到 \`[SUBMITTED]\`，再用 \`advance_next\` 登记新 action${action.type === "dev" ? "（须显式传 dev_push_mode，未指明先 ask_user）" : ""}。`
+        : "";
     lines.push(
-      `${step}. 如果已有 artifact，先读取它：\`${getActionArtifactPath(task.id, action.n, action.type)}\`（后续在同一路径覆盖更新）。`,
+      "[RESUME_ACTION]",
+      `〈产出审阅中〉本 action（action_id=${action.id}、type=${action.type}${action.artifactPath ? `、artifact=${action.artifactPath}` : ""}）此前已交卷、正等用户审阅；现在因会话重建 / 切换模型由你接手处理用户的新意见。**不要追加新 action，不要把本轮当作中断重做。**`,
+      "",
+      "1. **优先处理用户这条最新意见**：",
+      "",
+      `> ${userMessage.split("\n").join("\n> ")}`,
+      "",
+      "   - 纯疑问 → 只读查代码 / artifact 后答复，不改代码、不产生外部动作；",
+      "   - 修改要求 → 仅按要求做最小修改（明确的小改直接改并留痕，其余先 `ask_user` 复述确认）；",
+      "   - 无论问还是改：做完后先调 `submit_work`（同 action_id）重新交卷刷新记录，拿到 `[SUBMITTED]` 后再给结论并结束本轮。",
+      externalNote ? externalNote.trim() : "",
+      action.artifactPath
+        ? `2. 当前产出路径：\`${getActionArtifactPath(task.id, action.n, action.type)}\`（按需 \`read\`，改动在同一路径更新）。`
+        : "",
+      `3. 需要核对历史上下文时按需读事件日志：\`${getEventsLogPath(task.id)}\`。`,
+    );
+  } else {
+    lines.push(
+      "[RESUME_ACTION]",
+      wakeReason === "rotate"
+        ? "会话已轮换，现在由新模型接手继续同一个 action。不要追加新 action、不要从零重做。"
+        : "当前 action 之前中断了（agent 断开 / 报错 / 被停止）、现在被用户唤醒。不要追加新 action、不要从零重做，继续完成同一个 action。",
+      "你可能是被换上来接手的新模型——先把下面的上下文完整读一遍、确认理解了断点和已有产物，再动手。",
+      "",
+      "严格按顺序执行：",
+      `1. 先读取事件日志，确认断点和用户最近反馈：\`${getEventsLogPath(task.id)}\``,
+      "2. 再检查相关仓库当前工作区，摸清已有的半成品。",
+    );
+
+    let step = 3;
+    if (action.artifactPath) {
+      lines.push(
+        `${step}. 如果已有 artifact，先读取它：\`${getActionArtifactPath(task.id, action.n, action.type)}\`（后续在同一路径覆盖更新）。`,
+      );
+      step += 1;
+    }
+
+    lines.push(
+      `${step}. **用户唤醒本阶段时说了这条消息（最新指示、优先处理）**：`,
+      "",
+      `> ${userMessage.split("\n").join("\n> ")}`,
+      "",
+      "   - 纯提问 → 先直接回复答疑、再继续完成本 action",
+      "   - 改动 / 继续类指令 → 按它执行",
     );
     step += 1;
+    if (pendingQuestions.length > 0) {
+      const questionsJson = JSON.stringify(
+        pendingQuestions.map((q) => ({
+          id: q.id,
+          question: q.question,
+          ...(q.options && q.options.length > 0 ? { options: q.options } : {}),
+          allow_text: q.allowText ?? true,
+        })),
+      );
+      lines.push(
+        `${step}. **断点续传**：中断前你正等用户回答下面这组问题、用户还没答完。若上面那条用户消息没有回答它们、读完上下文后调一次 \`ask_user\` 原样重问（已被回答的题跳过）：`,
+        `   - task_id="${task.id}"、action_id="${action.id}"`,
+        `   - questions=${questionsJson}`,
+        "   - ⛔ 不要替用户作答、不要按 default 跳过。",
+      );
+    }
   }
 
-  // 用户唤醒时说的话 = 最新指示（纯提问先答疑、指令按它执行）——这条消息就是「方向确认」、
-  // 不再像旧「重启」那样先 ask_user 问「按原计划继续吗」
-  lines.push(
-    `${step}. **用户唤醒本阶段时说了这条消息（最新指示、优先处理）**：`,
-    "",
-    `> ${userMessage.split("\n").join("\n> ")}`,
-    "",
-    "   - 纯提问 → 先直接回复答疑、再继续完成本 action",
-    "   - 改动 / 继续类指令 → 按它执行",
-  );
-  step += 1;
   if (imagePaths && imagePaths.length > 0) {
     lines.push(
       "   - 用户随消息附了图、先用 \`read\` 逐一读：",
@@ -1251,32 +1495,23 @@ export const buildResumeActionInstruction = (
     );
   }
 
-  if (pendingQuestions.length > 0) {
-    // 断点在「等用户答问题」：接手 agent 把没答完的问题原样重问（用户消息若已回答某题、跳过该题）
-    const questionsJson = JSON.stringify(
-      pendingQuestions.map((q) => ({
-        id: q.id,
-        question: q.question,
-        ...(q.options && q.options.length > 0 ? { options: q.options } : {}),
-        allow_text: q.allowText ?? true,
-      })),
-    );
-    lines.push(
-      `${step}. **断点续传**：中断前你正等用户回答下面这组问题、用户还没答完。若上面那条用户消息没有回答它们、读完上下文后调一次 \`ask_user\` 原样重问（已被回答的题跳过）：`,
-      `   - task_id="${task.id}"、action_id="${action.id}"`,
-      `   - questions=${questionsJson}`,
-      "   - ⛔ 不要替用户作答、不要按 default 跳过。",
-    );
-  }
-
   if (action.userInstruction.trim().length > 0) {
-    lines.push("", "本 action 的原始用户指令：", action.userInstruction.trim());
+    lines.push(
+      "",
+      wakeReason === "review"
+        ? "本 action 的原始用户指令（仅供历史参考，不作为本轮重做要求）："
+        : "本 action 的原始用户指令：",
+      action.userInstruction.trim(),
+    );
   }
   lines.push(
     "",
-    "完成后调用 \`submit_work({ task_id, action_id, artifact_path })\` 对这个同一个 action 交卷、然后结束本轮回复。",
-    // action 轮不保持连接（与 buildNextActionDirective 同一个常量）
-    ACTION_TURN_NO_KEEPALIVE_LINE,
+    wakeReason === "review"
+      ? "处理完后调用 `submit_work({ task_id, action_id, artifact_path })` 刷新本 action 记录，拿到 `[SUBMITTED]` 后回复并结束本轮。"
+      : "完成后调用 `submit_work({ task_id, action_id, artifact_path })` 对这个同一个 action 交卷、然后结束本轮回复。",
   );
-  return lines.join("\n");
+  if (!opts?.omitNoKeepAliveLine) {
+    lines.push(ACTION_TURN_NO_KEEPALIVE_LINE);
+  }
+  return lines.filter((l, i, arr) => !(l === "" && arr[i - 1] === "")).join("\n");
 };

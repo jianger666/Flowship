@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { formatDeliveredContextDocsSig } from "@/lib/context-docs-signature";
 import type { Task } from "@/lib/types";
 import {
   SESSION_ROTATION_INFO_TEXT,
@@ -189,6 +190,7 @@ beforeEach(() => {
   sessionAlive = true;
   getChatRunModel.mockReturnValue({ id: "grok-4.6" });
   getChatRunProvider.mockReturnValue(null);
+  getChatRunContextDocsSignature.mockReturnValue(null);
   resumeChatSession.mockResolvedValue(null);
   vi.stubEnv(TOKEN_WATERMARK_ENV, "");
 });
@@ -362,6 +364,27 @@ describe("chat-inject：会话重建提示接线", () => {
     const resp = await handleChatReplyInject(baseTask.id, body);
 
     expect([200, 202]).toContain(resp.status);
+    expect(runChatSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("R4 P1-1: truncated:<curSig> 续接热会话不触发懒重启；truncated:<oldSig> 仍触发懒重启", async () => {
+    const docs = [{ id: "d1", title: "大文档", content: "v1", type: "text" as const, createdAt: 1 }];
+    const curSig = contextDocsSignature(docs);
+    getTask.mockResolvedValue({ ...baseTask, contextDocs: docs });
+    getChatRunContextDocsSignature.mockReturnValue(formatDeliveredContextDocsSig(curSig, false));
+
+    const respSame = await handleChatReplyInject(baseTask.id, body);
+    expect([200, 202]).toContain(respSame.status);
+    expect(sendChatMessage).toHaveBeenCalledTimes(1);
+    expect(cancelChatRun).not.toHaveBeenCalled();
+    expect(runChatSession).not.toHaveBeenCalled();
+
+    const oldSig = contextDocsSignature([{ ...docs[0], content: "v0" }]);
+    getChatRunContextDocsSignature.mockReturnValue(formatDeliveredContextDocsSig(oldSig, false));
+    const respChanged = await handleChatReplyInject(baseTask.id, body);
+    expect([200, 202]).toContain(respChanged.status);
+    expect(cancelChatRun).toHaveBeenCalledTimes(1);
+    expect(cancelChatRun).toHaveBeenCalledWith(baseTask.id, { reason: "restart" });
     expect(runChatSession).toHaveBeenCalledTimes(1);
   });
 });

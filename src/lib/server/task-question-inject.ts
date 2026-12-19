@@ -223,6 +223,11 @@ export interface TaskQuestionInjectOptions {
    */
   scheduledTrigger?: boolean;
   /**
+   * 显式触发来源（A10）：`browser_handback` 共享非抢占调度语义（不顶掉提问、不打回 running、不唤醒、忙时 409），
+   * 但不冒充定时备忘（scheduledTrigger），保留属主工具与交还来源语义。
+   */
+  triggerSource?: "user" | "scheduled" | "browser_handback";
+  /**
    * 只给 agent 看的上下文（拼在用户原文**后面**、不进 user_reply 气泡）。
    * 用途：内置浏览器的「交还给 AI」把用户在浏览器里的操作摘要交给 agent，气泡里只显示用户自己的话。
    * 与 chat-inject 同名选项同语义；只能由服务端可信调用方经 options 传入，**不要**做成请求体字段。
@@ -832,11 +837,17 @@ const runTaskQuestionInject = async (
   };
   // 只答疑（群里非属主）：下面三处按它剪掉写路径——活会话送达 / ackContext / resume 唤醒
   const questionOnly = options.restrictToQuestion === true;
-  // 「答完保持连接」：只给属主自己的对话消息带（非属主答疑 / 回执 / 外来内容 / 定时不算）
+  // 触发来源拆分（A10）：scheduledMemo 才是真正的系统定时备忘；browser_handback 仅共享非抢占调度语义
+  const isScheduledMemo =
+    options.scheduledTrigger === true || options.triggerSource === "scheduled";
+  const isHandbackTrigger = options.triggerSource === "browser_handback";
+  const isNonBlockingTrigger = isScheduledMemo || isHandbackTrigger;
+  // 「答完保持连接」：只给属主自己的对话消息带（非属主答疑 / 回执 / 外来内容 / 定时 / 浏览器交还不算）
   const keepAliveCandidate =
     !questionOnly &&
     !options.groupNonOwner &&
     !options.correlatedAnswer &&
+    !isNonBlockingTrigger &&
     options.foreignContentTurn !== true;
   // 开关从 settings-fs 的进程快照读（同步）；快照没读过（服务刚起、只走 task 链路）就**不阻塞地**补一次。
   // ⚠️ 不能在这条热路径上 await 真实读盘：注入链的同步点（测试里的 flush(N) / setImmediate 轮次）会被拖垮，
@@ -854,13 +865,6 @@ const runTaskQuestionInject = async (
   let browserNote: string | null = null;
 
   const text = (body.text ?? "").trim();
-  // 「答完保持连接」：只给属主自己的对话消息带（非属主答疑 / 回执 / 外来内容 / 定时不算）；
-  // 具体条件见 shouldKeepAliveTurn（chat 侧同一个函数）
-  const keepAliveOn = keepAliveCandidate && shouldKeepAliveTurn({
-    enabled: keepAliveEnabledNow(),
-    foreignContentTurn: options.foreignContentTurn,
-    text,
-  });
   const imagesResult = parseAndValidateImages(body.images, MAX_IMAGES);
   if (!imagesResult.ok) return imagesResult.errorResponse;
   const images = imagesResult.images;
@@ -1010,7 +1014,7 @@ const runTaskQuestionInject = async (
       !waitingForDrain &&
       !guarded &&
       !options.correlatedAnswer &&
-      !options.scheduledTrigger &&
+      !isNonBlockingTrigger &&
       options.foreignContentTurn !== true &&
       // 与排队快照的 hasForceModel 同一个判据（客户端据它预判「立即发送」会不会打断，不能两边各写一份）
       !bodyHasForceModel(body) &&
@@ -1035,7 +1039,7 @@ const runTaskQuestionInject = async (
     const cannotDeliverIntoWait =
       guarded ||
       !!options.correlatedAnswer ||
-      !!options.scheduledTrigger ||
+      isNonBlockingTrigger ||
       options.foreignContentTurn === true ||
       bodyHasForceModel(body);
     if (hadKeepAlive && (keepAliveQueueAhead || cannotDeliverIntoWait)) {
@@ -1051,7 +1055,7 @@ const runTaskQuestionInject = async (
       !steerable &&
       !guarded &&
       !options.correlatedAnswer &&
-      !options.scheduledTrigger &&
+      !isNonBlockingTrigger &&
       options.foreignContentTurn !== true &&
       !bodyHasForceModel(body) &&
       // 不要求 run 可 steer（评审 P2-D）：这条路径根本不 steer、只叫醒已有的 wait，
@@ -1140,7 +1144,7 @@ const runTaskQuestionInject = async (
   // 没有这一道时：空闲 + 队列非空（run 刚结束、drain 还没放行队首）的窗口里，定时消息起新 run、先排的反而排在它后面（r37）。
   // 来源按属主一方（app）算：队里只有群里非属主（group_other）时不必等，drain 本来就让他们垫后。
   if (
-    options.scheduledTrigger &&
+    isNonBlockingTrigger &&
     !options.queueIfBusy &&
     !questionOnly &&
     !pendingAskOpen &&
@@ -1198,11 +1202,22 @@ const runTaskQuestionInject = async (
   // 当前产出在等审阅（awaiting_ack）= 原「再聊聊」场景：先 snapshot artifact 版本
   //（用户可能要求改、保留改前版本）、消息附「处理完重新交卷」上下文。
   // questionOnly 直接当没有 ack 上下文——非属主的一句话不该改产物、更不该重交卷
-  const ackAction = guarded || options.scheduledTrigger
+  const ackAction = guarded || isNonBlockingTrigger
     ? undefined
     : task.actions.find(
         (a) => a.id === task.currentActionId && a.status === "awaiting_ack",
       );
+  // 「答完保持连接」：只给属主自己的对话消息带（非属主答疑 / 回执 / 外来内容 / 定时 / 浏览器交还不算）；
+  // 具体条件见 shouldKeepAliveTurn（chat 侧同一个函数）。
+  // P1-5: 审阅轮（awaiting_ack）交卷后应结束回合，不与 keepAlive / turn-discipline 冲突
+  const keepAliveOn =
+    keepAliveCandidate &&
+    !ackAction &&
+    shouldKeepAliveTurn({
+      enabled: keepAliveEnabledNow(),
+      foreignContentTurn: options.foreignContentTurn,
+      text,
+    });
   const ackContext = ackAction
     ? {
         actionId: ackAction.id,
@@ -1232,7 +1247,7 @@ const runTaskQuestionInject = async (
   // B1：隐式跳过认领用的事件同样只看尾部（与上面 pendingAskOpen 同一快照语义；
   // 认领本身走 takePendingAskIf 原子注册，不依赖全量）。
   const askSkip =
-    guarded || options.correlatedAnswer || options.scheduledTrigger
+    guarded || options.correlatedAnswer || isNonBlockingTrigger
       ? null
       : beginAskSkip({ ...task, events: askEvents });
   if (askSkip?.claimed) skipRef.handle = askSkip;
@@ -1245,7 +1260,7 @@ const runTaskQuestionInject = async (
   if (
     !guarded &&
     !options.correlatedAnswer &&
-    !options.scheduledTrigger &&
+    !isNonBlockingTrigger &&
     shouldAttachBrowserNote(options.userReplyMetaExtra)
   ) {
     browserNote = await buildBrowserActivityNote(task.id);
@@ -1462,8 +1477,8 @@ const runTaskQuestionInject = async (
       }
       throw err;
     }
-    // 答完保持连接：这条也是用户对话消息，后面同样接上「答完挂着等下一条」的要求
-    if (keepAliveOn) steerText = `${steerText}\n\n${keepAliveSection(ensureLoopWaitCurl(task.id))}`;
+    // P2-NEW-1: steerPlan 仅在 action 正在 running 时触发，与 MID_RUN_USER_MESSAGE_FOOTNOTE
+    //（「做完当前阶段照常交卷」）互斥，绝不能在这里拼接 keepAliveSection。
     // 守卫是长 await：期间 stop / DELETE 可能整个跑完——用户停了就不要再往一个已作废的意图里落气泡 / 发消息
     if (isTaskOpStale(task.id, opGen)) return staleResponse(task.id);
     // 半截回复先落盘：assistant 文本按「一段」缓冲、遇到工具调用 / 收尾才写盘，而插话的气泡直接落盘——
@@ -1559,7 +1574,7 @@ const runTaskQuestionInject = async (
               attachmentPaths.length > 0 ? attachmentPaths : undefined,
               opGen,
               timing,
-              options.scheduledTrigger === true,
+              isScheduledMemo,
               nonOwner
                 ? {
                     name: options.groupNonOwner?.name?.trim() || "群成员",
@@ -1574,6 +1589,7 @@ const runTaskQuestionInject = async (
                   ? { name: "", guard: false, markerOnly: true }
                   : undefined,
               branchGuarded,
+              keepAliveOn,
             ),
           );
   } catch (err) {
@@ -1616,7 +1632,7 @@ const runTaskQuestionInject = async (
   const currentAction = task.actions.find((a) => a.id === task.currentActionId);
   const canResume =
     !guarded &&
-    !options.scheduledTrigger &&
+    !isNonBlockingTrigger &&
     !sent &&
     !!currentAction &&
     (currentAction.status === "error" ||
@@ -1793,6 +1809,9 @@ const runTaskQuestionInject = async (
             forceModel,
             gitToken: body.bootArgs?.gitToken?.trim() || undefined,
             opGen,
+            // A3: 写入 running 前锁定唤醒原因，避免 awaiting_ack 被伪装成中断重跑
+            wakeReason:
+              currentAction.status === "awaiting_ack" ? "review" : "interrupted",
             ...(options.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
             onRunningCommitted: (next) => {
               runningCommitted = true;
@@ -1908,8 +1927,9 @@ const runTaskQuestionInject = async (
       { apiKey: apiKey!, model: fallbackModel! },
       attachmentPaths.length > 0 ? attachmentPaths : undefined,
       opGen,
-      options.scheduledTrigger === true,
+      isScheduledMemo,
       options.foreignContentTurn === true,
+      keepAliveOn,
     );
   }
 

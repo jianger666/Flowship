@@ -51,7 +51,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("defaultHandbackDeps.deliver", () => {
-  it("task 模式：走 handleTaskQuestionInject，带 scheduledTrigger + agentContext + browser 来源 meta", async () => {
+  it("task 模式：走 handleTaskQuestionInject，带 triggerSource=browser_handback + agentContext + browser 来源 meta（不冒充 scheduledTrigger）", async () => {
     const out = await defaultHandbackDeps.deliver(input);
     expect(out).toEqual({ kind: "delivered" });
     expect(handleChatReplyInject).not.toHaveBeenCalled();
@@ -61,10 +61,11 @@ describe("defaultHandbackDeps.deliver", () => {
     // 操作摘要不进气泡正文
     expect((body as { text: string }).text).not.toContain("浏览器·用户交还了操作权");
     expect(options).toMatchObject({
-      scheduledTrigger: true,
+      triggerSource: "browser_handback",
       agentContext: input.agentContext,
       userReplyMetaExtra: { source: "browser" },
     });
+    expect(options?.scheduledTrigger).not.toBe(true);
   });
 
   it("chat 模式：走 handleChatReplyInject，同样的选项", async () => {
@@ -73,7 +74,12 @@ describe("defaultHandbackDeps.deliver", () => {
     expect(out).toEqual({ kind: "delivered" });
     expect(handleTaskQuestionInject).not.toHaveBeenCalled();
     const [, , options] = vi.mocked(handleChatReplyInject).mock.calls[0]!;
-    expect(options).toMatchObject({ scheduledTrigger: true, agentContext: input.agentContext, userReplyMetaExtra: { source: "browser" } });
+    expect(options).toMatchObject({
+      triggerSource: "browser_handback",
+      agentContext: input.agentContext,
+      userReplyMetaExtra: { source: "browser" },
+    });
+    expect(options?.scheduledTrigger).not.toBe(true);
   });
 
   it("会话不存在 / 已归档 / 已合入 → 永久失败，不去注入", async () => {

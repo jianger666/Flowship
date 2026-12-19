@@ -208,7 +208,39 @@ const readDisabledRules = async (): Promise<Set<string>> => {
  * 注：repo 级 / 全局 `~/.cursor/rules` 都不读（`settingSources:[]` + 脱离 Cursor 安装配置；
  * 要用的规则在能力页自建、全部 fe 自管注入）。
  */
-export const readAppRulesForPrompt = async (): Promise<string> => {
+/** 规则压缩预览的单行长度上限（避免单个长首行撑爆预算）。 */
+export const MAX_RULE_PREVIEW_CHARS = 160;
+
+export interface AppRuleSnapshotEntry {
+  name: string;
+  absPath: string;
+  /** 仅从已通过禁用名单 / 大小限制 / frontmatter 解析后的有效正文派生。 */
+  bodyPreview: string;
+  effectiveText: string;
+}
+
+export interface AppRulesSnapshot {
+  fullText: string;
+  entries: AppRuleSnapshotEntry[];
+}
+
+const firstEffectiveLine = (text: string): string => {
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (t) {
+      return t.length > MAX_RULE_PREVIEW_CHARS
+        ? `${t.slice(0, MAX_RULE_PREVIEW_CHARS)}…`
+        : t;
+    }
+  }
+  return "";
+};
+
+/**
+ * 一次扫描并产出「已过滤禁用名单 / 体积上限 / frontmatter」的规则快照。
+ * 全文注入与预算压缩索引都必须从同一份快照派生，严禁压缩时另调 UI 列表（否则禁用规则会复活）。
+ */
+export const readAppRulesSnapshot = async (): Promise<AppRulesSnapshot> => {
   const NONE = "（未配置规则）";
   const disabled = await readDisabledRules();
   let files: string[];
@@ -219,11 +251,12 @@ export const readAppRulesForPrompt = async (): Promise<string> => {
       .map((e) => path.join(getAppRulesDir(), e.name))
       .sort();
   } catch {
-    return NONE;
+    return { fullText: NONE, entries: [] };
   }
-  const bodies: string[] = [];
+  const items: AppRuleSnapshotEntry[] = [];
   for (const file of files) {
-    if (disabled.has(path.basename(file, path.extname(file)))) continue;
+    const name = path.basename(file, path.extname(file));
+    if (disabled.has(name)) continue;
     try {
       const size = (await fs.stat(file)).size;
       if (size > MAX_RULE_FILE_BYTES) {
@@ -241,10 +274,23 @@ export const readAppRulesForPrompt = async (): Promise<string> => {
           ? parsed.data.description.trim()
           : "";
       const effective = body || desc;
-      if (effective) bodies.push(effective);
+      if (effective) {
+        items.push({
+          name,
+          absPath: file,
+          bodyPreview: firstEffectiveLine(effective),
+          effectiveText: effective,
+        });
+      }
     } catch {
       // 单文件解析失败、跳过、不让整段炸
     }
   }
-  return bodies.length > 0 ? bodies.join("\n\n") : NONE;
+  return {
+    fullText: items.length > 0 ? items.map((i) => i.effectiveText).join("\n\n") : NONE,
+    entries: items,
+  };
 };
+
+export const readAppRulesForPrompt = async (): Promise<string> =>
+  (await readAppRulesSnapshot()).fullText;

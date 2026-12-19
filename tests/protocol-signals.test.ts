@@ -198,6 +198,9 @@ describe("prompt 模板占位符对账（防漏渲染）", () => {
       "eventsLogPath",
       // ship 精简版兜底时让 agent read 全量版用（值 = PROMPTS_DIR 拼 action-ship.md）
       "shipFullPlaybookPath",
+      // ship 冲突按需手册绝对路径 + 随包 ship-repo-push.sh 命令
+      "shipConflictPlaybookPath",
+      "shipPushScriptCmd",
     ]);
     // ship-update = 「再次提测」精简版（loadActionPrompt 按 shouldUseShipUpdatePlaybook 选用）
     for (const type of ["plan", "build", "review", "ship", "ship-update", "dev"]) {

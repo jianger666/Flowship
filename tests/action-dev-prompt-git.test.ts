@@ -124,10 +124,10 @@ describe("action-dev.md 直推：detached HEAD、不碰本地 dev 分支（revie
     }
   });
 
-  it("action-ship.md 的 `checkout -B \"$CONFLICT\"` 目标确实是 ${FEATURE}__conflict（一次性、可重置）", () => {
-    const ship = read("action-ship.md");
-    expect(ship).toContain('CONFLICT="${FEATURE}__conflict"');
-    expect(ship).toContain('git checkout -B "$CONFLICT" "origin/$TARGET"');
+  it("action-ship-conflict.md（从 action-ship.md 拆出的按需解冲突手册）的 `checkout -B \"$CONFLICT\"` 目标确实是 ${FEATURE}__conflict（一次性、可重置）", () => {
+    const shipConflict = read("action-ship-conflict.md");
+    expect(shipConflict).toContain('CONFLICT="${FEATURE}__conflict"');
+    expect(shipConflict).toContain('git checkout -B "$CONFLICT" "origin/$TARGET"');
   });
 
   it("运行时 [DEV_PUSH_MODE] 指令（task-prompts.ts）与 prompt 一致：不再叫 agent「切本地 dev」", () => {
@@ -410,7 +410,7 @@ describe("当前分支名的取法：不用 `rev-parse --abbrev-ref HEAD`（分�
   });
 
   it("action-dev / action-ship 的 FEATURE / BRANCH 赋值都用 `git branch --show-current`，且紧跟 detached HEAD（空串）的判断", () => {
-    for (const name of ["action-dev.md", "action-ship.md"]) {
+    for (const name of ["action-dev.md", "action-ship.md", "action-ship-conflict.md"]) {
       const text = read(name);
       const assigns = text.match(/^(?:FEATURE|BRANCH)=\$\(git [^)]*\)/gm) ?? [];
       expect(assigns.length, name).toBeGreaterThan(0);

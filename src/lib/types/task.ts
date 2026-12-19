@@ -206,6 +206,8 @@ export interface Task {
    * - 空闲回收（会话闲置自动 close 省内存）**不清**这个 id——下次操作 resume 回来
    */
   sessionAgentId?: string;
+  /** A4：当前持久化 sessionAgentId 最后一次成功投递的 contextDocs 签名（排除 owner note），恢复会话时据此判断是否漏发新资料 */
+  deliveredContextDocsSig?: string;
   /**
    * V0.10.1：agent 实际工作目录（**计算字段、不落盘**——hydrateTask 时由 getTaskCwd 算出）。
    * - 隔离 task → worktree cwd（单仓 = worktree 自身、多仓 = worktrees/<taskId> 公共父目录）

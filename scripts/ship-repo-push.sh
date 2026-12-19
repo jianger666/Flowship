@@ -46,6 +46,6 @@ fi
 
 HEAD_SHA=$(git rev-parse HEAD)
 REMOTE_URL=$(git config --get remote.origin.url)
-PROJECT_PATH=$(echo "$REMOTE_URL" | sed -E 's#^[^@]+@[^:]+:##; s#^https?://[^/]+/##; s#\.git$##')
+PROJECT_PATH=$(echo "$REMOTE_URL" | sed -E 's#^ssh://[^/]+/##; s#^https?://[^/]+/##; s#^[^@]+@[^:]+:##; s#\.git$##')
 
 echo "[ok] TARGET=$TARGET BRANCH=$BRANCH HEAD=$HEAD_SHA PROJECT=$PROJECT_PATH"
