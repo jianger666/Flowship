@@ -142,12 +142,20 @@ describe("createIsAppUrl：只判本应用自己的 origin（回环别名 + 自�
     }
   });
 
-  it("非 http(s) 协议 / 垃圾输入 → false（交给协议白名单去拒）", () => {
+  it("ws / wss 也按端口判（WebSocket 指向自己 server 同样算本应用 origin）", () => {
+    expect(isAppUrl("ws://127.0.0.1:8876/")).toBe(true);
+    expect(isAppUrl("wss://localhost:8876/")).toBe(true);
+    expect(isAppUrl("ws://127.0.0.1:3000/")).toBe(false);
+    expect(createIsAppUrl(() => 80)("ws://127.0.0.1/")).toBe(true);
+    expect(createIsAppUrl(() => 443)("wss://localhost/")).toBe(true);
+  });
+
+  it("非 http(s) / ws(s) 协议 / 垃圾输入 → false（交给协议白名单去拒）", () => {
     expect(isAppUrl("about:blank#x")).toBe(false); // R1-30 负例：about: 没有 host / port，不是应用 origin
     expect(isAppUrl("file:///etc/passwd")).toBe(false);
     expect(isAppUrl("javascript:alert(1)")).toBe(false);
     expect(isAppUrl("about:blank")).toBe(false);
-    expect(isAppUrl("ws://127.0.0.1:8876/")).toBe(false);
+    expect(isAppUrl("ftp://127.0.0.1:8876/")).toBe(false);
     expect(isAppUrl("/tasks/abc")).toBe(false);
     expect(isAppUrl("")).toBe(false);
     expect(isAppUrl("not a url")).toBe(false);

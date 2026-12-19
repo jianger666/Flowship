@@ -2417,13 +2417,15 @@ describe("R7-13：isBroadRoot 漏项——同步盘 / 网盘 / OneDrive 已知�
       "C:\\Users\\Me\\OneDrive\\Desktop", "C:\\Users\\Me\\OneDrive\\Documents", "C:\\Users\\Me\\OneDrive\\Pictures", "C:\\Users\\Me\\OneDrive\\Downloads",
       "C:\\Users\\Me\\OneDrive\\Music", "C:\\Users\\Me\\OneDrive\\Videos", "C:\\Users\\Me\\OneDrive - Corp\\Desktop", "C:\\Users\\Me\\OneDrive - Corp\\Documents",
       "C:\\Users\\Me\\OneDrive - Personal\\Pictures", "c:\\users\\me\\onedrive\\desktop", "C:\\USERS\\ME\\ONEDRIVE\\DOCUMENTS",
+      // 任意路径中带点开头祖先段（含跨盘符 / 家目录之外）一律降级单文件模式
+      "D:\\data\\.cache\\site",
     ];
     for (const d of broad) expect(isBroadRoot(d, win), d).toBe(true);
     const normal = [
       "C:\\Users\\Me\\OneDrive\\Desktop\\site", "C:\\Users\\Me\\OneDrive\\work", "C:\\Users\\Me\\OneDrive - Corp\\proj", "C:\\Users\\Me\\OneDrive\\work\\Documents",
       "C:\\Users\\Me\\Projects\\Desktop", "C:\\Users\\Me\\Projects\\Documents",
-      // 另一个盘符：相对家目录的路径是绝对路径（跨盘符），家目录下的规则（点目录祖先 / 已知文件夹…）不能套到它身上
-      "D:\\data\\.cache\\site", "D:\\data\\OneDrive\\Desktop",
+      // 另一个盘符：相对家目录的路径是绝对路径（跨盘符），家目录下的同步盘/已知文件夹规则不能套到它身上
+      "D:\\data\\OneDrive\\Desktop",
     ];
     for (const d of normal) expect(isBroadRoot(d, win), d).toBe(false);
   });

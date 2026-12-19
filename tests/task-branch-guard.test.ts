@@ -570,6 +570,6 @@ describe("接线契约：守卫必须在『消息真正送给 AI』之前", () =
       /if \(err instanceof TaskBranchGuardError\) \{\s*return errorResponse\(err\.message, 409, \{ code: TASK_BRANCH_GUARD_CODE \}\);/,
     );
     expect(inject).toMatch(/liveAgentText,\s*imageAbsPaths/);
-    expect(inject).toMatch(/branchGuarded,\s*\),/);
+    expect(inject).toMatch(/deliverTaskQuestion\([\s\S]*?branchGuarded,\s*(?:keepAliveOn,\s*)?\),/);
   });
 });

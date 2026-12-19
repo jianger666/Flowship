@@ -178,7 +178,19 @@ const makeFakeTab = (opts: { sendImpl?: (method: string, params: any) => unknown
     },
     send: vi.fn(async (method: string, params: any = {}) => {
       calls.push({ method, params });
-      if (opts.sendImpl) return opts.sendImpl(method, params);
+      if (method === "Page.getFrameTree" && !opts.sendImpl) return { frameTree: { frame: { id: "main-frame" } } };
+      if (method === "Page.createIsolatedWorld" && !opts.sendImpl) return { executionContextId: 99 };
+      if (opts.sendImpl) {
+        if (method === "Page.getFrameTree") {
+          const r = await opts.sendImpl(method, params);
+          return r && Object.keys(r as object).length > 0 ? r : { frameTree: { frame: { id: "main-frame" } } };
+        }
+        if (method === "Page.createIsolatedWorld") {
+          const r = await opts.sendImpl(method, params);
+          return r && Object.keys(r as object).length > 0 ? r : { executionContextId: 99 };
+        }
+        return opts.sendImpl(method, params);
+      }
       switch (method) {
         case "DOM.resolveNode":
           return { object: { objectId: "obj-1" } };
@@ -251,7 +263,7 @@ describe("startPicker", () => {
     const shot = calls.find((c) => c.method === "Page.captureScreenshot")!;
     expect(shot.params.format).toBe("jpeg");
     expect(shot.params.clip).toMatchObject({ x: 10, y: 120, width: 80, height: 30 });
-    expect(calls.find((c) => c.method === "DOM.resolveNode")!.params).toEqual({ backendNodeId: 42 });
+    expect(calls.find((c) => c.method === "DOM.resolveNode")!.params).toEqual({ backendNodeId: 42, executionContextId: 99 });
     expect(modeCalls(calls)).toContain("none");
     expect(listeners.size).toBe(0);
     expect(wc.listenerCount("before-input-event")).toBe(0);
@@ -428,7 +440,8 @@ describe("startPicker", () => {
     emit("Overlay.inspectNodeRequested", { backendNodeId: 5 });
     emit("Overlay.inspectNodeRequested", { backendNodeId: 6 });
     await flush();
-    expect(calls.filter((c) => c.method === "DOM.resolveNode").length).toBe(1);
+    expect(calls.filter((c) => c.method === "DOM.resolveNode" && c.params.executionContextId === 99).length).toBe(1);
+    expect(calls.filter((c) => c.method === "DOM.resolveNode").every((c) => c.params.backendNodeId === 5)).toBe(true);
     expect(onPicked).toHaveBeenCalledTimes(1);
   });
 

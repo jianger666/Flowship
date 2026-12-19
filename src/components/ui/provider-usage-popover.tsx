@@ -208,6 +208,7 @@ export const ProviderUsagePopover = ({ providerId, className }: Props) => {
             onClick={() => void loadUsage(true)}
             disabled={loading}
             title="刷新用量"
+            aria-label="刷新用量"
             className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
           >
             <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
