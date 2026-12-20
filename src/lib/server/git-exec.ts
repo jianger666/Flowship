@@ -145,6 +145,8 @@ export function gitEnv(
         ...stripHostInjectedEnv(),
         GIT_TERMINAL_PROMPT: "0",
         GCM_INTERACTIVE: "never",
+        LC_MESSAGES: "C",
+        LANGUAGE: "C",
         ...(extra ?? {}),
       },
       platform,

@@ -67,7 +67,7 @@ import { OWNER_NOTE_TITLE, ownerNoteOverflow } from "@/lib/owner-note";
 import { accumulateTokenUsage, shouldAttributeTurnToAction } from "@/lib/token-usage";
 import { settleActiveTime } from "@/lib/action-active-time";
 import { normalizeReqId } from "@/lib/req-id";
-import { mrTargetBranchOf } from "@/lib/task-display";
+import { isPlaceholderChatTitle, mrTargetBranchOf } from "@/lib/task-display";
 import {
   modelForProviderSwitch,
   isProviderSwitchLocked,
@@ -103,6 +103,7 @@ import { maybeGcSdkStore } from "./sdk-store-gc";
 import {
   cleanupCheckpointRefsForTask,
   cleanupCheckpointRefsFromManifest,
+  filterCheckpointRepoPaths,
   resolveCheckpointRefManifestForDelete,
   type CheckpointRefManifest,
 } from "./chat-checkpoint";
@@ -153,6 +154,7 @@ import {
 } from "./task-fs-core";
 import { failpoint } from "./failpoints";
 import { readEventsOutline, type OutlineResult } from "./events-outline";
+import { readRewindPoints } from "./chat-checkpoint";
 
 const log = createLogger("task-fs");
 
@@ -745,7 +747,9 @@ export const recoverDeletedTaskArtifacts = async (
           checkpointRefs: [],
           phase: "committed",
           manifestPending: true,
-          repoPaths: meta?.repoPaths ?? [],
+          repoPaths: meta
+            ? await filterCheckpointRepoPaths(meta.repoPaths, meta.nonGitRepoPaths)
+            : [],
         });
       }
     } catch (err) {
@@ -1183,20 +1187,28 @@ const runBootRecovery = async (): Promise<void> => {
   // meta 破损的保守当存活（读不出 repoStatus、宁可留着不误删）。
   // 含 tombstone 的目录一律跳过（清扫失败残留时不能当存活、也不能写 boot-recovery error）。
   const liveTaskIds = new Set<string>();
-  for (const id of ids) {
-    try {
-      const r = await recoverOneTask(id);
-      if (r.live) liveTaskIds.add(id);
-      if (r.recovered) recovered++;
-      if (r.retry) retry.failed.set(id, 0);
-    } catch (err) {
-      // 兜底：流程里任何没被内层 try 接住的意外都只影响这一个目录。
-      // 读不了状态的保守当存活（与「读 meta 失败」同口径：宁可留着孤儿 worktree 也不误删）
-      console.warn(`[task-fs] boot recovery: 处理任务目录失败（跳过）id=${id}`, err);
-      liveTaskIds.add(id);
-      retry.failed.set(id, 0);
+  const BOOT_RECOVERY_CONCURRENCY = 8;
+  let bootCursor = 0;
+  const runBootWorker = async (): Promise<void> => {
+    while (bootCursor < ids.length) {
+      const id = ids[bootCursor++]!;
+      try {
+        const r = await recoverOneTask(id);
+        if (r.live) liveTaskIds.add(id);
+        if (r.recovered) recovered++;
+        if (r.retry) retry.failed.set(id, 0);
+      } catch (err) {
+        // 兜底：流程里任何没被内层 try 接住的意外都只影响这一个目录。
+        // 读不了状态的保守当存活（与「读 meta 失败」同口径：宁可留着孤儿 worktree 也不误删）
+        console.warn(`[task-fs] boot recovery: 处理任务目录失败（跳过）id=${id}`, err);
+        liveTaskIds.add(id);
+        retry.failed.set(id, 0);
+      }
     }
-  }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(BOOT_RECOVERY_CONCURRENCY, ids.length) }, () => runBootWorker()),
+  );
 
   if (recovered > 0) {
     log.info(`boot recovery: 标记 ${recovered} 个僵尸 task 的 runStatus 为 error`);
@@ -1409,52 +1421,71 @@ export const listTasksWithCorrupt = async (): Promise<{
   // 只取合法 id 的目录（`abc copy` / `abc.bak` 这类手工目录不是任务，以前会在 taskDir() 白名单处抛错 → 整个列表 500）
   const ids = await listTaskDirIds();
 
-  const summaries: TaskSummary[] = [];
-  const corrupt: CorruptTaskInfo[] = [];
-  for (const id of ids) {
-    // 每个 id 单独兜底：一个目录出意外（探针 / meta 形状畸形致 hydrate 抛错…）只让它自己从列表消失，
-    // 不能让 /api/tasks 整体 500、侧栏整个为空
-    try {
-      // 双保险：tombstone / committed journal 存在一律 skip
-      const gate = evaluateTaskVisibility(id);
-      if (gate.visibility !== "readable") {
-        // 以前这里直接 continue——meta 损坏的任务从侧栏静默消失、用户不知道它还在磁盘上
-        if (gate.metaUnknown) {
-          const info = inspectMetaCorruptionSync(id);
-          if (info) corrupt.push(info);
+  type ListSlotResult =
+    | { kind: "summary"; summary: TaskSummary }
+    | { kind: "corrupt"; info: CorruptTaskInfo }
+    | null;
+  const slots: ListSlotResult[] = new Array(ids.length).fill(null);
+  const LIST_TASKS_CONCURRENCY = 8;
+  let listCursor = 0;
+  const runListWorker = async (): Promise<void> => {
+    while (listCursor < ids.length) {
+      const idx = listCursor++;
+      const id = ids[idx]!;
+      // 每个 id 单独兜底：一个目录出意外（探针 / meta 形状畸形致 hydrate 抛错…）只让它自己从列表消失，
+      // 不能让 /api/tasks 整体 500、侧栏整个为空
+      try {
+        // 双保险：tombstone / committed journal 存在一律 skip
+        const gate = evaluateTaskVisibility(id);
+        if (gate.visibility !== "readable") {
+          // 以前这里直接 continue——meta 损坏的任务从侧栏静默消失、用户不知道它还在磁盘上
+          if (gate.metaUnknown) {
+            const info = inspectMetaCorruptionSync(id);
+            if (info) slots[idx] = { kind: "corrupt", info };
+          }
+          continue;
         }
-        continue;
-      }
-      let raw: unknown | null;
-      try {
-        raw = await readMetaRaw(id);
-      } catch (err) {
-        console.warn(`[task-fs] listTasks: 读 meta 失败 id=${id}`, err);
-        // 不静默丢：进 corrupt（read_error），侧栏能提示「它还在、只是暂时读不出来」
-        corrupt.push(unreadableTaskInfo(id, err));
-        continue;
-      }
-      // 读 meta 后可挂起——矩阵在此注入 tombstone，验证 push 前复查生效
-      await failpoint("listTasks.afterReadMeta");
-      if (!raw) continue;
-      if (!isValidMetaShape(raw)) {
-        // V0.5 残留 / schema 破损 → 不显示
-        continue;
-      }
+        let raw: unknown | null;
+        try {
+          raw = await readMetaRaw(id);
+        } catch (err) {
+          console.warn(`[task-fs] listTasks: 读 meta 失败 id=${id}`, err);
+          // 不静默丢：进 corrupt（read_error），侧栏能提示「它还在、只是暂时读不出来」
+          slots[idx] = { kind: "corrupt", info: unreadableTaskInfo(id, err) };
+          continue;
+        }
+        // 读 meta 后可挂起——矩阵在此注入 tombstone，验证 push 前复查生效
+        await failpoint("listTasks.afterReadMeta");
+        if (!raw) continue;
+        if (!isValidMetaShape(raw)) {
+          // V0.5 残留 / schema 破损 → 不显示
+          continue;
+        }
 
-      const summary = hydrateTaskSummary(raw);
-      // push 前同步复查——防「无 tombstone 入场 → 读 meta 挂起 → DELETE 200」回灌
-      if (!assertTaskReadable(id)) continue;
-      summaries.push(summary);
-    } catch (err) {
-      console.warn(`[task-fs] listTasks: 处理任务目录失败（跳过）id=${id}`, err);
-      // 只让这一个任务不进 tasks，但要在 corrupt 里留名字（以前这里静默丢，任务凭空消失）
-      try {
-        corrupt.push(unreadableTaskInfo(id, err));
-      } catch {
-        // taskDir 校验已在 listTaskDirIds 做过、这里理论上不会抛；兜底保证「一个 id 出意外不拖垮整张列表」
+        const summary = hydrateTaskSummary(raw);
+        // push 前同步复查——防「无 tombstone 入场 → 读 meta 挂起 → DELETE 200」回灌
+        if (!assertTaskReadable(id)) continue;
+        slots[idx] = { kind: "summary", summary };
+      } catch (err) {
+        console.warn(`[task-fs] listTasks: 处理任务目录失败（跳过）id=${id}`, err);
+        // 只让这一个任务不进 tasks，但要在 corrupt 里留名字（以前这里静默丢，任务凭空消失）
+        try {
+          slots[idx] = { kind: "corrupt", info: unreadableTaskInfo(id, err) };
+        } catch {
+          // taskDir 校验已在 listTaskDirIds 做过、这里理论上不会抛；兜底保证「一个 id 出意外不拖垮整张列表」
+        }
       }
     }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(LIST_TASKS_CONCURRENCY, ids.length) }, () => runListWorker()),
+  );
+  const summaries: TaskSummary[] = [];
+  const corrupt: CorruptTaskInfo[] = [];
+  for (const item of slots) {
+    if (!item) continue;
+    if (item.kind === "summary") summaries.push(item.summary);
+    else corrupt.push(item.info);
   }
   // 循环结束后最终过滤——A 已 push 后仍可能 await B/C，期间 A 被删须剔除
   return { tasks: filterCommittedReads(summaries), corrupt };
@@ -1532,6 +1563,9 @@ export const writeDeleteTombstone = async (taskId: string): Promise<void> => {
   // manifest Result——失败则带 manifestPending，绝不降级「零 ref 成功」
   const resolved = await resolveCheckpointRefManifestForDelete(taskId);
   const meta = await readMetaV06(taskId).catch(() => null);
+  const snapshotRepoPaths = meta
+    ? await filterCheckpointRepoPaths(meta.repoPaths, meta.nonGitRepoPaths)
+    : [];
   const manifest: CheckpointRefManifest =
     alreadyCommitted && existingValue
       ? existingValue
@@ -1543,7 +1577,7 @@ export const writeDeleteTombstone = async (taskId: string): Promise<void> => {
             phase: "prepared",
             manifestPending: true,
             // 可信快照优先写入 journal（commit 前持久化）
-            repoPaths: meta?.repoPaths ?? [],
+            repoPaths: snapshotRepoPaths,
           };
   if (!resolved.ok && !alreadyCommitted) {
     console.warn(
@@ -1604,8 +1638,7 @@ export const writeDeleteTombstone = async (taskId: string): Promise<void> => {
       repoPaths:
         existingVal?.repoPaths ??
         manifest.repoPaths ??
-        meta?.repoPaths ??
-        [],
+        snapshotRepoPaths,
       ...(manifest.confirmedEmpty || existingVal?.confirmedEmpty
         ? { confirmedEmpty: true }
         : {}),
@@ -1629,9 +1662,45 @@ export const getTask = async (id: string): Promise<Task | null> => {
   // 验证 route 陈旧 developing 快照 + 裸写 running 窗口已被条件事务 / fresh 终态闸堵住
   await failpoint("taskread.beforeHydrate");
   const task = await hydrateTask(raw);
+  await reconcileTaskCheckpointFlags(task);
   // 返回前同步复查
   if (!assertTaskReadable(id)) return null;
   return task;
+};
+
+/**
+ * 用服务端当前 rewind_points.jsonl 索引投影 chat 消息的 `meta.checkpointed`：
+ * 持久化失败或已被 MAX_REWIND_POINTS 裁掉的旧点不再显示可回退，避免前端误判会恢复文件。
+ */
+const reconcileEventsCheckpointFlags = async (
+  taskId: string,
+  events: TaskEvent[],
+): Promise<void> => {
+  if (!events.some((e) => e.kind === "user_reply" && e.meta?.checkpointed === true)) {
+    return;
+  }
+  const points = await readRewindPoints(taskId);
+  const liveIds = new Set(
+    points
+      .filter(
+        (p) =>
+          p.kind !== "pre_rewind" &&
+          !p.incomplete &&
+          (p.failedRepos?.length ?? 0) === 0 &&
+          p.repoSnapshots.length > 0,
+      )
+      .map((p) => p.eventId),
+  );
+  for (const ev of events) {
+    if (ev.kind === "user_reply" && ev.meta?.checkpointed === true && !liveIds.has(ev.id)) {
+      ev.meta = { ...ev.meta, checkpointed: false };
+    }
+  }
+};
+
+const reconcileTaskCheckpointFlags = async (task: Task): Promise<void> => {
+  if (task.mode !== "chat" || task.events.length === 0) return;
+  await reconcileEventsCheckpointFlags(task.id, task.events);
 };
 
 /**
@@ -1685,6 +1754,7 @@ export const getTaskWithTailEvents = async (
   if (!raw) return null;
   if (!isValidMetaShape(raw)) return null;
   const task = await hydrateTaskWithTailEvents(raw, tail, opts);
+  await reconcileTaskCheckpointFlags(task);
   // hydrate 后可挂起——矩阵在此注入删除，验证不发 stale
   await failpoint("getTaskWithTailEvents.afterHydrate");
   if (!assertTaskReadable(id)) return null;
@@ -1705,6 +1775,9 @@ export const getTaskEventsBefore = async (
   if (!raw) return null;
   if (!isValidMetaShape(raw)) return null;
   const page = await readEventsBefore(id, beforeId, limit);
+  if (raw.mode === "chat") {
+    await reconcileEventsCheckpointFlags(id, page.events);
+  }
   // 分页读完后复查
   await failpoint("getTaskEventsBefore.afterRead");
   if (!assertTaskReadable(id)) return null;
@@ -2937,6 +3010,29 @@ export const commitAutoGeneratedChatTitle = async (
   });
 
 /**
+ * 首条消息派生标题的原子写入（加任务锁并校验仍处于自动命名占位态）。
+ * 若用户已手动改名（titleAutoPending 已清或当前标题不再是占位名），返回 null 绝不覆盖。
+ */
+export const commitDerivedChatTitle = async (
+  id: string,
+  title: string,
+): Promise<Task | null> =>
+  withTaskLock(id, async () => {
+    const meta = await readMetaV06(id);
+    if (!meta) return null;
+    if (meta.titleAutoPending !== true || !isPlaceholderChatTitle(meta.title)) {
+      return null;
+    }
+    const t = title.trim();
+    if (!t) return null;
+    meta.title = t;
+    delete meta.titleAutoPending;
+    meta.updatedAt = Date.now();
+    await writeMeta(meta);
+    return await hydrateTask(meta);
+  });
+
+/**
  * V0.6.24：chat 模式「切模型」——持久化到 meta.model
  *
  * 单独拎出来、不并进 updateTaskFields：model 不是软配置、是「下一个 SDK run 启动时用谁」的
@@ -2946,10 +3042,22 @@ export const commitAutoGeneratedChatTitle = async (
 export const setTaskModel = async (
   id: string,
   model: ModelSelection,
+  expectedProvider?: string,
 ): Promise<Task | null> =>
   withTaskLock(id, async () => {
     const meta = await readMetaV06(id);
     if (!meta) return null;
+    const expected = expectedProvider?.trim();
+    if (expected) {
+      const currentProvider =
+        meta.provider?.trim() ||
+        (meta.sessionAgentId && sessionAgentIdLooksAntigravity(meta.sessionAgentId)
+          ? ANTIGRAVITY_PROVIDER_ID
+          : "cursor");
+      if (currentProvider !== expected) {
+        throw new TaskFieldUpdateError("提供方已切换，模型未保存，请重新选择", 409);
+      }
+    }
     meta.model = model;
     meta.updatedAt = Date.now();
     await writeMeta(meta);

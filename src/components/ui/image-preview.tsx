@@ -112,8 +112,40 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
 
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
-    rootRef.current?.focus();
+    const root = rootRef.current;
+    root?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || !root) return;
+      const focusables = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusables.length === 0) {
+        e.preventDefault();
+        root.focus();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey) {
+        if (!active || active === root || active === first || !root.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !root.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("keydown", onKeyDown, true);
+    }
     return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("keydown", onKeyDown, true);
+      }
       // 触发它的元素可能已经不在页面上了（比如点开的那张缩略图被重渲染掉）：不在就不还
       if (prev?.isConnected) prev.focus();
     };

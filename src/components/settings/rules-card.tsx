@@ -8,7 +8,7 @@
  * `~/.cursor/rules` 已彻底不参与（不导入也不注入、用户拍板脱离 Cursor）。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
 
@@ -106,6 +106,8 @@ export const RulesCard = () => {
   const [editing, setEditing] = useState<{ name: string; content: string } | null>(
     null,
   );
+  // 编辑读取请求序号：连续点两条规则时只接收最后一次点击，关闭时作废在途读取
+  const editReqSeqRef = useRef(0);
   // 列表读取失败的提示（S13-08：失败不能当成「没有规则」；有旧数据时保留旧数据、只 toast）
   const [loadError, setLoadError] = useState<string | null>(null);
   // 请求飞行中（防双击）
@@ -136,18 +138,21 @@ export const RulesCard = () => {
   }, [refresh]);
 
   const openEdit = async (name: string) => {
+    const seq = ++editReqSeqRef.current;
     try {
       const res = await fetch(
         `/api/rules/content?name=${encodeURIComponent(name)}`,
         { cache: "no-store" },
       );
       const data = (await res.json()) as { content?: string; error?: string };
+      if (seq !== editReqSeqRef.current) return;
       if (!res.ok) {
         toast.error(data.error ?? "读取失败");
         return;
       }
       setEditing({ name, content: data.content ?? "" });
     } catch (err) {
+      if (seq !== editReqSeqRef.current) return;
       toast.error(
         `读取失败：${err instanceof Error ? err.message : String(err)}`,
       );
@@ -342,17 +347,22 @@ export const RulesCard = () => {
 
       {editing && (
         <RuleEditDialog
+          key={editing.name}
           name={editing.name}
           initialContent={editing.content}
           busy={busy}
-          onClose={() => setEditing(null)}
-          onSave={async (content) => {
+          onClose={() => {
+            if (busy) return;
+            editReqSeqRef.current++;
+            setEditing(null);
+          }}
+          onSave={async (targetName, content) => {
             setBusy(true);
             try {
               const res = await fetch("/api/rules", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: editing.name, content }),
+                body: JSON.stringify({ name: targetName, content }),
               });
               if (!res.ok) {
                 const data = (await res.json().catch(() => null)) as {
@@ -361,8 +371,9 @@ export const RulesCard = () => {
                 toast.error(data?.error ?? "保存失败");
                 return;
               }
-              toast.success(`已保存「${editing.name}」`);
-              setEditing(null);
+              toast.success(`已保存「${targetName}」`);
+              editReqSeqRef.current++;
+              setEditing((cur) => (cur?.name === targetName ? null : cur));
               void refresh();
             } catch (err) {
               toast.error(`保存失败：${err instanceof Error ? err.message : String(err)}`);
@@ -389,21 +400,22 @@ const RuleEditDialog = ({
   initialContent: string;
   busy: boolean;
   onClose: () => void;
-  onSave: (content: string) => void | Promise<void>;
+  onSave: (targetName: string, content: string) => void | Promise<void>;
 }) => {
   // 规则内容草稿
   const [content, setContent] = useState(initialContent);
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()} disablePointerDismissal>
+    <Dialog open onOpenChange={(o) => !o && !busy && onClose()} disablePointerDismissal>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>编辑规则</DialogTitle>
+          <DialogTitle>编辑规则「{name}」</DialogTitle>
         </DialogHeader>
         <Textarea
           value={content}
           onChange={(e) => setContent(e.target.value)}
           rows={6}
+          disabled={busy}
           aria-label={`规则 ${name} 内容`}
         />
         <DialogFooter>
@@ -412,7 +424,7 @@ const RuleEditDialog = ({
           </Button>
           <Button
             type="button"
-            onClick={() => void onSave(content)}
+            onClick={() => void onSave(name, content)}
             disabled={busy || !content.trim()}
           >
             {busy ? <Loader2 className="animate-spin" /> : null}

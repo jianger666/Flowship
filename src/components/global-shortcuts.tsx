@@ -32,9 +32,19 @@ export const GlobalShortcuts = () => {
   createChatRef.current = createChat;
 
   useEffect(() => {
-    // Cmd+N 带修饰键、输入框聚焦时也放行（不劫持普通打字）；长按 repeat 帧只吞默认行为、不重复新建
+    // Cmd+N 带修饰键、输入框聚焦时也放行（不劫持普通打字）；长按 repeat 帧只吞默认行为、不重复新建；
+    // 顶层存在模态对话框（含图片预览灯箱）或事件已被局部消费时不触发路由跳转
     const onKeyDown = createModHotkeyHandler(
-      (e: KeyboardEvent) => isModCombo(e, "n"),
+      (e: KeyboardEvent) => {
+        if (e.defaultPrevented) return false;
+        if (
+          typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]')
+        ) {
+          return false;
+        }
+        return isModCombo(e, "n");
+      },
       () => void createChatRef.current(),
     );
     window.addEventListener("keydown", onKeyDown);

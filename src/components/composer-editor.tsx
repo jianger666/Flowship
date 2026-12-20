@@ -453,7 +453,7 @@ const InputHistoryPlugin = ({
     const unUp = editor.registerCommand(
       KEY_ARROW_UP_COMMAND,
       (event) => {
-        if (event?.isComposing) return false;
+        if (event && isImeComposing(event)) return false;
         if (!canTake()) return false;
         event?.preventDefault();
         if (histIndexRef.current < 0) {
@@ -471,7 +471,7 @@ const InputHistoryPlugin = ({
     const unDown = editor.registerCommand(
       KEY_ARROW_DOWN_COMMAND,
       (event) => {
-        if (event?.isComposing) return false;
+        if (event && isImeComposing(event)) return false;
         // 只有已经在翻历史时才接管 ↓（空输入原生 ↓ 无意义，但也不误伤）
         if (histIndexRef.current < 0) return false;
         if (slash?.menuOpen || atMention?.menuOpen) return false;
@@ -554,12 +554,23 @@ const PasteImagePlugin = ({ attach }: { attach?: UseImageAttachReturn }) => {
  */
 const PasteLongTextPlugin = ({
   onPasteLongText,
+  editorKey,
 }: {
   onPasteLongText?: (content: string) => Promise<boolean>;
+  editorKey?: string;
 }) => {
   const [editor] = useLexicalComposerContext();
   const handlerRef = useRef(onPasteLongText);
   handlerRef.current = onPasteLongText;
+  const editorKeyRef = useRef(editorKey);
+  editorKeyRef.current = editorKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     return editor.registerCommand(
@@ -581,20 +592,16 @@ const PasteLongTextPlugin = ({
         if (!shouldConvertPasteToAttachment(text)) return false;
 
         event.preventDefault();
-        // 异步落盘：成功则已加 path pill；失败把原文插回选区（别丢用户内容）
+        const capturedKey = editorKeyRef.current;
+        // 异步落盘：成功（或草稿已切/已发/卸载）则不回填；失败时追加到草稿末尾，避免覆盖用户等待期间新选中的文字
         void (async () => {
           const ok = await handler(text);
-          if (ok) return;
+          if (ok || !mountedRef.current || editorKeyRef.current !== capturedKey) return;
           editor.update(() => {
-            const selection = $getSelection();
-            if ($isRangeSelection(selection)) {
-              selection.insertText(text);
-            } else {
-              const root = $getRoot();
-              root.selectEnd();
-              const sel = $getSelection();
-              if ($isRangeSelection(sel)) sel.insertText(text);
-            }
+            const root = $getRoot();
+            root.selectEnd();
+            const sel = $getSelection();
+            if ($isRangeSelection(sel)) sel.insertText(text);
           });
         })();
         return true;
@@ -686,7 +693,7 @@ const ComposerEditorInner = ({
       if (slash?.onKeyDown(e)) return;
       if (atMention?.onKeyDown(e)) return;
       // E2 双击 Esc 清空草稿（有内容时）；单 Esc 不动现有行为（菜单关闭已在上面消费）
-      if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+      if (e.key === "Escape" && !isImeComposing(e.nativeEvent)) {
         const now = Date.now();
         if (
           lastEmittedRef.current &&
@@ -804,7 +811,7 @@ const ComposerEditorInner = ({
         editorKey={editorKey}
       />
       <PasteImagePlugin attach={attach} />
-      <PasteLongTextPlugin onPasteLongText={onPasteLongText} />
+      <PasteLongTextPlugin onPasteLongText={onPasteLongText} editorKey={editorKey} />
       <FocusHandlePlugin
         focusRef={focusRef}
         pendingCursorRef={pendingCursorRef}

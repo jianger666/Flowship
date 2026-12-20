@@ -587,11 +587,15 @@ export const updateTaskFields = async (
 export const setTaskModel = async (
   id: string,
   model: ModelSelection,
+  expectedProvider?: string,
 ): Promise<Task> => {
   const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model }),
+    body: JSON.stringify({
+      model,
+      ...(expectedProvider ? { expectedProvider } : {}),
+    }),
   });
   const data = await handleJson<{ task: Task }>(res);
   return data.task;
@@ -1403,6 +1407,8 @@ export interface ImagePayload {
   data: string; // 纯 base64
   mimeType: string;
   filename?: string;
+  /** 客户端预计算的短内容哈希（避免指纹计算重复扫描大段 base64） */
+  contentHash?: string;
 }
 
 // ----------------- V0.6 推进 / ack / 终态 -----------------
@@ -1591,26 +1597,31 @@ export const sendChatReply = async (
 export const rewindChatToEvent = async (
   taskId: string,
   eventId: string,
-  opts?: { mode?: "rewind" | "edit" },
+  opts?: { mode?: "rewind" | "edit"; expectedRestoreFiles?: boolean },
 ): Promise<{
   task: Task | null;
   refreshRequired?: boolean;
   rewound?: RewoundResult;
+  cleanupSkippedRepos?: string[];
 }> => {
+  const baseBody = opts?.mode ? { eventId, mode: opts.mode } : { eventId };
+  const bodyPayload =
+    opts?.expectedRestoreFiles !== undefined
+      ? { ...baseBody, expectedRestoreFiles: opts.expectedRestoreFiles }
+      : baseBody;
   const res = await fetch(
     `/api/tasks/${encodeURIComponent(taskId)}/rewind`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(
-        opts?.mode ? { eventId, mode: opts.mode } : { eventId },
-      ),
+      body: JSON.stringify(bodyPayload),
     },
   );
   const data = await handleJson<{
     ok: true;
     task: Task | null;
-    restoredRepos?: number;
+    restoredRepos?: unknown;
+    cleanupSkippedRepos?: string[];
     truncatedEventCount?: number;
     refreshRequired?: boolean;
     rewound?: {
@@ -1641,6 +1652,9 @@ export const rewindChatToEvent = async (
     task: data.task,
     ...(data.refreshRequired ? { refreshRequired: true } : {}),
     ...(rewound ? { rewound } : {}),
+    ...(Array.isArray(data.cleanupSkippedRepos) && data.cleanupSkippedRepos.length > 0
+      ? { cleanupSkippedRepos: data.cleanupSkippedRepos }
+      : {}),
   };
 };
 

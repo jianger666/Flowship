@@ -53,7 +53,7 @@ import { getBrowserSettingsSync } from "../browser/settings";
 import { installBrowserStopHook, SCREENSHOT_MAX_BYTES, track } from "../browser/tools";
 import { BrowserBridgeError, type DesktopOp } from "../browser/types";
 import { isGroupNonOwnerTurnActive, isNonOwnerTurnActive } from "../non-owner-turn-guard";
-import { markDesktopSessionClosed, markDesktopSessionOpen } from "./open-sessions";
+import { hasOpenDesktopSession, markDesktopSessionClosed, markDesktopSessionOpen } from "./open-sessions";
 import { ensureDesktopSessionEventsRegistered } from "./session-events";
 
 /** 全部 desktop_* 工具名（与主进程 DESKTOP_OPS 一一对应，tests/desktop-tools.test.ts 对账） */
@@ -903,6 +903,43 @@ const DESKTOP_TOOLS: readonly FlowshipToolDef[] = [
   openApp,
   endSession,
 ];
+
+/**
+ * 回合结束时按任务归属幂等回收本轮可能仍开着的电脑操作会话（撤遮罩、锁回自动解锁的电脑）。
+ * 仅在 `hasOpenDesktopSession(taskId)` 为真时发起；若模型未用电脑工具或已显式调用 `desktop_end_session`，
+ * 仅一次 Map 查询即返回，零开销。`isStillOwner` 用于避免误回收已被新会话/新运行接管的桌面会话。
+ */
+export const endDesktopSessionForTaskIfOpen = async (
+  taskId: string,
+  opts?: { isStillOwner?: () => boolean },
+): Promise<{ attempted: boolean; ok: boolean; error?: string }> => {
+  if (!hasOpenDesktopSession(taskId)) {
+    return { attempted: false, ok: true };
+  }
+  if (opts?.isStillOwner && !opts.isStillOwner()) {
+    return { attempted: false, ok: true };
+  }
+  const bridge = getBrowserBridge();
+  if (
+    !bridge ||
+    !bridge.isAvailable() ||
+    bridge.hasCapability?.(DESKTOP_CAPABILITY) !== true
+  ) {
+    return { attempted: false, ok: true };
+  }
+  try {
+    await bridge.request(taskId, "desktop_end_session", {}, { timeoutMs: END_SESSION_TIMEOUT_MS });
+    markDesktopSessionClosed(taskId);
+    return { attempted: true, ok: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[desktop] 回合结束自动回收桌面会话失败 task=${taskId}:`,
+      message,
+    );
+    return { attempted: true, ok: false, error: message };
+  }
+};
 
 /**
  * 本会话该有的 desktop_* 工具。条件见文件头；不满足返回 []（AI 根本看不到这些工具，比「调用时报不可用」省 token）。

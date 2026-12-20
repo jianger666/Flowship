@@ -124,8 +124,13 @@ export const SearchDialog = ({
   const [query, setQuery] = useState("");
   // debounce 后真正用来请求的词
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  // 结果列表
+  // 结果列表 + 对应规范化查询（仅当 resultsQuery === trimmed 时才合入可执行列表，防旧词结果被 Enter/点击误执行）
   const [results, setResults] = useState<SearchHit[]>([]);
+  const [resultsQuery, setResultsQuery] = useState("");
+  // 搜索服务错误（区分“搜索失败”与“确实无匹配”）
+  const [searchError, setSearchError] = useState<string | null>(null);
+  // 重试计数
+  const [retryNonce, setRetryNonce] = useState(0);
   // 请求中
   const [loading, setLoading] = useState(false);
   // 键盘高亮索引
@@ -158,6 +163,8 @@ export const SearchDialog = ({
       setQuery("");
       setDebouncedQuery("");
       setResults([]);
+      setResultsQuery("");
+      setSearchError(null);
       setLoading(false);
       setActiveIndex(0);
     }
@@ -176,13 +183,17 @@ export const SearchDialog = ({
     const q = debouncedQuery.trim();
     if (!open) return;
     if (!q) {
+      reqSeqRef.current++;
       setResults([]);
+      setResultsQuery("");
+      setSearchError(null);
       setLoading(false);
       return;
     }
 
     const seq = ++reqSeqRef.current;
     setLoading(true);
+    setSearchError(null);
     const ac = new AbortController();
 
     void (async () => {
@@ -191,20 +202,34 @@ export const SearchDialog = ({
           `/api/search?q=${encodeURIComponent(q)}`,
           { signal: ac.signal },
         );
-        const data = (await res.json()) as SearchApiResponse;
+        const data = (await res.json().catch(() => null)) as SearchApiResponse | null;
         if (seq !== reqSeqRef.current) return;
-        setResults(data.ok && Array.isArray(data.results) ? data.results : []);
+        if (!res.ok || !data?.ok || !Array.isArray(data.results)) {
+          setResults([]);
+          setResultsQuery("");
+          setSearchError(data?.error?.trim() || `搜索失败（HTTP ${res.status}）`);
+          return;
+        }
+        setResults(data.results);
+        setResultsQuery(q);
+        setSearchError(null);
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         if (seq !== reqSeqRef.current) return;
         setResults([]);
+        setResultsQuery("");
+        setSearchError(
+          err instanceof Error && err.message.trim()
+            ? `搜索服务异常：${err.message}`
+            : "搜索服务暂时不可用",
+        );
       } finally {
         if (seq === reqSeqRef.current) setLoading(false);
       }
     })();
 
     return () => ac.abort();
-  }, [debouncedQuery, open]);
+  }, [debouncedQuery, open, retryNonce]);
 
   const close = useCallback(() => setOpen(false), []);
 
@@ -271,10 +296,13 @@ export const SearchDialog = ({
 
   const trimmed = query.trim();
   const commands = buildCommands();
+  // 只有当搜索结果归属的查询与当前输入完全一致时，才加入可执行列表（防切词后 Enter / 点击误进旧会话）
+  const matchingResults =
+    trimmed.length > 0 && resultsQuery === trimmed ? results : [];
   // 混合列表：命令在前、搜索结果在后（键盘索引统一编号）
   const items: ListItem[] = [
     ...commands.map((entry): ListItem => ({ kind: "command", entry })),
-    ...results.map((hit): ListItem => ({ kind: "hit", hit })),
+    ...matchingResults.map((hit): ListItem => ({ kind: "hit", hit })),
   ];
 
   // 高亮跟随实时过滤列表：commands 按 query 即时滤、results 按 debounce——
@@ -299,7 +327,7 @@ export const SearchDialog = ({
     else goTo(item.hit.taskId);
   };
 
-  const onListKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+  const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (isImeComposing(e)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -330,6 +358,7 @@ export const SearchDialog = ({
   // 防抖窗口（300ms）内 query 已变但 debouncedQuery 尚未追上时视为等待态，避免闪现「没有匹配结果」
   const isPending =
     loading || (trimmed.length > 0 && trimmed !== debouncedQuery.trim());
+  const showError = !isPending && trimmed.length > 0 && searchError !== null;
   const showEmpty = !isPending && trimmed.length > 0 && items.length === 0;
 
   return (
@@ -351,23 +380,25 @@ export const SearchDialog = ({
         <DialogContent
           showCloseButton={false}
           className="gap-0 p-0 sm:max-w-lg"
-          onKeyDown={onListKeyDown}
         >
           <DialogTitle className="sr-only">搜索对话</DialogTitle>
           <div className="border-b p-2">
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={onInputKeyDown}
               placeholder="搜索对话或命令…"
               autoFocus
               className="h-8 border-none shadow-none focus-visible:ring-0 dark:bg-transparent"
             />
           </div>
           <div ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
-            {showEmpty ? (
-              <EmptyHint size="sm" align="center">
-                没有匹配结果
-              </EmptyHint>
+            {showEmpty && !showError ? (
+              <div role="status" aria-live="polite">
+                <EmptyHint size="sm" align="center">
+                  没有匹配结果
+                </EmptyHint>
+              </div>
             ) : (
               <>
                 {items.map((item, i) =>
@@ -378,6 +409,7 @@ export const SearchDialog = ({
                       data-search-index={i}
                       onClick={item.entry.run}
                       onMouseEnter={() => setActiveIndex(i)}
+                      onFocus={() => setActiveIndex(i)}
                       className={cn(
                         "flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm",
                         // 键盘高亮是瞬时态、走 accent（选中态规范只管持久选中）
@@ -401,6 +433,7 @@ export const SearchDialog = ({
                       data-search-index={i}
                       onClick={() => goTo(item.hit.taskId)}
                       onMouseEnter={() => setActiveIndex(i)}
+                      onFocus={() => setActiveIndex(i)}
                       className={cn(
                         "flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2.5 py-2 text-left",
                         i === safeActiveIndex && "bg-accent text-accent-foreground",
@@ -422,8 +455,28 @@ export const SearchDialog = ({
                     </button>
                   ),
                 )}
+                {showError && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-destructive"
+                  >
+                    <span className="min-w-0 truncate">{searchError}</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 shrink-0 px-2 text-xs"
+                      onClick={() => setRetryNonce((n) => n + 1)}
+                    >
+                      重试
+                    </Button>
+                  </div>
+                )}
                 {isPending && trimmed.length > 0 && (
-                  <LoadingState variant="inline" className="block px-3 py-2" />
+                  <div role="status" aria-live="polite">
+                    <LoadingState variant="inline" className="block px-3 py-2" />
+                  </div>
                 )}
               </>
             )}

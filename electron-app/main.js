@@ -100,6 +100,7 @@ import {
   isSafeExternalUrl,
   isSafeMailtoUrl,
   isSameAppOrigin,
+  summarizeUrlForLog,
 } from "./external-url.mjs";
 // 磁盘剩余空间换算 + 静默更新预检（statfs 注入以便在 Mac 上单测）：纯函数在 ./disk-space.mjs。
 // 预检阈值 MIN_TEMP_FREE_MB 是唯一的 JS 侧来源（弹框文案也读它），与 installer.nsh 的 define 由测试对账。
@@ -293,7 +294,10 @@ const isTrustedIpcSender = (e, channel) => {
     url = "";
   }
   if (url !== "" && isCanonicalAppUrl(url)) return true;
-  log(`[ipc] 拒绝非本应用页面的 IPC：channel=${channel} frame=${url.slice(0, 80) || "(无)"}`);
+  const frameSummary = url
+    ? (typeof summarizeUrlForLog === "function" ? summarizeUrlForLog(url) : String(url).slice(0, 80))
+    : "(无)";
+  log(`[ipc] 拒绝非本应用页面的 IPC：channel=${channel} frame=${frameSummary}`);
   return false;
 };
 
@@ -1634,6 +1638,10 @@ const deliverDeepLink = (taskId) => {
     return;
   }
   pendingDeepLinkTaskId = null;
+  // 冷启动深链在 splash 尚未收起前到达时走统一亮窗入口，立即关闭启动窗并记录 reveal
+  if (!mainRevealed) {
+    revealMainWindow("deep-link");
+  }
   showMainWindow();
   mainWindow.webContents.send("deep-link", { taskId });
   log(`[deep-link] 已投递 taskId=${taskId}`);
@@ -1642,7 +1650,7 @@ const deliverDeepLink = (taskId) => {
 const handleDeepLinkUrl = (url) => {
   const taskId = parseDeepLinkTaskId(url);
   if (!taskId) {
-    log(`[deep-link] 无法解析 URL：${String(url).slice(0, 120)}`);
+    log(`[deep-link] 无法解析 URL：${summarizeUrlForLog(url)}`);
     return;
   }
   deliverDeepLink(taskId);
@@ -1952,11 +1960,11 @@ const createWindow = async () => {
   //   AI 输出里的一条恶意链接就能让用户一点触发本机 GET 副作用；现在站内 URL 显式 deny）
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAppUrl(url)) {
-      console.warn(`[setWindowOpenHandler] 拒绝站内 URL：${String(url).slice(0, 80)}`);
+      console.warn(`[setWindowOpenHandler] 拒绝站内 URL：${summarizeUrlForLog(url)}`);
       return { action: "deny" };
     }
     if (!isSafeExternalUrl(url)) {
-      console.warn(`[setWindowOpenHandler] 拒绝非白名单 URL：${String(url).slice(0, 80)}`);
+      console.warn(`[setWindowOpenHandler] 拒绝非白名单 URL：${summarizeUrlForLog(url)}`);
       return { action: "deny" };
     }
     void shell.openExternal(url);
@@ -1978,9 +1986,10 @@ const createWindow = async () => {
     if (isAppUrl(url)) {
       // 本应用 origin → 放行；localhost / [::1] 等回环别名也是「站内」、但与主窗不同源：放行会把主窗带去别的 origin
       // （跨站、被中间件 403），交系统浏览器又是 Sec-Fetch-Site: none 绕过 Fetch Metadata 闸——两头都不要，拦下
+      const safeUrlSummary = typeof summarizeUrlForLog === "function" ? summarizeUrlForLog(url) : String(url).slice(0, 80);
       if (!isCanonicalAppUrl(url)) {
         e.preventDefault();
-        log(`[will-navigate] 拒绝回环别名站内 URL：${String(url).slice(0, 80)}`);
+        log(`[will-navigate] 拒绝回环别名站内 URL：${safeUrlSummary}`);
       }
       return;
     }
@@ -1992,8 +2001,9 @@ const createWindow = async () => {
       });
       return;
     }
-    // 只记前 80 字符：URL 里可能带 token / 本地路径，别把整串写进日志
-    log(`[will-navigate] 拒绝非白名单 URL：${String(url).slice(0, 80)}`);
+    // 只记协议/host 摘要：避免 URL 里的 userinfo / token / 本地路径落盘
+    const safeRejectedSummary = typeof summarizeUrlForLog === "function" ? summarizeUrlForLog(url) : String(url).slice(0, 80);
+    log(`[will-navigate] 拒绝非白名单 URL：${safeRejectedSummary}`);
   });
 
   // 禁用浏览器默认「刷新页面」快捷键（cmd/ctrl+R、cmd+shift+R 强刷、F5）——
@@ -2149,11 +2159,11 @@ ipcMain.on("open-external", (e, url) => {
   if (!isTrustedIpcSender(e, "open-external")) return;
   // 站内 URL 不交给系统浏览器（同 setWindowOpenHandler，第四轮 Q4-02）
   if (isAppUrl(url)) {
-    log(`[open-external] 拒绝站内 URL：${String(url).slice(0, 80)}`);
+    log(`[open-external] 拒绝站内 URL：${summarizeUrlForLog(url)}`);
     return;
   }
   if (!isSafeExternalUrl(url)) {
-    log(`[open-external] 拒绝非法 URL：${String(url).slice(0, 80)}`);
+    log(`[open-external] 拒绝非法 URL：${summarizeUrlForLog(url)}`);
     return;
   }
   void shell.openExternal(url).catch((err) => {

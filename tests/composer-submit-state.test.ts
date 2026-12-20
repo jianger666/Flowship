@@ -222,15 +222,15 @@ describe("restoreDraftMerged（R5-01）：chat 失败恢复不覆盖飞行中新
     expect(c.state.images.map((i) => i.data)).toEqual(["AAA"]);
   });
 
-  it("恢复项优先占上限：路径 / 图片超上限从后面（新敲的）截断", () => {
+  it("恢复项与飞行中新附项合并超上限时：全部去重保留不丢弃（由下次提交前校验提示用户移除，#6）", () => {
     const c = makeComposer({ text: "x", paths: ["/a", "/b"], images: [img("A1"), img("A2")] });
     const snap = c.payload();
     c.reset();
     c.state.paths = ["/c", "/d"];
     c.state.images = [img("B1"), img("B2")];
     c.restore(snap);
-    expect(c.state.paths).toEqual(["/a", "/b", "/c"]);
-    expect(c.state.images.map((i) => i.data)).toEqual(["A1", "A2", "B1"]);
+    expect(c.state.paths).toEqual(["/a", "/b", "/c", "/d"]);
+    expect(c.state.images.map((i) => i.data)).toEqual(["A1", "A2", "B1", "B2"]);
   });
 
   it("两边内容一样（连按两次）不重复拼接", () => {

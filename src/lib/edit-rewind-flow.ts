@@ -24,6 +24,7 @@ export interface EditRewindHttpResult {
   task: Task | null;
   refreshRequired?: boolean;
   rewound?: RewoundResult;
+  cleanupSkippedRepos?: string[];
 }
 
 /** runExclusiveRewind 的返回：ran=false 表示单飞锁被占、fn 没执行 */
@@ -42,7 +43,11 @@ export interface EditRewindFlowDeps {
   confirm: (opts: EditRewindConfirmCopy & { destructive: true }) => Promise<boolean>;
   /** 停掉当前回复；返回 false = 没停成（已有提示），不能继续回退 */
   stopNow: () => Promise<boolean>;
-  rewind: (taskId: string, eventId: string, opts: { mode: "edit" }) => Promise<EditRewindHttpResult>;
+  rewind: (
+    taskId: string,
+    eventId: string,
+    opts: { mode: "edit"; expectedRestoreFiles?: boolean },
+  ) => Promise<EditRewindHttpResult>;
   /** 这个错误是不是服务端 409（回退要求没有 run / 排队 / 启动中） */
   isConflict: (err: unknown) => boolean;
   sleep: (ms: number) => Promise<void>;
@@ -53,6 +58,7 @@ export interface EditRewindFlowDeps {
     info: (message: string) => void;
     error: (message: string) => void;
     success: (message: string) => void;
+    warning?: (message: string) => void;
   };
 }
 
@@ -82,7 +88,10 @@ export const runEditRewind = async (
   }
   if (plan.needsConfirm) {
     const ok = await deps.confirm({
-      ...editRewindConfirmCopy(plan, { repoBound: cur.repoPaths.length > 0 }),
+      ...editRewindConfirmCopy(plan, {
+        repoBound: cur.repoPaths.length > 0,
+        hasNonGitRepos: (cur.nonGitRepoPaths?.length ?? 0) > 0,
+      }),
       destructive: true,
     });
     if (!ok) return "cancelled";
@@ -96,7 +105,13 @@ export const runEditRewind = async (
       let got: EditRewindHttpResult | null = null;
       for (let attempt = 0; got === null; attempt++) {
         try {
-          got = await deps.rewind(deps.getTaskId(), ev.id, { mode: "edit" });
+          got = await deps.rewind(
+            deps.getTaskId(),
+            ev.id,
+            plan.restoresFiles
+              ? { mode: "edit", expectedRestoreFiles: true }
+              : { mode: "edit" },
+          );
         } catch (err) {
           // 只有「刚停下 run」才会撞上收尾那一拍；没停过的 409 是真冲突，直接报
           const transient = plan.needsStop && deps.isConflict(err);
@@ -114,10 +129,22 @@ export const runEditRewind = async (
     const result = outcome.value;
     // 响应体里的回退标记先于 task 快照应用
     if (result.rewound) deps.onRewound(result.rewound);
+    const skippedCount = result.cleanupSkippedRepos?.length ?? 0;
     if (!result.task || result.refreshRequired) {
-      notify.success("已回退，请刷新查看最新状态");
+      if (skippedCount > 0) {
+        (notify.warning ?? notify.info)(
+          `已回退，但 ${skippedCount} 个仓库跳过新建文件清理，请刷新并核对工作区残留文件`,
+        );
+      } else {
+        notify.success("已回退，请刷新查看最新状态");
+      }
     } else {
       deps.onTaskUpdate(result.task);
+      if (skippedCount > 0) {
+        (notify.warning ?? notify.info)(
+          `已回退，但 ${skippedCount} 个仓库跳过新建文件清理，请核对工作区残留文件`,
+        );
+      }
     }
     return "ok";
   } catch (err) {

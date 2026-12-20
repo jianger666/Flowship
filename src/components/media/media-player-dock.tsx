@@ -158,6 +158,35 @@ const isEditableTarget = (t: EventTarget | null): boolean => {
   return false;
 };
 
+/** 控件自身消费的原生键（slider 方向/首尾键、按钮 Space/Enter）不被播放器全局快捷键劫持 */
+const shouldYieldToFocusedControl = (t: EventTarget | null, key: string): boolean => {
+  if (!(t instanceof HTMLElement)) return false;
+  const isRange =
+    (t.tagName === "INPUT" && (t as HTMLInputElement).type === "range") ||
+    t.getAttribute("role") === "slider";
+  if (
+    isRange &&
+    (key === "ArrowLeft" ||
+      key === "ArrowRight" ||
+      key === "ArrowUp" ||
+      key === "ArrowDown" ||
+      key === "Home" ||
+      key === "End")
+  ) {
+    return true;
+  }
+  const isButton =
+    t.tagName === "BUTTON" ||
+    t.tagName === "A" ||
+    t.getAttribute("role") === "button" ||
+    t.getAttribute("role") === "menuitem" ||
+    (t.tagName === "INPUT" && ["button", "checkbox", "radio"].includes((t as HTMLInputElement).type));
+  if (isButton && (key === " " || key === "Enter")) {
+    return true;
+  }
+  return false;
+};
+
 const errorText = (kind: MediaErrorInfo["kind"]): string => {
   switch (kind) {
     case "unsupported":
@@ -789,7 +818,7 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
       return isFullscreen || root.contains(document.activeElement);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!active() || isEditableTarget(e.target)) return;
+      if (!active() || isEditableTarget(e.target) || shouldYieldToFocusedControl(e.target, e.key)) return;
       if (e.key === "Escape") {
         // Esc 先关帮助（全屏的 Esc 由浏览器自己处理）
         if (showHelp) {
@@ -831,9 +860,16 @@ export const MediaPlayerDock = ({ session }: { session: PlayerSession }) => {
       e.stopPropagation();
       exec(cmd);
     };
-    // 空格键落在按钮上时，浏览器会在 keyup 再触发一次点击：我们已经在 keydown 处理了，这里吞掉
+    // 仅当 keydown 由播放器接管（非按钮/滑杆原生消费）时才吞掉 keyup 空格
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === " " && active() && !isEditableTarget(e.target)) e.preventDefault();
+      if (
+        e.key === " " &&
+        active() &&
+        !isEditableTarget(e.target) &&
+        !shouldYieldToFocusedControl(e.target, e.key)
+      ) {
+        e.preventDefault();
+      }
     };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);

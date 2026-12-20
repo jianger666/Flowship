@@ -202,6 +202,7 @@ export const CustomActionEditor = ({
               value={draft.label}
               onChange={(e) => patch({ label: e.target.value })}
               placeholder="如：性能审计"
+              disabled={saving}
             />
           </div>
 
@@ -209,7 +210,7 @@ export const CustomActionEditor = ({
             <Label>主 skill</Label>
             <Picker
               value={draft.skill}
-              disabled={!!editing}
+              disabled={!!editing || saving}
               placeholder={
                 editing
                   ? draft.skill
@@ -253,6 +254,7 @@ export const CustomActionEditor = ({
               onChange={(e) => patch({ output: e.target.value })}
               placeholder="如：输出回滚记录——回到哪个版本、动了哪些分支、验证结果"
               rows={3}
+              disabled={saving}
             />
           </div>
 
@@ -263,6 +265,7 @@ export const CustomActionEditor = ({
               value={draft.placeholder ?? ""}
               onChange={(e) => patch({ placeholder: e.target.value })}
               placeholder="推进选中这个 action 时、告诉使用者该填什么"
+              disabled={saving}
             />
           </div>
 

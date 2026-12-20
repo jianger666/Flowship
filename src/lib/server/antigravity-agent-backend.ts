@@ -17,6 +17,7 @@
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type {
   ConversationStep,
@@ -65,6 +66,8 @@ export interface AntigravityAgentInput {
   taskId?: string;
   /** 收到 agy 返回的真实 conversation_id / sessionId（非 pending 占位）时回调 */
   onAgentIdResolved?: (agentId: string) => void;
+  /** 向用户展示的降级/配置提示（如 ACP 降级 stream-json、思考档回退默认） */
+  onNotice?: (message: string) => void;
 }
 
 export interface AntigravityBackendDeps {
@@ -81,6 +84,8 @@ export interface AntigravityBackendDeps {
     },
   ) => Promise<{ stdout: string; stderr: string }>;
   cancelGraceMs?: number;
+  /** ACP 握手阶段单个 RPC（initialize / session/new / session/resume / set_config_option）超时上限（默认 30s） */
+  handshakeTimeoutMs?: number;
   /** 指定传输模式（默认 `"acp"`，支持原生实时思考流；旧版 CLI 自动回退 `"stream-json"`） */
   transport?: AntigravityTransport;
   /** 测试注入自定义 Flowship MCP 桥接启动器 */
@@ -738,13 +743,19 @@ const isUnsupportedAcpSubcommandError = (text: string): boolean =>
 export class AgyRunAdapter {
   id: string;
   requestId: string;
-  private buffer: SDKMessage[] = [];
+  private buffer: Array<SDKMessage | undefined> = [];
+  private bufferHead = 0;
   private wakers: Array<() => void> = [];
   private openTools = new Map<string, { name: string; args: unknown }>();
   private nextSyntheticToolId = 0;
   private ended = false;
   private cancelled = false;
   private sawOutput = false;
+  private requireExplicitTerminal: boolean;
+  status: "running" | "finished" | "cancelled" | "error" = "running";
+  private statusListeners = new Set<
+    (status: "running" | "finished" | "cancelled" | "error") => void
+  >();
   private cancelEscapeTimer: ReturnType<typeof setTimeout> | null = null;
   private endResolve: ((r: RunWaitResult) => void) | null = null;
   private endPromise: Promise<RunWaitResult>;
@@ -757,6 +768,8 @@ export class AgyRunAdapter {
     opts: SendOptions & {
       onCancel: () => void;
       cancelGraceMs?: number;
+      /** ACP 模式下必须收到显式 session/prompt 终态；进程提前退出一律按异常处理 */
+      requireExplicitTerminal?: boolean;
     },
   ) {
     this.id = `agy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -764,6 +777,7 @@ export class AgyRunAdapter {
     this.onDelta = opts.onDelta;
     this.onStep = opts.onStep;
     this.onCancel = opts.onCancel;
+    this.requireExplicitTerminal = opts.requireExplicitTerminal === true;
     this.cancelGraceMs = opts.cancelGraceMs ?? CANCEL_WAIT_GRACE_MS;
     this.endPromise = new Promise<RunWaitResult>((resolve) => {
       this.endResolve = resolve;
@@ -776,6 +790,16 @@ export class AgyRunAdapter {
 
   isCancelled(): boolean {
     return this.cancelled;
+  }
+
+  onDidChangeStatus(
+    cb: (status: "running" | "finished" | "cancelled" | "error") => void,
+  ): () => void {
+    if (this.ended) return () => {};
+    this.statusListeners.add(cb);
+    return () => {
+      this.statusListeners.delete(cb);
+    };
   }
 
   forwardMessage(msg: SDKMessage): void {
@@ -931,9 +955,19 @@ export class AgyRunAdapter {
   private settle(result: RunWaitResult): void {
     if (this.ended) return;
     this.ended = true;
+    this.status = result.status;
     if (this.cancelEscapeTimer) {
       clearTimeout(this.cancelEscapeTimer);
       this.cancelEscapeTimer = null;
+    }
+    const listeners = [...this.statusListeners];
+    this.statusListeners.clear();
+    for (const cb of listeners) {
+      try {
+        cb(result.status);
+      } catch {
+        /* noop */
+      }
     }
     this.endResolve?.(result);
     this.wake();
@@ -1140,18 +1174,28 @@ export class AgyRunAdapter {
       this.settle({ status: "cancelled" });
       return;
     }
-    if (code === 0 && this.sawOutput) {
+    if (
+      !this.requireExplicitTerminal &&
+      code === 0 &&
+      this.sawOutput &&
+      this.openTools.size === 0
+    ) {
       this.flushDanglingTools(false);
       this.settle({ status: "finished" });
       return;
     }
-    this.flushDanglingTools(true, stderrTail || undefined);
     const detail = stderrTail.trim();
+    const fallbackReason = this.requireExplicitTerminal
+      ? "Antigravity ACP 进程在完成响应前意外退出"
+      : this.openTools.size > 0
+        ? "Antigravity CLI 在工具调用未完成时提前退出"
+        : "Antigravity CLI 意外退出";
+    this.flushDanglingTools(true, detail || fallbackReason);
     this.settle({
       status: "error",
       result: detail
         ? `Antigravity CLI 退出（code=${code}）：${detail}`
-        : `Antigravity CLI 意外退出（code=${code}）`,
+        : `${fallbackReason}（code=${code}）`,
     });
   }
 
@@ -1181,13 +1225,25 @@ export class AgyRunAdapter {
   }
 
   async *stream(): AsyncIterable<SDKMessage> {
-    let i = 0;
     for (;;) {
-      if (i < this.buffer.length) {
-        yield this.buffer[i++];
+      if (this.bufferHead < this.buffer.length) {
+        const msg = this.buffer[this.bufferHead] as SDKMessage;
+        this.buffer[this.bufferHead] = undefined;
+        this.bufferHead += 1;
+        if (this.bufferHead >= 256 && this.bufferHead * 2 >= this.buffer.length) {
+          this.buffer = this.buffer.slice(this.bufferHead);
+          this.bufferHead = 0;
+        }
+        yield msg;
         continue;
       }
-      if (this.ended) return;
+      if (this.ended) {
+        if (this.buffer.length > 0) {
+          this.buffer = [];
+          this.bufferHead = 0;
+        }
+        return;
+      }
       await new Promise<void>((resolve) => {
         this.wakers.push(resolve);
       });
@@ -1292,14 +1348,18 @@ const createAcpSessionAdapter = (opts: {
     }
   };
 
+  const handshakeTimeoutMs = opts.deps.handshakeTimeoutMs ?? 30_000;
+
   interface PendingRpc {
     resolve: (res: Record<string, unknown>) => void;
     reject: (err: Error & { rpcCode?: number }) => void;
+    timer?: ReturnType<typeof setTimeout>;
   }
   const pendingRpcs = new Map<number, PendingRpc>();
 
   const rejectAllPendingRpcs = (message: string): void => {
     for (const [id, p] of pendingRpcs) {
+      if (p.timer) clearTimeout(p.timer);
       pendingRpcs.delete(id);
       p.reject(new Error(message));
     }
@@ -1340,10 +1400,31 @@ const createAcpSessionAdapter = (opts: {
     proc: ChildProcess,
     method: string,
     params: Record<string, unknown>,
+    timeoutMs?: number,
   ): Promise<Record<string, unknown>> =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
       const id = nextRpcId++;
-      pendingRpcs.set(id, { resolve, reject });
+      const entry: PendingRpc = { resolve, reject };
+      if (timeoutMs && timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          const pending = pendingRpcs.get(id);
+          if (!pending) return;
+          pendingRpcs.delete(id);
+          if (child === proc) {
+            child = null;
+            sessionReady = false;
+            closeMcpBridge();
+            if (proc.exitCode === null && proc.signalCode === null) {
+              killChildWithEscalation(proc);
+            }
+          }
+          pending.reject(
+            new Error(`Antigravity ACP ${method} 超时（${timeoutMs}ms）`),
+          );
+        }, timeoutMs);
+        entry.timer.unref?.();
+      }
+      pendingRpcs.set(id, entry);
       try {
         writeJsonRpc(
           proc,
@@ -1351,6 +1432,7 @@ const createAcpSessionAdapter = (opts: {
           (err) => {
             const pending = pendingRpcs.get(id);
             if (!pending) return;
+            if (pending.timer) clearTimeout(pending.timer);
             pendingRpcs.delete(id);
             pending.reject(
               new Error(`Antigravity ACP 写入失败：${err.message}`),
@@ -1358,6 +1440,7 @@ const createAcpSessionAdapter = (opts: {
           },
         );
       } catch (err) {
+        if (entry.timer) clearTimeout(entry.timer);
         pendingRpcs.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -1447,6 +1530,7 @@ const createAcpSessionAdapter = (opts: {
     if (msg.id !== undefined && typeof msg.id === "number") {
       const pending = pendingRpcs.get(msg.id);
       if (!pending) return;
+      if (pending.timer) clearTimeout(pending.timer);
       pendingRpcs.delete(msg.id);
       if (msg.error) {
         const err = new Error(
@@ -1484,12 +1568,26 @@ const createAcpSessionAdapter = (opts: {
     proc.stdin?.on("error", () => {});
     child = proc;
     sessionReady = false;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let stdoutBuf = "";
+    let stderrBuf = "";
     const stderrLines: string[] = [];
+    const pushStderrLines = (text: string) => {
+      stderrBuf += text;
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t) continue;
+        stderrLines.push(t);
+        if (stderrLines.length > 20) stderrLines.shift();
+      }
+    };
 
     proc.stdout?.on("data", (buf: Buffer | string) => {
       if (child !== proc) return;
-      stdoutBuf += typeof buf === "string" ? buf : buf.toString("utf8");
+      stdoutBuf += typeof buf === "string" ? buf : stdoutDecoder.write(buf);
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
       for (const line of lines) {
@@ -1499,13 +1597,7 @@ const createAcpSessionAdapter = (opts: {
 
     proc.stderr?.on("data", (buf: Buffer | string) => {
       if (child !== proc) return;
-      const text = typeof buf === "string" ? buf : buf.toString("utf8");
-      for (const line of text.split(/\r?\n/)) {
-        const t = line.trim();
-        if (!t) continue;
-        stderrLines.push(t);
-        if (stderrLines.length > 20) stderrLines.shift();
-      }
+      pushStderrLines(typeof buf === "string" ? buf : stderrDecoder.write(buf));
     });
 
     proc.on("error", (err) => {
@@ -1520,9 +1612,16 @@ const createAcpSessionAdapter = (opts: {
 
     proc.on("close", (code) => {
       if (child !== proc) return;
+      stdoutBuf += stdoutDecoder.end();
       if (stdoutBuf.trim()) {
         handleAcpLine(proc, stdoutBuf);
         stdoutBuf = "";
+      }
+      const stderrRest = (stderrBuf + stderrDecoder.end()).trim();
+      stderrBuf = "";
+      if (stderrRest) {
+        stderrLines.push(stderrRest);
+        if (stderrLines.length > 20) stderrLines.shift();
       }
       const wasReady = sessionReady;
       child = null;
@@ -1566,12 +1665,20 @@ const createAcpSessionAdapter = (opts: {
         rawModelId,
         advertisedModels,
       );
+      const alreadySelected =
+        typeof modelOpt?.currentValue === "string" &&
+        modelOpt.currentValue.trim() === targetModel;
       try {
-        const res = await sendRequest(proc, "session/set_config_option", {
-          sessionId: sid,
-          configId: modelConfigId,
-          value: targetModel,
-        });
+        const res = await sendRequest(
+          proc,
+          "session/set_config_option",
+          {
+            sessionId: sid,
+            configId: modelConfigId,
+            value: targetModel,
+          },
+          handshakeTimeoutMs,
+        );
         if (Array.isArray(res.configOptions)) {
           configOptions = res.configOptions as AcpConfigOption[];
         }
@@ -1580,13 +1687,29 @@ const createAcpSessionAdapter = (opts: {
         // 兼容老实现用 session/set_model
         if (rpcCode === -32601) {
           try {
-            await sendRequest(proc, "session/set_model", {
-              sessionId: sid,
-              modelId: targetModel,
-            });
-          } catch {
-            /* 容忍服务端不支持动态切模型 */
+            await sendRequest(
+              proc,
+              "session/set_model",
+              {
+                sessionId: sid,
+                modelId: targetModel,
+              },
+              handshakeTimeoutMs,
+            );
+          } catch (setModelErr) {
+            if (!alreadySelected) {
+              const detail =
+                setModelErr instanceof Error
+                  ? setModelErr.message
+                  : String(setModelErr);
+              throw new Error(
+                `Antigravity 切换模型 ${targetModel} 失败：${detail}`,
+              );
+            }
           }
+        } else if (!alreadySelected) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`Antigravity 切换模型 ${targetModel} 失败：${detail}`);
         }
       }
     }
@@ -1604,13 +1727,25 @@ const createAcpSessionAdapter = (opts: {
         : [];
       const targetLevel = matchAcpThoughtLevel(effort, advertisedLevels);
       try {
-        await sendRequest(proc, "session/set_config_option", {
-          sessionId: sid,
-          configId: thoughtConfigId,
-          value: targetLevel,
-        });
+        await sendRequest(
+          proc,
+          "session/set_config_option",
+          {
+            sessionId: sid,
+            configId: thoughtConfigId,
+            value: targetLevel,
+          },
+          handshakeTimeoutMs,
+        );
       } catch {
-        /* 个别模型不支持该思考档时沿用服务端默认，不中断主流程 */
+        /* 个别模型不支持该思考档时沿用服务端默认，并向用户提示 */
+        try {
+          opts.input.onNotice?.(
+            `⚠️ 当前模型不支持思考档「${targetLevel}」，已回退为服务端默认思考档。`,
+          );
+        } catch {
+          /* 通知回调异常不能影响主流程 */
+        }
       }
     }
 
@@ -1620,11 +1755,16 @@ const createAcpSessionAdapter = (opts: {
       );
       const modeConfigId = (modeOpt && configOptionIdOf(modeOpt)) || "mode";
       try {
-        await sendRequest(proc, "session/set_config_option", {
-          sessionId: sid,
-          configId: modeConfigId,
-          value: "plan",
-        });
+        await sendRequest(
+          proc,
+          "session/set_config_option",
+          {
+            sessionId: sid,
+            configId: modeConfigId,
+            value: "plan",
+          },
+          handshakeTimeoutMs,
+        );
       } catch {
         /* 容忍无 plan 模式 */
       }
@@ -1657,11 +1797,16 @@ const createAcpSessionAdapter = (opts: {
 
     const { proc } = spawnAcpChild();
 
-    await sendRequest(proc, "initialize", {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: "flowship", version: "1.11.2" },
-    });
+    await sendRequest(
+      proc,
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: "flowship", version: "1.11.2" },
+      },
+      handshakeTimeoutMs,
+    );
 
     const bridge = await ensureMcpBridge();
     const acpMcpServers = opts.input.readOnly
@@ -1673,20 +1818,30 @@ const createAcpSessionAdapter = (opts: {
       suppressingReplay = true;
       try {
         try {
-          sessionResult = await sendRequest(proc, "session/resume", {
-            sessionId: conversationId,
-            cwd: opts.cwd,
-            mcpServers: acpMcpServers,
-          });
+          sessionResult = await sendRequest(
+            proc,
+            "session/resume",
+            {
+              sessionId: conversationId,
+              cwd: opts.cwd,
+              mcpServers: acpMcpServers,
+            },
+            handshakeTimeoutMs,
+          );
         } catch (err) {
           const rpcCode = (err as { rpcCode?: number }).rpcCode;
           if (rpcCode === -32601) {
             try {
-              sessionResult = await sendRequest(proc, "session/load", {
-                sessionId: conversationId,
-                cwd: opts.cwd,
-                mcpServers: acpMcpServers,
-              });
+              sessionResult = await sendRequest(
+                proc,
+                "session/load",
+                {
+                  sessionId: conversationId,
+                  cwd: opts.cwd,
+                  mcpServers: acpMcpServers,
+                },
+                handshakeTimeoutMs,
+              );
             } catch (loadErr) {
               const loadRpcCode = (loadErr as { rpcCode?: number }).rpcCode;
               if (loadRpcCode === -32002) {
@@ -1709,10 +1864,15 @@ const createAcpSessionAdapter = (opts: {
           : conversationId;
       handleConversationId(returnedSid);
     } else {
-      sessionResult = await sendRequest(proc, "session/new", {
-        cwd: opts.cwd,
-        mcpServers: acpMcpServers,
-      });
+      sessionResult = await sendRequest(
+        proc,
+        "session/new",
+        {
+          cwd: opts.cwd,
+          mcpServers: acpMcpServers,
+        },
+        handshakeTimeoutMs,
+      );
       const newSid =
         typeof sessionResult.sessionId === "string"
           ? sessionResult.sessionId.trim()
@@ -1760,6 +1920,7 @@ const createAcpSessionAdapter = (opts: {
       const run = new AgyRunAdapter({
         ...sendOpts,
         cancelGraceMs: opts.deps.cancelGraceMs,
+        requireExplicitTerminal: true,
         onCancel: () => {
           interruptWaits(waitScope, "cancel");
           if (activeFallbackRun) {
@@ -1791,6 +1952,9 @@ const createAcpSessionAdapter = (opts: {
         },
       });
       activeRun = run;
+      run.onDidChangeStatus(() => {
+        if (activeRun === run) activeRun = null;
+      });
 
       void (async () => {
         try {
@@ -1847,9 +2011,14 @@ const createAcpSessionAdapter = (opts: {
               return;
             }
             if (opts.input.callerToken) {
-              console.warn(
-                "[antigravity-agent-backend] agy CLI 不支持 ACP，已降级到 stream-json：本会话将无法使用 Flowship 平台工具（ask_user / wait / schedule / submit_mr / browser_* / desktop_*）及用户 MCP。",
-              );
+              const noticeText =
+                "⚠️ 当前 agy CLI 不支持 ACP，已降级到 stream-json：本会话将无法使用 Flowship 平台工具（ask_user / wait / schedule / submit_mr / browser_* / desktop_*）及用户 MCP。";
+              console.warn(`[antigravity-agent-backend] ${noticeText}`);
+              try {
+                opts.input.onNotice?.(noticeText);
+              } catch {
+                /* 通知回调异常不能影响主流程 */
+              }
             }
             streamFallbackAdapter = createStreamJsonSessionAdapter({
               ...opts,
@@ -1965,6 +2134,9 @@ const createStreamJsonSessionAdapter = (opts: {
         },
       });
       activeRun = run;
+      run.onDidChangeStatus(() => {
+        if (activeRun === run) activeRun = null;
+      });
 
       const payload = `${JSON.stringify({
         event: "user",
@@ -2071,12 +2243,26 @@ const createStreamJsonSessionAdapter = (opts: {
     });
     proc.stdin?.on("error", () => {});
     child = proc;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let stdoutBuf = "";
+    let stderrBuf = "";
     const stderrLines: string[] = [];
+    const pushStderrLines = (text: string) => {
+      stderrBuf += text;
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t) continue;
+        stderrLines.push(t);
+        if (stderrLines.length > 20) stderrLines.shift();
+      }
+    };
 
     proc.stdout?.on("data", (buf: Buffer | string) => {
       if (child !== proc) return;
-      stdoutBuf += typeof buf === "string" ? buf : buf.toString("utf8");
+      stdoutBuf += typeof buf === "string" ? buf : stdoutDecoder.write(buf);
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
       for (const line of lines) {
@@ -2086,13 +2272,7 @@ const createStreamJsonSessionAdapter = (opts: {
 
     proc.stderr?.on("data", (buf: Buffer | string) => {
       if (child !== proc) return;
-      const text = typeof buf === "string" ? buf : buf.toString("utf8");
-      for (const line of text.split(/\r?\n/)) {
-        const t = line.trim();
-        if (!t) continue;
-        stderrLines.push(t);
-        if (stderrLines.length > 20) stderrLines.shift();
-      }
+      pushStderrLines(typeof buf === "string" ? buf : stderrDecoder.write(buf));
     });
 
     proc.on("error", (err) => {
@@ -2105,9 +2285,16 @@ const createStreamJsonSessionAdapter = (opts: {
 
     proc.on("close", (code) => {
       if (child !== proc) return;
+      stdoutBuf += stdoutDecoder.end();
       if (stdoutBuf.trim()) {
         flushLine(stdoutBuf);
         stdoutBuf = "";
+      }
+      const stderrRest = (stderrBuf + stderrDecoder.end()).trim();
+      stderrBuf = "";
+      if (stderrRest) {
+        stderrLines.push(stderrRest);
+        if (stderrLines.length > 20) stderrLines.shift();
       }
       child = null;
       if (activeRun && !activeRun.isEnded()) {

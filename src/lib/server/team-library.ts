@@ -627,7 +627,7 @@ const GIT_TIMEOUT_MS = 120_000;
 
 type GitResult =
   | { ok: true; stdout: string; stderr: string }
-  | { ok: false; error: string; stdout: string; stderr: string };
+  | { ok: false; error: string; stdout: string; stderr: string; exitCode?: number | null };
 
 /**
  * PAT 出站前的可信 host 闸（只校验、不负责固定）。
@@ -716,10 +716,12 @@ const runGit = async (
     };
   } catch (err) {
     const e = err as {
+      code?: number | string;
       message?: string;
       stdout?: string | Buffer;
       stderr?: string | Buffer;
     };
+    const exitCode = typeof e.code === "number" ? e.code : null;
     const stdout =
       typeof e.stdout === "string"
         ? e.stdout
@@ -750,6 +752,7 @@ const runGit = async (
       error: detail || "git 命令失败",
       stdout: redactGitText(stdout),
       stderr: redactGitText(stderr),
+      exitCode,
     };
   }
 };
@@ -1865,22 +1868,39 @@ const showGitFile = async (
   }
 };
 
-/** fetch 数据分支到远程跟踪 ref。区分「分支还没人建」与「网络 / 认证挂了」 */
+/** fetch 数据分支到远程跟踪 ref。区分「分支还没人建」与「网络 / 认证挂了」（不依赖英文 stderr 文案） */
 const fetchDataBranch = async (
   repoDir: string,
   branch: string,
   token: string,
 ): Promise<{ ok: boolean; exists: boolean; error?: string }> => {
+  // 先用 `ls-remote --exit-code --heads` 按退出码探测：0 = 存在，2 = 远端无该分支，其他非零 = 网络 / 认证失败
+  const probe = await runGit(
+    buildAuthedGitArgs([
+      "ls-remote",
+      "--exit-code",
+      "--heads",
+      "origin",
+      `refs/heads/${branch}`,
+    ]),
+    repoDir,
+    buildGitTokenEnv(token),
+  );
+  if (!probe.ok) {
+    if (
+      probe.exitCode === 2 &&
+      !/fatal:|error:/i.test(`${probe.error}${probe.stderr}`)
+    ) {
+      return { ok: true, exists: false };
+    }
+    return { ok: false, exists: false, error: probe.error };
+  }
   const r = await runGit(
     buildAuthedGitArgs(["fetch", "--no-tags", "origin", dataBranchRefspec(branch)]),
     repoDir,
     buildGitTokenEnv(token),
   );
   if (r.ok) return { ok: true, exists: true };
-  // 分支还没被任何人创建过——这不是错误，第一个注册的人负责建它
-  if (/couldn't find remote ref|no matching|not our ref/i.test(`${r.error}${r.stderr}`)) {
-    return { ok: true, exists: false };
-  }
   return { ok: false, exists: false, error: r.error };
 };
 

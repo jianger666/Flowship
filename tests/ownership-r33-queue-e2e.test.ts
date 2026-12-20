@@ -61,6 +61,7 @@ vi.mock("@/lib/server/chat-checkpoint", () => ({
   }),
   persistCheckpointForReply: (...args: unknown[]) =>
     mockPersistCheckpoint(...(args as [])),
+  readRewindPoints: async () => [],
 }));
 
 const taskFsCore = await import("@/lib/server/task-fs-core");

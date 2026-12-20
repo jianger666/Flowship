@@ -249,15 +249,22 @@ export const ProviderUsagePopover = ({ providerId, className }: Props) => {
                 </div>
               </div>
             ))}
-            {error && (
-              <p className="text-[11px] text-destructive">
-                刷新失败：{error}
-              </p>
-            )}
           </div>
         ) : (
           <div className="py-2 text-xs text-muted-foreground">
             {usage?.note || "暂无可展示的额度数据"}
+          </div>
+        )}
+        {error && usage && (
+          <div className="mt-2 flex items-center justify-between gap-2 border-t pt-2">
+            <p className="text-[11px] text-destructive">刷新失败：{error}</p>
+            <button
+              type="button"
+              onClick={() => void loadUsage(true)}
+              className="shrink-0 rounded-md bg-muted px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-muted/80"
+            >
+              重试
+            </button>
           </div>
         )}
       </PopoverContent>

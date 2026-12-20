@@ -1253,7 +1253,7 @@ const advanceNextDef: FlowshipToolDef = {
     await writeEventAndPublish(taskId, {
       kind: "info",
       ...(fromAction ? { actionId: fromAction.id } : {}),
-      text: `已记下：${fromAction ? "这一步交卷后" : "这一轮说完后"}，自动推进到「${label}」（${describeAdvanceBasis(chain.userWords)}）`,
+      text: `已记下：${fromAction ? "这一步交卷后" : "这一轮说完后"}，自动推进到「${label}」（${describeAdvanceBasis(chain.userWords)}；仅本次运行有效）`,
       meta: { subkind: "auto_advance", phase: "registered", actionType: chain.actionType },
     }).catch((err) => console.warn("[advance_next] 写登记提示事件失败", err));
 

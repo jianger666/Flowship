@@ -88,19 +88,19 @@ const mount = (opts: Parameters<typeof useRichInput>[0]) => {
 };
 
 describe("useRichInput：enablePicks 才有页面元素卡片", () => {
-  it("初值从存储读回（封顶 MAX_PICKS）；只有卡片也算有内容；payload 把块拼在正文前面（与摊在输入框里发出去的字节相同）", () => {
+  it("初值从存储完整读回（不静默截断，保留失败恢复的超限卡片）；只有卡片也算有内容；payload 把块拼在正文前面（与摊在输入框里发出去的字节相同）", () => {
     const many = Array.from({ length: MAX_PICKS + 2 }, (_, i) => blk(`n${i}`));
     saveDraftPicks("reply", "t1", many);
     const m = mount({ draft: { scope: "reply", id: "t1" }, enablePicks: true });
     const rich = m.api;
-    expect(rich.pickAttach.picks).toEqual(many.slice(0, MAX_PICKS));
+    expect(rich.pickAttach.picks).toEqual(many);
     expect(rich.hasContent).toBe(true); // 正文空、没图没路径，只有卡片
-    expect(rich.payload().text).toBe(joinPickBlocks(many.slice(0, MAX_PICKS), ""));
-    expect(rich.bind.picks).toEqual(many.slice(0, MAX_PICKS));
+    expect(rich.payload().text).toBe(joinPickBlocks(many, ""));
+    expect(rich.bind.picks).toEqual(many);
     expect(typeof rich.bind.onRemovePick).toBe("function");
 
     rich.setValue("  这里为什么不对  ");
-    expect(m.api.payload().text).toBe(joinPickBlocks(many.slice(0, MAX_PICKS), "这里为什么不对"));
+    expect(m.api.payload().text).toBe(joinPickBlocks(many, "这里为什么不对"));
   });
 
   it("onRemovePick 移除一张并写穿存储；移除最后一张删掉存储位", () => {

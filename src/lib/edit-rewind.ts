@@ -69,7 +69,7 @@ export interface EditRewindConfirmCopy {
 /** 确认弹窗文案；repoBound = 任务绑了工作目录（没还原文件时要说一声「文件不会动」） */
 export const editRewindConfirmCopy = (
   plan: EditRewindPlan,
-  opts: { repoBound: boolean },
+  opts: { repoBound: boolean; hasNonGitRepos?: boolean },
 ): EditRewindConfirmCopy => {
   const parts: string[] = [];
   if (plan.restoresFiles) {
@@ -78,7 +78,8 @@ export const editRewindConfirmCopy = (
         (plan.laterUserTurns > 0
           ? `（其后还有 ${plan.laterUserTurns} 轮）`
           : "") +
-        "。未提交的改动会被覆盖；原暂存区（staged/unstaged）区分无法恢复，回退后的内容可能全部处于已暂存状态",
+        "。未提交的改动会被覆盖；原暂存区（staged/unstaged）区分无法恢复，回退后的内容可能全部处于已暂存状态" +
+        (opts.hasNonGitRepos ? "；已绑定的普通目录不参与文件回退，保持原样" : ""),
     );
   } else {
     parts.push(

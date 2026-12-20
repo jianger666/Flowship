@@ -652,10 +652,12 @@ export const ChatView = ({
         toast.info(REWIND_BUSY_NOTICE);
         return;
       }
+      const hasNonGitRepos = (latestTaskRef.current.nonGitRepoPaths?.length ?? 0) > 0;
       const ok = await confirm({
         title: "回退到这里？",
         description:
-          "将恢复文件到该时刻并删除之后的对话。未提交的改动会被覆盖；原暂存区（staged/unstaged）区分无法恢复，回退后的内容可能全部处于已暂存状态",
+          "将恢复文件到该时刻并删除之后的对话。未提交的改动会被覆盖；原暂存区（staged/unstaged）区分无法恢复，回退后的内容可能全部处于已暂存状态" +
+          (hasNonGitRepos ? "；已绑定的普通目录不参与文件回退，保持原样" : ""),
         destructive: true,
         confirmLabel: "回退",
       });
@@ -673,16 +675,31 @@ export const ChatView = ({
               task: latest,
               refreshRequired,
               rewound,
+              cleanupSkippedRepos,
             } = await rewindChatToEvent(task.id, eventId);
             // 响应体里的回退标记先于 task 快照应用：标记事件写失败 / SSE 没到时，本地也能截掉被删的后半段
             if (rewound) onRewoundRef.current?.(rewound);
             if (!latest || refreshRequired) {
               // 回退已提交但服务端读 task 失败：勿 onTaskUpdate(null)，提示用户刷新
-              toast.success("已回退，请刷新查看最新状态", { id: toastId });
+              if (cleanupSkippedRepos && cleanupSkippedRepos.length > 0) {
+                toast.warning(
+                  `已回退，但 ${cleanupSkippedRepos.length} 个仓库跳过新建文件清理，请刷新并核对工作区残留文件`,
+                  { id: toastId },
+                );
+              } else {
+                toast.success("已回退，请刷新查看最新状态", { id: toastId });
+              }
               return;
             }
             onTaskUpdateRef.current(latest);
-            toast.success("已回退", { id: toastId });
+            if (cleanupSkippedRepos && cleanupSkippedRepos.length > 0) {
+              toast.warning(
+                `已回退，但 ${cleanupSkippedRepos.length} 个仓库跳过新建文件清理，请核对工作区残留文件`,
+                { id: toastId },
+              );
+            } else {
+              toast.success("已回退", { id: toastId });
+            }
           } catch (err) {
             // 按服务端 409 的稳定 code 选提示（V7-06），不再匹配中文报错文案
             toast.error(rewindFailureToast(err, "rewind"), { id: toastId });

@@ -11,8 +11,17 @@ import {
   restoreOptimisticDraft,
   type PendingUploadImage,
 } from "./optimistic-submit";
-import { MAX_PICKS, splitPickBlocks } from "./pick-blocks";
+import { splitPickBlocks } from "./pick-blocks";
 import type { RichInputPayload } from "./rich-input-payload";
+import {
+  loadAttachmentSnapshot,
+  loadDraft,
+  loadDraftPicks,
+  saveDraft,
+  saveDraftPicks,
+  updateAttachmentSnapshot,
+  type DraftScope,
+} from "./view-memory";
 
 /** 文本：输入框空 → 原文；原文空 → 新内容；两边一样 → 不重复；否则 原文 + 换行 + 新内容 */
 export const mergeRestoredText = (restored: string, current: string): string => {
@@ -22,12 +31,16 @@ export const mergeRestoredText = (restored: string, current: string): string => 
   return `${restored.replace(/\s+$/, "")}\n${current}`;
 };
 
-/** 路径 / 图片：恢复项在前、当前已有的在后，按 key 去重保序，超上限从后面截断（恢复项优先保住） */
+/**
+ * 路径 / 图片 / 页面元素：恢复项在前、当前已有的在后，按 key 去重保序。
+ * 未传 max 时保留全部去重项（失败恢复绝不静默丢弃发送期间新增附件，超限交由下次提交前校验提示用户，#6）；
+ * 仅在调用方显式传入有限 max 时才截断。
+ */
 export const mergeRestoredList = <T>(
   restored: readonly T[],
   current: readonly T[],
   keyOf: (item: T) => string,
-  max: number,
+  max?: number,
 ): T[] => {
   const seen = new Set<string>();
   const out: T[] = [];
@@ -36,7 +49,7 @@ export const mergeRestoredList = <T>(
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(item);
-    if (out.length >= max) break;
+    if (max !== undefined && out.length >= max) break;
   }
   return out;
 };
@@ -50,8 +63,9 @@ export interface MergedRestoreSinks {
   currentImages: () => readonly PendingUploadImage[];
   replacePaths: (paths: string[]) => void;
   replaceImages: (images: PendingUploadImage[]) => void;
-  maxPaths: number;
-  maxImages: number;
+  /** 兼容保留字段：失败恢复不再按单次发送上限静默截断，超限由提交前校验提示用户（#6） */
+  maxPaths?: number;
+  maxImages?: number;
   /**
    * 页面元素卡片（内置浏览器点选的结果）。两个都给才生效：发送时它们被拼进了 `p.text`（见 lib/pick-blocks），
    * 恢复时要拆回卡片，而不是把整块原文摊进输入框。不给 = 这个输入条没有卡片能力，文本原样放回（旧行为）。
@@ -78,7 +92,7 @@ export const restoreDraftMerged = (
   if (currentPicks && replacePicks) {
     const { text, blocks } = splitPickBlocks(p.text);
     if (blocks.length > 0) {
-      replacePicks(mergeRestoredList(blocks, currentPicks(), (b) => b, MAX_PICKS));
+      replacePicks(mergeRestoredList(blocks, currentPicks(), (b) => b));
       payload = { ...p, text };
     }
   }
@@ -87,11 +101,95 @@ export const restoreDraftMerged = (
     (t) => sinks.setValue((cur) => mergeRestoredText(t, cur)),
     (paths) =>
       sinks.replacePaths(
-        mergeRestoredList(paths, sinks.currentPaths(), (x) => x, sinks.maxPaths),
+        mergeRestoredList(paths, sinks.currentPaths(), (x) => x),
       ),
     (imgs) =>
       sinks.replaceImages(
-        mergeRestoredList(imgs, sinks.currentImages(), (i) => i.data, sinks.maxImages),
+        mergeRestoredList(imgs, sinks.currentImages(), (i) => i.data),
       ),
   );
+};
+
+export type DraftRestoreHandler = (payload: RichInputPayload) => void;
+
+const activeDraftHosts = new Map<string, DraftRestoreHandler>();
+const draftHostKey = (scope: DraftScope, taskId: string): string =>
+  `${scope}:${taskId}`;
+
+/**
+ * 注册当前挂载的输入条恢复宿主（按 scope + taskId 隔离，#6）。
+ * 清理函数带身份校验：旧实例卸载绝不会误删后挂载的新实例。
+ */
+export const registerActiveDraftHost = (
+  scope: DraftScope,
+  taskId: string,
+  handler: DraftRestoreHandler,
+): (() => void) => {
+  const key = draftHostKey(scope, taskId);
+  activeDraftHosts.set(key, handler);
+  return () => {
+    if (activeDraftHosts.get(key) === handler) {
+      activeDraftHosts.delete(key);
+    }
+  };
+};
+
+/**
+ * 当目标 (scope, taskId) 当前没有挂载的输入条实例时，直接与 view-memory 持久化草稿合并写回（#6）：
+ * 绝不从已卸载旧实例的陈旧 ref 写回存储，避免覆盖用户切走再切回后输入的新草稿。
+ */
+export const restorePersistedDraftMerged = (
+  scope: DraftScope,
+  taskId: string,
+  payload: RichInputPayload,
+): void => {
+  restoreDraftMerged(payload, {
+    setValue: (updater) => {
+      const next = updater(loadDraft(scope, taskId));
+      saveDraft(scope, taskId, next);
+    },
+    currentPaths: () => loadAttachmentSnapshot(scope, taskId)?.paths ?? [],
+    currentImages: () =>
+      (loadAttachmentSnapshot(scope, taskId)?.images ?? []).map((im) => ({
+        id: im.id,
+        file: new File([], im.filename, { type: im.mimeType }),
+        dataUrl: `data:${im.mimeType};base64,${im.data}`,
+        data: im.data,
+        mimeType: im.mimeType,
+      })),
+    replacePaths: (paths) =>
+      updateAttachmentSnapshot(scope, taskId, (prev) => ({
+        images: prev?.images ?? [],
+        paths,
+      })),
+    replaceImages: (imgs) =>
+      updateAttachmentSnapshot(scope, taskId, (prev) => ({
+        images: imgs.map((im) => ({
+          id: im.id,
+          data: im.data,
+          mimeType: im.mimeType,
+          filename: im.file.name,
+        })),
+        paths: prev?.paths ?? [],
+      })),
+    currentPicks: () => loadDraftPicks(scope, taskId),
+    replacePicks: (blocks) => saveDraftPicks(scope, taskId, blocks),
+  });
+};
+
+/**
+ * 将发送失败的草稿恢复路由到目标 (scope, taskId) 当前活跃的输入条实例；
+ * 若当前未挂载（用户停留在其他会话/页面），则直接合并写入持久化草稿（#6）。
+ */
+export const restoreComposerDraftForTarget = (
+  scope: DraftScope,
+  taskId: string,
+  payload: RichInputPayload,
+): void => {
+  const active = activeDraftHosts.get(draftHostKey(scope, taskId));
+  if (active) {
+    active(payload);
+    return;
+  }
+  restorePersistedDraftMerged(scope, taskId, payload);
 };

@@ -37,6 +37,7 @@ import {
   executeChatEditRewind,
   executeChatRewind,
   RewindError,
+  type RewindDeps,
 } from "@/lib/server/chat-checkpoint";
 import {
   publishTaskStreamEvent,
@@ -52,6 +53,7 @@ interface Ctx {
 interface PostBody {
   eventId?: string;
   mode?: unknown;
+  expectedRestoreFiles?: unknown;
 }
 
 export const runtime = "nodejs";
@@ -77,7 +79,10 @@ export const POST = async (req: Request, { params }: Ctx) => {
   ) {
     return errorResponse("mode 只能是 rewind / edit");
   }
-  const run = body.mode === "edit" ? executeChatEditRewind : executeChatRewind;
+  const expectedRestoreFiles =
+    typeof body.expectedRestoreFiles === "boolean"
+      ? body.expectedRestoreFiles
+      : undefined;
 
   try {
     // 标记 info 事件写成功后记下它的 id；写失败（writeEventAndPublish 吞错返 null / 抛错）保持 null。
@@ -86,7 +91,7 @@ export const POST = async (req: Request, { params }: Ctx) => {
       eventId: null,
       ts: null,
     };
-    const result = await run(id, eventId, {
+    const rewindDeps: RewindDeps = {
       closeSession: closeChatSessionUnconditional,
       isRunActive: isChatRunActive,
       isQueueDraining: isChatQueueDraining,
@@ -120,7 +125,13 @@ export const POST = async (req: Request, { params }: Ctx) => {
         return written;
       },
       getTask,
-    });
+    };
+    const result =
+      body.mode === "edit"
+        ? await executeChatEditRewind(id, eventId, rewindDeps, {
+            expectedRestoreFiles,
+          })
+        : await executeChatRewind(id, eventId, rewindDeps);
 
     // 最近一次回退落 meta、随 task 快照下发（D9-04）：标记事件只是日志里普通的一条，回退后再产生 300+ 条
     // 事件它就被挤出尾部窗口，断线重连的另一个窗口拿不到标记、被删的事件会留在界面上；这个字段不随窗口滑走。
@@ -144,11 +155,15 @@ export const POST = async (req: Request, { params }: Ctx) => {
       publishTaskStreamEvent(id, { kind: "task", task });
     }
 
+    const cleanupSkippedRepos = result.restoredRepos
+      .filter((d) => d.ok && d.cleanupSkipped)
+      .map((d) => d.repoPath);
     return new Response(
       JSON.stringify({
         ok: true,
         task,
         restoredRepos: result.restoredRepos,
+        ...(cleanupSkippedRepos.length > 0 ? { cleanupSkippedRepos } : {}),
         truncatedEventCount: result.truncatedEventCount,
         // 回退标记直接放响应体：客户端据此对齐本地事件窗口，不依赖标记事件写入 / SSE 到达
         rewound: {

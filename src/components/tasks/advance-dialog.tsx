@@ -460,6 +460,10 @@ export const AdvanceDialog = ({
   const [actionType, setActionType] = useState<ActionType | null>(null);
   // 自定义 action 列表（dialog 打开拉一次）
   const [customActions, setCustomActions] = useState<CustomActionDef[]>([]);
+  // 自定义 action 拉取状态（加载中或失败时不静默替换当前/待预选的 custom action，提供重试入口）
+  const [customActionsLoading, setCustomActionsLoading] = useState(false);
+  const [customActionsError, setCustomActionsError] = useState<string | null>(null);
+  const [customActionsRetryNonce, setCustomActionsRetryNonce] = useState(0);
   // ref 持自定义列表——open-effect 算「默认选中第一位」时读打开瞬间的缓存、不进 effect 依赖
   //（进依赖会让异步拉取完成时重跑 open-effect、把用户已改的表单打回默认）
   const customActionsRef = useRef(customActions);
@@ -775,7 +779,11 @@ export const AdvanceDialog = ({
   // 旧格式（legacy）已停用、在这个唯一数据源处滤掉——下游 customById / visibleKeys / 默认选中全部跟随。
   // 收件箱改bug：若 open effect 时列表还没缓存、这里补一次 customActionId 预选（仅 pending 未清时）。
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setCustomActionsLoading(false);
+      return;
+    }
+    setCustomActionsLoading(true);
     // 并行拉 custom actions + skills 元数据（knowledge 名集合 + 已关闭自管名）
     // knowledge: null = 没拿到数据（!ok / catch）；空 Set = 加载成功且真没有 knowledge skill
     const controller = new AbortController();
@@ -822,6 +830,8 @@ export const AdvanceDialog = ({
     void Promise.all([fetchCustomActions(), skillsP])
       .then(([defs, { knowledge: knowledgeNames, disabledApp }]) => {
         if (controller.signal.aborted) return;
+        setCustomActionsLoading(false);
+        setCustomActionsError(null);
         teamKnowledgeSkillNamesRef.current = knowledgeNames;
         const usable = filterAdvanceByDisabledAppSkills(
           usableCustomActions(defs),
@@ -898,52 +908,36 @@ export const AdvanceDialog = ({
           return;
         }
 
-        // 过滤后当前 custom 选中已不在列表（被团队规范 / 关 skill / 删除滤掉）→ 重置，防幽灵可提交
+        // 过滤后当前 custom 选中已不在列表（被团队规范 / 关 skill / 删除滤掉）→ 清空选中要求用户显式重选，不静默换成内置动作
         if (
           actionTypeRef.current === "custom" &&
           selectedCustomActionIdRef.current &&
           !filteredIds.has(selectedCustomActionIdRef.current)
         ) {
-          selectFirstVisibleAction(
-            visible,
-            setActionType,
-            setSelectedCustomActionId,
-            resolveFlowLock(taskActionsRef.current, customMap),
-            customMap,
-          );
+          setActionType(null);
+          setSelectedCustomActionId(null);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (controller.signal.aborted) return;
-        setCustomActions([]);
-        pendingPrefillCustomIdRef.current = null;
-        // 列表拉失败清空后，若仍挂着 custom 选中 → 同样重置，避免幽灵提交
+        // 拉取失败不清空已有选中、也不静默替换为内置动作：标为暂不可验证并提供重试，
+        // 若存在待预选 customActionId 且用户未手动切换，则保留为未验证的 custom 选中（阻止误提内置项）
+        const msg = err instanceof Error && err.message.trim() ? err.message : "自定义动作加载失败";
+        setCustomActionsLoading(false);
+        setCustomActionsError(msg);
         if (
-          actionTypeRef.current === "custom" &&
-          selectedCustomActionIdRef.current
+          !userTouchedActionRef.current &&
+          pendingPrefillCustomIdRef.current &&
+          actionTypeRef.current !== "custom"
         ) {
-          const layout = getSettings().actionLayout ?? emptyActionLayout();
-          const visible = filterAdvanceGroupsForDailyTask(
-            groupAdvanceActions(
-              arrangeByLayout([...BUILTIN_ADVANCE_ACTIONS], layout),
-              new Map(),
-              layout.groupOrder,
-            ),
-            { feishuStoryUrl: feishuStoryUrlRef.current },
-          ).flatMap((g) => g.keys);
-          selectFirstVisibleAction(
-            visible,
-            setActionType,
-            setSelectedCustomActionId,
-            resolveFlowLock(taskActionsRef.current, new Map()),
-            new Map(),
-          );
+          setActionType("custom");
+          setSelectedCustomActionId(pendingPrefillCustomIdRef.current);
         }
       });
     return () => {
       controller.abort();
     };
-  }, [open]);
+  }, [open, customActionsRetryNonce]);
 
   // dialog 关闭时清空正文 + 附件 + slash 菜单态，下次打开不残留上一轮的图 / 路径
   //（reset 每次 render 都是新引用、故意只在 open 变化时跑、不进 deps）
@@ -1187,8 +1181,13 @@ export const AdvanceDialog = ({
     // v0.9.12：无选中（全部 action 被隐藏）不能提交
     if (!actionType) return false;
     if (disabledReason) return false;
-    // V0.9：自定义 action 必须选中一个具体定义
-    if (actionType === "custom" && !selectedCustomActionId) return false;
+    // V0.9：自定义 action 必须选中一个具体定义，且在拉取中或拉取失败时暂不可验证、不能提交
+    if (
+      actionType === "custom" &&
+      (!selectedCustomActionId || customActionsLoading || customActionsError !== null)
+    ) {
+      return false;
+    }
     return true;
   }, [
     submitting,
@@ -1196,6 +1195,8 @@ export const AdvanceDialog = ({
     disabledReason,
     actionType,
     selectedCustomActionId,
+    customActionsLoading,
+    customActionsError,
   ]);
 
   const handleSubmit = async () => {
@@ -1371,6 +1372,27 @@ export const AdvanceDialog = ({
                 </Link>{" "}
                 开启或新建。
               </EmptyHint>
+            )}
+            {/* 自定义动作拉取失败提示：保留原选项为暂不可验证，提供重试入口 */}
+            {customActionsError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
+              >
+                <span className="min-w-0 truncate">
+                  自定义动作暂不可验证（{customActionsError}）
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-6 shrink-0 px-2 text-xs"
+                  disabled={customActionsLoading}
+                  onClick={() => setCustomActionsRetryNonce((n) => n + 1)}
+                >
+                  {customActionsLoading ? "重试中…" : "重试"}
+                </Button>
+              </div>
             )}
             {/* 环境配置缺省提示：有内容才渲染 */}
             <div className="flex flex-col gap-1.5 text-xs text-muted-foreground empty:hidden">

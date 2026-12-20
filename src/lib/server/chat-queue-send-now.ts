@@ -17,9 +17,12 @@
 import type { ModelSelection } from "@cursor/sdk";
 
 import { getTask, setTaskRunStatus } from "@/lib/server/task-fs";
+import { newEventId } from "@/lib/server/task-fs-core";
 import {
   captureChatCheckpoint,
-  persistCheckpointForReply,
+  commitStagedCheckpoint,
+  discardStagedCheckpoint,
+  stageCheckpointForReply,
   type CaptureCheckpointResult,
 } from "@/lib/server/chat-checkpoint";
 import {
@@ -191,11 +194,33 @@ export const startChatFromQueuedMessage = async (
         warnings: [],
       };
       if (task.repoPaths.length > 0) {
-        capture = await captureChatCheckpoint(task.repoPaths);
+        capture = await captureChatCheckpoint(task.repoPaths, {
+          nonGitRepoPaths: task.nonGitRepoPaths ?? [],
+        });
       }
       if (!isChatStartLeaseValid(taskId, startToken)) {
         requeueIfSameGen();
         return leaseAbortedResponse();
+      }
+
+      let preEventId: string | undefined;
+      let checkpointPersisted = false;
+      if (capture.ok) {
+        const eventId = newEventId();
+        preEventId = eventId;
+        checkpointPersisted = await stageCheckpointForReply(taskId, eventId, capture);
+        if (!checkpointPersisted) {
+          console.warn(
+            `[chat-queue-send-now] rewind 点落盘失败，该消息不可回退 task=${taskId} event=${preEventId}`,
+          );
+        }
+        if (!isChatStartLeaseValid(taskId, startToken)) {
+          if (checkpointPersisted) {
+            await discardStagedCheckpoint(taskId, eventId);
+          }
+          requeueIfSameGen();
+          return leaseAbortedResponse();
+        }
       }
 
       const meta: Record<string, unknown> = { ...(head.extraMeta ?? {}) };
@@ -205,17 +230,21 @@ export const startChatFromQueuedMessage = async (
       if (head.attachmentMetas && head.attachmentMetas.length > 0) {
         meta.attachments = head.attachmentMetas;
       }
-      if (capture.ok) meta.checkpointed = true;
+      if (checkpointPersisted) meta.checkpointed = true;
       meta.queueItemId = head.itemId;
 
       let replyEvent;
       try {
         replyEvent = await writeUserEventAndPublishStrict(taskId, {
+          ...(preEventId ? { id: preEventId } : {}),
           kind: "user_reply",
           text: head.displayText,
           meta,
         });
       } catch (persistErr) {
+        if (checkpointPersisted && preEventId) {
+          await discardStagedCheckpoint(taskId, preEventId);
+        }
         console.error(
           `[chat-queue-send-now] 落盘失败 task=${taskId}:`,
           persistErr,
@@ -224,14 +253,17 @@ export const startChatFromQueuedMessage = async (
         return errorResponse(PERSIST_FAIL_RETRY_MESSAGE, 500);
       }
       if (!replyEvent) {
+        if (checkpointPersisted && preEventId) {
+          await discardStagedCheckpoint(taskId, preEventId);
+        }
         requeueIfSameGen();
         return leaseAbortedResponse();
       }
+      if (checkpointPersisted && preEventId) {
+        await commitStagedCheckpoint(taskId, preEventId);
+      }
       replyEventPersisted = true;
       markMessagePersisted(taskId, head.itemId);
-      if (capture.ok) {
-        await persistCheckpointForReply(taskId, replyEvent.id, capture);
-      }
       firstMessageEventId = replyEvent.id;
     }
 
@@ -391,7 +423,21 @@ const persistQueuedUserReply = async (
     warnings: [],
   };
   if (task.repoPaths.length > 0) {
-    capture = await captureChatCheckpoint(task.repoPaths);
+    capture = await captureChatCheckpoint(task.repoPaths, {
+      nonGitRepoPaths: task.nonGitRepoPaths ?? [],
+    });
+  }
+  let preEventId: string | undefined;
+  let checkpointPersisted = false;
+  if (capture.ok) {
+    const eventId = newEventId();
+    preEventId = eventId;
+    checkpointPersisted = await stageCheckpointForReply(taskId, eventId, capture);
+    if (!checkpointPersisted) {
+      console.warn(
+        `[chat-queue-send-now] rewind 点落盘失败，该消息不可回退 task=${taskId} event=${preEventId}`,
+      );
+    }
   }
   const meta: Record<string, unknown> = { ...(head.extraMeta ?? {}) };
   if (head.savedImages && head.savedImages.length > 0) {
@@ -400,25 +446,34 @@ const persistQueuedUserReply = async (
   if (head.attachmentMetas && head.attachmentMetas.length > 0) {
     meta.attachments = head.attachmentMetas;
   }
-  if (capture.ok) meta.checkpointed = true;
+  if (checkpointPersisted) meta.checkpointed = true;
   meta.queueItemId = head.itemId;
 
   let replyEvent;
   try {
     replyEvent = await writeUserEventAndPublishStrict(taskId, {
+      ...(preEventId ? { id: preEventId } : {}),
       kind: "user_reply",
       text: head.displayText,
       meta,
     });
   } catch (err) {
+    if (checkpointPersisted && preEventId) {
+      await discardStagedCheckpoint(taskId, preEventId);
+    }
     console.error(`[chat-queue-send-now] steer 落盘失败 task=${taskId}:`, err);
     return { ok: false, reason: "persist_failed" };
   }
-  if (!replyEvent) return { ok: false, reason: "task_gone" };
-  markMessagePersisted(taskId, head.itemId);
-  if (capture.ok) {
-    await persistCheckpointForReply(taskId, replyEvent.id, capture);
+  if (!replyEvent) {
+    if (checkpointPersisted && preEventId) {
+      await discardStagedCheckpoint(taskId, preEventId);
+    }
+    return { ok: false, reason: "task_gone" };
   }
+  if (checkpointPersisted && preEventId) {
+    await commitStagedCheckpoint(taskId, preEventId);
+  }
+  markMessagePersisted(taskId, head.itemId);
   return { ok: true };
 };
 

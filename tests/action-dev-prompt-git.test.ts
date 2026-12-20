@@ -379,17 +379,13 @@ describe("提 PR 模式的 __conflict 配方（r37）：命令序列取自 promp
     git(wt, "checkout", "-B", `${FEATURE}__conflict`, `origin/${DEV}`);
     expect(() => git(wt, "merge", "--no-ff", FEATURE, "-m", `merge ${FEATURE} into ${FEATURE}__conflict（解冲突联调）`)).not.toThrow();
 
-    // 旧写法（无守卫）：add -A 后 commit --no-edit 在这里必失败（git 把 nothing to commit 打在 stdout 上）
+    // 旧写法（无守卫）：add -A 后 commit --no-edit 在这里必失败且不推进 HEAD（不依赖英文 locale 文案）
     git(wt, "add", "-A");
-    let commitOutput = "";
-    try {
-      git(wt, "commit", "--no-edit");
-      commitOutput = "（没有失败）";
-    } catch (err) {
-      const e = err as { stdout?: string; stderr?: string };
-      commitOutput = `${e.stdout ?? ""}${e.stderr ?? ""}`;
-    }
-    expect(commitOutput).toMatch(/nothing to commit|working tree clean/);
+    const headBefore = git(wt, "rev-parse", "HEAD");
+    expect(() => git(wt, "commit", "--no-edit")).toThrow();
+    expect(git(wt, "rev-parse", "HEAD")).toBe(headBefore);
+    expect(() => git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD")).toThrow();
+    expect(git(wt, "status", "--porcelain")).toBe("");
 
     // 新写法：守卫判断「不在 merge 态」→ 跳过；push / HEAD_SHA / 回 feature 照常
     const headSha = finish(wt, DEV, FEATURE);

@@ -139,7 +139,7 @@ describe("task-runner 接线契约（S1b-04）", () => {
       /const reconnectBudget = createReconnectBudget\(opts\.reconnectAttempt \?\? 0\);/,
     );
     expect(src).toMatch(
-      /for await \(const msg of run\.stream\(\)\) \{[\s\S]*?reconnectBudget\.noteSdkMessage\(msg\)[\s\S]*?await handleSdkMessage\(task\.id, msg/,
+      /for await \(const msg of (?:cancelEscape\.stream\()?run\.stream\(\)\)?\) \{[\s\S]*?reconnectBudget\.noteSdkMessage\(msg\)[\s\S]*?await handleSdkMessage\(task\.id, msg/,
     );
   });
 

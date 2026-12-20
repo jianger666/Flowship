@@ -91,6 +91,7 @@ import { WorktreeUnbindError } from "@/lib/server/task-worktrees";
 import { clearActionSideEffects } from "@/lib/server/action-side-effects";
 import {
   cleanupCheckpointRefsFromManifest,
+  filterCheckpointRepoPaths,
   resolveCheckpointRefManifestForDelete,
   type CheckpointRefManifest,
 } from "@/lib/server/chat-checkpoint";
@@ -156,8 +157,9 @@ const prepareDeleteManifest = async (
   const metaRead = await readMetaV06Evidence(taskId);
   const snapshotRepoPaths =
     metaRead.kind === "valid"
-      ? (metaRead.value.repoPaths ?? []).filter(
-          (p): p is string => typeof p === "string" && p.length > 0,
+      ? await filterCheckpointRepoPaths(
+          metaRead.value.repoPaths,
+          metaRead.value.nonGitRepoPaths,
         )
       : [];
   // 不传 fallback——有 meta 时先 rewind 构建；fallback 仅留给 journal 恢复（taskDir 已 rm）
@@ -408,7 +410,7 @@ export const PATCH = async (req: Request, { params }: Ctx) => {
       return NextResponse.json({ task });
     }
 
-    // V0.6.24：chat 切模型——只认 { id: 非空字符串 }、params 可选
+    // V0.6.24：chat 切模型——只认 { id: 非空字符串 }、params 可选；支持 expectedProvider 乐观校验防并发写错家
     if ("model" in body) {
       const m = body.model;
       if (
@@ -422,7 +424,17 @@ export const PATCH = async (req: Request, { params }: Ctx) => {
           { status: 400 },
         );
       }
-      const task = await setTaskModel(id, m);
+      let expectedProvider: string | undefined;
+      if ("expectedProvider" in body && body.expectedProvider !== undefined) {
+        if (typeof body.expectedProvider !== "string") {
+          return NextResponse.json(
+            { error: "expectedProvider 必须是字符串" },
+            { status: 400 },
+          );
+        }
+        expectedProvider = body.expectedProvider.trim() || undefined;
+      }
+      const task = await setTaskModel(id, m, expectedProvider);
       if (!task)
         return NextResponse.json({ error: "not_found" }, { status: 404 });
       return NextResponse.json({ task });

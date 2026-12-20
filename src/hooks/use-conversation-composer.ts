@@ -51,7 +51,11 @@ import {
 import { isImeComposing } from "@/lib/ime";
 import { getModShortcutLabel, isInsideSheet, isModCombo } from "@/lib/keyboard-shortcuts";
 import { runOptimisticSubmit } from "@/lib/optimistic-submit";
-import { restoreDraftMerged } from "@/lib/talk-draft-merge";
+import {
+  registerActiveDraftHost,
+  restoreComposerDraftForTarget,
+  restoreDraftMerged,
+} from "@/lib/talk-draft-merge";
 import type { Task } from "@/lib/types";
 
 export interface UseConversationComposerOptions {
@@ -134,13 +138,14 @@ export const useConversationComposer = (
     visible = true,
   } = options;
   const taskId = task.id;
+  const draftScope = COMPOSER_DRAFT_SCOPE[kind];
 
   // 输入态整套（草稿 + skill + 图 + 路径附件 + 页面元素卡片 + 聚焦句柄）走公共 hook；
   // 不传 disabled：发送飞行中编辑器 / 附件动作都保持可用（V5-01），只有发送键被 submitting 锁。
   // enablePicks：内置浏览器点选的元素在这里是输入框上方的卡片、不摊进正文（见 lib/pick-blocks）
   const rich = useRichInput({
     taskId,
-    draft: { scope: COMPOSER_DRAFT_SCOPE[kind], id: taskId },
+    draft: { scope: draftScope, id: taskId },
     enablePicks: true,
   });
   // 一律走 ref 读「此刻」的值：失败恢复发生在 POST 返回之后，闭包里的是发送那一刻（已秒清）的陈旧值——
@@ -151,6 +156,15 @@ export const useConversationComposer = (
   channelRef.current = channel;
   const taskIdRef = useRef(taskId);
   taskIdRef.current = taskId;
+  const draftScopeRef = useRef(draftScope);
+  draftScopeRef.current = draftScope;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const pathsRef = useRef(rich.pathAttach.paths);
   pathsRef.current = rich.pathAttach.paths;
   const imagesRef = useRef(rich.attach.images);
@@ -180,6 +194,24 @@ export const useConversationComposer = (
       if (apiRef.current === api) apiRef.current = null;
     };
   }, [apiRef, api]);
+
+  // 注册当前活跃的输入条实例，供跨卸载/重挂后的失败恢复路由到最新实例而非旧实例陈旧 ref（#6）
+  useEffect(() => {
+    return registerActiveDraftHost(draftScope, taskId, (p) => {
+      restoreDraftMerged(p, {
+        setValue: (updater) => richRef.current.setValue(updater),
+        currentPaths: () => pathsRef.current,
+        currentImages: () => imagesRef.current,
+        replacePaths: (paths) => richRef.current.pathAttach.replaceAll(paths),
+        replaceImages: (imgs) => richRef.current.attach.replaceAll(imgs),
+        maxPaths: MAX_PATHS,
+        maxImages: richRef.current.attach.maxImages,
+        // 页面元素卡片发送时被拼进了 snap.text：恢复时认回成卡片（与飞行中新点的合并）
+        currentPicks: () => picksRef.current,
+        replacePicks: (blocks) => richRef.current.pickAttach.replaceAll(blocks),
+      });
+    });
+  }, [draftScope, taskId]);
 
   // 「引用到对话」（代码改动面板）等跨组件投递：按 taskId 注册接收函数。
   // 输入条没画出来（只读终态）就不注册——投递方靠返回 false 给用户「找不到输入框」的提示
@@ -237,6 +269,7 @@ export const useConversationComposer = (
   // 发送后补焦：点发送键提交时焦点在按钮上，按钮 disabled 的瞬间浏览器会把焦点掉到 body——补回来
   const refocusAfterSend = useCallback(
     (sendTaskId: string): void => {
+      if (!isMountedRef.current) return;
       const active = document.activeElement;
       const activeIsEditor =
         active instanceof HTMLElement && active.isContentEditable;
@@ -260,34 +293,114 @@ export const useConversationComposer = (
 
   const handleSubmit = useCallback((): void => {
     const r = richRef.current;
-    if (!r.hasContent || submitLatch.held) return;
+    const hasContentNow =
+      r.hasContent ||
+      (typeof r.hasPendingAttachments === "function" &&
+        r.hasPendingAttachments());
+    if (!hasContentNow || submitLatch.held) return;
     // 通道的同步守门（配置不满足等）：拒绝就原样留着输入、不清不发
     const ch = channelRef.current;
     if (ch.precheck && !ch.precheck()) return;
     startLatchedSubmit({
       latch: submitLatch,
       hasSend: true,
-      hasContent: r.hasContent,
+      hasContent: hasContentNow,
       run: async () => {
         const sendTaskId = taskIdRef.current;
-        const snap = r.payload();
+        const sendDraftScope = draftScopeRef.current;
+        // 同步冻结「按下回车那一刻」的正文 / 页面元素 / skill 引用：
+        // 若附件仍在异步读取，等待期间用户继续输入的新文字不应被并进本次发送，而应留在输入框里
+        const textAtSubmit = richRef.current.value;
+        const picksAtSubmit = [...(richRef.current.pickAttach?.picks ?? picksRef.current)];
+        const skillRefsAtSubmit = [...(richRef.current.slash?.references ?? [])];
+        const hasWaitFn =
+          typeof richRef.current.waitForPendingAttachments === "function";
+        const hadPending =
+          hasWaitFn &&
+          (typeof richRef.current.hasPendingAttachments === "function"
+            ? richRef.current.hasPendingAttachments()
+            : Boolean(richRef.current.pendingAttachments));
+        // 若粘贴的图片 / 超长文本仍在读取或转附件中，同步冻结当前附件批次，
+        // 避免等待期间再次粘贴的新图片/长文本被误发进本次消息或在 reset 时丢失（#6）；
+        // 若当前批次有在途附件读取/转换失败，则中止本次发送并保留草稿
+        const submitBatch =
+          hadPending && typeof richRef.current.beginSubmitBatch === "function"
+            ? richRef.current.beginSubmitBatch()
+            : undefined;
+        const attachmentsReady = hadPending
+          ? await richRef.current.waitForPendingAttachments(submitBatch)
+          : true;
+        if (
+          !attachmentsReady ||
+          !isMountedRef.current ||
+          taskIdRef.current !== sendTaskId ||
+          draftScopeRef.current !== sendDraftScope
+        ) {
+          return;
+        }
+        // 跨批次失败重试后草稿可能并存超过单次上限的图片/路径：发送前拦截并保留草稿，避免静默截断丢弃（#6）
+        const limitCheck =
+          typeof richRef.current.validateAttachmentLimits === "function"
+            ? richRef.current.validateAttachmentLimits(submitBatch)
+            : { ok: true as const };
+        if (!limitCheck.ok) {
+          toast.error(limitCheck.message);
+          return;
+        }
+        const snap = hadPending
+          ? richRef.current.payload({
+              value: textAtSubmit,
+              picks: picksAtSubmit,
+              skillRefs: skillRefsAtSubmit,
+              batch: submitBatch,
+            })
+          : richRef.current.payload();
+        if (
+          !snap.text &&
+          !snap.images?.length &&
+          !snap.attachments?.length
+        ) {
+          return;
+        }
         const outcome = await runOptimisticSubmit<boolean>({
           payload: snap,
-          reset: () => r.reset(),
-          // 失败恢复与「发送期间新敲的」合并，一个字都不丢（R5-01）
+          reset: () => {
+            const curVal = richRef.current.value;
+            const tailText =
+              hadPending && curVal !== textAtSubmit
+                ? curVal.startsWith(textAtSubmit)
+                  ? curVal.slice(textAtSubmit.length)
+                  : curVal
+                : "";
+            const sentPickSet = new Set(picksAtSubmit);
+            const curPicks = richRef.current.pickAttach?.picks ?? picksRef.current;
+            const extraPicks = hadPending
+              ? curPicks.filter((b) => !sentPickSet.has(b))
+              : [];
+            const consumedImageData = snap.images?.length
+              ? new Set(snap.images.map((i) => i.data))
+              : undefined;
+            const consumedPaths = snap.attachments?.length
+              ? new Set(snap.attachments)
+              : undefined;
+            const resetOpts =
+              submitBatch || consumedImageData || consumedPaths
+                ? {
+                    ...(submitBatch ? { batch: submitBatch } : {}),
+                    ...(consumedImageData ? { consumedImageData } : {}),
+                    ...(consumedPaths ? { consumedPaths } : {}),
+                  }
+                : undefined;
+            richRef.current.reset(resetOpts);
+            if (tailText) richRef.current.setValue(tailText);
+            if (extraPicks.length > 0) {
+              richRef.current.pickAttach.replaceAll(extraPicks);
+            }
+          },
+          // 失败恢复路由到当前挂载的同 (scope, taskId) 实例，若已卸载则直接与持久化草稿合并，
+          // 绝不用旧实例的陈旧 ref 覆盖新草稿（R5-01 / #6）
           restore: (p) =>
-            restoreDraftMerged(p, {
-              setValue: (updater) => richRef.current.setValue(updater),
-              currentPaths: () => pathsRef.current,
-              currentImages: () => imagesRef.current,
-              replacePaths: (paths) => richRef.current.pathAttach.replaceAll(paths),
-              replaceImages: (imgs) => richRef.current.attach.replaceAll(imgs),
-              maxPaths: MAX_PATHS,
-              maxImages: richRef.current.attach.maxImages,
-              // 页面元素卡片发送时被拼进了 snap.text：恢复时认回成卡片（与飞行中新点的合并）
-              currentPicks: () => picksRef.current,
-              replacePicks: (blocks) => richRef.current.pickAttach.replaceAll(blocks),
-            }),
+            restoreComposerDraftForTarget(sendDraftScope, sendTaskId, p),
           send: () => channelRef.current.send(snap),
           isFailure: (accepted) => accepted === false,
         });

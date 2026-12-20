@@ -190,10 +190,37 @@ export const DataTransferCard = () => {
         toast.error(`导出失败：${data.error ?? `HTTP ${res.status}`}`);
         return;
       }
-      await navigator.clipboard.writeText(data.path).catch(() => {});
-      toast.success(`数据已导出（${formatBytes(data.bytes ?? 0)}，路径已复制）`, {
-        description: data.path,
-      });
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(data.path);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+      const exportedPath = data.path;
+      toast.success(
+        copied
+          ? `数据已导出（${formatBytes(data.bytes ?? 0)}，路径已复制）`
+          : `数据已导出（${formatBytes(data.bytes ?? 0)}，路径未自动复制）`,
+        {
+          description: exportedPath,
+          ...(!copied
+            ? {
+                action: {
+                  label: "复制路径",
+                  onClick: () => {
+                    void navigator.clipboard
+                      ?.writeText(exportedPath)
+                      .then(() => toast.success("路径已复制"))
+                      .catch(() => toast.error("复制失败，请手动复制路径"));
+                  },
+                },
+              }
+            : {}),
+        },
+      );
       setExportOpen(false);
     } catch (err) {
       toast.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);

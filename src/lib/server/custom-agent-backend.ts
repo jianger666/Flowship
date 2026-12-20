@@ -966,7 +966,8 @@ export class PiRunAdapter {
   /** P1-2: 对齐 Cursor SDK Run.status，确保 run-perf 据真实终态记 outcome（finished / error / cancelled），不被 turn-ended 误记成 ok */
   status: "running" | "finished" | "error" | "cancelled" = "running";
   private statusListeners = new Set<(status: "finished" | "error" | "cancelled") => void>();
-  private buffer: SDKMessage[] = [];
+  private buffer: Array<SDKMessage | undefined> = [];
+  private bufferHead = 0;
   /**
    * stream() 在「没有新消息、也没结束」时挂在这里等唤醒（push / settle 触发）——取代原先 16ms 一拍的轮询：
    * 轮询让每个在跑的 run 在空闲（等模型 / 等工具几分钟到几小时）时也不停地空转定时器。
@@ -1393,15 +1394,27 @@ export class PiRunAdapter {
   }
 
   async *stream(): AsyncIterable<SDKMessage> {
-    let i = 0;
     for (;;) {
-      if (i < this.buffer.length) {
-        yield this.buffer[i++];
+      if (this.bufferHead < this.buffer.length) {
+        const msg = this.buffer[this.bufferHead] as SDKMessage;
+        this.buffer[this.bufferHead] = undefined;
+        this.bufferHead += 1;
+        if (this.bufferHead >= 256 && this.bufferHead * 2 >= this.buffer.length) {
+          this.buffer = this.buffer.slice(this.bufferHead);
+          this.bufferHead = 0;
+        }
+        yield msg;
         continue;
       }
-      if (this.ended) return;
+      if (this.ended) {
+        if (this.buffer.length > 0) {
+          this.buffer = [];
+          this.bufferHead = 0;
+        }
+        return;
+      }
       // 等新消息或结束：事件驱动（push / settle 唤醒）。上面的检查与下面登记唤醒者之间没有 await，
-      // 不会丢唤醒。yield 期间到的消息下一圈由 `i < buffer.length` 接住
+      // 不会丢唤醒。yield 期间到的消息下一圈由 `bufferHead < buffer.length` 接住
       await new Promise<void>((resolve) => {
         this.wakers.push(resolve);
       });

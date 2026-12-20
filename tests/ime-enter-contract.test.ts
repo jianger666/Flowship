@@ -40,11 +40,11 @@ const EXEMPT: ExemptEntry[] = [
     reason: "复选行 Enter / Space 切换，不是文本输入、不会有 IME 组合",
   },
   {
-    file: "components/composer-editor.tsx",
-    fn: "onKeyDown",
-    expr: 'e.key === "Enter"',
+    file: "components/media/media-player-dock.tsx",
+    fn: "shouldYieldToFocusedControl",
+    expr: 'key === "Enter"',
     reason:
-      "这里是 `if (Enter) return;` 把 Enter 让给 Lexical KEY_ENTER_COMMAND；提交判定在 shouldSubmitNative（已带 isImeComposing）",
+      "纯辅助函数：焦点在按钮 / 链接 / 菜单项上时把 Enter 让给控件自身激活、不触发媒体快捷键（外层 handler 已先排除输入类焦点）",
   },
   {
     file: "lib/sidebar-width.ts",

@@ -211,6 +211,13 @@ export const RichInput = ({
       onDragLeave={attach?.onDragLeave}
       onDrop={attach?.onDrop}
     >
+      {attach?.isDragging && (
+        <div className="pointer-events-none absolute inset-x-3 top-1.5 z-20 flex justify-center">
+          <span className="rounded-full bg-primary/90 px-2.5 py-0.5 text-[11px] font-medium text-primary-foreground shadow-sm">
+            松开以附图片（普通文件请用「附文件」）
+          </span>
+        </div>
+      )}
       {/* `/` skill 与 `@` 文件菜单（浮岛上方；同时最多开一个） */}
       {slash && <SlashSkillMenu slash={slash} />}
       {atForEditor && <AtMentionMenu at={atForEditor} />}

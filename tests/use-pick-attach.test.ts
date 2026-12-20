@@ -96,10 +96,10 @@ describe("usePickAttach", () => {
     };
   };
 
-  it("初值：有存储位就从 sessionStorage 读回（封顶 MAX_PICKS）；没有存储位 = 空", () => {
+  it("初值：有存储位就从 sessionStorage 完整读回（不静默截断，保留失败恢复的超限卡片）；没有存储位 = 空", () => {
     const many = Array.from({ length: MAX_PICKS + 3 }, (_, i) => blk(`n${i}`));
     storage.data.set(KEY("reply", "t1"), JSON.stringify(many));
-    expect(mount({ scope: "reply", id: "t1" }).api.picks).toEqual(many.slice(0, MAX_PICKS));
+    expect(mount({ scope: "reply", id: "t1" }).api.picks).toEqual(many);
     expect(mount(null).api.picks).toEqual([]);
   });
 
@@ -163,13 +163,13 @@ describe("usePickAttach", () => {
     expect(m.api.picks).toBe(before);
   });
 
-  it("replaceAll：去重 + 封顶 + 丢空串；默认写穿存储，skipPersist 不写", () => {
+  it("replaceAll：去重 + 丢空串且不静默截断超限卡片；默认写穿存储，skipPersist 不写", () => {
     const m = mount({ scope: "reply", id: "t1" });
     const many = [blk("a"), blk("a"), "", ...Array.from({ length: MAX_PICKS + 2 }, (_, i) => blk(`n${i}`))];
     m.api.replaceAll(many);
-    expect(m.api.picks).toHaveLength(MAX_PICKS);
+    expect(m.api.picks).toHaveLength(MAX_PICKS + 3);
     expect(m.api.picks[0]).toBe(blk("a"));
-    expect(new Set(m.api.picks).size).toBe(MAX_PICKS);
+    expect(new Set(m.api.picks).size).toBe(MAX_PICKS + 3);
     expect(loadDraftPicks("reply", "t1")).toEqual(m.api.picks);
 
     const writes = storage.setItem.mock.calls.length;

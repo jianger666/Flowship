@@ -906,7 +906,7 @@ export const writeEventAndPublish = async (
  */
 export const writeUserEventAndPublishStrict = async (
   taskId: string,
-  ev: Omit<TaskEvent, "id" | "ts" | "seq">,
+  ev: Omit<TaskEvent, "id" | "ts" | "seq"> & { id?: string },
   lease?: () => boolean,
 ): Promise<TaskEvent | null> => {
   // 不吞错：appendEvent 已对非 ENOENT 透传 throw

@@ -38,6 +38,8 @@ export type RestrictedQaDenyReason =
   | "tenant_mismatch"
   | "external_member";
 
+export type RestrictedQaVerificationBasis = "tenant_verified" | "metadata_unavailable";
+
 export type RestrictedQaDecision =
   | { allow: true }
   | { allow: false; reason: RestrictedQaDenyReason };
@@ -87,6 +89,22 @@ export const decideRestrictedQaAdmission = (
     return { allow: false, reason: "external_member" };
   }
   return { allow: true };
+};
+
+/**
+ * 评估当前事件元数据是否足以证明「同租户且非外部成员」；用于审计与日志透明度，
+ * 不改变 decideRestrictedQaAdmission 的既有返回契约。
+ */
+export const evaluateRestrictedQaVerification = (
+  input: Pick<RestrictedQaAdmissionInput, "senderTenantKey" | "ownTenantKey" | "senderExternal">,
+): { verified: boolean; verificationBasis: RestrictedQaVerificationBasis } => {
+  const sender = nonEmpty(input.senderTenantKey);
+  const own = nonEmpty(input.ownTenantKey);
+  const verified = Boolean(sender && own && sender === own && input.senderExternal === false);
+  return {
+    verified,
+    verificationBasis: verified ? "tenant_verified" : "metadata_unavailable",
+  };
 };
 
 /** 拒绝原因 → 事件流里给属主看的中文说明（不含消息原文、不含发件人 id） */

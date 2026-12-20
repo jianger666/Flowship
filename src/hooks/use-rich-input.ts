@@ -31,7 +31,11 @@ import {
   snapshotImagesToPending,
   type UseImageAttachReturn,
 } from "@/hooks/use-image-attach";
-import { usePathAttach, type UsePathAttachReturn } from "@/hooks/use-path-attach";
+import {
+  MAX_PATHS,
+  usePathAttach,
+  type UsePathAttachReturn,
+} from "@/hooks/use-path-attach";
 import { usePickAttach, type UsePickAttachReturn } from "@/hooks/use-pick-attach";
 import { MAX_PICKS } from "@/lib/pick-blocks";
 import { MAX_SKILL_REFS } from "@/lib/protocol-signals";
@@ -49,6 +53,12 @@ import {
 } from "@/lib/view-memory";
 
 export type { RichInputPayload };
+
+/** 提交时刻冻结的附件批次句柄：隔离等待异步附件期间新贴入的下一批图片与长文本（#6） */
+export interface RichInputSubmitBatch {
+  imageBatchId: number;
+  pathBatchId: number;
+}
 
 export interface UseRichInputOptions {
   /**
@@ -94,10 +104,31 @@ export interface UseRichInputReturn {
   pathAttach: UsePathAttachReturn;
   /** 「页面元素」卡片（enablePicks=false 时恒为空、不持久化） */
   pickAttach: UsePickAttachReturn;
-  /** 提交时取四件套 */
-  payload: () => RichInputPayload;
-  /** 提交成功 / 切上下文时清空（草稿、图、路径、slash 菜单态） */
-  reset: () => void;
+  /** 是否有仍在异步读取/上传中的附件（图片 FileReader 或长文本转附件） */
+  pendingAttachments: boolean;
+  /** 同步冻结当前附件提交批次，后续新粘贴的图片/长文本自动归入下一批次（#6） */
+  beginSubmitBatch: () => RichInputSubmitBatch;
+  /** 同步检查是否存在在途附件任务（可按 batch 只看本次提交批次） */
+  hasPendingAttachments: (batch?: RichInputSubmitBatch) => boolean;
+  /** 等待调用时刻已在途的异步附件就绪（可按 batch 只等本次提交批次）；若存在图片或长文本附件失败返回 false */
+  waitForPendingAttachments: (batch?: RichInputSubmitBatch) => Promise<boolean>;
+  /** 发送前校验待发送批次的去重图片/路径数是否超出单次上限，防止跨批次重试时静默截断并丢弃未发附件（#6） */
+  validateAttachmentLimits: (
+    batch?: RichInputSubmitBatch,
+  ) => { ok: true } | { ok: false; message: string };
+  /** 提交时取四件套（支持传入提交时刻冻结的文本/页面元素/skill/附件批次快照，避免等附件期间新输入被并入） */
+  payload: (overrides?: {
+    value?: string;
+    picks?: string[];
+    skillRefs?: Array<{ name: string; absPath: string }>;
+    batch?: RichInputSubmitBatch;
+  }) => RichInputPayload;
+  /** 提交成功 / 切上下文时清空（传 batch 或 consumed 集合时仅清已发送项，保留下一批或未发出的超限附件） */
+  reset: (opts?: {
+    batch?: RichInputSubmitBatch;
+    consumedImageData?: ReadonlySet<string>;
+    consumedPaths?: ReadonlySet<string>;
+  }) => void;
   /**
    * 从持久化恢复（正文草稿 + 附件快照）：切任务不重挂时由调用方 effect 调，
    * 代替「reset 再 setDraft」的两段式（后者会先把空串写回存储、有抹掉目标草稿的窗口）。
@@ -185,21 +216,117 @@ export const useRichInput = (
     },
   });
 
+  const pendingAttachments =
+    attach.pendingCount > 0 || (enablePaths && pathAttach.pendingCount > 0);
+
+  const beginSubmitBatch = useCallback((): RichInputSubmitBatch => {
+    const imageBatchId =
+      typeof attach.beginSubmitBatch === "function"
+        ? attach.beginSubmitBatch()
+        : 0;
+    const pathBatchId =
+      enablePaths && typeof pathAttach.beginSubmitBatch === "function"
+        ? pathAttach.beginSubmitBatch()
+        : 0;
+    return { imageBatchId, pathBatchId };
+  }, [attach, enablePaths, pathAttach]);
+
+  const hasPendingAttachments = useCallback(
+    (batch?: RichInputSubmitBatch): boolean => {
+      const imgPending =
+        typeof attach.hasPending === "function"
+          ? attach.hasPending(batch?.imageBatchId)
+          : attach.pendingCount > 0;
+      const pathPending =
+        enablePaths &&
+        (typeof pathAttach.hasPending === "function"
+          ? pathAttach.hasPending(batch?.pathBatchId)
+          : pathAttach.pendingCount > 0);
+      return imgPending || pathPending;
+    },
+    [attach, enablePaths, pathAttach],
+  );
+
   const hasContent =
     value.trim().length > 0 ||
     attach.images.length > 0 ||
     (enablePaths && pathAttach.paths.length > 0) ||
-    (enablePicks && pickAttach.picks.length > 0);
+    (enablePicks && pickAttach.picks.length > 0) ||
+    pendingAttachments;
 
-  const payload = useCallback((): RichInputPayload => {
-    // 组装规则（空值语义 / trim / skill 截断 / 页面元素卡片拼在正文前）在 lib 里单测；这里只负责取当前值 + 提示
-    const { payload: built, skillOverflow } = buildRichInputPayload({
-      value,
-      images: attach.toUploadPayload() ?? [],
-      paths: enablePaths ? pathAttach.paths : [],
-      picks: enablePicks ? pickAttach.picks : [],
-      skillRefs: slash.references,
-    });
+  const waitForPendingAttachments = useCallback(
+    async (batch?: RichInputSubmitBatch): Promise<boolean> => {
+      const [imagesOk, pathsOk] = await Promise.all([
+        typeof attach.waitForPending === "function"
+          ? attach.waitForPending(batch?.imageBatchId)
+          : Promise.resolve(true),
+        enablePaths && typeof pathAttach.waitForPending === "function"
+          ? pathAttach.waitForPending(batch?.pathBatchId)
+          : Promise.resolve(true),
+      ]);
+      return imagesOk && pathsOk;
+    },
+    [attach, enablePaths, pathAttach],
+  );
+
+  const validateAttachmentLimits = useCallback(
+    (
+      batch?: RichInputSubmitBatch,
+    ): { ok: true } | { ok: false; message: string } => {
+      const imgCount =
+        typeof attach.getUniqueCount === "function"
+          ? attach.getUniqueCount(batch?.imageBatchId)
+          : new Set(attach.images.map((img) => img.data)).size;
+      if (imgCount > attach.maxImages) {
+        return {
+          ok: false,
+          message: `当前草稿共有 ${imgCount} 张图片，超出单次上限 ${attach.maxImages} 张，请先移除 ${imgCount - attach.maxImages} 张后再发送`,
+        };
+      }
+      if (enablePaths) {
+        const pathCount =
+          typeof pathAttach.getUniqueCount === "function"
+            ? pathAttach.getUniqueCount(batch?.pathBatchId)
+            : pathAttach.paths.length;
+        if (pathCount > MAX_PATHS) {
+          return {
+            ok: false,
+            message: `当前草稿共有 ${pathCount} 个文件/目录附件，超出单次上限 ${MAX_PATHS} 个，请先移除 ${pathCount - MAX_PATHS} 个后再发送`,
+          };
+        }
+      }
+      if (enablePicks && pickAttach.picks.length > MAX_PICKS) {
+        return {
+          ok: false,
+          message: `当前草稿共有 ${pickAttach.picks.length} 个页面元素卡片，超出单次上限 ${MAX_PICKS} 个，请先移除 ${pickAttach.picks.length - MAX_PICKS} 个后再发送`,
+        };
+      }
+      return { ok: true };
+    },
+    [attach, enablePaths, enablePicks, pathAttach, pickAttach.picks.length],
+  );
+
+  const payload = useCallback(
+    (overrides?: {
+      value?: string;
+      picks?: string[];
+      skillRefs?: Array<{ name: string; absPath: string }>;
+      batch?: RichInputSubmitBatch;
+    }): RichInputPayload => {
+      // 组装规则（空值语义 / trim / skill 截断 / 页面元素卡片拼在正文前）在 lib 里单测；这里只负责取当前值 + 提示
+      const { payload: built, skillOverflow } = buildRichInputPayload({
+        value: overrides?.value ?? valueRef.current,
+        images: attach.toUploadPayload(overrides?.batch?.imageBatchId) ?? [],
+        paths: enablePaths
+          ? typeof pathAttach.getLatestPaths === "function"
+            ? pathAttach.getLatestPaths(overrides?.batch?.pathBatchId)
+            : pathAttach.paths
+          : [],
+        ...(overrides?.picks !== undefined
+          ? { picks: enablePicks ? overrides.picks : [] }
+          : { picks: enablePicks ? pickAttach.picks : [] }),
+        skillRefs: overrides?.skillRefs ?? slash.references,
+      });
     if (skillOverflow) {
       toast.warning(
         `最多引用 ${MAX_SKILL_REFS} 个 skill、本次只带前 ${MAX_SKILL_REFS} 个`,
@@ -227,15 +354,42 @@ export const useRichInput = (
   const attachReplace = attach.replaceAll;
   const pathReplace = pathAttach.replaceAll;
   const pickReplace = pickAttach.replaceAll;
-  const reset = useCallback(() => {
-    setValue("");
-    attachReset();
-    pathReset();
-    pickReset();
-    slashReset();
-    // 发送成功才清快照：切任务/切页走 restore()、快照要留着回来用
-    if (persist) clearAttachmentSnapshot(persist.scope, persist.id);
-  }, [setValue, attachReset, pathReset, pickReset, slashReset, persist]);
+  const reset = useCallback(
+    (opts?: {
+      batch?: RichInputSubmitBatch;
+      consumedImageData?: ReadonlySet<string>;
+      consumedPaths?: ReadonlySet<string>;
+    }) => {
+      setValue("");
+      if (opts?.batch || opts?.consumedImageData || opts?.consumedPaths) {
+        attachReset({
+          ...(opts.batch ? { maxBatchId: opts.batch.imageBatchId } : {}),
+          ...(opts.consumedImageData
+            ? { consumedData: opts.consumedImageData }
+            : {}),
+        });
+        pathReset({
+          ...(opts.batch ? { maxBatchId: opts.batch.pathBatchId } : {}),
+          ...(opts.consumedPaths ? { consumedPaths: opts.consumedPaths } : {}),
+        });
+      } else {
+        attachReset();
+        pathReset();
+      }
+      pickReset();
+      slashReset();
+      // 全量 reset 才清整份快照；按 batch 或已发集合清理时 attachReset/pathReset 已保留并写穿未发附件（#6）
+      if (
+        persist &&
+        !opts?.batch &&
+        !opts?.consumedImageData &&
+        !opts?.consumedPaths
+      ) {
+        clearAttachmentSnapshot(persist.scope, persist.id);
+      }
+    },
+    [setValue, attachReset, pathReset, pickReset, slashReset, persist],
+  );
 
   // 从持久化恢复全文（正文 + 图 + 路径）：切任务不重挂、mount 初值读不到新任务时调。
   // 跟 reset 的区别：不清快照、只读出来装回去；正文直接设 state（值本来就来自存储、
@@ -247,8 +401,8 @@ export const useRichInput = (
     if (!draftScope || !draftId) return;
     const text = loadDraft(draftScope, draftId);
     const snap = loadAttachmentSnapshot(draftScope, draftId);
-    // 页面元素卡片同样先读后清（enablePicks 才有；读出来的列表也守上限）
-    const picks = enablePicks ? loadDraftPicks(draftScope, draftId).slice(0, MAX_PICKS) : [];
+    // 页面元素卡片同样先读后清（enablePicks 才有；保留全部已恢复卡片，超限由提交前校验提示，#6）
+    const picks = enablePicks ? loadDraftPicks(draftScope, draftId) : [];
     attachReset({ skipPersist: true });
     pathReset({ skipPersist: true });
     pickReset({ skipPersist: true });
@@ -331,6 +485,11 @@ export const useRichInput = (
     value,
     setValue,
     hasContent,
+    pendingAttachments,
+    beginSubmitBatch,
+    hasPendingAttachments,
+    waitForPendingAttachments,
+    validateAttachmentLimits,
     focusRef,
     focus,
     slash,

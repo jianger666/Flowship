@@ -18,7 +18,7 @@ import {
   resolveTaskProviderForPicker,
 } from "@/lib/agent-provider";
 import { getSettings } from "@/lib/local-store";
-import { setTaskModel } from "@/lib/task-store";
+import { ApiRequestError, fetchTask, setTaskModel } from "@/lib/task-store";
 import {
   CURSOR_PROVIDER_ID,
   defaultModelForProvider,
@@ -100,6 +100,8 @@ export const ChatProviderModelPicker = ({
       return;
     }
     if (switchLocked) return;
+    // 使切提供方前仍在途的切模型请求失效，避免并发响应覆盖新提供方默认模型
+    modelSaveGen.current += 1;
     const latest = await switchProvider(nextId);
     if (latest) pull(nextId);
   };
@@ -107,12 +109,24 @@ export const ChatProviderModelPicker = ({
   const handleModelChange = async (next: ModelSelection) => {
     if (!next.id?.trim()) return;
     const gen = ++modelSaveGen.current;
+    const expectedProvider = providerId || CURSOR_PROVIDER_ID;
     try {
-      const latest = await setTaskModel(task.id, next);
+      const latest = await setTaskModel(task.id, next, expectedProvider);
       if (gen !== modelSaveGen.current) return;
       onTaskUpdate(latest);
     } catch (err) {
       if (gen !== modelSaveGen.current) return;
+      if (err instanceof ApiRequestError && err.status === 409) {
+        toast.info("提供方已变更，正在同步最新状态");
+        void fetchTask(task.id)
+          .then((latest) => {
+            if (latest && gen === modelSaveGen.current) {
+              onTaskUpdate(latest);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
       toast.error(`切换模型失败：${(err as Error).message}`);
     }
   };

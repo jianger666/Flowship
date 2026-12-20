@@ -48,8 +48,8 @@ export const ChatMcpPicker = ({
 }: Props) => {
   // popover 开关（受控）
   const [open, setOpen] = useState(false);
-  // 当前 Cursor 配的所有 MCP server 名（hook 内置首拉 + focus 刷新）
-  const { names: availableServers, loading: mcpLoading } = useCursorMcp();
+  // 当前 Flowship 自管 MCP server 名（hook 内置首拉 + focus 刷新）
+  const { names: availableServers, loading: mcpLoading, error: mcpError, refresh: refreshMcp } = useCursorMcp();
   // 当前禁用的 server 列表（来自 task）、useMemo 避免无谓 re-render
   const disabled = useMemo(
     () => task.disabledMcpServers ?? [],
@@ -126,10 +126,23 @@ export const ChatMcpPicker = ({
           <div className="p-3">
             <LoadingState variant="inline" />
           </div>
+        ) : mcpError ? (
+          <div className="space-y-2 p-3 text-xs">
+            <p className="text-destructive">读取 MCP 配置失败：{mcpError}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={refreshMcp}
+            >
+              重试
+            </Button>
+          </div>
         ) : availableServers.length === 0 ? (
-          <div className="p-3">
+          <div className="space-y-1.5 p-3">
             <EmptyHint>
-              Cursor 里没配 MCP server（~/.cursor/mcp.json）
+              尚未配置 Flowship MCP server，可前往「能力」页新增或从 Cursor 导入
             </EmptyHint>
           </div>
         ) : (

@@ -958,7 +958,7 @@ export const advanceTask = async (
   // admission token 在进任何 promise chain（含 runAdvanceExclusive 排队）之前同步捕获——
   // 否则 A2 排队期间 stop bump，出队后才取会拍到新值、冒充 stop 后的新意图
   const opGen = input.opGen ?? getTaskOpGeneration(input.task.id);
-  // 人手推进 → 自动推进的连续计数清零（同步、在排队之前：排队期间也算用户已经来过）
+  // 人手推进入口同步清零自动推进连续计数（保留既有 advance-chain 契约）
   if (!input.viaAutoChain) resetAutoAdvanceSteps(input.task.id);
   return runAdvanceExclusive(input.task.id, () =>
     advanceTaskInner({ ...input, opGen }),
@@ -4371,12 +4371,15 @@ const consumeSessionRun = async (
     });
 
     hardTimer = setTimeout(() => {
+      if (!isTaskOpCurrent(opts.opHandle)) return;
       hardTimedOut = true;
       cancelled = true;
       const pendingAskId = getPendingAsk(task.id)?.askId;
-      cancelPending(task.id);
-      // cancelPending 会打 taken 点；超时并没有链在飞，不清掉用户点提交会误进「投递中」
-      if (pendingAskId) clearAskTakenMark(task.id, pendingAskId);
+      if (pendingAskId) {
+        cancelPendingIf(task.id, pendingAskId);
+        // cancelPending 会打 taken 点；超时并没有链在飞，不清掉用户点提交会误进「投递中」
+        clearAskTakenMark(task.id, pendingAskId);
+      }
       // 立刻写作废标记，别等 stream 收尾——否则答题卡还会琥珀亮一会儿
       void supersedePendingAsks(
         task.id,
@@ -4437,7 +4440,7 @@ const consumeSessionRun = async (
     // 打点：send 受理到首个流事件（≈首 token）的等待——量化「首包预填」开销
     const perfStreamStart = Date.now();
     let perfFirstEventSeen = false;
-    for await (const msg of run.stream()) {
+    for await (const msg of cancelEscape.stream(run.stream())) {
       if (!perfFirstEventSeen) {
         perfFirstEventSeen = true;
         console.log(

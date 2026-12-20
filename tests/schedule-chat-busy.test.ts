@@ -69,7 +69,9 @@ vi.mock("@/lib/server/chat-runner", () => ({
   forceClearChatRun: vi.fn(),
   // 上下文文档只在起会话时进 prompt；改了要懒重启（chat-inject 的 contextDocsUnchanged）
   getChatRunContextDocsSignature: vi.fn(() => null),
+  computeCurrentActiveMcpConfigSig: vi.fn(() => null),
   getChatRunDisabledMcp: vi.fn(() => null),
+  getChatRunMcpConfigSig: vi.fn(() => null),
   getChatRunModel: vi.fn(() => ({ id: "grok-4.6" })),
   getChatRunProvider: vi.fn(() => null),
   getChatRunRepoPaths: vi.fn(() => null),

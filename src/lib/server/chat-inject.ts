@@ -12,17 +12,18 @@
 import type { ModelSelection } from "@cursor/sdk";
 
 import {
+  commitDerivedChatTitle,
   getTask,
   setTaskRunStatus,
-  updateTaskFields,
 } from "@/lib/server/task-fs";
+import { newEventId } from "@/lib/server/task-fs-core";
 import {
   BOOT_TEXT_RESUME,
   BOOT_TEXT_SEND,
   publishBootProgress,
 } from "@/lib/server/boot-progress";
 import { saveImageAttachments } from "@/lib/server/task-artifacts";
-import { contextDocsSignature, matchesDeliveredContextDocsSig } from "@/lib/context-docs-signature";
+import { contextDocsSignature, matchesDeliveredContextDocsSig, signedContextDocs } from "@/lib/context-docs-signature";
 import {
   deriveChatTitleFromMessage,
   isPlaceholderChatTitle,
@@ -32,8 +33,10 @@ import {
   composeChatPrompt,
   deliverToKeepAliveWait,
   forceClearChatRun,
+  computeCurrentActiveMcpConfigSig,
   getChatRunContextDocsSignature,
   getChatRunDisabledMcp,
+  getChatRunMcpConfigSig,
   getChatRunModel,
   getChatRunProvider,
   getChatRunRepoPaths,
@@ -52,7 +55,9 @@ import {
 import { CHAT_WATERMARK_SOFT_RATIO } from "@/lib/server/chat-reclaim";
 import {
   captureChatCheckpoint,
-  persistCheckpointForReply,
+  commitStagedCheckpoint,
+  discardStagedCheckpoint,
+  stageCheckpointForReply,
   type CaptureCheckpointResult,
 } from "@/lib/server/chat-checkpoint";
 import {
@@ -564,7 +569,9 @@ const runChatReplyInject = async (
     if (!task.repoPaths || task.repoPaths.length === 0) {
       return { ok: false, repoSnapshots: [], elapsedMsByRepo: {}, warnings: [] };
     }
-    const capture = await captureChatCheckpoint(task.repoPaths);
+    const capture = await captureChatCheckpoint(task.repoPaths, {
+      nonGitRepoPaths: task.nonGitRepoPaths ?? [],
+    });
     if (capture.warnings.length > 0) {
       console.warn(
         `[chat-reply] checkpoint 部分失败 task=${task.id}:`,
@@ -578,7 +585,7 @@ const runChatReplyInject = async (
   // checkpointed:true → 批 B 前端据此显示「回退到这里」
   // 用户原文走 strict——IO 失败抛错，不得吞成「成功但无气泡」
   // direct 路径也写 meta.queueItemId（与 queued 同字段、前端 id 对账）
-  const persistUserReply = async (checkpointed: boolean) => {
+  const persistUserReply = async (checkpointed: boolean, presetId?: string) => {
     // userReplyMetaExtra（飞书 source / feishuMessageId）并进 meta——直连与起会话路径共用
     const meta: Record<string, unknown> = {
       ...userReplyMeta,
@@ -587,6 +594,7 @@ const runChatReplyInject = async (
     if (checkpointed) meta.checkpointed = true;
     if (clientItemId) meta.queueItemId = clientItemId;
     return writeUserEventAndPublishStrict(task.id, {
+      ...(presetId ? { id: presetId } : {}),
       kind: "user_reply",
       // 纯附件消息气泡不放占位文案（2026-07-20 用户拍板）——缩略图/chip 本身就是内容
       text,
@@ -594,22 +602,45 @@ const runChatReplyInject = async (
     });
   };
 
-  /** 落 user_reply +（可选）rewind 点；快照须已在 agent 开工前打完 */
+  /** 落 user_reply +（可选）rewind 点；两阶段暂存 rewind 点，成功才转正裁剪、失败/取消撤销不挤掉旧点（#40） */
   const persistReplyAndCheckpoint = async (
     capture: CaptureCheckpointResult,
   ) => {
-    const checkpointed = capture.ok;
-    const replyEvent = await sendTimed(
-      "persistUserReply",
-      persistUserReply(checkpointed),
+    if (!capture.ok) {
+      return await sendTimed("persistUserReply", persistUserReply(false));
+    }
+    const presetId = newEventId();
+    const checkpointPersisted = await sendTimed(
+      "persistCheckpoint",
+      stageCheckpointForReply(task.id, presetId, capture),
     );
-    if (replyEvent && checkpointed) {
-      await sendTimed(
-        "persistCheckpoint",
-        persistCheckpointForReply(task.id, replyEvent.id, capture),
+    if (!checkpointPersisted) {
+      console.warn(
+        `[chat-reply] rewind 点落盘失败，该消息不可回退 task=${task.id} event=${presetId}`,
       );
     }
-    return replyEvent;
+    let ev;
+    try {
+      ev = await sendTimed(
+        "persistUserReply",
+        persistUserReply(checkpointPersisted, presetId),
+      );
+    } catch (err) {
+      if (checkpointPersisted) {
+        await discardStagedCheckpoint(task.id, presetId);
+      }
+      throw err;
+    }
+    if (!ev) {
+      if (checkpointPersisted) {
+        await discardStagedCheckpoint(task.id, presetId);
+      }
+      return ev;
+    }
+    if (checkpointPersisted) {
+      await commitStagedCheckpoint(task.id, presetId);
+    }
+    return ev;
   };
 
   /** 队列优先启动路径复用「刚入队的当前条」itemId */
@@ -745,12 +776,9 @@ const runChatReplyInject = async (
   if (text && isPlaceholderChatTitle(task.title)) {
     const derived = deriveChatTitleFromMessage(text);
     if (derived) {
-      const renamed = await updateTaskFields(task.id, {
-        title: derived,
-        titleAutoPending: false,
-      });
-      if (renamed) {
-        publishTaskStreamEvent(task.id, { kind: "task", task: renamed.task });
+      const renamedTask = await commitDerivedChatTitle(task.id, derived);
+      if (renamedTask) {
+        publishTaskStreamEvent(task.id, { kind: "task", task: renamedTask });
         task.title = derived;
       }
     }
@@ -805,7 +833,7 @@ const runChatReplyInject = async (
   ) {
     // A4: 若已持久化上次成功投递的资料签名且与当前磁盘不一致，直接跳过无效 resume、重建会话
     const currentDocsSig = contextDocsSignature(task.contextDocs);
-    const hasSignedDocs = currentDocsSig !== "[]";
+    const hasSignedDocs = signedContextDocs(task.contextDocs).length > 0;
     const persistedSig = task.deliveredContextDocsSig;
     const docsMatchBeforeResume =
       persistedSig !== undefined
@@ -938,12 +966,19 @@ const runChatReplyInject = async (
     //（只存进 task、没动当前会话）。比对会话绑定快照 vs 现在的、任一变了就重开会话。
     const runModel = getChatRunModel(task.id);
     const runMcp = getChatRunDisabledMcp(task.id);
+    const runMcpConfigSig = getChatRunMcpConfigSig(task.id);
+    const currentMcpConfigSig = computeCurrentActiveMcpConfigSig(task.disabledMcpServers);
     const runRepos = getChatRunRepoPaths(task.id);
     const runProvider = getChatRunProvider(task.id);
     const runContextDocs = getChatRunContextDocsSignature(task.id);
     const wantProvider = task.provider ?? runProvider ?? "cursor";
+    const mcpConfigUnchanged =
+      runMcpConfigSig === null ||
+      currentMcpConfigSig === null ||
+      runMcpConfigSig === currentMcpConfigSig;
     const mcpUnchanged =
-      runMcp === null || stringSetEquals(runMcp, task.disabledMcpServers ?? []);
+      (runMcp === null || stringSetEquals(runMcp, task.disabledMcpServers ?? [])) &&
+      mcpConfigUnchanged;
     // 有序路径列表相等（顺序也算：cwd 取第一项、换序即换 cwd）
     const reposUnchanged =
       runRepos === null ||
@@ -1357,6 +1392,25 @@ const runChatReplyInject = async (
           if (!isChatStartLeaseValid(task.id, startToken)) {
             return abortLeaseAndRequeue();
           }
+          // 两阶段暂存 rewind 点：未确认落盘前不挤掉既有有效点，lease 失效或落盘失败即撤销（#40）
+          let preEventId: string | undefined;
+          let checkpointPersisted = false;
+          if (capture.ok) {
+            const eventId = newEventId();
+            preEventId = eventId;
+            checkpointPersisted = await stageCheckpointForReply(task.id, eventId, capture);
+            if (!checkpointPersisted) {
+              console.warn(
+                `[chat-reply] rewind 点落盘失败，该消息不可回退 task=${task.id} event=${preEventId}`,
+              );
+            }
+            if (!isChatStartLeaseValid(task.id, startToken)) {
+              if (checkpointPersisted) {
+                await discardStagedCheckpoint(task.id, eventId);
+              }
+              return abortLeaseAndRequeue();
+            }
+          }
           // head.extraMeta（飞书 source 等）浅合并——与 flushChatQueue 补给同口径
           const meta: Record<string, unknown> = { ...(head.extraMeta ?? {}) };
           if (head.savedImages && head.savedImages.length > 0) {
@@ -1365,18 +1419,22 @@ const runChatReplyInject = async (
           if (head.attachmentMetas && head.attachmentMetas.length > 0) {
             meta.attachments = head.attachmentMetas;
           }
-          if (capture.ok) meta.checkpointed = true;
+          if (checkpointPersisted) meta.checkpointed = true;
           // queue-priority head 落盘必须带 queueItemId——两 tab 同文案时按 id 对账、互不清错
           meta.queueItemId = head.itemId;
           // 队列补给 user_reply——send/start 前 strict；失败 5xx、塞回队首、不起 session
           let replyEvent;
           try {
             replyEvent = await writeUserEventAndPublishStrict(task.id, {
+              ...(preEventId ? { id: preEventId } : {}),
               kind: "user_reply",
               text: head.displayText,
               meta,
             });
           } catch (persistErr) {
+            if (checkpointPersisted && preEventId) {
+              await discardStagedCheckpoint(task.id, preEventId);
+            }
             console.error(
               `[chat-reply] 队列补给落盘失败 task=${task.id}:`,
               persistErr,
@@ -1385,15 +1443,18 @@ const runChatReplyInject = async (
             return errorResponse(PERSIST_FAIL_RETRY_MESSAGE, 500);
           }
           if (!replyEvent) {
+            if (checkpointPersisted && preEventId) {
+              await discardStagedCheckpoint(task.id, preEventId);
+            }
             // ENOENT：任务已删——塞回并按 lease 失效收敛（abort 内会 enqueueFront）
             return abortLeaseAndRequeue();
+          }
+          if (checkpointPersisted && preEventId) {
+            await commitStagedCheckpoint(task.id, preEventId);
           }
           // user_reply 落盘 → persisted（非终态）；handoff 前可 skipPersist 重排
           replyEventPersisted = true;
           markMessagePersisted(task.id, head.itemId);
-          if (capture.ok) {
-            await persistCheckpointForReply(task.id, replyEvent.id, capture);
-          }
           firstMessageEventId = replyEvent.id;
           // 测试可在 persisted 后、handoff 前挂起（注入 stop/DELETE）
           await failpoint("chatReply.afterQueuePriorityPersist");

@@ -55,16 +55,20 @@ export const computeChatPayloadFingerprint = (
  * 消息的重试：复用 itemId → 服务端判已受理 → 这条从未发送、草稿被清、无提示（V1-03）。
  * 与 task 通道 `talkSendFingerprint`（mime + 文件名 + 长度 + 内容 hash）同口径。
  */
+export const hashImageData = (data: string): string => shortStableHash(data);
+
 export const imageKeysFromPayloads = (
   images?: ReadonlyArray<{
     data: string;
     mimeType: string;
     filename?: string;
+    contentHash?: string;
   }>,
 ): string[] =>
   (images ?? []).map((img, i) => {
     const name = img.filename?.trim();
-    const content = `len${img.data.length}:${shortStableHash(img.data)}`;
+    const hash = img.contentHash ?? hashImageData(img.data);
+    const content = `len${img.data.length}:${hash}`;
     if (name) return `${name}:${content}`;
     return `${img.mimeType}:${content}:${i}`;
   });
@@ -76,6 +80,7 @@ export const fingerprintFromChatSendArgs = (args: {
     data: string;
     mimeType: string;
     filename?: string;
+    contentHash?: string;
   }>;
   attachments?: readonly string[];
   skills?: readonly ChatSkillRef[];

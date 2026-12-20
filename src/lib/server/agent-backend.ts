@@ -106,6 +106,8 @@ export type AgentCreateInput = CursorCreateInput & {
   omitGitToken?: boolean;
   /** 异步分配真实会话 ID 的后端（如 Antigravity）在拿到真实 ID 后回调 */
   onAgentIdResolved?: (agentId: string) => void;
+  /** 后端向用户展示的降级/配置提示（如 ACP 降级 stream-json、思考档回退默认） */
+  onNotice?: (message: string) => void;
 };
 export type AgentResumeInput = NonNullable<CursorResumeInput> & {
   providerId?: string;
@@ -119,6 +121,8 @@ export type AgentResumeInput = NonNullable<CursorResumeInput> & {
   backgroundSubagents?: boolean;
   /** 同 create（含「Cursor 下无效」的限制） */
   omitGitToken?: boolean;
+  /** 同 create */
+  onNotice?: (message: string) => void;
 }; 
 export type AgentPromptInput = NonNullable<CursorPromptInput> & {
   providerId?: string;
@@ -133,6 +137,7 @@ type FacadeExtras = {
   backgroundSubagents?: boolean;
   omitGitToken?: boolean;
   onAgentIdResolved?: (agentId: string) => void;
+  onNotice?: (message: string) => void;
 };
 
 /**
@@ -155,6 +160,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
   backgroundSubagents?: boolean;
   omitGitToken?: boolean;
   onAgentIdResolved?: (agentId: string) => void;
+  onNotice?: (message: string) => void;
   rest: Omit<
     T,
     | "providerId"
@@ -165,6 +171,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
     | "backgroundSubagents"
     | "omitGitToken"
     | "onAgentIdResolved"
+    | "onNotice"
   >;
 } => {
   const {
@@ -176,6 +183,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
     backgroundSubagents,
     omitGitToken,
     onAgentIdResolved,
+    onNotice,
     ...rest
   } = input;
   return {
@@ -187,6 +195,7 @@ const stripFacadeExtras = <T extends FacadeExtras>(
     backgroundSubagents,
     omitGitToken,
     onAgentIdResolved,
+    onNotice,
     rest,
   };
 };
@@ -483,6 +492,7 @@ export const Agent = {
       backgroundSubagents,
       omitGitToken,
       onAgentIdResolved,
+      onNotice,
       rest,
     } = stripFacadeExtras(input);
     const creds = await resolveBackendCreds(rest.apiKey ?? "", providerId);
@@ -503,6 +513,7 @@ export const Agent = {
         ...(omitGitToken ? { omitGitToken: true } : {}),
         ...(taskId ? { taskId } : {}),
         ...(onAgentIdResolved ? { onAgentIdResolved } : {}),
+        ...(onNotice ? { onNotice } : {}),
       } as AntigravityAgentInput) as unknown as AgentInstance;
     }
     if (creds.kind === "custom") {
@@ -547,6 +558,7 @@ export const Agent = {
       taskId,
       backgroundSubagents,
       omitGitToken,
+      onNotice,
       rest,
     } = stripFacadeExtras(input);
     const creds = await resolveBackendCreds(
@@ -569,6 +581,7 @@ export const Agent = {
         ...(readOnly ? { readOnly: true } : {}),
         ...(omitGitToken ? { omitGitToken: true } : {}),
         ...(taskId ? { taskId } : {}),
+        ...(onNotice ? { onNotice } : {}),
       } as AntigravityAgentInput) as unknown as AgentInstance;
     }
     if (creds.kind === "custom") {

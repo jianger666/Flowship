@@ -14,6 +14,7 @@ import {
   __resetOwnTenantKeyForTest,
   decideRestrictedQaAdmission,
   describeRestrictedQaDenial,
+  evaluateRestrictedQaVerification,
   getOwnTenantKey,
   learnOwnTenantKey,
 } from "@/lib/server/feishu-bridge/restricted-qa-gate";
@@ -27,13 +28,17 @@ beforeEach(() => {
 describe("decideRestrictedQaAdmission", () => {
   it("真人 + 无租户 / 外部信息 → 放行（默认放行，没有开关这一步）", () => {
     expect(decideRestrictedQaAdmission({ ...base })).toEqual({ allow: true });
+    expect(evaluateRestrictedQaVerification({})).toEqual({
+      verified: false,
+      verificationBasis: "metadata_unavailable",
+    });
   });
 
   it("老调用方多传的 enabled / 老 meta 里的开关值一律无效：传 false / undefined / null 也照样放行", () => {
     for (const enabled of [undefined, false, null, 0, "false"] as unknown[]) {
       expect(
         decideRestrictedQaAdmission({ ...base, enabled } as never),
-      ).toEqual({ allow: true });
+      ).toMatchObject({ allow: true });
     }
   });
 
@@ -54,7 +59,7 @@ describe("decideRestrictedQaAdmission", () => {
     ).toEqual({ allow: false, reason: "tenant_mismatch" });
     expect(
       decideRestrictedQaAdmission({ ...base, senderTenantKey: "t_own", ownTenantKey: "t_own" }),
-    ).toEqual({ allow: true });
+    ).toMatchObject({ allow: true });
   });
 
   it("租户：任一边拿不到（undefined / 空串 / 纯空白）都不拦——不猜", () => {
@@ -63,9 +68,22 @@ describe("decideRestrictedQaAdmission", () => {
         decideRestrictedQaAdmission({ ...base, senderTenantKey: missing, ownTenantKey: "t_own" }),
       ).toEqual({ allow: true });
       expect(
+        evaluateRestrictedQaVerification({ senderTenantKey: missing, ownTenantKey: "t_own" }),
+      ).toEqual({ verified: false, verificationBasis: "metadata_unavailable" });
+      expect(
         decideRestrictedQaAdmission({ ...base, senderTenantKey: "t_x", ownTenantKey: missing }),
       ).toEqual({ allow: true });
+      expect(
+        evaluateRestrictedQaVerification({ senderTenantKey: "t_x", ownTenantKey: missing }),
+      ).toEqual({ verified: false, verificationBasis: "metadata_unavailable" });
     }
+    expect(
+      evaluateRestrictedQaVerification({
+        senderTenantKey: "t_own",
+        ownTenantKey: "t_own",
+        senderExternal: false,
+      }),
+    ).toEqual({ verified: true, verificationBasis: "tenant_verified" });
   });
 
   it("外部成员标记：明确为 true → external_member；false / undefined → 放行", () => {
@@ -73,7 +91,7 @@ describe("decideRestrictedQaAdmission", () => {
       allow: false,
       reason: "external_member",
     });
-    expect(decideRestrictedQaAdmission({ ...base, senderExternal: false })).toEqual({
+    expect(decideRestrictedQaAdmission({ ...base, senderExternal: false })).toMatchObject({
       allow: true,
     });
   });

@@ -124,8 +124,8 @@ const ModeSwitch = ({ mode }: { mode: AppMode | null }) => {
               router.push(s.href);
             }}
             className={cn(
-              // 尺寸加大一档（px-4 py-1.5 text-sm、用户确认「做明显点」）——顶栏一等导航
-              "flex cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition-colors duration-200",
+              // 尺寸加大一档（px-4 py-1.5 text-sm、用户确认「做明显点」）——顶栏一等导航；窄屏适度收紧避免挤占右侧
+              "flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors duration-200 sm:gap-1.5 sm:px-4 sm:text-sm",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
               active
                 ? "bg-selected text-selected-foreground shadow-sm"
@@ -216,15 +216,15 @@ export const AppHeader = ({
         </Tooltip>
       </div>
 
-      {/* 居中：工作台 / 对话 胶囊切换（v1.0 双模式核心）；中性页不高亮任一段 */}
-      <div className="absolute left-1/2 -translate-x-1/2 [-webkit-app-region:no-drag]">
+      {/* 居中：工作台 / 对话 胶囊切换（v1.0 双模式核心）；窄屏参与 flex 布局避免与右侧按钮重叠，>=640px 保持视觉绝对居中 */}
+      <div className="mx-auto shrink-0 px-1 [-webkit-app-region:no-drag] sm:absolute sm:left-1/2 sm:mx-0 sm:-translate-x-1/2 sm:px-0">
         <ModeSwitch mode={isNeutralPage ? null : mode} />
       </div>
 
       {/* 右：功能键（win 让出右上角窗口控制按钮位）；主题 / 设置统一纯图标 ghost、规格对齐 */}
       <div
         className={cn(
-          "ml-auto flex items-center gap-1 pr-4 *:[-webkit-app-region:no-drag]",
+          "flex shrink-0 items-center gap-0.5 pr-2 *:[-webkit-app-region:no-drag] sm:ml-auto sm:gap-1 sm:pr-4",
           isWin && "pr-34",
         )}
       >

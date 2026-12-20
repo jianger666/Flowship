@@ -68,6 +68,7 @@ vi.mock("@/lib/server/chat-checkpoint", () => ({
     warnings: [] as string[],
   }),
   persistCheckpointForReply: async () => true,
+  readRewindPoints: async () => [],
 }));
 
 const { setFailpoint, clearFailpoints } = await import(

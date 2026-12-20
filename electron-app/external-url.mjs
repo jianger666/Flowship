@@ -260,3 +260,25 @@ export const isSameAppOrigin = (url, { host, port }) => {
     return false;
   }
 };
+
+/**
+ * 日志用 URL 脱敏摘要：只保留协议（http/https/ws/wss 额外保留 host），丢弃 userinfo、path、query 与 hash，
+ * 避免拒绝日志把 token / 凭据 / 本地文件路径 / 邮件正文落盘。
+ */
+export const summarizeUrlForLog = (url) => {
+  if (typeof url !== "string" || url.length === 0) return "(empty)";
+  try {
+    const u = new URL(url);
+    if (
+      u.protocol === "http:" ||
+      u.protocol === "https:" ||
+      u.protocol === "ws:" ||
+      u.protocol === "wss:"
+    ) {
+      return `${u.protocol}//${u.host}`;
+    }
+    return `protocol=${u.protocol}`;
+  } catch {
+    return `(unparseable len=${url.length})`;
+  }
+};

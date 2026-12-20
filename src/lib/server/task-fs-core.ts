@@ -435,10 +435,11 @@ export const readMetaRaw = async (id: string): Promise<unknown | null> => {
   try {
     return JSON.parse(stripBom(raw));
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    // 不回显 raw 原文或 V8 错误里的源码片段，避免将任务描述/路径/凭据泄入日志与异常栈
+    const pos = /position (\d+)/.exec(e instanceof Error ? e.message : "")?.[1];
+    const errName = e instanceof Error ? e.name : "Error";
     throw new Error(
-      `meta.json 解析失败 taskId=${id}：${msg}\n` +
-        `文件长度=${raw.length}、前 200 字符=${raw.slice(0, 200)}`,
+      `meta.json 解析失败 taskId=${id}（${errName}${pos ? `，位置 ${pos}` : ""}，文件长度=${raw.length}）`,
     );
   }
 };
@@ -1021,6 +1022,52 @@ export const readEventsWithStats = async (
  */
 export const readEvents = async (id: string): Promise<TaskEvent[]> =>
   (await readEventsWithStats(id)).events;
+
+export interface EventIdsSnapshot {
+  eventIds: Set<string>;
+  /**
+   * true = 文件明确不存在（ENOENT）或全部非空行均解析为带非空 string id 的事件对象；
+   * false = 发生非 ENOENT 读错误（如 EACCES/EIO），或存在任意损坏行、未闭合半行或缺失 id 的行。
+   */
+  complete: boolean;
+}
+
+/**
+ * 严格读取 events.jsonl 的全部事件 id，并区分读取完整与读取不完整（#40）。
+ * 供 checkpoint 暂存点对账使用：仅当 complete === true 时，才能确认某事件不存在并清理孤儿回退点。
+ */
+export const readEventIdsForReconcile = async (
+  id: string,
+): Promise<EventIdsSnapshot> => {
+  const p = path.join(taskDir(id), EVENTS_FILE);
+  let raw: Buffer;
+  try {
+    raw = await fs.readFile(p);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return { eventIds: new Set(), complete: true };
+    }
+    return { eventIds: new Set(), complete: false };
+  }
+  const eventIds = new Set<string>();
+  let complete = true;
+  forEachEventLine(raw, (line) => {
+    const c = classifyEventLineBuf(line);
+    if (c.kind === "blank") return;
+    if (c.kind === "bad") {
+      complete = false;
+      return;
+    }
+    const evId = (c.event as { id?: unknown }).id;
+    if (typeof evId === "string" && evId.length > 0) {
+      eventIds.add(evId);
+    } else {
+      complete = false;
+    }
+  });
+  return { eventIds, complete };
+};
 
 /**
  * 全量读 events.jsonl，同时带回**每条有效事件所在行的行首字节偏移**和整份原始字节。
@@ -2070,7 +2117,7 @@ export const hydrateTaskSummary = (meta: TaskMetaV06): TaskSummary => {
     feishuGroupChatId: meta.feishuGroupChatId,
     feishuGroupChatName: meta.feishuGroupChatName,
     feishuGroupStreaming: meta.feishuGroupStreaming,
-    contextDocs: meta.contextDocs,
+    // 列表摘要不携带完整 contextDocs 正文与 deliveredContextDocsSig，避免 /api/tasks 随大文档膨胀；详情页从 getTask 读取
     disabledMcpServers: meta.disabledMcpServers,
     pinned: meta.pinned,
     archived: meta.archived,
@@ -2080,7 +2127,6 @@ export const hydrateTaskSummary = (meta: TaskMetaV06): TaskSummary => {
     provider: meta.provider,
     uiLayout: meta.uiLayout,
     sessionAgentId: meta.sessionAgentId,
-  deliveredContextDocsSig: meta.deliveredContextDocsSig,
     actionCount: meta.actions.length,
     lastActionType: lastAction?.type,
     lastActionStatus: lastAction?.status,

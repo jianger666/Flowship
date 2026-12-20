@@ -779,7 +779,6 @@ const EventStreamImpl = ({
         itemId: p.itemId ?? p.id,
       }),
     );
-    const withPending: RenderItem[] = [...flow, ...pendingItems];
     if (streamingText) {
       // 流式气泡排在 flow 之后、**所有 pending 之前**（V1-01）：老写法对拼好 pending 的数组插，
       // 流式项落到排队气泡下面（排队气泡画在回复上方），定稿后回复变成 flow 里的事件、排队气泡又跳到它下面。
@@ -792,6 +791,8 @@ const EventStreamImpl = ({
         text: streamingText,
       });
     }
+    const withPending: RenderItem[] =
+      pendingItems.length === 0 ? [...flow] : [...flow, ...pendingItems];
     // 流程里已经有「正在思考」这一行 = 模型已经在干活：不再叠启动阶段行 / 「等待模型响应…」
     if (live) return withPending;
     // F 批次：启动链进度（正在检查 MCP / 创建会话 / 发送首包）——

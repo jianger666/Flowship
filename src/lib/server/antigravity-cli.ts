@@ -13,6 +13,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 
 import {
@@ -658,13 +659,32 @@ export const startAntigravityInstall = (): boolean => {
     }, INSTALL_TIMEOUT_MS);
     timeoutTimer.unref?.();
 
-    const onData = (buf: Buffer) => {
-      for (const line of buf.toString("utf8").split(/\r?\n/)) {
-        log(line);
-      }
+    const makeLineFeeder = () => {
+      const decoder = new StringDecoder("utf8");
+      let pending = "";
+      return {
+        onData: (buf: Buffer | string) => {
+          pending += typeof buf === "string" ? buf : decoder.write(buf);
+          const lines = pending.split(/\r?\n/);
+          pending = lines.pop() ?? "";
+          for (const line of lines) log(line);
+        },
+        flush: () => {
+          pending += decoder.end();
+          if (pending) {
+            const rest = pending;
+            pending = "";
+            log(rest);
+          }
+        },
+      };
     };
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onData);
+    const stdoutFeeder = makeLineFeeder();
+    const stderrFeeder = makeLineFeeder();
+    child.stdout?.on("data", stdoutFeeder.onData);
+    child.stderr?.on("data", stderrFeeder.onData);
+    child.stdout?.on("end", stdoutFeeder.flush);
+    child.stderr?.on("end", stderrFeeder.flush);
     child.on("exit", (code) => {
       clearTimeout(timeoutTimer);
       entry.release();
@@ -869,6 +889,8 @@ const spawnLoginAttempt = (
     }, LOGIN_TIMEOUT_MS);
     timeoutTimer.unref?.();
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let stdoutBuf = "";
     let stderrBuf = "";
 
@@ -906,7 +928,7 @@ const spawnLoginAttempt = (
 
     const feedStdout = (buf: Buffer | string) => {
       if (!state.running) return;
-      stdoutBuf += typeof buf === "string" ? buf : buf.toString("utf8");
+      stdoutBuf += typeof buf === "string" ? buf : stdoutDecoder.write(buf);
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
       for (const line of lines) consumeLine(line);
@@ -914,18 +936,23 @@ const spawnLoginAttempt = (
 
     const feedStderr = (buf: Buffer | string) => {
       if (!state.running) return;
-      stderrBuf += typeof buf === "string" ? buf : buf.toString("utf8");
+      stderrBuf += typeof buf === "string" ? buf : stderrDecoder.write(buf);
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() ?? "";
       for (const line of lines) consumeLine(line);
     };
 
-    const flushBuffers = () => {
+    const flushStdout = () => {
+      stdoutBuf += stdoutDecoder.end();
       if (stdoutBuf) {
         const rest = stdoutBuf;
         stdoutBuf = "";
         consumeLine(rest);
       }
+    };
+
+    const flushStderr = () => {
+      stderrBuf += stderrDecoder.end();
       if (stderrBuf) {
         const rest = stderrBuf;
         stderrBuf = "";
@@ -933,22 +960,15 @@ const spawnLoginAttempt = (
       }
     };
 
+    const flushBuffers = () => {
+      flushStdout();
+      flushStderr();
+    };
+
     child.stdout?.on("data", feedStdout);
     child.stderr?.on("data", feedStderr);
-    child.stdout?.on("end", () => {
-      if (stdoutBuf) {
-        const rest = stdoutBuf;
-        stdoutBuf = "";
-        consumeLine(rest);
-      }
-    });
-    child.stderr?.on("end", () => {
-      if (stderrBuf) {
-        const rest = stderrBuf;
-        stderrBuf = "";
-        consumeLine(rest);
-      }
-    });
+    child.stdout?.on("end", flushStdout);
+    child.stderr?.on("end", flushStderr);
     let finalized = false;
     child.on("close", (code) => {
       if (finalized) return;

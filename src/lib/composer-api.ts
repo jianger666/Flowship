@@ -15,7 +15,7 @@
 import { prependRestoredToDraft, quoteIntoDraft } from "./chat-stream-display";
 import { appendToDraft } from "./composer-insert-bridge";
 import { uploadPayloadsToPending, type PendingUploadImage } from "./optimistic-submit";
-import { MAX_PICKS, splitPickBlocks, type PickAddResult } from "./pick-blocks";
+import { splitPickBlocks, type PickAddResult } from "./pick-blocks";
 import { mergeRestoredList } from "./talk-draft-merge";
 import type { ImagePayload } from "./task-store";
 
@@ -69,7 +69,7 @@ export interface ComposerApiHost {
 const restoreText = (h: ComposerApiHost, text: string): void => {
   const { text: rest, blocks } = splitPickBlocks(text);
   if (blocks.length > 0) {
-    h.replacePicks(mergeRestoredList(blocks, h.getPicks(), (b) => b, MAX_PICKS));
+    h.replacePicks(mergeRestoredList(blocks, h.getPicks(), (b) => b));
     // 整条只有页面元素卡片（没有正文）：不动草稿——prependRestoredToDraft 对空串会在草稿前白插两个换行
     if (rest.length === 0) return;
   }
@@ -108,7 +108,6 @@ export const createComposerApi = (host: () => ComposerApiHost): ComposerApi => (
           uploadPayloadsToPending(images),
           h.getImages(),
           (i) => i.data,
-          h.maxImages,
         ),
       );
     }

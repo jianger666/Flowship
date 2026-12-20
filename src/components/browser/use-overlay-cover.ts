@@ -107,16 +107,27 @@ export const useOverlayCover = ({
     let coveredNow = false;
     let want = false;
     let busy = false;
+    let retryCount = 0;
+    const MAX_COVER_RETRIES = 3;
 
     let need: CoverNeed = "none";
     let needSince = performance.now();
     let evalTimer: ReturnType<typeof setTimeout> | null = null;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearRetryTimer = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
 
     // 把 coveredNow 推到 want：串行执行，期间 want 变了就接着追，保证最终一致
     const pump = async () => {
       if (busy) return;
       busy = true;
+      clearRetryTimer();
       try {
         while (!disposed && coveredNow !== want) {
           const target = want;
@@ -125,6 +136,7 @@ export const useOverlayCover = ({
               const img = await bridge.setCovered(taskId, true);
               if (disposed) return;
               coveredNow = true;
+              retryCount = 0;
               setCoverImage(img ?? null);
               setCovered(true);
             } else {
@@ -132,11 +144,20 @@ export const useOverlayCover = ({
               await bridge.setCovered(taskId, false);
               if (disposed) return;
               coveredNow = false;
+              retryCount = 0;
               setCovered(false);
               setCoverImage(null);
             }
           } catch {
-            // IPC 失败：别卡死在循环里；放弃本次，下一次评估会再试
+            // IPC 失败：不卡死在循环里；若目标状态仍与已确认状态不一致，安排有上限的退避重试
+            if (!disposed && coveredNow !== want && retryCount < MAX_COVER_RETRIES) {
+              const delayMs = 150 * 2 ** retryCount;
+              retryCount += 1;
+              retryTimer = setTimeout(() => {
+                retryTimer = null;
+                if (!disposed && coveredNow !== want) void pump();
+              }, delayMs);
+            }
             return;
           }
         }
@@ -169,7 +190,10 @@ export const useOverlayCover = ({
       }
       if (action === "cover") want = true;
       else if (action === "uncover") want = false;
-      if (action !== "none") void pump();
+      if (action !== "none" || coveredNow !== want) {
+        retryCount = 0;
+        void pump();
+      }
       // need 没变就不会再有 DOM 事件，得自己定时回来判「站稳了没有」
       if (nextCheckInMs !== null) {
         checkTimer = setTimeout(evaluate, nextCheckInMs + 5);
@@ -208,6 +232,7 @@ export const useOverlayCover = ({
       evaluateRef.current = () => {};
       if (evalTimer) clearTimeout(evalTimer);
       if (checkTimer) clearTimeout(checkTimer);
+      clearRetryTimer();
       bodyObserver.disconnect();
       attrObserver.disconnect();
       toastObserver.disconnect();

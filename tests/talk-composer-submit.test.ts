@@ -158,7 +158,10 @@ describe("mergeRestoredList：路径 / 图片失败恢复合并", () => {
     ).toEqual(["/a", "/b", "/c"]);
   });
 
-  it("超上限从后面截断（恢复项优先保住）", () => {
+  it("不传 max 时保留全部去重项（不丢弃发送期间新增附件）；显式传 max 时仍按上限截断", () => {
+    expect(
+      mergeRestoredList(["/a", "/b"], ["/c", "/d", "/e"], (x) => x),
+    ).toEqual(["/a", "/b", "/c", "/d", "/e"]);
     expect(
       mergeRestoredList(["/a", "/b"], ["/c", "/d", "/e"], (x) => x, 3),
     ).toEqual(["/a", "/b", "/c"]);

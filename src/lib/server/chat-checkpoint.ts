@@ -21,7 +21,8 @@
  */
 
 import { execFile } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -42,6 +43,7 @@ import { gitEnv } from "./git-exec";
 import { buildTargetFoldSet, isTargetTreeAlias } from "./rewind-target-alias";
 import {
   EVENTS_FILE,
+  readEventIdsForReconcile,
   readEvents,
   readEventsWithOffsets,
   readMetaV06,
@@ -89,12 +91,22 @@ export interface RewindPoint {
   repoSnapshots: RepoTreeSnapshot[];
   /** 可选：是否为 rewind 前安全快照（无对应 user_reply） */
   kind?: "checkpoint" | "pre_rewind";
+  /** 可选：记录该检查点不完整（例如解析时发现损坏项或多仓中存在失败仓） */
+  incomplete?: boolean;
+  /** 可选：快照时失败的 Git 仓库列表 */
+  failedRepos?: Array<{ repoPath: string; error: string }>;
+  /** 可选：预写暂存态（user_reply 尚未落盘；提交前不挤掉既有有效点，失败/取消时直接丢弃） */
+  pending?: boolean;
 }
 
 export interface CaptureCheckpointResult {
-  /** 是否至少有一个仓快照成功 */
+  /** 所有 Git 仓库都快照成功且至少有一个仓时为 true */
   ok: boolean;
+  /** 存在部分 Git 仓库快照失败，但仍有至少一个仓成功 */
+  partial?: boolean;
   repoSnapshots: RepoTreeSnapshot[];
+  /** 快照失败的 Git 仓库（不含明确的非 git 目录） */
+  failedRepos?: Array<{ repoPath: string; error: string }>;
   /** 各仓耗时 ms（报告 / UI loading 用） */
   elapsedMsByRepo: Record<string, number>;
   warnings: string[];
@@ -109,6 +121,10 @@ export interface RestoreReposDetail {
    * 不在安全快照里的未跟踪文件（被 .gitignore 忽略的 .env.local / 本地库 / 日志等）绝不会出现在这里、也不会被删。
    */
   removedUntracked: string[];
+  /** ls-files -o 查询失败时为防误删跳过了未跟踪文件清理 */
+  cleanupSkipped?: boolean;
+  /** 跳过清理的具体原因 */
+  cleanupSkipReason?: string;
   error?: string;
 }
 
@@ -192,7 +208,12 @@ export const CHECKPOINT_GIT_MAX_BUFFER = 256 * 1024 * 1024;
 const runGit = async (
   repoPath: string,
   args: string[],
-  opts: { env?: Record<string, string | undefined>; timeoutMs?: number } = {},
+  opts: {
+    env?: Record<string, string | undefined>;
+    timeoutMs?: number;
+    /** 保留原始 stdout 不做 trim（用于 `-z` NUL 分隔路径列表，避免首项前导空白失真） */
+    rawStdout?: boolean;
+  } = {},
 ): Promise<GitResult> => {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
@@ -206,14 +227,14 @@ const runGit = async (
     });
     return {
       ok: true,
-      stdout: String(stdout).trim(),
+      stdout: opts.rawStdout ? String(stdout) : String(stdout).trim(),
       stderr: String(stderr).trim(),
     };
   } catch (err) {
     const e = err as Error & { stdout?: string; stderr?: string };
     return {
       ok: false,
-      stdout: String(e.stdout ?? "").trim(),
+      stdout: opts.rawStdout ? String(e.stdout ?? "") : String(e.stdout ?? "").trim(),
       // `||` 而非 `??`：maxBuffer 超限 / 被信号杀时 e.stderr 是空串，`??` 不回落 → 失败原因为空
       stderr: String(e.stderr || e.message || "").trim(),
     };
@@ -223,10 +244,75 @@ const runGit = async (
 /** tree oid 形态校验（sha1 40 / sha256 64） */
 const isTreeOid = (s: string): boolean => /^[0-9a-f]{40,64}$/i.test(s);
 
+interface RepoSnapshotCacheEntry {
+  headOid: string;
+  ignoreSig: string;
+  /** 冷建索引后 HEAD 本身已跟踪但命中 ignore 规则的路径基线；快路径只在集合变化时才退回干净重建 */
+  baselineIgnoredCached: Set<string>;
+}
+
+const REPO_SNAPSHOT_LOCKS_KEY = "__flowshipCkptRepoLocksV1__";
+const REPO_SNAPSHOT_CACHE_KEY = "__flowshipCkptIndexCacheV1__";
+
+const getRepoSnapshotLocks = (): Map<string, Promise<unknown>> => {
+  const g = globalThis as unknown as Record<string, Map<string, Promise<unknown>> | undefined>;
+  if (!g[REPO_SNAPSHOT_LOCKS_KEY]) {
+    g[REPO_SNAPSHOT_LOCKS_KEY] = new Map();
+  }
+  return g[REPO_SNAPSHOT_LOCKS_KEY]!;
+};
+
+const getRepoSnapshotCache = (): Map<string, RepoSnapshotCacheEntry> => {
+  const g = globalThis as unknown as Record<string, Map<string, RepoSnapshotCacheEntry> | undefined>;
+  if (!g[REPO_SNAPSHOT_CACHE_KEY]) {
+    g[REPO_SNAPSHOT_CACHE_KEY] = new Map();
+  }
+  return g[REPO_SNAPSHOT_CACHE_KEY]!;
+};
+
+const withRepoSnapshotLock = async <T>(
+  repoKey: string,
+  fn: () => Promise<T>,
+): Promise<T> => {
+  const locks = getRepoSnapshotLocks();
+  const prev = locks.get(repoKey) ?? Promise.resolve();
+  const current = prev.catch(() => {}).then(fn);
+  const cleanup = current.then(
+    () => {},
+    () => {},
+  ).finally(() => {
+    if (locks.get(repoKey) === cleanup) locks.delete(repoKey);
+  });
+  locks.set(repoKey, cleanup);
+  return current;
+};
+
+const statSig = async (filePath: string): Promise<string> => {
+  try {
+    const st = await fs.stat(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "none";
+  }
+};
+
+const computeIgnoreSig = async (realRepoPath: string): Promise<string> => {
+  const [rootIgnore, infoExclude] = await Promise.all([
+    statSig(path.join(realRepoPath, ".gitignore")),
+    statSig(path.join(realRepoPath, ".git", "info", "exclude")),
+  ]);
+  return `${rootIgnore}|${infoExclude}`;
+};
+
+const reusableIndexPathFor = (realRepoPath: string): string => {
+  const hash = createHash("sha256").update(realRepoPath).digest("hex").slice(0, 16);
+  return path.join(os.tmpdir(), `flowship-ckpt-idx-${process.pid}-${hash}.index`);
+};
+
 /**
  * 无副作用快照工作区 → treeOid。
- * 临时 GIT_INDEX_FILE：`read-tree HEAD`（有则）+ `add -A` + `write-tree`，
- * 不碰真实 index / 工作区；untracked（非 ignore）进 tree。
+ * 复用按仓隔离的私有 GIT_INDEX_FILE（串行锁保护），保留 stat 缓存避免每次全量 read-tree + 重算未改文件；
+ * 当 HEAD / ignore 变化、检测到 ignored-but-cached 残留或快路径异常时自动退回干净重建，确保与冷快照语义完全等价。
  */
 export const snapshotRepoTree = async (
   repoPath: string,
@@ -235,36 +321,111 @@ export const snapshotRepoTree = async (
     return { error: "不是 git 仓" };
   }
 
-  const tmpIndex = path.join(
-    os.tmpdir(),
-    `fe-ckpt-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.index`,
-  );
-  // 只传增量（runGit 自己会叠在「剔掉宿主注入变量」的 env 上；这里再展开 process.env 会把宿主变量带回去，Q3-14）
-  const env = { GIT_INDEX_FILE: tmpIndex };
+  const realRepoPath = await fs.realpath(repoPath).catch(() => path.resolve(repoPath));
+  return withRepoSnapshotLock(realRepoPath, async () => {
+    const privateIndex = reusableIndexPathFor(realRepoPath);
+    // 只传增量（runGit 自己会叠在「剔掉宿主注入变量」的 env 上；这里再展开 process.env 会把宿主变量带回去，Q3-14）
+    const env = { GIT_INDEX_FILE: privateIndex };
+    const cache = getRepoSnapshotCache();
 
-  try {
-    // 有 HEAD 则先铺底；空仓 / 无 commit 则空 index 起步，add -A 仍可收 untracked
-    const head = await runGit(repoPath, ["rev-parse", "--verify", "HEAD"]);
-    if (head.ok) {
-      const rt = await runGit(repoPath, ["read-tree", "HEAD"], { env });
-      if (!rt.ok) {
-        return { error: `read-tree HEAD 失败：${rt.stderr}` };
+    const head = await runGit(realRepoPath, ["rev-parse", "--verify", "HEAD"]);
+    const headOid = head.ok ? head.stdout.trim().toLowerCase() : "<no-head>";
+    const ignoreSig = await computeIgnoreSig(realRepoPath);
+    const cached = cache.get(realRepoPath);
+
+    const listIgnoredCached = async (): Promise<Set<string> | null> => {
+      const ignored = await runGit(
+        realRepoPath,
+        ["ls-files", "-i", "--exclude-standard", "--cached", "-z"],
+        { env, rawStdout: true },
+      );
+      if (!ignored.ok) return null;
+      const paths = new Set<string>();
+      for (const p of ignored.stdout.split("\0")) {
+        if (p) paths.add(p);
+      }
+      return paths;
+    };
+
+    // 检查私有索引相对 HEAD 是否存在已删除的已跟踪文件：
+    // 若 HEAD 跟踪的文件被删除并经 add -A 从私有索引移除，后续工作区若新增深层 .gitignore 并重建同名文件，
+    // 热复用该私有索引会让 add -A 静默忽略它；因此存在已删 HEAD 文件时禁用/淘汰热缓存，强制下次冷建（#2）。
+    const hasDeletedHeadTracked = async (): Promise<boolean> => {
+      if (!head.ok) return false;
+      const diff = await runGit(
+        realRepoPath,
+        ["diff-index", "--cached", "--diff-filter=D", "--name-only", "-z", "HEAD"],
+        { env, rawStdout: true },
+      );
+      if (!diff.ok) return true;
+      return diff.stdout.length > 0;
+    };
+
+    const runCleanBuild = async (): Promise<{ treeOid: string } | { error: string }> => {
+      cache.delete(realRepoPath);
+      await fs.unlink(privateIndex).catch(() => {});
+      let headIgnoredCached: Set<string> | null = new Set<string>();
+      if (head.ok) {
+        const rt = await runGit(realRepoPath, ["read-tree", "HEAD"], { env });
+        if (!rt.ok) {
+          await fs.unlink(privateIndex).catch(() => {});
+          return { error: `read-tree HEAD 失败：${rt.stderr}` };
+        }
+        // 记录 HEAD 本身已跟踪且命中 ignore 规则的路径；若工作区删掉了其中任意一项，
+        // add -A 会把它从私有索引中移除，此时不可缓存快路径，否则后续磁盘重建同名文件会被 add -A 静默忽略
+        headIgnoredCached = await listIgnoredCached();
+      }
+      const add = await runGit(realRepoPath, ["add", "-A"], { env });
+      if (!add.ok) {
+        await fs.unlink(privateIndex).catch(() => {});
+        return { error: `add -A 失败：${add.stderr}` };
+      }
+      const tree = await runGit(realRepoPath, ["write-tree"], { env });
+      if (!tree.ok || !isTreeOid(tree.stdout)) {
+        await fs.unlink(privateIndex).catch(() => {});
+        return { error: `write-tree 失败：${tree.stderr || tree.stdout}` };
+      }
+      const baselineIgnoredCached = await listIgnoredCached();
+      const allHeadIgnoredStillPresent =
+        headIgnoredCached !== null &&
+        baselineIgnoredCached !== null &&
+        baselineIgnoredCached.size === headIgnoredCached.size &&
+        [...baselineIgnoredCached].every((p) => headIgnoredCached.has(p));
+      if (
+        allHeadIgnoredStillPresent &&
+        baselineIgnoredCached !== null &&
+        !(await hasDeletedHeadTracked())
+      ) {
+        cache.set(realRepoPath, { headOid, ignoreSig, baselineIgnoredCached });
+      }
+      return { treeOid: tree.stdout.toLowerCase() };
+    };
+
+    const indexExists = await fs.stat(privateIndex).then(() => true).catch(() => false);
+    if (cached && indexExists && cached.headOid === headOid && cached.ignoreSig === ignoreSig) {
+      const add = await runGit(realRepoPath, ["add", "-A"], { env });
+      if (add.ok) {
+        // 对比「当前私有索引里命中 ignore 的路径集合」与冷建基线：HEAD 原本就跟踪的 ignored 文件保留快路径，
+        // 仅当新出现（如深层 .gitignore 新命中）或基线路径被删后发生变化时才回退干净重建
+        const ignoredNow = await listIgnoredCached();
+        const sameIgnoredBaseline =
+          ignoredNow !== null &&
+          ignoredNow.size === cached.baselineIgnoredCached.size &&
+          [...ignoredNow].every((p) => cached.baselineIgnoredCached.has(p));
+        if (sameIgnoredBaseline) {
+          const tree = await runGit(realRepoPath, ["write-tree"], { env });
+          if (tree.ok && isTreeOid(tree.stdout)) {
+            if (await hasDeletedHeadTracked()) {
+              cache.delete(realRepoPath);
+            }
+            return { treeOid: tree.stdout.toLowerCase() };
+          }
+        }
       }
     }
 
-    const add = await runGit(repoPath, ["add", "-A"], { env });
-    if (!add.ok) {
-      return { error: `add -A 失败：${add.stderr}` };
-    }
-
-    const tree = await runGit(repoPath, ["write-tree"], { env });
-    if (!tree.ok || !isTreeOid(tree.stdout)) {
-      return { error: `write-tree 失败：${tree.stderr || tree.stdout}` };
-    }
-    return { treeOid: tree.stdout.toLowerCase() };
-  } finally {
-    await fs.unlink(tmpIndex).catch(() => {});
-  }
+    return runCleanBuild();
+  });
 };
 
 /** {@link restoreRepoTree} 的可选参数 */
@@ -339,16 +500,20 @@ export const restoreRepoTree = async (
 
   // 先把「要删的未跟踪文件」算出来（只读）：算不出来同样在动手前中止，
   // 不能退化成「不知道删什么就全删」
-  const added = await runGit(repoPath, [
-    "diff-tree",
-    "-r",
-    "--no-renames",
-    "--diff-filter=A",
-    "--name-only",
-    "-z",
-    treeOid,
-    safetyOid,
-  ]);
+  const added = await runGit(
+    repoPath,
+    [
+      "diff-tree",
+      "-r",
+      "--no-renames",
+      "--diff-filter=A",
+      "--name-only",
+      "-z",
+      treeOid,
+      safetyOid,
+    ],
+    { rawStdout: true },
+  );
   if (!added.ok) {
     return {
       ...base,
@@ -359,13 +524,11 @@ export const restoreRepoTree = async (
 
   // 目标树的全部路径（折叠后）：「绝不删与目标树仅大小写 / 规范化不同的路径」的依据（第三轮 review R1-01）。
   // 同样在动手前只读地取：取不到就中止，不退化成「不设防地删」。
-  const targetPaths = await runGit(repoPath, [
-    "ls-tree",
-    "-r",
-    "--name-only",
-    "-z",
-    treeOid,
-  ]);
+  const targetPaths = await runGit(
+    repoPath,
+    ["ls-tree", "-r", "--name-only", "-z", treeOid],
+    { rawStdout: true },
+  );
   if (!targetPaths.ok) {
     return {
       ...base,
@@ -406,18 +569,21 @@ export const restoreRepoTree = async (
   // 所以只删「回退后 git 自己认为真正未跟踪」的路径：与 `ls-files -o` 的实际结果取交集，
   // 别名路径（已被 index 按大小写不敏感匹配成 tracked）不会出现在里面。
   // 查不出来就整体跳过清理——宁可留下几个多余文件，也不冒删到目标文件的险。
-  const untrackedNow = await runGit(repoPath, [
-    "ls-files",
-    "-o",
-    "--exclude-standard",
-    "-z",
-  ]);
+  const untrackedNow = await runGit(
+    repoPath,
+    ["ls-files", "-o", "--exclude-standard", "-z"],
+    { rawStdout: true },
+  );
   let actuallyUntracked: Set<string> | null = null;
+  let cleanupSkipped = false;
+  let cleanupSkipReason: string | undefined;
   if (untrackedNow.ok) {
     actuallyUntracked = new Set(untrackedNow.stdout.split("\0").filter(Boolean));
   } else {
+    cleanupSkipped = true;
+    cleanupSkipReason = untrackedNow.stderr || "ls-files -o 查询失败";
     console.warn(
-      `[chat-checkpoint] ls-files -o 失败，跳过未跟踪文件清理 repo=${repoPath}：${untrackedNow.stderr}`,
+      `[chat-checkpoint] ls-files -o 失败，跳过未跟踪文件清理 repo=${repoPath}：${cleanupSkipReason}`,
     );
   }
 
@@ -474,7 +640,12 @@ export const restoreRepoTree = async (
     }
   }
 
-  return { ...base, ok: true, removedUntracked };
+  return {
+    ...base,
+    ok: true,
+    removedUntracked,
+    ...(cleanupSkipped ? { cleanupSkipped: true, cleanupSkipReason } : {}),
+  };
 };
 
 // ----------------- checkpoint ref（防 gc）-----------------
@@ -564,6 +735,7 @@ const parseRewindLine = (raw: string): RewindPoint | null => {
     }
     if (!Array.isArray(obj.repoSnapshots)) return null;
     const repoSnapshots: RepoTreeSnapshot[] = [];
+    let hadMalformed = false;
     for (const s of obj.repoSnapshots) {
       if (
         !s ||
@@ -571,6 +743,7 @@ const parseRewindLine = (raw: string): RewindPoint | null => {
         typeof s.treeOid !== "string" ||
         !isTreeOid(s.treeOid)
       ) {
+        hadMalformed = true;
         continue;
       }
       repoSnapshots.push({ repoPath: s.repoPath, treeOid: s.treeOid });
@@ -579,11 +752,21 @@ const parseRewindLine = (raw: string): RewindPoint | null => {
       obj.kind === "pre_rewind" || obj.kind === "checkpoint"
         ? obj.kind
         : undefined;
+    const failedRepos = Array.isArray(obj.failedRepos)
+      ? obj.failedRepos.filter(
+          (f): f is { repoPath: string; error: string } =>
+            Boolean(f) && typeof f.repoPath === "string" && typeof f.error === "string",
+        )
+      : undefined;
+    const incomplete = Boolean(obj.incomplete) || hadMalformed || (failedRepos && failedRepos.length > 0);
     return {
       eventId: obj.eventId,
       createdAt: obj.createdAt,
       repoSnapshots,
       kind,
+      ...(incomplete ? { incomplete: true } : {}),
+      ...(failedRepos && failedRepos.length > 0 ? { failedRepos } : {}),
+      ...(obj.pending === true ? { pending: true } : {}),
     };
   } catch {
     return null;
@@ -709,6 +892,29 @@ export type BuildCheckpointRefManifestResult =
  * 按给定仓路径 for-each-ref 扫 task 前缀。
  * 任一仓扫失败 → ok:false（无法确认空清单）；全成功才允许空清单。
  */
+/** 过滤掉明确记录在 nonGitRepoPaths 里的普通目录（供 deletion journal / tombstone 快照与扫描共用，#39） */
+export const filterCheckpointRepoPaths = async (
+  repoPaths?: readonly string[],
+  nonGitRepoPaths?: readonly string[],
+): Promise<string[]> => {
+  const normalizeRepoPath = async (p: string): Promise<string> =>
+    fs.realpath(p).catch(() => path.resolve(p));
+  const explicitNonGit = new Set(
+    await Promise.all(
+      (nonGitRepoPaths ?? [])
+        .filter((p): p is string => typeof p === "string" && p.length > 0)
+        .map(normalizeRepoPath),
+    ),
+  );
+  const result: string[] = [];
+  for (const p of repoPaths ?? []) {
+    if (typeof p !== "string" || p.length === 0) continue;
+    const norm = await normalizeRepoPath(p);
+    if (!explicitNonGit.has(norm)) result.push(p);
+  }
+  return result;
+};
+
 export const scanCheckpointRefsFromRepoPaths = async (
   taskId: string,
   repoPaths: string[],
@@ -785,11 +991,23 @@ export const buildCheckpointRefManifest = async (
       set.add(checkpointRefName(taskId, s.treeOid));
     }
   }
-  // meta 三态合并 repoPaths——unknown 不得折叠成「无仓」
+  // meta 三态合并 repoPaths——unknown 不得折叠成「无仓」；
+  // 明确记录在 nonGitRepoPaths 里的普通目录不建 checkpoint ref，删除扫描时跳过（除非 rewind_points 自身已引用）
+  const normalizeRepoPath = async (p: string): Promise<string> =>
+    fs.realpath(p).catch(() => path.resolve(p));
   const metaRead = await readMetaV06Evidence(taskId);
   if (metaRead.kind === "valid") {
+    const explicitNonGit = new Set(
+      await Promise.all((metaRead.value.nonGitRepoPaths ?? []).map(normalizeRepoPath)),
+    );
     for (const p of metaRead.value.repoPaths ?? []) {
-      if (p) repoPaths.add(p);
+      if (!p) continue;
+      if (expectedByRepo.has(p)) {
+        repoPaths.add(p);
+        continue;
+      }
+      const norm = await normalizeRepoPath(p);
+      if (!explicitNonGit.has(norm)) repoPaths.add(p);
     }
   } else if (metaRead.kind === "unknown") {
     console.warn(
@@ -908,12 +1126,19 @@ export const resolveCheckpointRefManifestForDelete = async (
       error: `meta unknown — ${String(metaRead.error)}`,
     };
   }
-  const repos =
-    metaRead.kind === "valid"
-      ? (metaRead.value.repoPaths ?? []).filter(
-          (p): p is string => typeof p === "string" && p.length > 0,
-        )
-      : [];
+  const repos: string[] = [];
+  if (metaRead.kind === "valid") {
+    const normalizeRepoPath = async (p: string): Promise<string> =>
+      fs.realpath(p).catch(() => path.resolve(p));
+    const explicitNonGit = new Set(
+      await Promise.all((metaRead.value.nonGitRepoPaths ?? []).map(normalizeRepoPath)),
+    );
+    for (const p of metaRead.value.repoPaths ?? []) {
+      if (typeof p !== "string" || p.length === 0) continue;
+      const norm = await normalizeRepoPath(p);
+      if (!explicitNonGit.has(norm)) repos.push(p);
+    }
+  }
   if (repos.length === 0) {
     // 无 fallback、无可信 meta 仓路径 → unknown（非空成功）
     console.error(
@@ -1028,23 +1253,223 @@ export const cleanupCheckpointRefsForTask = async (
  * 追加一条 checkpoint 并裁到近 MAX_REWIND_POINTS。
  * 整段在 withTaskLock 内；同步建/删 checkpoint refs（防 gc）。
  */
+/**
+ * 进程内正在进行中的暂存回退点集合（key = `${taskId}:${eventId}`）。
+ * 凡是磁盘上 `pending: true` 且不在此集合中的点，均来自「转正/撤销写盘失败」或「进程崩溃重启」，
+ * 可在下一次写入或回退前依据 `events.jsonl` 安全补转正或清理孤儿（#40）。
+ */
+const activeStagedEventIds = new Set<string>();
+const stagedKey = (taskId: string, eventId: string): string =>
+  `${taskId}:${eventId}`;
+
+const stripPendingFlag = (point: RewindPoint): RewindPoint => ({
+  eventId: point.eventId,
+  createdAt: point.createdAt,
+  repoSnapshots: point.repoSnapshots,
+  ...(point.kind ? { kind: point.kind } : {}),
+  ...(point.incomplete ? { incomplete: true } : {}),
+  ...(point.failedRepos && point.failedRepos.length > 0
+    ? { failedRepos: point.failedRepos }
+    : {}),
+});
+
+/**
+ * 按「已提交（非 pending）」数量裁剪超出 MAX_REWIND_POINTS 的最旧项，并严格保持原数组时间顺序（#40）。
+ * 绝不把 pending 点挪到数组末尾，避免后续回退按 targetIdx 截取时误删更早的有效检查点。
+ */
+export const trimCommittedRewindPoints = (
+  points: RewindPoint[],
+): { kept: RewindPoint[]; discarded: RewindPoint[] } => {
+  const committedIndices: number[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (!points[i]!.pending) committedIndices.push(i);
+  }
+  const overflow = committedIndices.length - MAX_REWIND_POINTS;
+  if (overflow <= 0) {
+    return { kept: points.slice(), discarded: [] };
+  }
+  const dropSet = new Set(committedIndices.slice(0, overflow));
+  const kept: RewindPoint[] = [];
+  const discarded: RewindPoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (dropSet.has(i)) discarded.push(points[i]!);
+    else kept.push(points[i]!);
+  }
+  return { kept, discarded };
+};
+
+/**
+ * 锁内对账残留的 `pending: true` 暂存点（#40）：
+ * - 若事件已落盘在 `events.jsonl` → 原地补转正（去掉 `pending`，保持时间顺序）
+ * - 若事件不存在于 `events.jsonl` → 视为崩溃/失败孤儿项予以剔除并交由调用方 prune ref
+ * - 正在进行中的同进程写入（在 `activeStagedEventIds` 中或等于 `preserveEventId`）原样跳过；
+ *   `forceAll=true` 仅用于已持有空闲门闩的 `executeChatRewind`。
+ */
+const reconcileStagedRewindPointsLocked = async (
+  taskId: string,
+  points: RewindPoint[],
+  opts?: { preserveEventId?: string; forceAll?: boolean },
+): Promise<{
+  points: RewindPoint[];
+  orphanDiscarded: RewindPoint[];
+  changed: boolean;
+}> => {
+  const isStalePending = (p: RewindPoint): boolean => {
+    if (!p.pending) return false;
+    if (opts?.preserveEventId && p.eventId === opts.preserveEventId) return false;
+    if (opts?.forceAll) return true;
+    return !activeStagedEventIds.has(stagedKey(taskId, p.eventId));
+  };
+  if (!points.some(isStalePending)) {
+    return { points, orphanDiscarded: [], changed: false };
+  }
+  const { eventIds, complete } = await readEventIdsForReconcile(taskId);
+  const next: RewindPoint[] = [];
+  const orphanDiscarded: RewindPoint[] = [];
+  let changed = false;
+  for (const p of points) {
+    if (!isStalePending(p)) {
+      next.push(p);
+      continue;
+    }
+    if (eventIds.has(p.eventId)) {
+      changed = true;
+      next.push(stripPendingFlag(p));
+    } else if (complete) {
+      changed = true;
+      orphanDiscarded.push(p);
+    } else {
+      // events.jsonl 读取不完整（权限错误 / 坏行 / 未闭合半行）：保守保留未知 pending 点，不误删其索引与 Git ref（#40）
+      next.push(p);
+    }
+  }
+  return { points: next, orphanDiscarded, changed };
+};
+
 export const appendRewindPoint = async (
   taskId: string,
   point: RewindPoint,
 ): Promise<void> =>
   withTaskLock(taskId, async () => {
     const existing = await readRewindPoints(taskId);
-    existing.push(point);
-    const overflow = existing.length - MAX_REWIND_POINTS;
-    const discarded = overflow > 0 ? existing.slice(0, overflow) : [];
-    const trimmed =
-      overflow > 0 ? existing.slice(overflow) : existing;
+    const { points: reconciled, orphanDiscarded } =
+      await reconcileStagedRewindPointsLocked(taskId, existing);
+    reconciled.push(point);
+    const { kept: trimmed, discarded } = trimCommittedRewindPoints(reconciled);
     await writeRewindPoints(taskId, trimmed);
     await syncCheckpointRefs(taskId, point);
-    if (discarded.length > 0) {
-      await pruneCheckpointRefs(taskId, discarded, trimmed);
+    const allDiscarded = [...orphanDiscarded, ...discarded];
+    if (allDiscarded.length > 0) {
+      await pruneCheckpointRefs(taskId, allDiscarded, trimmed);
     }
   });
+
+/**
+ * 两阶段回退点 - 阶段 1：预写暂存点（pending: true），同步建 ref，但**不裁剪**既有有效回退点与旧 ref（#40）。
+ * 直到对应 user_reply 确认落盘后才由 commitStagedCheckpoint 正式转正并触发 MAX_REWIND_POINTS 裁剪；
+ * 若 lease 失效或 user_reply 落盘失败，由 discardStagedCheckpoint 撤销该暂存点与 ref，避免挤掉有效旧点。
+ */
+export const stageRewindPoint = async (
+  taskId: string,
+  point: RewindPoint,
+): Promise<void> => {
+  const key = stagedKey(taskId, point.eventId);
+  activeStagedEventIds.add(key);
+  try {
+    await withTaskLock(taskId, async () => {
+      const existing = await readRewindPoints(taskId);
+      const { points: reconciled, orphanDiscarded } =
+        await reconcileStagedRewindPointsLocked(taskId, existing, {
+          preserveEventId: point.eventId,
+        });
+      const staged: RewindPoint = { ...point, pending: true };
+      const next = [...reconciled, staged];
+      await writeRewindPoints(taskId, next);
+      await syncCheckpointRefs(taskId, staged);
+      if (orphanDiscarded.length > 0) {
+        await pruneCheckpointRefs(taskId, orphanDiscarded, next);
+      }
+    });
+  } catch (err) {
+    activeStagedEventIds.delete(key);
+    throw err;
+  }
+};
+
+/**
+ * 两阶段回退点 - 阶段 2A：user_reply 已确认落盘，将暂存点转正并按 MAX_REWIND_POINTS 裁剪已提交旧点（#40）。
+ * best-effort：失败只 warn，不让已落盘消息报错。
+ */
+export const commitStagedCheckpoint = async (
+  taskId: string,
+  eventId: string,
+): Promise<void> => {
+  const key = stagedKey(taskId, eventId);
+  try {
+    await withTaskLock(taskId, async () => {
+      const existing = await readRewindPoints(taskId);
+      const { points: reconciled, orphanDiscarded } =
+        await reconcileStagedRewindPointsLocked(taskId, existing, {
+          preserveEventId: eventId,
+        });
+      const idx = reconciled.findIndex((p) => p.eventId === eventId);
+      if (idx === -1) {
+        if (orphanDiscarded.length > 0) {
+          await writeRewindPoints(taskId, reconciled);
+          await pruneCheckpointRefs(taskId, orphanDiscarded, reconciled);
+        }
+        return;
+      }
+      const updated = reconciled.slice();
+      updated[idx] = stripPendingFlag(reconciled[idx]!);
+      const { kept, discarded } = trimCommittedRewindPoints(updated);
+      await writeRewindPoints(taskId, kept);
+      const allDiscarded = [...orphanDiscarded, ...discarded];
+      if (allDiscarded.length > 0) {
+        await pruneCheckpointRefs(taskId, allDiscarded, kept);
+      }
+    });
+  } catch (err) {
+    console.warn(
+      `[chat-checkpoint] commitStagedCheckpoint 失败 task=${taskId} event=${eventId}:`,
+      err instanceof Error ? err.message : err,
+    );
+  } finally {
+    activeStagedEventIds.delete(key);
+  }
+};
+
+/**
+ * 两阶段回退点 - 阶段 2B：发送取消（lease 失效）或 user_reply 落盘失败，撤销暂存点并清理其 ref（#40）。
+ * 既不挤掉任何已有有效回退点，也不留下孤儿 ref。best-effort：失败只 warn。
+ */
+export const discardStagedCheckpoint = async (
+  taskId: string,
+  eventId: string,
+): Promise<void> => {
+  const key = stagedKey(taskId, eventId);
+  try {
+    await withTaskLock(taskId, async () => {
+      const existing = await readRewindPoints(taskId);
+      const removed = existing.filter(
+        (p) => p.eventId === eventId && p.pending === true,
+      );
+      if (removed.length === 0) return;
+      const remaining = existing.filter(
+        (p) => !(p.eventId === eventId && p.pending === true),
+      );
+      await writeRewindPoints(taskId, remaining);
+      await pruneCheckpointRefs(taskId, removed, remaining);
+    });
+  } catch (err) {
+    console.warn(
+      `[chat-checkpoint] discardStagedCheckpoint 失败 task=${taskId} event=${eventId}:`,
+      err instanceof Error ? err.message : err,
+    );
+  } finally {
+    activeStagedEventIds.delete(key);
+  }
+};
 
 // ----------------- 打点（消息发出前）-----------------
 
@@ -1054,6 +1479,7 @@ export const appendRewindPoint = async (
  */
 export const captureChatCheckpoint = async (
   repoPaths: string[],
+  opts?: { nonGitRepoPaths?: readonly string[] },
 ): Promise<CaptureCheckpointResult> => {
   const paths = (repoPaths ?? []).filter(
     (p) => typeof p === "string" && p.trim(),
@@ -1063,8 +1489,15 @@ export const captureChatCheckpoint = async (
   }
 
   const repoSnapshots: RepoTreeSnapshot[] = [];
+  const failedRepos: Array<{ repoPath: string; error: string }> = [];
   const elapsedMsByRepo: Record<string, number> = {};
   const warnings: string[] = [];
+  const normalizeRepoPath = async (p: string): Promise<string> =>
+    fs.realpath(p).catch(() => path.resolve(p));
+  const explicitNonGit =
+    opts !== undefined && "nonGitRepoPaths" in opts
+      ? new Set(await Promise.all((opts.nonGitRepoPaths ?? []).map(normalizeRepoPath)))
+      : null;
 
   // 多仓并行：每个仓一份独立的临时 index、互不碰真实 index / 工作区，没有串行的理由；
   // 串行时绑 N 个仓的 chat 每次发送都要多等 (N-1)×~0.4s（这段在 agent.send 之前、用户干等）。
@@ -1073,21 +1506,47 @@ export const captureChatCheckpoint = async (
   const results = await Promise.all(
     paths.map(async (repoPath) => {
       const t0 = Date.now();
-      const snap = await snapshotRepoTree(repoPath);
-      return { repoPath, snap, ms: Date.now() - t0 };
+      const normPath = await normalizeRepoPath(repoPath);
+      let expectedGit: boolean;
+      let snap: { treeOid: string } | { error: string };
+      if (explicitNonGit !== null) {
+        if (explicitNonGit.has(normPath)) {
+          expectedGit = false;
+          snap = { error: "不是 git 仓" };
+        } else {
+          expectedGit = true;
+          snap = isGitRepoPath(repoPath)
+            ? await snapshotRepoTree(repoPath)
+            : { error: existsSync(repoPath) ? "不是 git 仓" : "仓库目录不存在或已离线" };
+        }
+      } else if (!existsSync(repoPath)) {
+        expectedGit = true;
+        snap = { error: "仓库目录不存在或已离线" };
+      } else if (!isGitRepoPath(repoPath)) {
+        expectedGit = false;
+        snap = { error: "不是 git 仓" };
+      } else {
+        expectedGit = true;
+        snap = await snapshotRepoTree(repoPath);
+      }
+      return { repoPath, expectedGit, snap, ms: Date.now() - t0 };
     }),
   );
-  for (const { repoPath, snap, ms } of results) {
+  for (const { repoPath, expectedGit, snap, ms } of results) {
     elapsedMsByRepo[repoPath] = ms;
     if ("error" in snap) {
       warnings.push(`${repoPath}: ${snap.error}`);
+      // 排除明确的非 git 目录；预期为 git 仓（含已离线/被卸载目录）快照失败记入 failedRepos，避免「部分成功即开放全仓回退」
+      if (expectedGit) { failedRepos.push({ repoPath, error: snap.error }); }
       continue;
     }
     repoSnapshots.push({ repoPath, treeOid: snap.treeOid });
   }
 
   return {
-    ok: repoSnapshots.length > 0,
+    ok: repoSnapshots.length > 0 && failedRepos.length === 0,
+    ...(failedRepos.length > 0 && repoSnapshots.length > 0 ? { partial: true } : {}),
+    ...(failedRepos.length > 0 ? { failedRepos } : {}),
     repoSnapshots,
     elapsedMsByRepo,
     warnings,
@@ -1114,6 +1573,33 @@ export const persistCheckpointForReply = async (
   } catch (err) {
     console.warn(
       `[chat-checkpoint] 写 rewind_points 失败 task=${taskId} event=${eventId}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return false;
+  }
+};
+
+/**
+ * 预写暂存 rewind 点（两阶段阶段 1）：不裁剪旧有效点，失败只 warn 返回 false（#40）。
+ */
+export const stageCheckpointForReply = async (
+  taskId: string,
+  eventId: string,
+  capture: CaptureCheckpointResult,
+): Promise<boolean> => {
+  if (!capture.ok || capture.repoSnapshots.length === 0) return false;
+  try {
+    await stageRewindPoint(taskId, {
+      eventId,
+      createdAt: Date.now(),
+      repoSnapshots: capture.repoSnapshots,
+      kind: "checkpoint",
+      pending: true,
+    });
+    return true;
+  } catch (err) {
+    console.warn(
+      `[chat-checkpoint] 预写 rewind_points 失败 task=${taskId} event=${eventId}:`,
       err instanceof Error ? err.message : err,
     );
     return false;
@@ -1465,7 +1951,17 @@ export const executeChatRewind = async (
     }
 
     const core = await withTaskLock(taskId, async () => {
-      const lockedPoints = await readRewindPoints(taskId);
+      // —— 锁内复查（闭合 TOCTOU）：进锁前到破坏性操作之间，chat-reply / drain 可能已启动 ——
+      // 对侧会在发送/启动/drain 前同步检查 isChatRewindInProgress；两侧配合闭合窗口。
+      // 必须在 forceAll 对账前确认任务完全空闲，确保不会与同任务在途 stage/commit 并发冲突（#40）。
+      const lockedMeta = await assertRewindIdleLocked(taskId, deps);
+
+      // 持锁且确认空闲后对账：补转正已落盘但转正失败的旧 pending 点、清理孤儿 pending 点（#40）
+      const rawLockedPoints = await readRewindPoints(taskId);
+      const { points: lockedPoints, orphanDiscarded: rewindOrphanDiscarded } =
+        await reconcileStagedRewindPointsLocked(taskId, rawLockedPoints, {
+          forceAll: true,
+        });
       const targetIdx = lockedPoints.findIndex(
         (p) => p.eventId === eventId && p.kind !== "pre_rewind",
       );
@@ -1478,9 +1974,16 @@ export const executeChatRewind = async (
       }
       const lockedTarget = lockedPoints[targetIdx]!;
 
-      // —— 锁内复查（闭合 TOCTOU）：进锁前到破坏性操作之间，chat-reply / drain 可能已启动 ——
-      // 对侧会在发送/启动/drain 前同步检查 isChatRewindInProgress；两侧配合闭合窗口。
-      const lockedMeta = await assertRewindIdleLocked(taskId, deps);
+      if (lockedTarget.incomplete || (lockedTarget.failedRepos?.length ?? 0) > 0) {
+        const missing = (lockedTarget.failedRepos ?? []).map((f) => f.repoPath).join("、");
+        throw new RewindError(
+          "restore_failed",
+          missing
+            ? `该检查点快照不完整（以下仓库快照缺失：${missing}），为避免只恢复部分仓库已中止回退`
+            : "该检查点记录不完整，为避免只恢复部分仓库已中止回退",
+          409,
+        );
+      }
 
       // —— preflight：确认目标 tree 仍在、events 里确有该 eventId ——
       for (const s of lockedTarget.repoSnapshots) {
@@ -1502,13 +2005,33 @@ export const executeChatRewind = async (
         );
       }
 
-      // 1) rewind 前安全快照 —— 先落盘再破坏；任一仓失败则中止（尚未做破坏性操作）
-      const repoSet = new Set<string>([
-        ...lockedTarget.repoSnapshots.map((s) => s.repoPath),
-        ...(lockedMeta.repoPaths ?? []),
-      ]);
+      // 1) rewind 前安全快照 —— 先落盘再破坏；任一预期 Git 仓失败则中止（尚未做破坏性操作）
+      // 明确记录在 nonGitRepoPaths 里的普通目录在打点时就被跳过、不参与文件回退（#39）；
+      // 原先是 Git 仓（不在 nonGitRepoPaths 中）若被删 .git 或目录离线，仍走 snapshotRepoTree 并中止回退。
+      const normalizeRepoPath = async (p: string): Promise<string> =>
+        fs.realpath(p).catch(() => path.resolve(p));
+      const explicitNonGit = new Set(
+        await Promise.all((lockedMeta.nonGitRepoPaths ?? []).map(normalizeRepoPath)),
+      );
+      const repoEntries: Array<{ repoPath: string; normPath: string }> = [];
+      const seenNormRepos = new Set<string>();
+      for (const s of lockedTarget.repoSnapshots) {
+        const normPath = await normalizeRepoPath(s.repoPath);
+        if (!seenNormRepos.has(normPath)) {
+          seenNormRepos.add(normPath);
+          repoEntries.push({ repoPath: s.repoPath, normPath });
+        }
+      }
+      for (const repoPath of lockedMeta.repoPaths ?? []) {
+        if (!repoPath) continue;
+        const normPath = await normalizeRepoPath(repoPath);
+        if (explicitNonGit.has(normPath) || seenNormRepos.has(normPath)) continue;
+        seenNormRepos.add(normPath);
+        repoEntries.push({ repoPath, normPath });
+      }
       const safetySnaps: RepoTreeSnapshot[] = [];
-      for (const repoPath of repoSet) {
+      const safetyByNorm = new Map<string, string>();
+      for (const { repoPath, normPath } of repoEntries) {
         const snap = await snapshotRepoTree(repoPath);
         if ("error" in snap) {
           throw new RewindError(
@@ -1518,10 +2041,18 @@ export const executeChatRewind = async (
           );
         }
         safetySnaps.push({ repoPath, treeOid: snap.treeOid });
+        safetyByNorm.set(normPath, snap.treeOid);
       }
-      const safetyByRepo = new Map(
+      const safetyByRepo = new Map<string, string>(
         safetySnaps.map((s) => [s.repoPath, s.treeOid]),
       );
+      for (const s of lockedTarget.repoSnapshots) {
+        if (!safetyByRepo.has(s.repoPath)) {
+          const normPath = await normalizeRepoPath(s.repoPath);
+          const oid = safetyByNorm.get(normPath);
+          if (oid) safetyByRepo.set(s.repoPath, oid);
+        }
+      }
 
       const safetyPoint: RewindPoint = {
         eventId: `pre_rewind_${Date.now()}`,
@@ -1559,6 +2090,10 @@ export const executeChatRewind = async (
         return results;
       };
 
+      // 截断前备份 events 原文：必须在改动任何仓库之前读取，读取失败时零副作用中止，
+      // 绝不在已改完仓库后因读备份抛错而绕过 rollbackReposToSafety
+      const eventsRawBackup = await readEventsRawBytes(taskId);
+
       // 2) 按 target 逐仓恢复；任一失败 → 回滚当前失败仓 + 此前已成功的仓
       // （read-tree 成功但清理未跟踪文件失败时，当前仓可能已被部分修改）
       // 传入刚落盘的安全快照：只有它里面有的未跟踪文件才允许被清（见 restoreRepoTree）
@@ -1587,9 +2122,6 @@ export const executeChatRewind = async (
         succeededPaths.push(s.repoPath);
       }
 
-      // 截断前备份 events 原文：后置写盘失败时原子写回（文件可能本就不存在）
-      const eventsRawBackup = await readEventsRawBytes(taskId);
-
       // 3–5) 截断 / 裁剪 rewind_points / 写 meta；失败则回滚仓 + 尽量恢复 events / points
       // closeSession 挪到写盘成功之后（纯内存、不会失败；门闩已挡新消息，无并发风险）
       // truncate 成功 = 「仓库 + 对话」双双到位、rewind 实质已提交；
@@ -1613,16 +2145,15 @@ export const executeChatRewind = async (
         keptCount = trunc.kept.length;
 
         // 成功路径：保留目标之前的点 + 刚才那条 pre_rewind（已 append 过，这里按内存列表一次重写，避免重复）
+        // 按已提交（非 pending）数量裁剪，避免 events.jsonl 不完整时保留的未知 pending 点被误删或挤掉有效历史点（#40）
         const keptPoints = lockedPoints.slice(0, targetIdx);
         keptPoints.push(safetyPoint);
-        const overflow = keptPoints.length - MAX_REWIND_POINTS;
-        const frontDiscarded =
-          overflow > 0 ? keptPoints.slice(0, overflow) : [];
-        const finalPoints =
-          overflow > 0 ? keptPoints.slice(overflow) : keptPoints;
+        const { kept: finalPoints, discarded: frontDiscarded } =
+          trimCommittedRewindPoints(keptPoints);
 
-        // 被丢掉的：原目标及之后 + 因 MAX 从头部裁掉的
+        // 被丢掉的：孤儿 pending + 原目标及之后 + 因 MAX 从头部裁掉的
         const discardedPoints: RewindPoint[] = [
+          ...rewindOrphanDiscarded,
           ...lockedPoints.slice(targetIdx),
           ...frontDiscarded,
         ];
@@ -1675,10 +2206,8 @@ export const executeChatRewind = async (
           try {
             const keptPoints = lockedPoints.slice(0, targetIdx);
             keptPoints.push(safetyPoint);
-            await writeRewindPoints(
-              taskId,
-              keptPoints.slice(Math.max(0, keptPoints.length - MAX_REWIND_POINTS)),
-            );
+            const { kept: finalPoints } = trimCommittedRewindPoints(keptPoints);
+            await writeRewindPoints(taskId, finalPoints);
           } catch (pointsErr) {
             console.warn(
               `[chat-checkpoint] rewind 前滚补写 rewind_points 失败 task=${taskId}:`,
@@ -1751,14 +2280,21 @@ export const executeChatRewind = async (
     });
 
     const okCount = core.restoredRepos.filter((d) => d.ok).length;
+    const cleanupSkippedRepos = core.restoredRepos
+      .filter((d) => d.ok && d.cleanupSkipped)
+      .map((d) => path.basename(d.repoPath) || d.repoPath);
     const timeLabel = new Date(core.checkpointAt).toLocaleString("zh-CN", {
       hour12: false,
     });
+    const cleanupSuffix =
+      cleanupSkippedRepos.length > 0
+        ? `；注意：${cleanupSkippedRepos.join("、")} 未跟踪文件清单查询失败，已跳过新建文件清理，请核对工作区残留文件`
+        : "";
     return await finishRewind(
       taskId,
       deps,
       core,
-      `已回退到 ${timeLabel} 的检查点（恢复 ${okCount} 个仓库文件状态）`,
+      `已回退到 ${timeLabel} 的检查点（恢复 ${okCount} 个仓库文件状态${cleanupSuffix}）`,
     );
   } finally {
     endChatRewind(taskId);
@@ -1891,14 +2427,24 @@ export const executeChatEditRewind = async (
   taskId: string,
   eventId: string,
   deps: RewindDeps,
+  opts?: { expectedRestoreFiles?: boolean },
 ): Promise<RewindResult> => {
   const points = await readRewindPoints(taskId);
   const hasCheckpoint = points.some(
     (p) =>
       p.eventId === eventId &&
       p.kind !== "pre_rewind" &&
+      !p.incomplete &&
+      (p.failedRepos?.length ?? 0) === 0 &&
       p.repoSnapshots.length > 0,
   );
+  if (!hasCheckpoint && opts?.expectedRestoreFiles === true) {
+    throw new RewindError(
+      "no_checkpoint",
+      "该消息的文件检查点已过期或不可用，未自动降级为仅删对话，请刷新后重新确认",
+      404,
+    );
+  }
   return hasCheckpoint
     ? executeChatRewind(taskId, eventId, deps)
     : executeChatConversationRewind(taskId, eventId, deps);

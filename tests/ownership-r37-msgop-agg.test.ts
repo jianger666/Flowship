@@ -65,6 +65,7 @@ vi.mock("@/lib/server/chat-checkpoint", () => ({
   captureChatCheckpoint: (...args: unknown[]) =>
     mockCaptureCheckpoint(...(args as [])),
   persistCheckpointForReply: async () => true,
+  readRewindPoints: async () => [],
 }));
 
 const mockCheckUpdatePending = vi.fn(async (): Promise<string | null> => null);

@@ -14,7 +14,7 @@
 
 import { useCallback, useRef, useState } from "react";
 
-import { MAX_PICKS, addPickBlock, type PickAddResult } from "@/lib/pick-blocks";
+import { addPickBlock, type PickAddResult } from "@/lib/pick-blocks";
 import { loadDraftPicks, saveDraftPicks, type DraftScope } from "@/lib/view-memory";
 
 export interface UsePickAttachReturn {
@@ -29,7 +29,7 @@ export interface UsePickAttachReturn {
   removePick: (block: string) => void;
   /** 发送成功 / 切上下文时清空（restore() 传 skipPersist 只清 UI 不碰存储） */
   reset: (opts?: { skipPersist?: boolean }) => void;
-  /** 整单替换（失败恢复 / 切任务回来时用；默认同步写穿存储，restore() 传 skipPersist 做 0 写恢复）；超过上限从后面截断 */
+  /** 整单替换（失败恢复 / 切任务回来时用；默认同步写穿存储，restore() 传 skipPersist 做 0 写恢复）；仅去重与滤空，不截断（超限时由发送前校验拦截，避免丢用户新加卡片） */
   replaceAll: (blocks: readonly string[], opts?: { skipPersist?: boolean }) => void;
 }
 
@@ -45,7 +45,7 @@ export const usePickAttach = (options?: UsePickAttachOptions): UsePickAttachRetu
   persistRef.current = persist;
 
   const [picks, setPicks] = useState<string[]>(() =>
-    persist ? loadDraftPicks(persist.scope, persist.id).slice(0, MAX_PICKS) : [],
+    persist ? loadDraftPicks(persist.scope, persist.id) : [],
   );
   // picks 的同步镜像：回调里读它拿「此刻」的列表，也让副作用（写存储）留在回调里、不进 setState updater
   const picksRef = useRef<string[]>(picks);
@@ -85,12 +85,11 @@ export const usePickAttach = (options?: UsePickAttachOptions): UsePickAttachRetu
 
   const replaceAll = useCallback(
     (blocks: readonly string[], opts?: { skipPersist?: boolean }): void => {
-      // 去重 + 封顶：外部给的列表（失败恢复合并出来的、存储里读出来的）不能假设已经规整
+      // 去重 + 滤空，不静默截断：失败恢复合并出超过 MAX_PICKS 张卡片时必须全部保留，交由下次发送前校验提示用户删减
       const next: string[] = [];
       for (const b of blocks) {
         if (b.length === 0 || next.includes(b)) continue;
         next.push(b);
-        if (next.length >= MAX_PICKS) break;
       }
       apply(next, opts?.skipPersist);
     },

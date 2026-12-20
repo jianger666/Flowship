@@ -122,14 +122,14 @@ describe("createComposerApi", () => {
     expect(host.focusCount).toBe(1);
   });
 
-  it("restoreEdit：文本前置；图与已有的合并（恢复项在前、按内容去重、守上限）", () => {
+  it("restoreEdit：文本前置；图与已有的合并（恢复项在前、按内容去重、不静默截断超限项）", () => {
     const host = makeHost({ value: "补一句", images: [pending("AAA")], maxImages: 3 });
-    // AAA 与已有重复 → 去重；DDD 超上限 → 从后面截断（恢复项优先保住）
+    // AAA 与已有重复 → 去重；即使超过 maxImages 也全部保留，交由下次发送前校验提示用户删减
     const restored = [payloadOf("AAA"), payloadOf("BBB"), payloadOf("CCC"), payloadOf("DDD")];
     createComposerApi(() => host).restoreEdit("编辑过的原文", restored);
     expect(host.value.startsWith("编辑过的原文")).toBe(true);
     expect(host.value).toContain("补一句");
-    expect(host.images.map((i) => i.data)).toEqual(["AAA", "BBB", "CCC"]);
+    expect(host.images.map((i) => i.data)).toEqual(["AAA", "BBB", "CCC", "DDD"]);
     expect(host.focusCount).toBe(1);
   });
 
@@ -198,15 +198,15 @@ describe("createComposerApi", () => {
       expect(empty.value).toBe("");
     });
 
-    it("restore：与已有卡片合并——恢复项在前、按原文去重、守上限（恢复项优先保住）", () => {
+    it("restore：与已有卡片合并——恢复项在前、按原文去重且不静默截断原有卡片", () => {
       const a = blockOf("A");
       const b = blockOf("B");
       const exist = Array.from({ length: MAX_PICKS - 1 }, (_, i) => blockOf(`e${i}`));
       const host = makeHost({ picks: [a, ...exist] });
       createComposerApi(() => host).restore(joinPickBlocks([b, a], "话"));
-      // [b, a] 在前；a 去重；超出上限从后面（原有的）截断
-      expect(host.picks).toEqual([b, a, ...exist].slice(0, MAX_PICKS));
-      expect(host.picks).toHaveLength(MAX_PICKS);
+      // [b, a] 在前；a 去重；即使合并后超过 MAX_PICKS 也不静默丢弃已有卡片
+      expect(host.picks).toEqual([b, a, ...exist]);
+      expect(host.picks).toHaveLength(MAX_PICKS + 1);
     });
 
     it("restore：没有块 / 块被截断（没有收尾行）→ 与旧行为一致：原文进草稿、不产生卡片", () => {

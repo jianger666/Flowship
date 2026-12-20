@@ -362,6 +362,8 @@ const SETTINGS_SNAPSHOT_KEY = "__flowshipSettingsSnapshotV1__";
 interface SettingsSnapshotSlot {
   snapshot: Record<string, unknown> | null;
   primeInFlight: boolean;
+  writeGen: number;
+  lastReadError?: string;
 }
 const getSettingsSnapshotSlot = (): SettingsSnapshotSlot => {
   const g = globalThis as unknown as Record<
@@ -369,7 +371,9 @@ const getSettingsSnapshotSlot = (): SettingsSnapshotSlot => {
     SettingsSnapshotSlot | undefined
   >;
   if (!g[SETTINGS_SNAPSHOT_KEY]) {
-    g[SETTINGS_SNAPSHOT_KEY] = { snapshot: null, primeInFlight: false };
+    g[SETTINGS_SNAPSHOT_KEY] = { snapshot: null, primeInFlight: false, writeGen: 0 };
+  } else if (typeof g[SETTINGS_SNAPSHOT_KEY]!.writeGen !== "number") {
+    g[SETTINGS_SNAPSHOT_KEY]!.writeGen = 0;
   }
   return g[SETTINGS_SNAPSHOT_KEY]!;
 };
@@ -403,16 +407,28 @@ export const primeSettingsSnapshot = (): void => {
 /** 读整份 config.json：ENOENT → missing；JSON 坏 / 权限等 → error（坏 JSON 会先备份） */
 export const readSettingsFile = async (): Promise<SettingsReadResult> => {
   const filePath = settingsFilePath();
+  const slot = getSettingsSnapshotSlot();
+  const startGen = slot.writeGen;
   let raw: string;
   try {
     raw = await fs.readFile(filePath, "utf-8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") return { status: "missing" };
+    if (code === "ENOENT") {
+      if (slot.writeGen === startGen) {
+        slot.snapshot = null;
+        slot.lastReadError = undefined;
+      }
+      return { status: "missing" };
+    }
     const message = err instanceof Error ? err.message : String(err);
+    const reason = code ? `${code}: ${message}` : message;
+    if (slot.writeGen === startGen) {
+      slot.lastReadError = reason;
+    }
     return {
       status: "error",
-      reason: code ? `${code}: ${message}` : message,
+      reason,
     };
   }
 
@@ -420,16 +436,26 @@ export const readSettingsFile = async (): Promise<SettingsReadResult> => {
     // 去 BOM 只用于解析；下面坏文件备份仍写原文 raw（保留证据）
     const parsed = JSON.parse(stripBom(raw)) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      // 同步快照跟着刷新：热路径（sendChatMessage）靠它读开关
-      getSettingsSnapshotSlot().snapshot = parsed as Record<string, unknown>;
+      // 同步快照跟着刷新：仅在读盘期间未发生更新写入时才回填，防慢读覆盖新写
+      if (slot.writeGen === startGen) {
+        slot.snapshot = parsed as Record<string, unknown>;
+        slot.lastReadError = undefined;
+      }
       return { status: "ok", settings: parsed as Record<string, unknown> };
     }
     // 根节点不是对象（数组 / 原始类型）= 内容损坏
     await backupCorruptSettingsOnce(raw);
+    if (slot.writeGen === startGen) {
+      slot.lastReadError = "settings_json_invalid";
+    }
     return { status: "error", reason: "settings_json_invalid" };
   } catch (err) {
     await backupCorruptSettingsOnce(raw);
-    return { status: "error", reason: jsonParseReason(err) };
+    const reason = jsonParseReason(err);
+    if (slot.writeGen === startGen) {
+      slot.lastReadError = reason;
+    }
+    return { status: "error", reason };
   }
 };
 
@@ -507,7 +533,10 @@ export const writeSettingsFileAtomic = async (
       settingsFilePath(),
       JSON.stringify(settings, null, 2),
     );
-    getSettingsSnapshotSlot().snapshot = settings;
+    const slot = getSettingsSnapshotSlot();
+    slot.writeGen += 1;
+    slot.snapshot = settings;
+    slot.lastReadError = undefined;
     notifySettingsWritten(settings);
   });
 };
@@ -789,6 +818,9 @@ const putSettingsFileLocked = async (
   //（只改 actionLayout，与桥接开关无关）、用户手动编辑 config.json 都不会走到这里；
   // 这类写入若改到了桥接相关键，靠 inbound 的 30s 轮询 / outbound 缓存的 8s TTL 兜底，最坏晚到这两个时长。
   // 同步快照刷新（热路径 sendChatMessage 靠它读开关：写成功的 settings 就是最新那份）
+  const slot = getSettingsSnapshotSlot();
+  slot.writeGen += 1;
+  slot.lastReadError = undefined;
   getSettingsSnapshotSlot().snapshot = settings;
   notifySettingsWritten(settings);
   return { status: "ok" as const, settings, previous };

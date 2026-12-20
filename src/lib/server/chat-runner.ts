@@ -29,6 +29,7 @@
 import { createLogger } from "./logger";
 import { RECONNECT_BACKOFF_MS, RECONNECT_MAX, sleepWithCancel } from "./runner-shared";
 import { Agent } from "./agent-backend";
+import { endDesktopSessionForTaskIfOpen } from "./desktop/tools";
 import { CHAT_SYSTEM_TOOL_NAMES } from "./chat-system-tools";
 import {
   getSubagentDisplayLookup,
@@ -58,7 +59,8 @@ import {
   setTaskSessionAgentId,
   upsertChatMR,
 } from "./task-fs";
-import { getEventsLogPath, readEventsTail } from "./task-fs-core";
+import { getEventsLogPath, newEventId, readEventsTail } from "./task-fs-core";
+import { readSettingsSnapshot } from "./settings-fs";
 import {
   applyPromptBudget,
   PROMPT_BUDGET_BYTES,
@@ -88,7 +90,6 @@ import { summarizePickBlocks, truncateKeepingPickBlocks } from "@/lib/pick-block
 import { parseScheduleClientItemId } from "@/lib/schedule";
 import { maybeGenerateChatTitle } from "./chat-title";
 import {
-  cancelPending,
   cancelPendingIf,
   clearAskTakenMark,
   getPendingAsk,
@@ -130,6 +131,7 @@ import {
 import { signedContextDocs } from "@/lib/context-docs-signature";
 import { browserPromptSection } from "./browser/prompt";
 import { desktopPromptSection } from "./desktop/prompt";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
 import { supersedePendingAsks } from "./ask-supersede";
@@ -260,7 +262,9 @@ import {
 } from "./chat-queue";
 import {
   captureChatCheckpoint,
-  persistCheckpointForReply,
+  commitStagedCheckpoint,
+  discardStagedCheckpoint,
+  stageCheckpointForReply,
 } from "./chat-checkpoint";
 import {
   getChatLifecycle,
@@ -324,6 +328,8 @@ interface RunningChatRecord {
   // 本会话启动时绑定的 MCP 黑名单快照（启动时按它过滤 mcpServers、会话期间不可变）。
   // 切 MCP 懒重启用：比对「现在 task 的黑名单 vs 这个」决定续接还是重开会话。
   disabledMcpServers: string[];
+  /** 本会话启动时自管 MCP 生效集合的非敏感结构签名（新增/删除/变更服务器时触发懒重启） */
+  mcpConfigSig?: string;
   // 本会话启动时绑定的工作目录快照（Agent.create local.cwd 定死、会话期间不可变）。
   // 切 workdir 懒重启用：chat-workdir-picker 改了 repoPaths 后发下条消息，比对决定续接还是重开
   //（此前只比 model/MCP → 同会话 send 仍用旧 cwd，P1.5 真 bug）。
@@ -1210,6 +1216,52 @@ export const getChatRunModel = (taskId: string): ModelSelection | null =>
 export const getChatRunDisabledMcp = (taskId: string): string[] | null =>
   runningChats.get(taskId)?.disabledMcpServers ?? null;
 
+const canonicalStringRecord = (val: unknown): Array<[string, string]> => {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return [];
+  return Object.entries(val as Record<string, unknown>)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, v == null ? "" : String(v)]);
+};
+
+/**
+ * 基于内存设置快照（或显式传入的已读 settings）计算当前生效的自管 MCP 集合摘要签名（零磁盘/网络 IO）。
+ * 使用 SHA-256 哈希覆盖 url/command/args/cwd/headers/env：既不保留敏感值明文，又能感知凭证轮换与环境变量变更。
+ * 快照尚未预热且未传 settingsOverride 时返回 null（调用方自动回退仅比对 disabledMcpServers）。
+ */
+export const computeCurrentActiveMcpConfigSig = (
+  disabledMcpServers?: readonly string[],
+  settingsOverride?: { mcpServers?: unknown } | null,
+): string | null => {
+  const snap = settingsOverride ?? readSettingsSnapshot();
+  if (!snap) return null;
+  const raw = snap.mcpServers;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return createHash("sha256").update("[]").digest("hex");
+  }
+  const disabled = new Set(disabledMcpServers ?? []);
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(([name]) => !disabled.has(name))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, val]) => {
+      const cfg = val && typeof val === "object" && !Array.isArray(val)
+        ? (val as Record<string, unknown>)
+        : {};
+      return [
+        name,
+        typeof cfg.url === "string" ? cfg.url : "",
+        typeof cfg.command === "string" ? cfg.command : "",
+        Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+        typeof cfg.cwd === "string" ? cfg.cwd : "",
+        canonicalStringRecord(cfg.headers),
+        canonicalStringRecord(cfg.env),
+      ];
+    });
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+};
+
+export const getChatRunMcpConfigSig = (taskId: string): string | null =>
+  runningChats.get(taskId)?.mcpConfigSig ?? null;
+
 /**
  * 读当前活 chat 会话启动时绑定的 repoPaths（无活会话返 null）。
  * 切 workdir 懒重启用：chat-reply 比对「会话绑定 vs 现在 task.repoPaths」决定续接 or 重启。
@@ -1511,26 +1563,28 @@ const buildInitialPrompt = (
   const backendKind = resolveBackendContextKind(extraOpts?.backendKind, isCursorBackend);
   const eventsLogPath = getEventsLogPath(task.id);
 
-  const headerLines: string[] = [
+  // 跨任务稳定静态前缀排最前（利于 prompt cache 命中），任务动态元信息后置到 taskMeta 段
+  const staticIntroLines: string[] = [
     "你正在 Flowship 的 **Chat 任务**里跑——一个自由对话助手。和用户来回聊、答疑、查资料、读写代码都行。",
-    "",
-    `任务 ID：\`${task.id}\``,
-    `任务标题：${task.title}`,
-  ];
-  if (userIdentityLine.trim()) {
-    headerLines.push(userIdentityLine.trim());
-  }
-  headerLines.push(
     "",
     chatTurnProtocolSection({ keepAlive }),
     "",
     "## 你能用的工具",
     "",
     "**准确名称与参数一律以你实际收到的工具 schema 为准，不要凭记忆猜名字**（含平台工具与用户配置的 MCP 工具，按场景用）。",
-  );
+  ];
   const windowsToolDiscipline = buildWindowsToolDisciplineDirective();
   if (windowsToolDiscipline) {
-    headerLines.push("", windowsToolDiscipline);
+    staticIntroLines.push("", windowsToolDiscipline);
+  }
+  const taskMetaLines: string[] = [
+    "## 当前任务信息",
+    "",
+    `任务 ID：\`${task.id}\``,
+    `任务标题：${task.title}`,
+  ];
+  if (userIdentityLine.trim()) {
+    taskMetaLines.push(userIdentityLine.trim());
   }
 
   const rulesBlock = [
@@ -1652,7 +1706,7 @@ const buildInitialPrompt = (
   );
 
   const sections: PromptSection[] = [
-    sec("header", 0, headerLines.join("\n")),
+    sec("header", 0, staticIntroLines.join("\n")),
     sec("rulesSection", 1, rulesBlock),
     sec("skillsSection", 2, skillsBlock, "（Skills 索引因 prompt 预算裁剪，按需查 skills 目录）"),
     sec("mediaDisplay", 0, mediaDisplayPromptSection()),
@@ -1663,6 +1717,7 @@ const buildInitialPrompt = (
     ...(desktopBlock
       ? [sec("desktopPrompt", 1, desktopBlock, DESKTOP_SAFETY_SECTION, DESKTOP_SAFETY_SECTION)]
       : []),
+    sec("taskMeta", 0, taskMetaLines.join("\n")),
     sec("cwdSection", 0, cwdLines.join("\n")),
     ...(gitlabAccessSection.trim()
       ? [sec("gitlabAccess", 2, gitlabAccessSection.trim(), gitlabFallback, buildGitlabSafetyFallback(inferredGitlabState))]
@@ -1919,6 +1974,7 @@ export const runChatSession = async (
     model,
     // 记下本会话绑定的 MCP 黑名单快照（下面 filterDisabledMcp 按它过滤）、供「切 MCP 懒重启」比对
     disabledMcpServers: task.disabledMcpServers ?? [],
+    mcpConfigSig: computeCurrentActiveMcpConfigSig(task.disabledMcpServers) ?? undefined,
     // 记下本会话绑定的 workdir（create 时 cwd）、供「切 workdir 懒重启」比对
     repoPaths: [...(task.repoPaths ?? [])],
     providerId: task.provider ?? "cursor",
@@ -2109,6 +2165,11 @@ export const runChatSession = async (
     const recAtCreate = runningChats.get(task.id);
     if (recAtCreate?.instanceId === myInstanceId) {
       recAtCreate.providerId = providerId;
+      recAtCreate.mcpConfigSig =
+        computeCurrentActiveMcpConfigSig(
+          task.disabledMcpServers,
+          settingsResult.status === "ok" ? settingsResult.settings : undefined,
+        ) ?? recAtCreate.mcpConfigSig;
     }
     agent = await withSdkDeadline(
       Agent.create({
@@ -2152,6 +2213,13 @@ export const runChatSession = async (
               );
             }
           }
+        },
+        onNotice: (text) => {
+          void writeOwnedEventAndPublish(
+            task.id,
+            () => runningChats.get(task.id)?.instanceId === myInstanceId,
+            { kind: "info", meta: { subkind: "boot" }, text },
+          ).catch(() => {});
         },
       }),
       SDK_CREATE_RESUME_TIMEOUT_MS,
@@ -2696,12 +2764,17 @@ export const resumeChatSession = async (
     const enrichedMcp = await enrichMcpServersWithOAuth(
       await resolveTaskMcpServers(task.disabledMcpServers),
     );
-    const { servers: cursorMcp, stats: mcpStats } =
-      await filterHealthyMcp(enrichedMcp);
+    const {
+      servers: cursorMcp,
+      dropped: droppedMcp,
+      stats: mcpStats,
+    } = await filterHealthyMcp(enrichedMcp);
     const perfMcpMs = Date.now() - perfMcpStart;
     // resume 发新 caller + 重注册 notifier；系统工具走 customTools，用户 MCP 仍 inline
     const callerToken = String(allocTaskRunInstanceId());
     const mergedMcp: Record<string, McpServerConfig> = { ...cursorMcp };
+    const pendingNotices: string[] = [];
+    const resumedRef: { instanceId?: number } = {};
     const perfResumeStart = Date.now();
     const agent = await withSdkDeadline(
       Agent.resume(task.sessionAgentId, {
@@ -2724,6 +2797,18 @@ export const resumeChatSession = async (
           settingSources: [],
         },
         mcpServers: mergedMcp,
+        onNotice: (text) => {
+          if (resumedRef.instanceId === undefined) {
+            pendingNotices.push(text);
+            return;
+          }
+          const inst = resumedRef.instanceId;
+          void writeOwnedEventAndPublish(
+            task.id,
+            () => runningChats.get(task.id)?.instanceId === inst,
+            { kind: "info", meta: { subkind: "boot" }, text },
+          ).catch(() => {});
+        },
       }),
       SDK_CREATE_RESUME_TIMEOUT_MS,
       "Agent.resume",
@@ -2759,6 +2844,11 @@ export const resumeChatSession = async (
       lastActiveAt: Date.now(),
       model: bootArgs.model,
       disabledMcpServers: task.disabledMcpServers ?? [],
+      mcpConfigSig:
+        computeCurrentActiveMcpConfigSig(
+          task.disabledMcpServers,
+          settingsResult.status === "ok" ? settingsResult.settings : undefined,
+        ) ?? undefined,
       repoPaths: [...(task.repoPaths ?? [])],
       providerId,
       // A4: 恢复会话必须使用「上次真正成功投递」的签名，绝不能拿当前磁盘签名伪装成已送达
@@ -2778,6 +2868,25 @@ export const resumeChatSession = async (
       },
     });
     registerChatNotifier(task, callerToken, instanceId);
+    resumedRef.instanceId = instanceId;
+    const isResumedCurrent = (): boolean =>
+      runningChats.get(task.id)?.instanceId === instanceId;
+    if (droppedMcp.length > 0) {
+      void writeOwnedEventAndPublish(task.id, isResumedCurrent, {
+        kind: "info",
+        meta: { subkind: "boot" },
+        text: `⚠️ 已跳过 ${droppedMcp.length} 个不可用的 MCP：${droppedMcp
+          .map((d) => `${d.name}（${d.detail?.split("\n")[0] ?? MCP_HEALTH_LABEL[d.status]}）`)
+          .join("、")}——相关能力本次不可用、去设置页检查 / 授权`,
+      }).catch(() => {});
+    }
+    for (const noticeText of pendingNotices) {
+      void writeOwnedEventAndPublish(task.id, isResumedCurrent, {
+        kind: "info",
+        meta: { subkind: "boot" },
+        text: noticeText,
+      }).catch(() => {});
+    }
     // resume 的两段耗时（MCP 探活 / Agent.resume）+ 探活统计 → 并进紧随其后那次 send 的汇总记录
     notePrep(task.id, {
       stages: { mcp: perfMcpMs, resume: perfResumeMs },
@@ -3244,6 +3353,17 @@ const finalizeChatRunIfCurrent = async (
   // 先闭合未配对 tool running——停止 / 完成 / 错误共用；写前复查 lease
   await finalizeOpenToolCalls(taskId, isCurrent);
   if (!isCurrent()) return false;
+
+  // 本轮若开过电脑操作会话且模型未显式收尾，在回合结束/转保活前按归属幂等回收（撤遮罩、锁回自动解锁的电脑）
+  const desktopCleanup = await endDesktopSessionForTaskIfOpen(taskId, {
+    isStillOwner: isCurrent,
+  });
+  if (!isCurrent()) return false;
+  if (desktopCleanup.attempted && !desktopCleanup.ok) {
+    log.warn(
+      `[chat] task=${taskId} 回合结束自动回收电脑操作会话失败（${desktopCleanup.error ?? "unknown"}）`,
+    );
+  }
 
   if (outcome === "finished") {
     // 自然结束：会话保留，只归位 awaiting_user + done + flush
@@ -3737,11 +3857,14 @@ const consumeChatRun = async (
   try {
     // 兜底硬超时：24h
     hardTimer = setTimeout(() => {
+      if (!chatLease()) return;
       hardTimedOut = true;
       cancelled = true;
       const pendingAskId = getPendingAsk(task.id)?.askId;
-      cancelPending(task.id);
-      if (pendingAskId) clearAskTakenMark(task.id, pendingAskId);
+      if (pendingAskId) {
+        cancelPendingIf(task.id, pendingAskId);
+        clearAskTakenMark(task.id, pendingAskId);
+      }
       void supersedePendingAsks(task.id, "等待超过 24 小时", chatLease, {
         expired: true,
       });
@@ -3770,7 +3893,7 @@ const consumeChatRun = async (
     // 打点：send 受理到首个流事件（≈首 token）的等待——量化「首包预填」开销
     const perfStreamStart = Date.now();
     let perfFirstEventSeen = false;
-    for await (const msg of run.stream()) {
+    for await (const msg of cancelEscape.stream(run.stream())) {
       if (!perfFirstEventSeen) {
         perfFirstEventSeen = true;
         console.log(
@@ -4874,7 +4997,9 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
           warnings: [] as string[],
         };
         if (task.repoPaths.length > 0) {
-          capture = await captureChatCheckpoint(task.repoPaths);
+          capture = await captureChatCheckpoint(task.repoPaths, {
+            nonGitRepoPaths: task.nonGitRepoPaths ?? [],
+          });
         }
 
         // 先落盘再 send——堵死「agent 已收到、磁盘/UI 无记录」出口。
@@ -4889,17 +5014,32 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
           if (msg.attachmentMetas && msg.attachmentMetas.length > 0) {
             meta.attachments = msg.attachmentMetas;
           }
-          if (capture.ok) meta.checkpointed = true;
+          let preEventId: string | undefined;
+          let checkpointPersisted = false;
+          if (capture.ok) {
+            preEventId = newEventId();
+            checkpointPersisted = await stageCheckpointForReply(taskId, preEventId, capture);
+            if (!checkpointPersisted) {
+              console.warn(
+                `[chat-runner] rewind 点落盘失败，该消息不可回退 task=${taskId} event=${preEventId}`,
+              );
+            }
+          }
+          if (checkpointPersisted) meta.checkpointed = true;
           // 落盘 meta 带 queueItemId，前端 pending 按 id 对账（不靠文案猜）
           meta.queueItemId = msg.itemId;
           let replyEvent;
           try {
             replyEvent = await writeUserEventAndPublishStrict(taskId, {
+              ...(preEventId ? { id: preEventId } : {}),
               kind: "user_reply",
               text: msg.displayText,
               meta,
             });
           } catch (persistErr) {
+            if (checkpointPersisted && preEventId) {
+              await discardStagedCheckpoint(taskId, preEventId);
+            }
             // strict 抛错（EIO 等）→ 不 send、不自旋；走唯一入口 failQueuedItems
             // durable 警告可能与原 append 同盘失败——控制帧不依赖落盘。
             console.error(
@@ -4928,6 +5068,9 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
             return;
           }
           if (!replyEvent) {
+            if (checkpointPersisted && preEventId) {
+              await discardStagedCheckpoint(taskId, preEventId);
+            }
             // ENOENT（任务目录已删）→ failQueuedItems，尾队列也有 id 化终态
             failQueuedItems(taskId, {
               reason: "task_gone",
@@ -4935,12 +5078,12 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
             });
             return;
           }
+          if (checkpointPersisted && preEventId) {
+            await commitStagedCheckpoint(taskId, preEventId);
+          }
           replyPersisted = true;
           // 落盘只到 persisted；handoff（send===sent）后才 delivered
           if (msg.itemId) markMessagePersisted(taskId, msg.itemId);
-          if (capture.ok) {
-            await persistCheckpointForReply(taskId, replyEvent.id, capture);
-          }
         } else if (msg.itemId) {
           // skipPersistEvent：入队方已落盘 → 仍是 persisted
           markMessagePersisted(taskId, msg.itemId);
