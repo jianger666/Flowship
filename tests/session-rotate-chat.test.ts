@@ -93,6 +93,10 @@ vi.mock("@/lib/server/chat-checkpoint", () => ({
     warnings: [],
   })),
   persistCheckpointForReply: vi.fn(async () => undefined),
+  stageCheckpointForReply: vi.fn(async () => true),
+  commitStagedCheckpoint: vi.fn(async () => true),
+  discardStagedCheckpoint: vi.fn(async () => {}),
+  filterCheckpointRepoPaths: (repoPaths: string[]) => repoPaths,
   // 模式 2 起新会话落首条 user_reply：mock 返事件（真跑会读盘、无此任务即 undefined→409）
   persistReplyAndCheckpoint: vi.fn(async () => ({ id: "ev_user" })),
 }));

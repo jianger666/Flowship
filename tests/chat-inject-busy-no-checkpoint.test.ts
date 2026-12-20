@@ -119,6 +119,10 @@ vi.mock("@/lib/server/chat-runner", () => ({
 vi.mock("@/lib/server/chat-checkpoint", () => ({
   captureChatCheckpoint,
   persistCheckpointForReply: vi.fn(async () => undefined),
+  stageCheckpointForReply: vi.fn(async () => true),
+  commitStagedCheckpoint: vi.fn(async () => true),
+  discardStagedCheckpoint: vi.fn(async () => {}),
+  filterCheckpointRepoPaths: (repoPaths: string[]) => repoPaths,
   persistReplyAndCheckpoint: vi.fn(async () => ({ id: "ev_user" })),
 }));
 vi.mock("@/lib/server/chat-queue", () => ({

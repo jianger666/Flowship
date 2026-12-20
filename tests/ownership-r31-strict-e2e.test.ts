@@ -67,6 +67,11 @@ vi.mock("@/lib/server/chat-checkpoint", () => ({
     mockCaptureCheckpoint(...(args as [])),
   persistCheckpointForReply: (...args: unknown[]) =>
     mockPersistCheckpoint(...(args as [])),
+  stageCheckpointForReply: (...args: unknown[]) =>
+    mockPersistCheckpoint(...(args as [])),
+  commitStagedCheckpoint: async () => true,
+  discardStagedCheckpoint: async () => {},
+  filterCheckpointRepoPaths: (repoPaths: string[]) => repoPaths,
 }));
 
 const taskFsCore = await import("@/lib/server/task-fs-core");

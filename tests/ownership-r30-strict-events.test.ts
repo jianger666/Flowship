@@ -55,6 +55,11 @@ vi.mock("@/lib/server/chat-checkpoint", () => ({
     mockCaptureCheckpoint(...(args as [])),
   persistCheckpointForReply: (...args: unknown[]) =>
     mockPersistCheckpoint(...(args as [])),
+  stageCheckpointForReply: (...args: unknown[]) =>
+    mockPersistCheckpoint(...(args as [])),
+  commitStagedCheckpoint: async () => true,
+  discardStagedCheckpoint: async () => {},
+  filterCheckpointRepoPaths: (repoPaths: string[]) => repoPaths,
 }));
 
 vi.mock("@/lib/server/update-pending", () => ({
