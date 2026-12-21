@@ -63,6 +63,8 @@ describe("audit-v1.11.5 Batch 5 regressions", () => {
     const headerSrc = await readSrc("src/components/app-header.tsx");
     expect(headerSrc).toContain("sm:absolute sm:left-1/2");
     expect(headerSrc).toContain("mx-auto shrink-0");
+    // Windows 右上角窗口控制按钮预留间距不得被 sm:pr-* 覆盖
+    expect(headerSrc).toMatch(/isWin\s*\?\s*"pr-3[468]"\s*:\s*"pr-2 sm:pr-4"/);
   });
 
   it("#20 use-overlay-cover reconciles coveredNow vs want with bounded backoff retries and cleanup", async () => {

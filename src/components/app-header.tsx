@@ -221,11 +221,11 @@ export const AppHeader = ({
         <ModeSwitch mode={isNeutralPage ? null : mode} />
       </div>
 
-      {/* 右：功能键（win 让出右上角窗口控制按钮位）；主题 / 设置统一纯图标 ghost、规格对齐 */}
+      {/* 右：功能键（win 让出右上角窗口控制按钮位；不能让 sm:pr-4 覆盖 win 右间距）；主题 / 设置统一纯图标 ghost、规格对齐 */}
       <div
         className={cn(
-          "flex shrink-0 items-center gap-0.5 pr-2 *:[-webkit-app-region:no-drag] sm:ml-auto sm:gap-1 sm:pr-4",
-          isWin && "pr-34",
+          "flex shrink-0 items-center gap-0.5 *:[-webkit-app-region:no-drag] sm:ml-auto sm:gap-1",
+          isWin ? "pr-36" : "pr-2 sm:pr-4",
         )}
       >
         {/* 桌面端有新版本就绪时亮起（壳注入版本号后显示） */}
