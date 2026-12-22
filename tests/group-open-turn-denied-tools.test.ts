@@ -39,7 +39,6 @@ const { setOneShotCallerToken } = await import("@/lib/server/chat-pending");
 const { flowShipTools, groupOpenTurnToolDenied, invokeFlowshipTool } = await import("@/lib/server/flowship-tools");
 const { getBrowserTools } = await import("@/lib/server/browser/tools");
 const { __resetBrowserSettingsForTest } = await import("@/lib/server/browser/settings");
-const { DESKTOP_NON_OWNER_DENIED } = await import("@/lib/server/desktop/tools");
 const { installFakeBrowser } = await import("./helpers/browser-bridge-fake");
 const { ADVANCE_NEXT_TOOL_NAME } = await import("@/lib/server/one-shot-tools");
 const { readSchedules } = await import("@/lib/server/schedule-store");
@@ -108,9 +107,6 @@ describe("咽喉：同权轮（scope=desktop）里这几个恒拒", () => {
 
     // ②③ 同权轮（scope=desktop）
     beginOpen();
-    const desktop = await invokeFlowshipTool(fakeTool("desktop_screenshot"), {}, "tok", { taskId: TASK });
-    expect(textOf(desktop)).toBe(DESKTOP_NON_OWNER_DENIED);
-    expect(desktop.isError).toBe(true);
     const open = await invokeFlowshipTool(fakeTool(OWNER_NOTE_TOOL_NAME), { task_id: TASK }, "tok", { taskId: TASK });
     expect(textOf(open)).toMatch(/^\[DENIED\]/);
     expect(open.isError).toBe(true);
@@ -575,7 +571,6 @@ describe("拒绝文案：只陈述「这一次调用被拒」，不承诺「绝�
   // 这些闸只管 Flowship 自己的工具这一个入口；agent 自带的 shell 不经这里——话术里不能写成绝对保证（评审 b）
   const ABSOLUTE = [/不能让 AI 查看或操作/, /更不能让它解锁/, /绝对/, /永远/, /一律不会/, /保证/];
   const samples: Array<[string, string]> = [
-    ["desktop_*", DESKTOP_NON_OWNER_DENIED],
     ...(
       [
         [OWNER_NOTE_TOOL_NAME, {}],
@@ -599,12 +594,5 @@ describe("拒绝文案：只陈述「这一次调用被拒」，不承诺「绝�
     expect(t).toMatch(/^\[DENIED\] 本轮由群里的非任务所有者触发，系统(已拒绝|禁止)调用/);
     expect(t).toContain("任务所有者本人");
     for (const re of ABSOLUTE) expect(t, String(re)).not.toMatch(re);
-  });
-
-  it("电脑操作：叮嘱别改用命令行（screencapture / osascript / 模拟按键）去做同样的事——这是软约束，文案里不假装它是硬闸", () => {
-    expect(DESKTOP_NON_OWNER_DENIED).toContain("不要改用命令行");
-    expect(DESKTOP_NON_OWNER_DENIED).toContain("screencapture");
-    expect(DESKTOP_NON_OWNER_DENIED).toContain("osascript");
-    expect(DESKTOP_NON_OWNER_DENIED).toContain("不要重试");
   });
 });

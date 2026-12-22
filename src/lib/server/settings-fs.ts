@@ -108,8 +108,6 @@ const KNOWN_SETTINGS_KEYS = [
   "browserMaxTabs",
   "browserTabSaver",
   "browserTabSaverKeepAlive",
-  "computerUse",
-  "computerUseLockedAccess",
 ] as const satisfies readonly (keyof FeAiFlowSettings)[];
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>

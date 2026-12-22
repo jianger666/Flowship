@@ -33,7 +33,6 @@ const {
   setChatAwaitingNotifier,
   setOneShotCallerToken,
 } = await import("@/lib/server/chat-pending");
-const { DESKTOP_NON_OWNER_DENIED, DESKTOP_TOOL_NAMES } = await import("@/lib/server/desktop/tools");
 const guard = await import("@/lib/server/non-owner-turn-guard");
 
 const TASK = "t_stale_gate";
@@ -66,9 +65,6 @@ afterEach(() => {
 
 /** 标记会拒、闸要圈进来的调用（名字 + 入参）：每一类都要有 */
 const RESTRICTED: Array<[string, Record<string, unknown>]> = [
-  ["desktop_screenshot", {}],
-  ["desktop_click", { x: 1, y: 2 }],
-  ["desktop_some_future_op", {}], // 按前缀、失败即关闭：以后新增的 desktop_* 默认也圈
   ["set_owner_note", { content: "x" }],
   ["schedule", { action: "create" }],
   ["advance_next", {}],
@@ -86,7 +82,6 @@ const RESTRICTED: Array<[string, Record<string, unknown>]> = [
 
 /** 同权轮本来就放行的、不在闸管辖内的调用 */
 const NOT_RESTRICTED: Array<[string, Record<string, unknown>]> = [
-  ["desktop_end_session", {}], // 收尾：只会把电脑锁回去
   ["browser_navigate", { url: "https://example.com" }],
   ["browser_click", { ref: "e1" }],
   ["browser_snapshot", {}],
@@ -106,21 +101,15 @@ const NOT_RESTRICTED: Array<[string, Record<string, unknown>]> = [
 ];
 
 describe("isStaleSessionRestrictedCall：圈哪些调用", () => {
-  it("标记会拒的都圈进来（每一类、含未来的 desktop_*）", () => {
+  it("标记会拒的都圈进来（每一类）", () => {
     for (const [name, args] of RESTRICTED) expect(isStaleSessionRestrictedCall(name, args), `${name} ${JSON.stringify(args)}`).toBe(true);
-    for (const n of DESKTOP_TOOL_NAMES) {
-      expect(isStaleSessionRestrictedCall(n, {}), n).toBe(n !== "desktop_end_session");
-    }
   });
 
-  it("同权轮本来就放行的不圈（收尾 desktop_end_session、普通浏览器操作、schedule 的 list / cancel、wait / 交卷 / 提问 / 子代理）", () => {
+  it("同权轮本来就放行的不圈（普通浏览器操作、schedule 的 list / cancel、wait / 交卷 / 提问 / 子代理）", () => {
     for (const [name, args] of NOT_RESTRICTED) expect(isStaleSessionRestrictedCall(name, args), `${name} ${JSON.stringify(args)}`).toBe(false);
   });
 
-  it("收尾只认精确名字（名字稍有出入的 desktop_* 照圈）；工具名来自模型，原型上的名字不命中", () => {
-    for (const n of ["desktop_end_session_now", "desktop_end", "desktop_end_session2", "desktop_end_session "]) {
-      expect(isStaleSessionRestrictedCall(n, {}), n).toBe(true);
-    }
+  it("工具名来自模型，原型上的名字不命中", () => {
     for (const n of ["valueOf", "constructor", "__proto__", "toString", "hasOwnProperty", ""]) {
       expect(isStaleSessionRestrictedCall(n, {}), n).toBe(false);
     }
@@ -154,18 +143,18 @@ describe("invokeFlowshipTool 咽喉：调用方 token 必须是该任务当前�
   });
 
   it("已停止（invalidateCallerToken）/ 会话已关（token 被摘）/ 从没登记：都拒", async () => {
-    const t = mkTool("desktop_click");
+    const t = mkTool("browser_evaluate");
     // 从没登记
-    expect(textOf(await call(t.tool, {}, "A"))).toBe(CALLER_MISMATCH_ERROR);
+    expect(textOf(await call(t.tool, { expression: "1" }, "A"))).toBe(CALLER_MISMATCH_ERROR);
     // 登记过、被 stop 摘了
     setOneShotCallerToken(TASK, "A");
-    expect(textOf(await call(t.tool, {}, "A"))).toBe("HANDLED:desktop_click");
+    expect(textOf(await call(t.tool, { expression: "1" }, "A"))).toBe("HANDLED:browser_evaluate");
     invalidateCallerToken(TASK);
-    expect(textOf(await call(t.tool, {}, "A"))).toBe(CALLER_MISMATCH_ERROR);
+    expect(textOf(await call(t.tool, { expression: "1" }, "A"))).toBe(CALLER_MISMATCH_ERROR);
     // 一次性 agent 收尾摘自己的 token
     setOneShotCallerToken(TASK, "A");
     expect(clearOneShotCallerTokenIf(TASK, "A")).toBe(true);
-    expect(textOf(await call(t.tool, {}, "A"))).toBe(CALLER_MISMATCH_ERROR);
+    expect(textOf(await call(t.tool, { expression: "1" }, "A"))).toBe(CALLER_MISMATCH_ERROR);
     expect(t.handler).toHaveBeenCalledTimes(1);
   });
 
@@ -201,7 +190,7 @@ describe("invokeFlowshipTool 咽喉：调用方 token 必须是该任务当前�
       expect(JSON.parse(textOf(r)), name).toEqual({ ok: false, error: CALLER_MISMATCH_ERROR });
     }
     // 其余被圈的（没有「handler 自己的契约」可对）：纯文本、不是 JSON
-    for (const name of ["desktop_click", "browser_evaluate", "create_custom_action"]) {
+    for (const name of ["browser_evaluate", "create_custom_action"]) {
       const t = mkTool(name);
       const text = textOf(await call(t.tool, name === "browser_evaluate" ? { expression: "1" } : { label: "x", skill: "y" }, "A"));
       expect(text, name).toBe(CALLER_MISMATCH_ERROR);
@@ -243,28 +232,25 @@ describe("invokeFlowshipTool 咽喉：调用方 token 必须是该任务当前�
     setOneShotCallerToken(TASK, "A");
     setOneShotCallerToken(OTHER, "X");
     // 拿别的任务的 token 调本任务：拒
-    const a = mkTool("desktop_click");
-    expect(textOf(await call(a.tool, {}, "X", TASK))).toBe(CALLER_MISMATCH_ERROR);
+    const a = mkTool("browser_storage");
+    expect(textOf(await call(a.tool, { action: "cookies_list" }, "X", TASK))).toBe(CALLER_MISMATCH_ERROR);
     // 入参里 task_id 填成别的任务：核对的仍是 ctx.taskId（本任务）
     const b = mkTool("browser_evaluate");
     expect(textOf(await call(b.tool, { task_id: OTHER, expression: "1" }, "X", TASK))).toBe(CALLER_MISMATCH_ERROR);
-    // 没有 ctx.taskId：闸不判（桌面工具本身没 taskId 会在 run() 里报错），交给 handler
-    const c = mkTool("desktop_click");
-    expect(textOf(await call(c.tool, {}, "whatever", null))).toBe("HANDLED:desktop_click");
+    // 没有 ctx.taskId：闸不判，交给 handler
+    const c = mkTool("browser_evaluate");
+    expect(textOf(await call(c.tool, { expression: "1" }, "whatever", null))).toBe("HANDLED:browser_evaluate");
   });
 
-  it("标记还在时仍走原来的拒绝文案（闸在标记闸之后）：同权轮的 desktop_* 回 DESKTOP_NON_OWNER_DENIED，不是 mismatch；「只答疑」轮回通用拒绝", async () => {
+  it("标记还在时仍走原来的拒绝文案（闸在标记闸之后）：同权轮的受限工具回 [DENIED]，不是 mismatch；「只答疑」轮回通用拒绝", async () => {
     // 过期会话 + 标记在：标记闸先拒
     guard.beginNonOwnerTurn(TASK, Date.now(), "desktop");
-    const d = mkTool("desktop_click");
-    expect(textOf(await call(d.tool, {}, "stale"))).toBe(DESKTOP_NON_OWNER_DENIED);
     const e = mkTool("browser_storage");
     expect(textOf(await call(e.tool, { action: "cookies_list" }, "stale"))).toMatch(/^\[DENIED\] 本轮由群里的非任务所有者触发，系统禁止调用 browser_storage/);
     guard.beginNonOwnerTurn(TASK); // 覆盖成 scope=all
-    const f = mkTool("desktop_click");
-    expect(textOf(await call(f.tool, {}, "stale"))).toMatch(/^\[DENIED\]/);
-    expect(textOf(await call(f.tool, {}, "stale"))).not.toBe(CALLER_MISMATCH_ERROR);
-    expect(d.handler).not.toHaveBeenCalled();
+    const f = mkTool("browser_evaluate");
+    expect(textOf(await call(f.tool, { expression: "1" }, "stale"))).toMatch(/^\[DENIED\]/);
+    expect(textOf(await call(f.tool, { expression: "1" }, "stale"))).not.toBe(CALLER_MISMATCH_ERROR);
     expect(e.handler).not.toHaveBeenCalled();
     expect(f.handler).not.toHaveBeenCalled();
   });
@@ -303,14 +289,14 @@ describe("故事：标记没了之后，被放弃的旧 run 仍被拒（T2 / C3 
     expect(guard.isGroupNonOwnerTurnActive(TASK), "前置：标记确实没了").toBe(false);
     expect(getExpectedCallerToken(TASK), "摘表后旧 token 不在了").toBeNull();
 
-    const stale = mkTool("desktop_screenshot");
-    expect(textOf(await call(stale.tool, {}, "A")), "摘表之后、新会话起来之前，旧 run 的电脑操作").toBe(CALLER_MISMATCH_ERROR);
+    const stale = mkTool("browser_evaluate");
+    expect(textOf(await call(stale.tool, { expression: "1" }, "A")), "摘表之后、新会话起来之前，旧 run 的受限工具").toBe(CALLER_MISMATCH_ERROR);
     // 新会话起来（registerChatNotifier 装新 token）
     setChatAwaitingNotifier(TASK, async () => "accepted" as const, "B");
-    const stale2 = mkTool("desktop_screenshot");
-    expect(textOf(await call(stale2.tool, {}, "A")), "新会话起来之后旧 run 仍被拒").toBe(CALLER_MISMATCH_ERROR);
-    const fresh = mkTool("desktop_screenshot");
-    expect(textOf(await call(fresh.tool, {}, "B"))).toBe("HANDLED:desktop_screenshot");
+    const stale2 = mkTool("browser_evaluate");
+    expect(textOf(await call(stale2.tool, { expression: "1" }, "A")), "新会话起来之后旧 run 仍被拒").toBe(CALLER_MISMATCH_ERROR);
+    const fresh = mkTool("browser_evaluate");
+    expect(textOf(await call(fresh.tool, { expression: "1" }, "B"))).toBe("HANDLED:browser_evaluate");
     expect(stale.handler).not.toHaveBeenCalled();
     expect(stale2.handler).not.toHaveBeenCalled();
   });
@@ -323,18 +309,15 @@ describe("故事：标记没了之后，被放弃的旧 run 仍被拒（T2 / C3 
     expect(guard.isNonOwnerTurnActive(TASK), "前置：覆盖后不再是系统工具整体硬拒（这就是 T4 说的降级）").toBe(false);
     expect(guard.isGroupNonOwnerTurnActive(TASK)).toBe(true);
 
-    // 旧 run：标记现在是 desktop 范围，desktop_* 被标记闸拒（文案是标记那条）；恒拒清单同理；其余被 token 拒
-    const shot = mkTool("desktop_screenshot");
-    expect(textOf(await call(shot.tool, {}, "A"))).toBe(DESKTOP_NON_OWNER_DENIED);
+    // 旧 run：标记现在是 desktop 范围，恒拒清单被标记闸拒；其余被 token 拒
     const ev = mkTool("browser_evaluate");
     expect(textOf(await call(ev.tool, { expression: "1" }, "A"))).toMatch(/^\[DENIED\]/);
-    expect(shot.handler).not.toHaveBeenCalled();
     expect(ev.handler).not.toHaveBeenCalled();
 
     // 标记随后被清（后继收尾 / 属主新启动）：旧 run 失去标记，但 token 仍对不上
     guard.clearNonOwnerTurn(TASK);
-    const shot2 = mkTool("desktop_screenshot");
-    expect(textOf(await call(shot2.tool, {}, "A"))).toBe(CALLER_MISMATCH_ERROR);
+    const ev2 = mkTool("browser_evaluate");
+    expect(textOf(await call(ev2.tool, { expression: "1" }, "A"))).toBe(CALLER_MISMATCH_ERROR);
     const sw = mkTool("submit_work");
     expect(textOf(await call(sw.tool, {}, "B"))).toBe("HANDLED:submit_work");
   });
@@ -347,15 +330,13 @@ describe("源码结构（接线）", () => {
   it("咽喉里：过期会话闸在两道标记闸之后、handler 之前，且核对的是 ctx.taskId + callerToken", () => {
     const markerGate1 = body.indexOf("NON_OWNER_TURN_ALLOWED_TOOLS.includes(tool.name)");
     const markerGate2 = body.indexOf("isGroupNonOwnerTurnActive(ctx?.taskId)");
-    const desktopGate = body.indexOf("desktopDeniedInNonOwnerTurn(tool.name, ctx?.taskId)");
     const staleGate = body.indexOf("isStaleSessionRestrictedCall(tool.name, args)");
     const handlerCall = body.indexOf("return tool.handler(args, callerToken, ctx)");
     expect(markerGate1).toBeGreaterThan(-1);
     expect(markerGate2).toBeGreaterThan(-1);
-    expect(desktopGate).toBeGreaterThan(-1);
     expect(staleGate, "没找到过期会话闸").toBeGreaterThan(-1);
     expect(handlerCall).toBeGreaterThan(-1);
-    expect(staleGate, "闸要在标记闸之后（标记还在时走原来的拒绝文案）").toBeGreaterThan(Math.max(markerGate1, markerGate2, desktopGate));
+    expect(staleGate, "闸要在标记闸之后（标记还在时走原来的拒绝文案）").toBeGreaterThan(Math.max(markerGate1, markerGate2));
     expect(staleGate, "闸要在 handler 之前").toBeLessThan(handlerCall);
     const gate = body.slice(body.lastIndexOf("if (", staleGate), handlerCall);
     expect(gate).toMatch(/ctx\?\.taskId/);

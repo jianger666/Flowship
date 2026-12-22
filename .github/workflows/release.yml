@@ -190,7 +190,7 @@ jobs:
         shell: bash
         working-directory: dist/app-server
 
-      # 壳的 runtime 依赖（electron-updater + koffi）、装进 electron-app/node_modules 进 asar。
+      # 壳的 runtime 依赖（electron-updater）、装进 electron-app/node_modules 进 asar。
       - run: pnpm install --frozen-lockfile
         working-directory: electron-app
 

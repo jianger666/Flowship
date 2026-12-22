@@ -469,12 +469,11 @@ describe("动态工具加载（pi load_tool_group + 安全边界）", () => {
     "browser_navigate",
     "browser_snapshot",
     "browser_sources",
-    "desktop_screenshot",
   ];
 
   it("默认仅保留 core；browser_advanced 自动连带 browser；意图预激活精确", () => {
     const avail = collectAvailableDynamicGroups(all);
-    expect([...avail].sort()).toEqual(["browser", "browser_advanced", "desktop"]);
+    expect([...avail].sort()).toEqual(["browser", "browser_advanced"]);
     expect(resolveActiveToolNames(all, new Set())).toEqual([
       "read",
       "shell",
@@ -487,7 +486,6 @@ describe("动态工具加载（pi load_tool_group + 安全边界）", () => {
     ]);
     expect(detectPreActivatedGroups("帮我改一下按钮颜色", avail)).toEqual([]);
     expect(detectPreActivatedGroups("用内置浏览器打开网页看效果", avail)).toEqual(["browser"]);
-    expect(detectPreActivatedGroups("帮我用 desktop_screenshot 截屏", avail)).toEqual(["desktop"]);
   });
 
   it("调用 load_tool_group 激活对应组并返回安全边界；非属主轮硬拒", async () => {
@@ -509,7 +507,7 @@ describe("动态工具加载（pi load_tool_group + 安全边界）", () => {
     expect(activated.sort()).toEqual(["browser", "browser_advanced"]);
 
     beginNonOwnerTurn("t_dyn", Date.now(), "all");
-    await expect(def.execute("c2", { groups: ["desktop"] })).rejects.toThrow();
+    await expect(def.execute("c2", { groups: ["browser"] })).rejects.toThrow();
     clearNonOwnerTurn("t_dyn");
   });
   it("P2-5: resume 从历史消息恢复已用工具组，且仅对未激活组输出延迟加载提示", () => {
@@ -520,19 +518,14 @@ describe("动态工具加载（pi load_tool_group + 安全边界）", () => {
           role: "assistant",
           content: [{ type: "toolCall", name: "browser_sources" }],
         },
-        {
-          role: "assistant",
-          content: [{ type: "toolCall", name: "desktop_screenshot" }],
-        },
       ],
       avail,
     );
-    expect([...used].sort()).toEqual(["browser", "browser_advanced", "desktop"]);
+    expect([...used].sort()).toEqual(["browser", "browser_advanced"]);
     expect(formatDynamicToolLoadingHint(avail, used)).toBe("");
     const hint = formatDynamicToolLoadingHint(avail, new Set(["browser"]));
     expect(hint).toContain(LOAD_TOOL_GROUP_TOOL_NAME);
     expect(hint).toContain("browser_advanced");
-    expect(hint).toContain("desktop");
   });
 });
 

@@ -62,17 +62,9 @@ describe("握手与 config", () => {
     proc.emit("message", { v: 1, kind: "config", evaluateEnabled: false });
     expect(onConfig).toHaveBeenLastCalledWith({ evaluateEnabled: false });
   });
-
-  it("电脑操作的两个总开关（desktopEnabled / desktopLockedAccess）同样只认 boolean", async () => {
-    const { proc, onConfig } = setup(async () => ({}));
-    proc.emit("message", { v: 1, kind: "config", desktopEnabled: true, desktopLockedAccess: false });
-    expect(onConfig).toHaveBeenLastCalledWith({ desktopEnabled: true, desktopLockedAccess: false });
-    proc.emit("message", { v: 1, kind: "config", desktopEnabled: "true", desktopLockedAccess: 1 });
-    expect(onConfig).toHaveBeenLastCalledWith({});
-  });
 });
 
-describe("扩展能力与关闭回调（电脑操作 desktop.v1）", () => {
+describe("扩展能力与关闭回调（extraCapabilities）", () => {
   const makeExt = (extra: { capabilities?: string[]; onClose?: () => void }) => {
     const proc = new FakeProc();
     const logs: string[] = [];
@@ -87,9 +79,9 @@ describe("扩展能力与关闭回调（电脑操作 desktop.v1）", () => {
   };
 
   it("hello-ack 的 capabilities = browser.v1 + 传入的扩展能力，重复项合并", () => {
-    const { proc } = makeExt({ capabilities: ["desktop.v1", "browser.v1", "desktop.v1"] });
+    const { proc } = makeExt({ capabilities: ["extra.v1", "browser.v1", "extra.v1"] });
     proc.emit("message", { v: 1, kind: "hello" });
-    expect(proc.sent).toEqual([{ v: 1, kind: "hello-ack", platform: "test-os", capabilities: ["browser.v1", "desktop.v1"] }]);
+    expect(proc.sent).toEqual([{ v: 1, kind: "hello-ack", platform: "test-os", capabilities: ["browser.v1", "extra.v1"] }]);
   });
 
   it.each(["exit", "disconnect"])("proc %s：onClose 恰好调用一次（重复关闭不重复触发）", (ev) => {

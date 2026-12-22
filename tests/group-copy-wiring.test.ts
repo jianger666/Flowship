@@ -164,7 +164,7 @@ describe("设置页文案 ↔ 实现", () => {
       expect(map, name).toContain(`${name},`);
     }
     // 电脑操作：不在这张表里，咽喉里有专用闸（同权轮也拒 desktop_*）
-    expect(tools).toMatch(/isDesktopToolName\(tool\.name\) && desktopDeniedInNonOwnerTurn\(tool\.name, ctx\?\.taskId\)/);
+    expect(tools).toMatch(/desktopDeniedInNonOwnerTurn\(tool\.name\)/);
   });
 
   it("S-1 折叠区里的提示词预览与新文案不矛盾：预览仍是发给 AI 的原文（没改它），UI 另加一句说明它点名的「交卷 / 提 MR」只是口头约束", () => {

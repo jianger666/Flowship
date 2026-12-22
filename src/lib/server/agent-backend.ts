@@ -41,9 +41,8 @@ import {
   type SubagentLink,
 } from "./cursor-subagent";
 import type { CustomAgentInput } from "./custom-agent-backend";
-import { isBrowserBridgeAvailable, isDesktopBridgeAvailable } from "./browser/bridge";
+import { isBrowserBridgeAvailable } from "./browser/bridge";
 import { getBrowserSettingsSync } from "./browser/settings";
-import { isComputerUseEnabledSync } from "./desktop/tools";
 import { buildSdkCustomTools, withFlowshipSdkCustomTools } from "./flowship-tools";
 import { withCursorJsonlStore } from "./sdk-agent-store";
 import { interruptWaits } from "./session-wait";
@@ -218,15 +217,13 @@ const cursorToolCapabilitySignature = (): string => {
   }
   return [
     isBrowserBridgeAvailable() ? "1" : "0",
-    isDesktopBridgeAvailable() ? "1" : "0",
-    isComputerUseEnabledSync() ? "1" : "0",
     adv ? "1" : "0",
   ].join(":");
 };
 
 /**
  * Cursor SDK 1.0.37 支持通过 SendOptions.local.customTools 逐轮替换工具表。
- * 当用户在设置中切换 computerUse / browserAdvancedTools 或桥接状态变化时，
+ * 当用户在设置中切换 browserAdvancedTools 或桥接状态变化时，
  * 下一轮 send 自动刷新工具集合，无需重建会话。
  */
 export const __wrapAgentWithLiveToolsForTest = <A extends object>(

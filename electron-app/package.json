@@ -7,8 +7,7 @@
   "main": "main.js",
   "type": "module",
   "dependencies": {
-    "electron-updater": "^6.3.9",
-    "koffi": "3.3.8"
+    "electron-updater": "^6.3.9"
   },
   "pnpm": {
     "supportedArchitectures": {

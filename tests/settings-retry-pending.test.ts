@@ -52,8 +52,8 @@ describe("describeRetryPending：浮顶栏文案", () => {
   });
 
   it("超过 3 项折成「等 N 项」；未知字段退回原始 key（不抛）", () => {
-    const four = describeRetryPending(new Set(["computerUse", "browserEvaluateEnabled", "browserStorageAccess", "browserPagePermissions"]))!;
-    expect(four.headline).toBe("「电脑操作」「允许 AI 执行页面脚本」「允许 AI 读写登录态」 等 4 项还没存进去，正在自动重试");
+    const four = describeRetryPending(new Set(["feishuChatBridge", "browserEvaluateEnabled", "browserStorageAccess", "browserPagePermissions"]))!;
+    expect(four.headline).toBe("「飞书消息桥接」「允许 AI 执行页面脚本」「允许 AI 读写登录态」 等 4 项还没存进去，正在自动重试");
     expect(describeRetryPending(new Set(["someFutureField"]))!.headline).toBe("「someFutureField」还没存进去，正在自动重试");
   });
 

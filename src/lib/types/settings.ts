@@ -600,18 +600,6 @@ export interface FeAiFlowSettings {
   /** 内置浏览器：「始终保持活动」的站点（主机名 / host:port，含子域，如 `mail.example.com`、`localhost:3000`）——命中的标签永不回收。缺省空 */
   browserTabSaverKeepAlive?: string[];
   /**
-   * 电脑操作总开关：让 AI 通过 Flowship 操作这台电脑上的任何应用（截图 / 点击 / 键入…）。
-   * **默认关；只认显式 true**。关 = AI 的电脑操作一律被拒（ACCESS_DISABLED，契约见 electron-app/desktop/types.mjs）。
-   * 设置页「电脑操作」卡；仅桌面端有意义。
-   */
-  computerUse?: boolean;
-  /**
-   * 电脑操作 · 「锁屏时也能用」：电脑锁屏时 AI 自动解锁 → 盖住屏幕干活 → 做完重新锁屏。**默认关；只认显式 true**。
-   * 这里只是开关。**开机密码绝不进 settings**（settings 是明文 JSON、会经 /api/settings/full 回传前端缓存）：
-   * 只能经 `window.__computerUse.setCredential` 写进本机系统钥匙串（见 `computer-use-bridge.ts`）。
-   */
-  computerUseLockedAccess?: boolean;
-  /**
    * 公司环境配置（服务器 / PG / 日志 / XXL / Nacos / ELK / SLS / HTTP API）。
    * 排查类 action 用；运行时同步到 `<dataRoot>/company-env.json` 供 skill 读。
    */

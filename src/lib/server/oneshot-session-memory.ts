@@ -46,7 +46,6 @@ export interface OneShotMemory {
   contextDocsSig?: string;
   /** 上一轮送达时已注入哪些能力安全边界 */
   hasBrowser?: boolean;
-  hasDesktop?: boolean;
   /** 已经接力了几轮（首轮 = 1） */
   turns: number;
   savedAt: number;

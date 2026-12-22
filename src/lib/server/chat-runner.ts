@@ -29,7 +29,6 @@
 import { createLogger } from "./logger";
 import { RECONNECT_BACKOFF_MS, RECONNECT_MAX, sleepWithCancel } from "./runner-shared";
 import { Agent } from "./agent-backend";
-import { endDesktopSessionForTaskIfOpen } from "./desktop/tools";
 import { CHAT_SYSTEM_TOOL_NAMES } from "./chat-system-tools";
 import {
   getSubagentDisplayLookup,
@@ -119,7 +118,6 @@ import {
 } from "./media-display-prompt";
 import {
   BROWSER_SAFETY_SECTION,
-  DESKTOP_SAFETY_SECTION,
   buildCompanyEnvSafetyFallback,
   buildGitlabSafetyFallback,
   inferGitlabAccessStateFromSection,
@@ -130,7 +128,6 @@ import {
 } from "./prompts/context-blocks";
 import { signedContextDocs } from "@/lib/context-docs-signature";
 import { browserPromptSection } from "./browser/prompt";
-import { desktopPromptSection } from "./desktop/prompt";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
@@ -1605,7 +1602,6 @@ const buildInitialPrompt = (
   ].join("\n");
 
   const browserBlock = browserPromptSection();
-  const desktopBlock = desktopPromptSection();
 
   const cwdLines: string[] = [
     `## 任务 cwd（agent shell / read 默认基准目录）：${formatRepoSectionForPrompt(task.repoPaths, {
@@ -1713,9 +1709,6 @@ const buildInitialPrompt = (
     // A6: 浏览器 / 电脑操作安全边界升为 L1（可压缩至精简安全版，永不整段删除）
     ...(browserBlock
       ? [sec("browserPrompt", 1, browserBlock, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
-      : []),
-    ...(desktopBlock
-      ? [sec("desktopPrompt", 1, desktopBlock, DESKTOP_SAFETY_SECTION, DESKTOP_SAFETY_SECTION)]
       : []),
     sec("taskMeta", 0, taskMetaLines.join("\n")),
     sec("cwdSection", 0, cwdLines.join("\n")),
@@ -3354,16 +3347,6 @@ const finalizeChatRunIfCurrent = async (
   await finalizeOpenToolCalls(taskId, isCurrent);
   if (!isCurrent()) return false;
 
-  // 本轮若开过电脑操作会话且模型未显式收尾，在回合结束/转保活前按归属幂等回收（撤遮罩、锁回自动解锁的电脑）
-  const desktopCleanup = await endDesktopSessionForTaskIfOpen(taskId, {
-    isStillOwner: isCurrent,
-  });
-  if (!isCurrent()) return false;
-  if (desktopCleanup.attempted && !desktopCleanup.ok) {
-    log.warn(
-      `[chat] task=${taskId} 回合结束自动回收电脑操作会话失败（${desktopCleanup.error ?? "unknown"}）`,
-    );
-  }
 
   if (outcome === "finished") {
     // 自然结束：会话保留，只归位 awaiting_user + done + flush

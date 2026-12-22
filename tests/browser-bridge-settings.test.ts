@@ -69,9 +69,6 @@ describe("默认值与解析", () => {
       // 闲置标签回收：内存优化、不是权限；出厂开「平衡」档，保活站点清单为空
       tabSaver: "balanced",
       tabSaverKeepAlive: [],
-      // 电脑操作（desktop.v1）：两个都是放开型，默认关（不在「浏览器全开」之列）
-      desktopEnabled: false,
-      desktopLockedAccess: false,
     });
     expect(parseBrowserSettings(undefined)).toEqual(BROWSER_SETTINGS_DEFAULTS);
     expect(parseBrowserSettings({})).toEqual(BROWSER_SETTINGS_DEFAULTS);
@@ -174,13 +171,6 @@ describe("默认值与解析", () => {
       expect(server, `${key} 的 server 解析`).toContain(`${field}: ${serverRaw} !== false`);
       expect(server, `${key} 的 server 解析不能是 === true`).not.toMatch(new RegExp(`^\\s*${field}:[^\\n]*===\\s*true`, "m"));
     }
-    // 电脑操作两项仍是放开型（只认显式 true），不在「全开」之列：别被顺手翻掉
-    expect(server).toContain("desktopEnabled: raw?.[DESKTOP_ENABLED_SETTING_KEY] === true");
-    expect(server).toContain("desktopLockedAccess: raw?.[DESKTOP_LOCKED_ACCESS_SETTING_KEY] === true");
-    expect(store).toContain("computerUse: parsed.computerUse === true");
-    expect(store).toContain("computerUseLockedAccess: parsed.computerUseLockedAccess === true");
-    expect(hook).toMatch(/computerUse:\s*"boolFalse"/);
-    expect(hook).toMatch(/computerUseLockedAccess:\s*"boolFalse"/);
   });
 
   it("前端 normalizeSettings / DEFAULT_SETTINGS 口径一致，且脏检测用 boolTrue", () => {
@@ -205,8 +195,6 @@ describe("默认值与解析", () => {
       maxTabs: 20,
       tabSaver: "balanced",
       tabSaverKeepAlive: [],
-      desktopEnabled: false,
-      desktopLockedAccess: false,
     });
     expect(toBrowserConfig({ ...BROWSER_SETTINGS_DEFAULTS, evaluateEnabled: false })).toEqual({
       evaluateEnabled: false,
@@ -218,34 +206,7 @@ describe("默认值与解析", () => {
       maxTabs: 20,
       tabSaver: "balanced",
       tabSaverKeepAlive: [],
-      desktopEnabled: false,
-      desktopLockedAccess: false,
     });
-  });
-
-  it("电脑操作两个开关（computerUse / computerUseLockedAccess）：放开型，只认显式 true；脏值一律关", () => {
-    for (const bad of ["true", 1, "yes", null, {}, [true], undefined]) {
-      const p = parseBrowserSettings({ computerUse: bad, computerUseLockedAccess: bad });
-      expect(p.desktopEnabled).toBe(false);
-      expect(p.desktopLockedAccess).toBe(false);
-    }
-    // 两个开关互相独立：只开「锁屏可用」不等于总开关开（总开关由主进程 manager 兜底，这里只负责如实解析）
-    expect(parseBrowserSettings({ computerUse: true })).toMatchObject({ desktopEnabled: true, desktopLockedAccess: false });
-    expect(parseBrowserSettings({ computerUseLockedAccess: true })).toMatchObject({ desktopEnabled: false, desktopLockedAccess: true });
-    expect(parseBrowserSettings({ computerUse: true, computerUseLockedAccess: true })).toMatchObject({ desktopEnabled: true, desktopLockedAccess: true });
-  });
-
-  it("toBrowserConfig 把电脑操作两个开关带进 config 载荷；缺省 / 非布尔不会变成 true", () => {
-    expect(toBrowserConfig({ ...BROWSER_SETTINGS_DEFAULTS, desktopEnabled: true, desktopLockedAccess: true })).toMatchObject({
-      desktopEnabled: true,
-      desktopLockedAccess: true,
-    });
-    expect(toBrowserConfig({ ...BROWSER_SETTINGS_DEFAULTS, desktopEnabled: "true" as never })).toMatchObject({ desktopEnabled: false });
-    // 老缓存（HMR 前的 bundle 建的 holder 里没有这两个字段）：缺字段按关
-    const legacy = { ...BROWSER_SETTINGS_DEFAULTS } as Record<string, unknown>;
-    delete legacy.desktopEnabled;
-    delete legacy.desktopLockedAccess;
-    expect(toBrowserConfig(legacy as never)).toMatchObject({ desktopEnabled: false, desktopLockedAccess: false });
   });
 });
 
@@ -321,38 +282,6 @@ describe("PATCH 字段级保存", () => {
     expect(getBrowserSettingsSync()).toEqual(BROWSER_SETTINGS_DEFAULTS);
   });
 
-  it("电脑操作两个键（computerUse / computerUseLockedAccess）经设置页的 PATCH 落盘后，同步缓存随之刷新并通知订阅者（bridge 据此把 config 推给主进程）", async () => {
-    await fs.writeFile(settingsFilePath(), JSON.stringify({ apiKey: "k" }), "utf-8");
-    const changes: Array<{ desktopEnabled: boolean; desktopLockedAccess: boolean }> = [];
-    onBrowserSettingsChange((s) => changes.push(s));
-    const patch = (p: Record<string, unknown>) =>
-      PATCH(
-        new Request("http://localhost/api/settings", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ patch: p }),
-        }),
-      );
-
-    expect((await patch({ computerUse: true })).status).toBe(200);
-    expect(getBrowserSettingsSync()).toMatchObject({ desktopEnabled: true, desktopLockedAccess: false });
-    expect(changes).toHaveLength(1);
-
-    expect((await patch({ computerUseLockedAccess: true })).status).toBe(200);
-    expect(getBrowserSettingsSync()).toMatchObject({ desktopEnabled: true, desktopLockedAccess: true });
-    expect(changes).toHaveLength(2);
-
-    const disk = JSON.parse(await fs.readFile(settingsFilePath(), "utf-8")) as Record<string, unknown>;
-    expect(disk.computerUse).toBe(true);
-    expect(disk.computerUseLockedAccess).toBe(true);
-
-    // 关回去：缓存跟着变；值没变的写盘不重复通知
-    expect((await patch({ computerUse: false })).status).toBe(200);
-    expect(getBrowserSettingsSync()).toMatchObject({ desktopEnabled: false, desktopLockedAccess: true });
-    expect(changes).toHaveLength(3);
-    expect((await patch({ computerUse: false })).status).toBe(200);
-    expect(changes).toHaveLength(3);
-  });
 });
 
 describe("冷启动读盘失败：5 个放开型开关按「关」（审代码 r31 P2-4：默认全开之后，读不到 ≠ 用户没关过）", () => {
@@ -412,12 +341,6 @@ describe("冷启动读盘失败：5 个放开型开关按「关」（审代码 r
     expect((await refreshBrowserSettings()).storageAccess).toBe(true); // 没被误退回保守值
   });
 
-  it("电脑操作两项在读失败路径上也是关（与上面 5 项方向一致）", async () => {
-    await fs.writeFile(settingsFilePath(), "{ not json", "utf-8");
-    const after = await refreshBrowserSettings();
-    expect(after.desktopEnabled).toBe(false);
-    expect(after.desktopLockedAccess).toBe(false);
-  });
 });
 
 describe("三份默认值清单的动态对账（审代码 r31 P2-6：此前只有字面量 + 源码 toContain）", () => {

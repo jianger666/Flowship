@@ -91,7 +91,6 @@ import {
 import { dataRoot } from "./data-root";
 import { invokeFlowshipTool, pickSystemTools } from "./flowship-tools";
 import { getBrowserTools } from "./browser/tools";
-import { getDesktopTools } from "./desktop/tools";
 import { stripImageBlocks } from "./browser/image-redact";
 import { createPersistedPiSession, openPersistedPiSession } from "./pi-session-persist";
 import {
@@ -895,29 +894,6 @@ const buildCustomTools = (
             }) as unknown as ToolDefinition,
         )
       : []),
-    // 电脑操作工具（desktop_*）：同样不在 flowShipTools 常量里，按会话追加（要求桌面壳声明 desktop.v1）；
-    // 映射与浏览器工具那段同形——signal 接到请求上，run 被取消时主进程也会收到 cancel（撤遮罩 / 锁回去）
-    ...(callerToken
-      ? getDesktopTools({ taskId, readOnly: false }).map(
-          (t) =>
-            ({
-              name: t.name,
-              label: t.label,
-              description: t.description,
-              parameters: t.parameters,
-              execute: async (_toolCallId: string, params: unknown, signal?: AbortSignal) =>
-                piToolResult(
-                  t.name,
-                  await invokeFlowshipTool(
-                    t,
-                    params as Record<string, unknown>,
-                    callerToken,
-                    { ...(taskId ? { taskId } : {}), ...(signal ? { signal } : {}) },
-                  ),
-                ),
-            }) as unknown as ToolDefinition,
-        )
-      : []),
     ...buildCodingToolDefs(
       cwd,
       (req, signal, c) =>
@@ -1499,7 +1475,7 @@ const preparePiDynamicTools = (
               const tools = resolveActiveToolNames(
                 dynamic.allToolNames,
                 dynamic.activatedGroups,
-              ).filter((n) => n.startsWith("browser_") || n.startsWith("desktop_"));
+              ).filter((n) => n.startsWith("browser_"));
               return { activated, tools };
             },
           }) as unknown as ToolDefinition;

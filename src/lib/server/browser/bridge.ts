@@ -15,8 +15,6 @@
  * 启动后发 `hello`，3 秒内收到 `hello-ack` 且 capabilities 含 `browser.v1` 才算可用（{@link isBrowserBridgeAvailable} 同步可查）。
  * 超时先判不可用，之后低频重发 hello（壳那边可能晚一点才挂上监听）；任何时候收到合格的 hello-ack 都会转回可用。
  * 通道断开：挂起请求全部以 CANCELLED 拒绝、转不可用（进程里的 IPC 通道断了没法重连；壳重启 server = 新进程 = 新握手）。
- * 电脑操作（desktop_* 工具）复用同一条通道：主进程在 hello-ack 的 capabilities 里另带 `desktop.v1` 才算支持
- * （{@link isDesktopBridgeAvailable}），config 里的 desktopEnabled / desktopLockedAccess 随 {@link BrowserBridge.syncConfig} 一起推。
  *
  * # 重要约束
  * 本文件会被 `instrumentation-node.ts` 提前动态加载（保证 hello-ack 早于用户第一次使用）。那条链**不能**拖进
@@ -107,8 +105,6 @@ export interface BrowserBridge {
   dispose: () => void;
 }
 
-/** 电脑操作的能力名（主进程 `electron-app/desktop/types.mjs` 的 DESKTOP_CAPABILITY） */
-export const DESKTOP_CAPABILITY = "desktop.v1";
 
 export interface CreateBridgeOptions {
   handshakeTimeoutMs?: number;
@@ -429,9 +425,6 @@ export const createBrowserBridge = (
       // 闲置标签回收：内存优化、不是权限——老调用方没传就不带这个键（主进程沿用当前值），不替它定档；带了就规整（档位只认枚举、清单去重 / 限条数）
       ...(cfg.tabSaver !== undefined ? { tabSaver: normalizeBrowserTabSaver(cfg.tabSaver) } : {}),
       ...(Array.isArray(cfg.tabSaverKeepAlive) ? { tabSaverKeepAlive: normalizeBrowserKeepAlive(cfg.tabSaverKeepAlive) } : {}),
-      // 电脑操作：「放开」型，只认显式 true（老调用方没传 = 关）。主进程那头也是同口径，不认就当关
-      desktopEnabled: cfg.desktopEnabled === true,
-      desktopLockedAccess: cfg.desktopLockedAccess === true,
     };
     const key = JSON.stringify(body);
     if (!force && key === lastSentConfig) return;
@@ -632,17 +625,7 @@ export const isBrowserBridgeAvailable = (): boolean => {
   return getBrowserBridge()?.isAvailable() ?? false;
 };
 
-/**
- * 同步查「电脑操作」是否可用：bridge 可用 **且** 主进程握手时声明了 `desktop.v1`。
- * 主进程在不支持的平台（Linux 等）/ 组装失败时不会声明，此时不注册 desktop_* 工具、提示词里也没有那一节。
- * 与 {@link isBrowserBridgeAvailable} 同口径（没有通道 / 没握手成功 / 断线 → false，零开销）。
- */
-export const isDesktopBridgeAvailable = (): boolean => {
-  const h = bridgeHolder();
-  const b = h.override ?? h.bridge ?? (canUseProcessChannel() ? getBrowserBridge() : null);
-  if (!b || !b.isAvailable()) return false;
-  return b.hasCapability?.(DESKTOP_CAPABILITY) === true;
-};
+
 
 /** 任务被删 / 归档：关掉它的浏览器会话（没有 bridge / 不可用时无操作） */
 export const closeBrowserSession = (taskId: string): void => {

@@ -41,8 +41,6 @@ import { BROWSER_PROMPT_SECTION } from "@/lib/server/browser/prompt";
 import { __resetBrowserSettingsForTest } from "@/lib/server/browser/settings";
 import { BROWSER_TOOL_NAMES, getBrowserTools } from "@/lib/server/browser/tools";
 import { ADVANCED_TOOLS_OFF_TEXT } from "@/lib/server/browser/tools-e2";
-import { DESKTOP_PROMPT_SECTION } from "@/lib/server/desktop/prompt";
-import { DESKTOP_TOOL_NAMES } from "@/lib/server/desktop/tools";
 import { flowShipTools } from "@/lib/server/flowship-tools";
 
 import { installFakeBrowser } from "./helpers/browser-bridge-fake";
@@ -79,7 +77,7 @@ const ALL_BROWSER_TOOL_NAMES = browserToolNamesWith(true);
 /** 「高级调试」组的工具名：开 / 关 advancedTools 各枚举一次的差集（第 40 轮评审 P3-8：ADVANCED_TOOLS_OFF_TEXT 要点名的就是它们） */
 const ADVANCED_GROUP_TOOL_NAMES = ALL_BROWSER_TOOL_NAMES.filter((n) => !browserToolNamesWith(false).includes(n));
 
-const REGISTERED = new Set<string>([...flowShipTools.map((t) => t.name), ...ALL_BROWSER_TOOL_NAMES, ...BROWSER_TOOL_NAMES, ...DESKTOP_TOOL_NAMES]);
+const REGISTERED = new Set<string>([...flowShipTools.map((t) => t.name), ...ALL_BROWSER_TOOL_NAMES, ...BROWSER_TOOL_NAMES]);
 
 /** 提示词里「当工具」点名的 Flowship 自有工具 / 内置浏览器工具（见头注释：为什么是人工清单） */
 const NAMED_AS_TOOL = [
@@ -119,8 +117,8 @@ const REMOVED_NAMES = [
 /** 前缀明确的工具家族：反引号里以它们开头的名字（带不带括号都算）自动对账 */
 const FAMILY_NAME = /`((?:browser|desktop)_[a-z0-9_]+)/g;
 
-/** TS 提示词里的**裸名字**（没有反引号）：具体的 `browser_snapshot` / `desktop_click`；`browser_*` 这类通称不匹配（下划线后面要有字符） */
-const BARE_FAMILY_NAME = /\b(?:browser|desktop)_[a-z0-9_]+\b/g;
+/** TS 提示词里的**裸名字**（没有反引号）：具体的 `browser_snapshot`；`browser_*` 这类通称不匹配（下划线后面要有字符） */
+const BARE_FAMILY_NAME = /\bbrowser_[a-z0-9_]+\b/g;
 
 /**
  * 不带 `browser_` / `desktop_` 前缀的 Flowship 系统工具（`ask_user` / `submit_work` / `advance_next`…）没有统一前缀可认，这里认「动词_宾语」形状（第 40 轮评审 P3-8）。
@@ -139,7 +137,6 @@ const bareNamesOf = (text: string): string[] => [BARE_FAMILY_NAME, BARE_SYSTEM_N
  * 事件名 / 事件 kind、bridge 的 op 名、工具的 action 枚举值与参数名、第三方（Cursor SDK）自己的工具名。
  */
 const NOT_TOOL_NAMES: Record<string, string> = {
-  desktop_session: "主进程 → server 的事件名（`evt desktop_session`，desktop/session-events.ts 的 DESKTOP_SESSION_EVENT），不是工具",
   // 以下是系统工具「动词_宾语」形状的撞名（第 40 轮评审 P3-8）：
   ask_user_request: "任务事件的 kind（ask-supersede.ts / chat-pending.ts / task-runner.ts 按它筛事件、飞书桥按它找卡片），不是工具；工具是 ask_user",
   ask_user_reply: "任务事件的 kind（飞书卡片的回执写进事件流：feishu-bridge/ask-inject.ts / card-action.ts），不是工具",
@@ -187,8 +184,8 @@ const serverSources: Record<string, string> = Object.fromEntries(
 );
 
 describe("注册表枚举本身没缩水（对账不空转，第 38 轮评审 P3-8）", () => {
-  it("包含系统工具、全部浏览器工具（含 E2 核心组与高级调试组）、电脑操作工具", () => {
-    for (const name of ["submit_work", "wait", "schedule", "preview", "browser_snapshot", "browser_evaluate", "browser_storage", "browser_permissions", "browser_perf", "browser_debug", "browser_record", "browser_network_rules", "desktop_click"]) {
+  it("包含系统工具、全部浏览器工具（含 E2 核心组与高级调试组）", () => {
+    for (const name of ["submit_work", "wait", "schedule", "preview", "browser_snapshot", "browser_evaluate", "browser_storage", "browser_permissions", "browser_perf", "browser_debug", "browser_record", "browser_network_rules"]) {
       expect(REGISTERED.has(name), `${name} 没在注册表枚举里——枚举的前提（假 bridge 可用、advancedTools 开）失效了？`).toBe(true);
     }
     expect(ALL_BROWSER_TOOL_NAMES.length).toBeGreaterThan(BROWSER_TOOL_NAMES.length); // E2 追加的那些
@@ -214,7 +211,7 @@ describe("browser_* / desktop_* 家族自动对账（不靠人工清单）", () 
   });
 
   it("探针：家族识别规则本身能抓到写错的名字（不会因为正则过窄而空转）", () => {
-    const sample = "用 `browser_snapshot` 看页面，再 `browser_clik(ref)` 点击；电脑操作用 `desktop_screenshot`，别写 `desktop_snap`。";
+    const sample = "用 `browser_snapshot` 看页面，再 `browser_clik(ref)` 点击；已删除的 `desktop_snap` 也会被拦住。";
     const bad = [...sample.matchAll(FAMILY_NAME)].map((m) => m[1]!).filter((n) => !REGISTERED.has(n));
     expect(bad).toEqual(["browser_clik", "desktop_snap"]);
   });
@@ -236,10 +233,9 @@ describe("TS 里内嵌的提示词 / 给模型看的文案：没有反引号的�
     for (const n of sys) expect([...n.matchAll(BARE_SYSTEM_NAME)].map((m) => m[0]), `${n} 没被 SYSTEM_TOOL_VERBS 的形状覆盖：把它的动词加进去`).toEqual([n]);
   });
 
-  it("扫描没空转：三段文案常量（直接 import）点名的每个工具名，都被扫描器从各自的源文件里读到了", () => {
+  it("扫描没空转：两段文案常量（直接 import）点名的每个工具名，都被扫描器从各自的源文件里读到了", () => {
     for (const [file, section] of [
       ["src/lib/server/browser/prompt.ts", BROWSER_PROMPT_SECTION],
-      ["src/lib/server/desktop/prompt.ts", DESKTOP_PROMPT_SECTION],
       ["src/lib/server/browser/tools-e2.ts", ADVANCED_TOOLS_OFF_TEXT], // 第 40 轮评审 P3-8：高级组被关时的拒绝文案（两段字符串拼成，还点名了系统工具 ask_user）
     ] as const) {
       expect(file in serverSources, `${file} 不在扫描范围里`).toBe(true);
@@ -261,8 +257,8 @@ describe("TS 里内嵌的提示词 / 给模型看的文案：没有反引号的�
   });
 
   it("探针：裸名字规则能抓到写错的名字，也不会被通称（browser_*）或更长的标识符（my_browser_x）骗到", () => {
-    const sample = "先 browser_navigate 再 browser_snapshot；写错的 browser_clik、desktop_snap；通称 browser_* / desktop_* 不算；my_browser_x 不算。";
-    expect([...sample.matchAll(BARE_FAMILY_NAME)].map((m) => m[0])).toEqual(["browser_navigate", "browser_snapshot", "browser_clik", "desktop_snap"]);
+    const sample = "先 browser_navigate 再 browser_snapshot；写错的 browser_clik；通称 browser_* 不算；my_browser_x 不算。";
+    expect([...sample.matchAll(BARE_FAMILY_NAME)].map((m) => m[0])).toEqual(["browser_navigate", "browser_snapshot", "browser_clik"]);
   });
 
   it("探针：系统工具的「动词_宾语」形状抓得到写错的名字，也不会被通称（ask_*）、更长的标识符（my_ask_user）、单词名（wait / schedule / preview）、大写常量骗到", () => {
@@ -275,7 +271,6 @@ describe("TS 里内嵌的提示词 / 给模型看的文案：没有反引号的�
 
   it.each([
     { label: "BROWSER_PROMPT_SECTION", text: BROWSER_PROMPT_SECTION, victim: "browser_snapshot" },
-    { label: "DESKTOP_PROMPT_SECTION", text: DESKTOP_PROMPT_SECTION, victim: "desktop_screenshot" },
     { label: "BROWSER_PROMPT_SECTION", text: BROWSER_PROMPT_SECTION, victim: "ask_user" }, // 非前缀的系统工具名（prompt.ts 里「或用 ask_user 问用户」）
     { label: "ADVANCED_TOOLS_OFF_TEXT", text: ADVANCED_TOOLS_OFF_TEXT, victim: "browser_perf" },
     { label: "ADVANCED_TOOLS_OFF_TEXT", text: ADVANCED_TOOLS_OFF_TEXT, victim: "ask_user" }, // 非前缀的系统工具名（「请 ask_user 请用户重新打开该开关」）
@@ -316,7 +311,6 @@ describe("TS 里内嵌的提示词 / 给模型看的文案：没有反引号的�
     for (const [old, files] of [
       ["browser_snapshot", ["src/lib/server/browser/prompt.ts", "src/lib/server/browser/handback.ts", "src/lib/server/browser/tools.ts"]],
       ["browser_navigate", ["src/lib/server/browser/prompt.ts", "src/lib/server/preview-launch.ts"]],
-      ["desktop_end_session", ["src/lib/server/desktop/prompt.ts"]],
       ["ask_user", ["src/lib/server/browser/prompt.ts", "src/lib/server/browser/tools-e2.ts", "src/lib/server/browser/tools-permissions.ts", "src/lib/server/browser/tools-storage.ts", "src/lib/server/browser/tools.ts"]],
       ["submit_work", ["src/lib/server/chat-pending.ts", "src/lib/server/chat-system-tools.ts"]],
       ["advance_next", ["src/lib/server/chat-pending.ts", "src/lib/server/flowship-tools.ts"]],

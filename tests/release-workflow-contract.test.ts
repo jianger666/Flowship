@@ -156,7 +156,7 @@ describe("release.yml：mac 固定签名身份（electron job）", () => {
     expect(m![1]).toMatch(/^[0-9a-f]{40}$/);
   });
 
-  it("electron-builder 步骤对 win / mac 一视同仁（没有 if 条件）：发版标记因此也作用在 Windows 打包上——afterPack 靠它让缺 koffi 原生包当场红", () => {
+  it("electron-builder 步骤对 win / mac 一视同仁（没有 if 条件），且 afterPack 严格校验发版签名标记", () => {
     const electron = jobBlock("electron");
     const start = electron.indexOf("- run: npx electron-builder");
     expect(start, "缺少 electron-builder 步骤").toBeGreaterThan(0);
@@ -165,8 +165,7 @@ describe("release.yml：mac 固定签名身份（electron job）", () => {
     expect(step).not.toMatch(/^\s*if:/m);
     expect(step).toMatch(/FLOWSHIP_REQUIRE_STABLE_SIGN:\s*"1"/);
     expect(electron).toMatch(/args: --win\b/);
-    // afterPack 里 koffi 的严格程度只看这个发版标记（不再按平台区分）
-    expect(afterPack).toMatch(/strict:\s*process\.env\.FLOWSHIP_REQUIRE_STABLE_SIGN === "1"/);
+    expect(afterPack).toMatch(/process\.env\.FLOWSHIP_REQUIRE_STABLE_SIGN === "1"/);
   });
 
   it("签名探针与 afterPack 口径一致：都走 scripts/lib/codesign-requirement.mjs（root / leaf 都认），workflow 里不再手写只认 root 的字符串（第三轮评审）", () => {

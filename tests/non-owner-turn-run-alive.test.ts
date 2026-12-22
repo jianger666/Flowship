@@ -13,7 +13,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { blockAfter, readSource } from "./helpers/source-text";
 
 const { invokeFlowshipTool } = await import("@/lib/server/flowship-tools");
-const { DESKTOP_NON_OWNER_DENIED } = await import("@/lib/server/desktop/tools");
 const guard = await import("@/lib/server/non-owner-turn-guard");
 const { runningTasks } = await import("@/lib/server/task-stream");
 const { bindSessionToken } = await import("./helpers/session-token");
@@ -53,9 +52,6 @@ describe("run 还活着：标记不因「久没调 Flowship 工具」而过期",
     guard.beginNonOwnerTurn("t1", Date.now(), "desktop");
     at("10:50"); // 距起点 50 分钟、没有任何 touch：修前这里已过期
 
-    const shot = mkTool("desktop_screenshot");
-    expect(textOf(await call(shot.tool, {}, "t1"))).toBe(DESKTOP_NON_OWNER_DENIED);
-    expect(shot.handler).not.toHaveBeenCalled();
     for (const [name, args] of [
       ["set_owner_note", {}],
       ["schedule", { action: "create" }],
@@ -91,8 +87,8 @@ describe("run 还活着：标记不因「久没调 Flowship 工具」而过期",
     alive = false;
     at("11:40"); // 距上次被探针续期（10:50）又过了 50 分钟
     expect(guard.isGroupNonOwnerTurnActive("t1")).toBe(false);
-    const shot = mkTool("desktop_screenshot");
-    expect(textOf(await call(shot.tool, {}, "t1"))).toBe("HANDLED:desktop_screenshot");
+    const note = mkTool("set_owner_note");
+    expect(textOf(await call(note.tool, {}, "t1"))).toBe("HANDLED:set_owner_note");
   });
 
   it("探针只回答自己那个 task：别的 task 的 run 在跑不会让这个 task 的漏标记续命", () => {
@@ -463,20 +459,20 @@ describe("中途补登（beginForeignContentMidRun / endMidRunForeignContent）"
     }
   });
 
-  it("midRun 标记经咽喉生效：电脑操作 / 恒拒清单被拒，普通系统工具放行；run 收尾后全部恢复", async () => {
+  it("midRun 标记经咽喉生效：恒拒清单被拒，普通系统工具放行；run 收尾后全部恢复", async () => {
     guard.beginForeignContentMidRun("t1");
     const sw = mkTool("submit_work");
     expect(textOf(await call(sw.tool, { task_id: "t1" }, "t1"))).toBe("HANDLED:submit_work");
 
-    const shot = mkTool("desktop_screenshot");
-    expect(textOf(await call(shot.tool, {}, "t1"))).toBe(DESKTOP_NON_OWNER_DENIED);
+    const ev = mkTool("browser_evaluate");
+    expect(textOf(await call(ev.tool, { expression: "1" }, "t1"))).toContain("[DENIED]");
     const note = mkTool("set_owner_note");
     expect(textOf(await call(note.tool, {}, "t1"))).toContain("[DENIED]");
-    expect(shot.handler).not.toHaveBeenCalled();
+    expect(ev.handler).not.toHaveBeenCalled();
     expect(note.handler).not.toHaveBeenCalled();
 
     guard.endMidRunForeignContent("t1");
-    expect(textOf(await call(shot.tool, {}, "t1"))).toBe("HANDLED:desktop_screenshot");
+    expect(textOf(await call(ev.tool, { expression: "1" }, "t1"))).toBe("HANDLED:browser_evaluate");
     expect(textOf(await call(note.tool, {}, "t1"))).toBe("HANDLED:set_owner_note");
   });
 });

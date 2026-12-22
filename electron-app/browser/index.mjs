@@ -451,8 +451,6 @@ const validTaskId = (taskId) => typeof taskId === "string" && taskId !== "" && t
  *   Menu?: any, clipboard?: any, shell?: any,
  *   // 页面权限提示的系统层说明（permission-gate.mjs）：弹麦克风 / 摄像头提示时读一次 `getMediaAccessStatus`，系统层已拒绝就在提示条里多写一行；缺省 = 不提示
  *   systemPreferences?: any,
- *   // 电脑操作（desktop.v1，electron-app/desktop/manager.mjs 的实例）：与内置浏览器共用同一条 server 通道；缺省 = 不提供这项能力
- *   desktop?: any,
  *   // 下载保存位置选择器（main.js 用 dialog.showSaveDialogSync 实现，挂在主窗口上）：同步返回用户选的绝对路径，空串 / null = 用户取消。
  *   // 必须是同步的——setSavePath 只能在 will-download 回调里调（真机实测：await 之后再调，下载会一直卡住；
  *   // 而不设路径走 Electron 默认保存框时，框会挂在隐藏的停车场窗口上看不见）。缺省（单测 / e2e）= 不弹窗、直接存系统下载目录
@@ -1437,18 +1435,6 @@ export const createBrowserManager = (deps) => {
    * @param {{ taskId: string, signal?: AbortSignal }} ctx
    */
   const dispatch = async (op, rawArgs, ctx = {}) => {
-    // 电脑操作的 op（desktop_ 前缀）走它自己的 manager：不属于浏览器会话，也不带 pendingPrompts
-    if (deps.desktop?.isDesktopOp?.(op)) return deps.desktop.handleOp(op, rawArgs, ctx);
-    // 任务被删 / 归档（server 的 closeBrowserSession 发来 close_session）：这个任务名下的电脑操作会话也要一并结束，
-    // 我们解锁的电脑锁回去——任务都没了，没人会再来结束它，只靠空闲超时（最长 3 分钟）会让电脑白白解着。
-    // fire-and-forget：不拖慢浏览器会话的清理，桌面这头出任何异常也不能挡住它
-    if (op === "close_session" && validTaskId(ctx?.taskId)) {
-      try {
-        deps.desktop?.onTaskClosed?.(ctx.taskId);
-      } catch (err) {
-        log(`[desktop] close_session 联动结束会话异常：${err?.message || err}`);
-      }
-    }
     const result = await dispatchOp(op, rawArgs, ctx);
     const sess = validTaskId(ctx?.taskId) ? sessions.get(ctx.taskId) : undefined;
     const isObjectResult = result !== null && typeof result === "object" && !Array.isArray(result);
@@ -1948,45 +1934,16 @@ export const createBrowserManager = (deps) => {
     if (destroyed) return;
     // 旧通道 close：其上挂起的请求全部以 CANCELLED 结束，会话本身不丢
     channel?.close();
-    const desktop = deps.desktop;
     const created = createServerChannel({
       proc,
       dispatch,
-      // config / cancel 同时通知电脑操作（它自己挑要的字段；浏览器这边对不认识的键本来就忽略）
-      onConfig: (cfg) => {
-        onConfig(cfg);
-        try {
-          desktop?.onConfig?.(cfg);
-        } catch (err) {
-          log(`[desktop] config 处理异常：${err?.message || err}`);
-        }
-      },
-      onCancel: (taskId) => {
-        onCancel(taskId);
-        try {
-          desktop?.onCancel?.(taskId);
-        } catch (err) {
-          log(`[desktop] cancel 处理异常：${err?.message || err}`);
-        }
-      },
-      capabilities: desktop?.capabilities?.() ?? [],
-      // 通道关闭（server 退出 / 断线 / 被新通道取代）：电脑操作 fail-closed——会话收尾、总开关清零、不再推事件
-      onClose: () => {
-        if (!desktop) return;
-        try {
-          desktop.setEventSink?.(null);
-          desktop.onServerGone?.();
-        } catch (err) {
-          log(`[desktop] 通道关闭处理异常：${err?.message || err}`);
-        }
-      },
+      onConfig,
+      onCancel,
       log,
     });
     channel = created;
     // 闲置标签回收的定时器：连上 server 通道（= 桌面壳正常运行）后才启动；start 幂等，重连不会重复起
     lifecycle.start();
-    // 电脑操作的事件（解锁 / 重新锁屏 / 用户接管…）经这条通道推给 server
-    desktop?.setEventSink?.((name, taskId, data) => created.sendEvent(name, taskId, data));
   };
 
   const destroy = () => {

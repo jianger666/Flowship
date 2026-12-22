@@ -10,6 +10,7 @@
 import type { Plugin } from "unified";
 
 import { toLoadableImageSrc } from "@/lib/local-image-src";
+import { looksLikePath } from "@/lib/path-utils";
 import { isUncLikePath } from "@/lib/unc-path";
 
 type HastNode = {
@@ -102,5 +103,117 @@ const blockUncWalk = (node: HastNode): void => {
 export const rehypeBlockUncReferences: Plugin = () => {
   return (tree: unknown) => {
     blockUncWalk(tree as HastNode);
+  };
+};
+
+// ───────── 本地文件 <a> 链接（file:// / 绝对路径）统一转 inline code ─────────
+
+const LOCAL_FILE_HREF_RE = /^(file:\/\/|\/|[a-zA-Z]:[\\/])/;
+
+/**
+ * 把 markdown 里的本地文件链接 href 解析成可交给 `LocalFileLink` / `MediaPathChip` 的路径文本。
+ * 非本地路径（http(s) / mailto / 相对路径 / UNC）返回 null，交回原管线处理。
+ */
+export const parseLocalFileLinkHref = (ref: unknown): string | null => {
+  if (typeof ref !== "string" || ref.length === 0) return null;
+  if (!LOCAL_FILE_HREF_RE.test(ref)) return null;
+  if (isUncLikeReference(ref)) return null;
+
+  let raw = ref;
+  let hash = "";
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) {
+    hash = raw.slice(hashIdx + 1);
+    raw = raw.slice(0, hashIdx);
+  }
+  const queryIdx = raw.indexOf("?");
+  if (queryIdx >= 0) raw = raw.slice(0, queryIdx);
+
+  const isExplicitLocalScheme =
+    raw.startsWith("file://") || /^[a-zA-Z]:[\\/]/.test(raw);
+  if (raw.startsWith("file://")) {
+    raw = raw.slice("file://".length);
+    if (raw.startsWith("localhost/")) raw = raw.slice("localhost".length);
+  }
+  let decoded = safeDecode(raw);
+  // Windows file:///C:/... 去掉前导斜杠
+  if (/^\/[a-zA-Z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
+  if (!decoded) return null;
+  // 单斜杠开头的 href 容易撞上站内路由（/about）或接口路径（/api/...），
+  // 非 file:// / 非 Windows 盘符时额外要求避开 /api/ 且通过 looksLikePath 校验。
+  if (
+    !isExplicitLocalScheme &&
+    (decoded.startsWith("/api/") || !looksLikePath(decoded))
+  ) {
+    return null;
+  }
+
+  // 音视频时间片段原样保留，交给 MediaPathChip
+  if (/^t=\d/.test(hash)) return `${decoded}#${hash}`;
+  // GitHub / Antigravity 行号锚点（#L12 / #L12-L34 / #L12-34）统一成 :12 或 :12-34
+  const lineMatch = /^L(\d+)(?:-L?(\d+))?$/i.exec(hash);
+  if (lineMatch) {
+    return lineMatch[2]
+      ? `${decoded}:${lineMatch[1]}-${lineMatch[2]}`
+      : `${decoded}:${lineMatch[1]}`;
+  }
+  return decoded;
+};
+
+const hasImgDescendant = (node: HastNode): boolean => {
+  if (!Array.isArray(node.children)) return false;
+  for (const child of node.children) {
+    if (child.type === "element" && child.tagName === "img") return true;
+    if (hasImgDescendant(child)) return true;
+  }
+  return false;
+};
+
+const rewriteLocalFileLinksWalk = (node: HastNode): void => {
+  if (!Array.isArray(node.children)) return;
+  node.children = node.children.map((child) => {
+    if (
+      child.type === "element" &&
+      child.tagName === "a" &&
+      child.properties
+    ) {
+      const target = parseLocalFileLinkHref(child.properties.href);
+      if (target) {
+        // 嵌套图片（如 [![alt](img.png)](file:///abs/a.png)）：剥掉外层 <a> 保留 <img>，
+        // 避免整节点替换成 <code> 吞掉图片。
+        if (hasImgDescendant(child)) {
+          const span: HastNode = {
+            type: "element",
+            tagName: "span",
+            properties: {},
+            children: child.children ?? [],
+          };
+          rewriteLocalFileLinksWalk(span);
+          return span;
+        }
+        return {
+          type: "element",
+          tagName: "code",
+          properties: {},
+          children: [textNode(target)],
+        };
+      }
+    }
+    rewriteLocalFileLinksWalk(child);
+    return child;
+  });
+};
+
+/**
+ * rehype：在 sanitize / harden 之前把 `file://` / 本地绝对路径的 `<a>` 改成 inline `<code>路径</code>`。
+ *
+ * 原因：`defaultRehypePlugins.sanitize` 会剥掉 `file://`、`harden` 会把剩余不可信 href 替换成
+ * 灰色的 `文字 [blocked]`（如 Antigravity 常输出的 `[foo.ts](file:///abs/foo.ts)`）。
+ * 改写成 inline `<code>` 后安全过管线，且与 Cursor / 自定义 provider 常吐的 `` `path` `` 共用同一套
+ * `LocalFileLink` / `MediaPathChip` 渲染、Tooltip、点击预览和右键菜单，跨 provider 视觉与交互一致。
+ */
+export const rehypeRewriteLocalFileLinks: Plugin = () => {
+  return (tree: unknown) => {
+    rewriteLocalFileLinksWalk(tree as HastNode);
   };
 };

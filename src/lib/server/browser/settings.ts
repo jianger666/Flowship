@@ -42,13 +42,6 @@ export const BROWSER_MAX_TABS_DEFAULT = 20;
 export const BROWSER_MAX_TABS_MIN = 5;
 export const BROWSER_MAX_TABS_MAX = 60;
 
-/**
- * 电脑操作（desktop.v1）的两个开关，仍是「放开」型：只认显式 true，缺省 / 坏值 / 读盘失败一律关（不在「浏览器全开」之列）。
- * 借浏览器这份设置缓存与 config 推送链路，不另起一套（握手重推、设置变化重推都现成）。
- * 键名与渲染端 `FeAiFlowSettings` 同名字段一致（设置页「电脑操作」卡片写它们）。
- */
-export const DESKTOP_ENABLED_SETTING_KEY = "computerUse";
-export const DESKTOP_LOCKED_ACCESS_SETTING_KEY = "computerUseLockedAccess";
 
 export interface BrowserSettings {
   evaluateEnabled: boolean;
@@ -66,10 +59,6 @@ export interface BrowserSettings {
   tabSaver: BrowserTabSaverMode;
   /** 「始终保持活动」的站点（规整后的主机名 / host:port 清单）：命中的标签永不回收；缺省空 */
   tabSaverKeepAlive: readonly string[];
-  /** 电脑操作总开关 */
-  desktopEnabled: boolean;
-  /** 电脑操作：锁屏时也能用（自动解锁 + 遮罩 + 重新锁屏） */
-  desktopLockedAccess: boolean;
 }
 
 export const BROWSER_SETTINGS_DEFAULTS: Readonly<BrowserSettings> = {
@@ -83,8 +72,6 @@ export const BROWSER_SETTINGS_DEFAULTS: Readonly<BrowserSettings> = {
   maxTabs: BROWSER_MAX_TABS_DEFAULT,
   tabSaver: BROWSER_TAB_SAVER_DEFAULT,
   tabSaverKeepAlive: [],
-  desktopEnabled: false,
-  desktopLockedAccess: false,
 };
 
 /**
@@ -124,8 +111,6 @@ export const parseBrowserSettings = (
   maxTabs: normalizeBrowserMaxTabs(raw?.browserMaxTabs),
   tabSaver: normalizeBrowserTabSaver(raw?.[BROWSER_TAB_SAVER_SETTING_KEY]),
   tabSaverKeepAlive: normalizeBrowserKeepAlive(raw?.[BROWSER_TAB_SAVER_KEEP_ALIVE_SETTING_KEY]),
-  desktopEnabled: raw?.[DESKTOP_ENABLED_SETTING_KEY] === true,
-  desktopLockedAccess: raw?.[DESKTOP_LOCKED_ACCESS_SETTING_KEY] === true,
 });
 
 const CACHE_KEY = "__flowshipBrowserSettingsV1__";
@@ -239,8 +224,6 @@ export const toBrowserConfig = (s: BrowserSettings = getBrowserSettingsSync()): 
   maxTabs: s.maxTabs,
   tabSaver: s.tabSaver,
   tabSaverKeepAlive: [...s.tabSaverKeepAlive],
-  desktopEnabled: s.desktopEnabled === true,
-  desktopLockedAccess: s.desktopLockedAccess === true,
 });
 
 /** 单测复位 */

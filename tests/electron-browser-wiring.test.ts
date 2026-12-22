@@ -252,43 +252,8 @@ describe("退出链：停车场窗口不拖住退出", () => {
    * mac 套用暂存更新的两条路径都以 app.exit(0) 收尾，会把它整个绕过去——遮罩随进程消失，而电脑还开着没锁，用户又不在场。
    * main.js 不能 import 进 vitest（真路径要打包过的 mac 应用 + 一份暂存更新才走得到），所以读源码字面钉住接线点。
    */
-  it("电脑操作的退出收尾（destroyDesktop）：will-quit 里一次；两条以 app.exit(0) 收尾的路径（立即更新的 relaunch / 退出时套用暂存）也各自在 exit 之前做", () => {
+  it("main.js 里 app.exit(0) 仅出现在两条暂存更新收尾路径", () => {
     const code = stripComments(mainSrc);
-
-    // 唯一的实现：try/catch 包着 desktop?.destroy()，出错只记日志、不挡退出；main.js 里 desktop?.destroy() 只此一处
-    const defAt = code.indexOf("const destroyDesktop = () => {");
-    expect(defAt, "main.js 应有 const destroyDesktop").toBeGreaterThan(0);
-    const def = braceBlock(code, defAt);
-    expect(def).toContain("desktop?.destroy();");
-    expect(def).toMatch(/catch \(err\) \{\s*log\(/);
-    expect(code.match(/desktop\?\.destroy\(\)/g)?.length).toBe(1);
-
-    // will-quit：在浏览器 / Mermaid 销毁之前（和原来一样先收尾电脑操作）
-    const wq = braceBlock(code, code.indexOf('app.on("will-quit", '));
-    expect(wq).toContain("destroyDesktop();");
-    expect(wq.indexOf("destroyDesktop();")).toBeLessThan(wq.indexOf("browserManager.destroy()"));
-
-    // 路径 A：applyStagedUpdate 的 relaunch 分支——替换成功、退出已确定之后、app.exit(0) 之前。
-    // 不能放在函数开头（那时替换还可能失败、应用继续跑，destroy 会摘掉设置页用的 IPC）
-    const fn = code.slice(code.indexOf("const applyStagedUpdate = async"), code.indexOf("const tryApplyStagedUpdateOnLaunch"));
-    const exitA = fn.lastIndexOf("app.exit(0);");
-    const destroyA = fn.lastIndexOf("destroyDesktop();");
-    expect(fn.match(/destroyDesktop\(\);/g)?.length).toBe(1);
-    expect(fn.indexOf("await fs.rm(stagedMetaFile()")).toBeGreaterThan(0);
-    expect(destroyA).toBeGreaterThan(fn.indexOf("await fs.rm(stagedMetaFile()")); // 套用（改盘）已经完成、暂存元信息已消费
-    expect(destroyA).toBeGreaterThan(fn.lastIndexOf("browserManager.setQuitting(false)")); // 失败回滚分支（应用继续跑）之后
-    expect(destroyA).toBeLessThan(exitA);
-
-    // 路径 B：before-quit 的暂存更新分支——app.exit(0) 在 finally 里无条件执行，退出板上钉钉，所以在开始套用之前就做
-    const bq = code.slice(code.indexOf('app.on("before-quit"'));
-    const applyAt = bq.indexOf("applyingStagedOnQuit = true");
-    const destroyB = bq.indexOf("destroyDesktop();", applyAt);
-    expect(applyAt).toBeGreaterThan(0);
-    expect(destroyB).toBeGreaterThan(applyAt);
-    expect(destroyB).toBeLessThan(bq.indexOf("applyStagedUpdateOnQuit()", applyAt));
-    expect(bq.slice(applyAt, bq.indexOf("app.exit(0)", applyAt))).toContain(".finally(() => {");
-
-    // 对账：main.js 里 app.exit( 恰好这两处。再加一条 app.exit 路径时这里会红——提醒你给它也配上 destroyDesktop()（绕过 will-quit 的都要）
     expect(code.match(/\bapp\.exit\(/g)?.length).toBe(2);
   });
 

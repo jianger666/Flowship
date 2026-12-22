@@ -22,7 +22,6 @@ import {
 import type { AddressInfo } from "node:net";
 
 import { getBrowserTools } from "./browser/tools";
-import { getDesktopTools } from "./desktop/tools";
 import {
   flowShipTools,
   invokeFlowshipTool,
@@ -355,7 +354,7 @@ export const createFlowshipMcpRequestHandler = (
   const toolList: readonly FlowshipToolDef[] = opts.toolsOverride ?? [
     ...pickSystemTools(opts.systemToolNames),
     ...getBrowserTools({ taskId: opts.taskId, readOnly: false }),
-    ...getDesktopTools({ taskId: opts.taskId, readOnly: false }),
+
   ];
 
   const toolMap = new Map<string, FlowshipToolDef>();

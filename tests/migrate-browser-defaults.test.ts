@@ -96,7 +96,7 @@ describe("迁移清单：只含出厂改默认开的 5 项", () => {
 });
 
 describe("老用户：盘上显式 false → 翻成 true", () => {
-  it("5 项 false 全翻 true；别的字段（含凭据、故意关掉的两项、电脑操作、标签页上限）原样保留；上一版留在 .bak", async () => {
+  it("5 项 false 全翻 true；别的有效字段原样保留，已退役的旧电脑操作键随 PATCH 归一清理；上一版留在 .bak", async () => {
     await writeConfig({
       ...oldInstallConfig(),
       browserTrustLoopbackCerts: false,
@@ -111,12 +111,12 @@ describe("老用户：盘上显式 false → 翻成 true", () => {
 
     const after = await readConfig();
     for (const key of BROWSER_DEFAULTS_ON_FLAGS) expect(after[key], key).toBe(true);
-    // 不归这次迁移管的，一个都不动
+    // 不归这次迁移管的有效键原样保留；已退役的 computerUse / computerUseLockedAccess 随归一被清理
     expect(after.browserTrustLoopbackCerts).toBe(false);
     expect(after.browserNetworkBodyRead).toBe(false);
     expect(after.browserMaxTabs).toBe(7);
-    expect(after.computerUse).toBe(false);
-    expect(after.computerUseLockedAccess).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(after, "computerUse")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(after, "computerUseLockedAccess")).toBe(false);
     // 凭据完整保留（没被掩码、没被清掉）
     expect(after.apiKey).toBe(FAKE_SECRET);
 
@@ -136,8 +136,6 @@ describe("老用户：盘上显式 false → 翻成 true", () => {
     expect(parsed.storageAccess).toBe(true);
     expect(parsed.pagePermissions).toBe(true);
     expect(parsed.advancedTools).toBe(true);
-    expect(parsed.desktopEnabled).toBe(false);
-    expect(parsed.desktopLockedAccess).toBe(false);
   });
 
   it("只翻显式 false 的：已经是 true / 压根没写的键不碰（不会往盘上多写键）", async () => {
@@ -255,13 +253,13 @@ describe("脏值（手改成字符串 / 数字 / null）：口径是「只认显
 });
 
 describe("迁移是一次完整的 PATCH 归一（r31 P3，已披露）：顺带落盘与浏览器无关的归一，和用户任意一次保存一样", () => {
-  it("退役键被抹掉、repos 里的非对象项被丢掉、旧字符串 defaultModel 补成 { id: \"\" }；apiKey、合法的 repos 项、别的开关原样", async () => {
+  it("退役键（含旧电脑操作键）被抹掉、repos 里的非对象项被丢掉、旧字符串 defaultModel 补成 { id: \"\" }；apiKey、合法的 repos 项、别的开关原样", async () => {
     await writeConfig({
       ...oldInstallConfig(),
       username: "legacy-user", // 退役键
       defaultModel: "composer-old-string", // V0.5 之前的纯字符串形态
       repos: [{ path: "/work/a", name: "a" }, "junk-entry", 42],
-      computerUse: true,
+      computerUse: true, // 已退役的旧电脑操作键
       browserMaxTabs: 9,
     });
 
@@ -269,15 +267,16 @@ describe("迁移是一次完整的 PATCH 归一（r31 P3，已披露）：顺带
 
     const after = await readConfig();
     expect(Object.prototype.hasOwnProperty.call(after, "username")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(after, "computerUse")).toBe(false);
     expect(after.defaultModel).toEqual({ id: "" });
     expect(after.repos).toEqual([{ path: "/work/a", name: "a" }]);
     // 业务字段不变
     expect(after.apiKey).toBe(FAKE_SECRET);
-    expect(after.computerUse).toBe(true);
     expect(after.browserMaxTabs).toBe(9);
     // 归一前的整份内容留在 .bak（直到下一次保存把它滚掉）
     const bak = JSON.parse(await fs.readFile(`${settingsFilePath()}.bak`, "utf-8")) as Record<string, unknown>;
     expect(bak.username).toBe("legacy-user");
+    expect(bak.computerUse).toBe(true);
     expect(bak.repos).toEqual([{ path: "/work/a", name: "a" }, "junk-entry", 42]);
   });
 });

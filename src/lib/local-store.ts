@@ -109,9 +109,6 @@ export const DEFAULT_SETTINGS: FeAiFlowSettings = {
   // 内置浏览器：闲置标签页回收默认「标准」；保活站点默认空
   browserTabSaver: BROWSER_TAB_SAVER_DEFAULT,
   browserTabSaverKeepAlive: [],
-  // 电脑操作：总开关与「锁屏时也能用」都默认关（只认显式 true）；开机密码不在 settings 里、只进系统钥匙串
-  computerUse: false,
-  computerUseLockedAccess: false,
   // 公司环境：默认空（设置页「环境配置」填写；运行时同步 company-env.json）
   companyEnv: emptyCompanyEnv(),
 };
@@ -337,9 +334,6 @@ export const normalizeSettings = (
     // 闲置标签页回收：档位只认枚举（缺省 / 坏值 → 标准）、保活站点规整（与 server 的 parseBrowserSettings 同一份实现）
     browserTabSaver: normalizeBrowserTabSaver(parsed.browserTabSaver),
     browserTabSaverKeepAlive: normalizeBrowserKeepAlive(parsed.browserTabSaverKeepAlive),
-    // 电脑操作两个开关：只认显式 true（缺省 / 坏值 → 关）
-    computerUse: parsed.computerUse === true,
-    computerUseLockedAccess: parsed.computerUseLockedAccess === true,
     // 公司环境：缺 / 坏 → 空配置（不挡启动）
     companyEnv: normalizeCompanyEnv(parsed.companyEnv),
   };

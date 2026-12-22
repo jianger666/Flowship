@@ -169,7 +169,7 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
     // [-webkit-app-region:no-drag]：防止 Electron 拖拽区吞掉遮罩内点击。
     <div
       ref={rootRef}
-      className="fixed inset-x-0 top-14 bottom-0 z-200 flex items-center justify-center border-t border-white/15 bg-black/85 px-14 pt-6 pb-20 backdrop-blur-sm outline-none [-webkit-app-region:no-drag]"
+      className="fixed inset-x-0 top-14 bottom-0 z-200 flex items-center justify-center border-t border-white/15 bg-black/85 px-14 pt-12 pb-20 backdrop-blur-sm outline-none [-webkit-app-region:no-drag]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -215,10 +215,15 @@ export const ImageLightbox = ({ images, index, onClose, onGo }: ImageLightboxPro
       )}
 
       {/* 大图：点图本身不关（只点背景关）；右键 → 复制图片。
+          外层必须给出确定尺寸（h-full w-full min-h-0 min-w-0），否则 img 的 max-h-full 在 auto 高 flex 子项里会失效、导致竖长图上下溢出并压住底部操作栏。
           菜单弹层在 portal 里、但 React 事件仍会沿组件树冒泡到根的 onClick（= 关灯箱）——Content 上显式拦住；
           positionerClassName 把菜单抬到灯箱（z-200）之上，不然会被盖在灯箱底下 */}
       <ContextMenu>
-        <ContextMenuTrigger render={<div className="flex max-h-full max-w-full items-center justify-center" />}>
+        <ContextMenuTrigger
+          render={
+            <div className="flex h-full w-full min-h-0 min-w-0 items-center justify-center overflow-hidden" />
+          }
+        >
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={current.src}

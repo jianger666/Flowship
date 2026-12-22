@@ -15,9 +15,9 @@ import { Array as TBArray, Enum as TBEnum, Object as TBObject } from "typebox/ty
 
 import { buildNonOwnerToolDenied } from "@/lib/group-non-owner-prompt";
 import { isNonOwnerTurnActive, touchNonOwnerTurn } from "./non-owner-turn-guard";
-import { BROWSER_SAFETY_SECTION, DESKTOP_SAFETY_SECTION } from "./prompts/context-blocks";
+import { BROWSER_SAFETY_SECTION } from "./prompts/context-blocks";
 
-export type DynamicToolGroup = "browser" | "browser_advanced" | "desktop";
+export type DynamicToolGroup = "browser" | "browser_advanced";
 
 export const LOAD_TOOL_GROUP_TOOL_NAME = "load_tool_group";
 
@@ -33,7 +33,6 @@ export const BROWSER_ADVANCED_TOOL_NAMES: ReadonlySet<string> = new Set([
 export const classifyToolGroup = (name: string): "core" | DynamicToolGroup => {
   if (BROWSER_ADVANCED_TOOL_NAMES.has(name)) return "browser_advanced";
   if (name.startsWith("browser_")) return "browser";
-  if (name.startsWith("desktop_")) return "desktop";
   return "core";
 };
 
@@ -80,8 +79,6 @@ const BROWSER_INTENT_RE =
   /\bbrowser_[a-z_]+\b|内置浏览器|打开网页|打开页面|浏览器里|访问网页|页面效果|看页面|登录网页|抓网页|网页截图/i;
 const BROWSER_ADV_INTENT_RE =
   /\bbrowser_(?:network_rules|perf|sources|debug|record)\b|断点调试|sourcemap|heap_snapshot|性能\s*trace|录制页面|export_activity/i;
-const DESKTOP_INTENT_RE =
-  /\bdesktop_[a-z_]+\b|电脑操作|操作电脑|控制电脑|屏幕截图|截个屏|微信窗口|打开.{0,6}(?:微信|Safari|Chrome|记事本|Figma|Excel|Word)|锁屏操作/i;
 
 /**
  * 轻量意图预激活（仅匹配高置信度关键词，避免普通研发消息误激活 35+ 工具）。
@@ -97,9 +94,6 @@ export const detectPreActivatedGroups = (
   }
   if (available.has("browser") && (BROWSER_INTENT_RE.test(prompt) || hits.includes("browser_advanced"))) {
     hits.push("browser");
-  }
-  if (available.has("desktop") && DESKTOP_INTENT_RE.test(prompt)) {
-    hits.push("desktop");
   }
   return [...new Set(hits)];
 };
@@ -151,9 +145,9 @@ export const createLoadToolGroupDef = (opts: {
     label: "按需加载工具组",
     description:
       `按需激活内置工具组（下一步立即可直接调用）：可选 ${availableList.join(" / ")}。` +
-      "browser=网页导航/读取/交互/网络/截图；browser_advanced=网络规则/性能/源码/断点/录制（自动含 browser）；desktop=桌面应用与键鼠操作。",
+      "browser=网页导航/读取/交互/网络/截图；browser_advanced=网络规则/性能/源码/断点/录制（自动含 browser）。",
     parameters: TBObject({
-      groups: TBArray(TBEnum(["browser", "browser_advanced", "desktop"]), {
+      groups: TBArray(TBEnum(["browser", "browser_advanced"]), {
         description: "要激活的工具组列表",
       }),
     }),
@@ -168,7 +162,7 @@ export const createLoadToolGroupDef = (opts: {
       const requested = Array.isArray(raw)
         ? raw.filter(
             (g): g is DynamicToolGroup =>
-              g === "browser" || g === "browser_advanced" || g === "desktop",
+              g === "browser" || g === "browser_advanced",
           )
         : [];
       const expanded = expandDynamicGroups(requested, opts.availableGroups);
@@ -190,9 +184,6 @@ export const createLoadToolGroupDef = (opts: {
       const safetyBlocks: string[] = [];
       if (activated.includes("browser") || activated.includes("browser_advanced")) {
         safetyBlocks.push(BROWSER_SAFETY_SECTION);
-      }
-      if (activated.includes("desktop")) {
-        safetyBlocks.push(DESKTOP_SAFETY_SECTION);
       }
       return {
         content: [

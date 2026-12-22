@@ -380,7 +380,6 @@ describe("④ bridge.syncConfig：闲置回收的两个字段", () => {
       tabSaverKeepAlive: ["localhost:3000"],
       evaluateEnabled: true,
       maxTabs: 20,
-      desktopEnabled: false,
     });
   });
 

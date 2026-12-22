@@ -13,14 +13,6 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  DESKTOP_NON_OWNER_ALLOWED_TOOLS,
-  DESKTOP_TOOL_NAMES,
-  desktopDeniedInNonOwnerTurn,
-  isDesktopToolAllowedInNonOwnerTurn,
-  isDesktopToolName,
-} from "@/lib/server/desktop/tools";
-
 const { invokeFlowshipTool } = await import("@/lib/server/flowship-tools");
 const guard = await import("@/lib/server/non-owner-turn-guard");
 const { bindSessionToken } = await import("./helpers/session-token");
@@ -128,71 +120,22 @@ describe("两种范围共用同一套生命周期", () => {
   });
 });
 
-describe("invokeFlowshipTool 咽喉：电脑操作与「只答疑」开关解耦", () => {
-  it("isDesktopToolName：按前缀判（比 DESKTOP_TOOL_NAMES 宽，失败即关闭）；非 desktop 工具不误伤", () => {
-    for (const n of DESKTOP_TOOL_NAMES) expect(isDesktopToolName(n), n).toBe(true);
-    expect(isDesktopToolName("desktop_some_future_op")).toBe(true);
-    for (const n of ["wait", "submit_work", "browser_click", "ask_user", "subagent", "desktop", "my_desktop_tool", ""]) {
-      expect(isDesktopToolName(n), n).toBe(false);
-    }
-  });
-
-  it("scope=desktop：每个 desktop_*（含名单之外的未来工具）都被拒，handler 一次都没执行——唯一的例外是收尾 desktop_end_session", async () => {
+describe("invokeFlowshipTool 咽喉：同权轮受限工具与「只答疑」开关解耦", () => {
+  it("scope=desktop：同权轮恒拒清单工具被拒，handler 一次都没执行", async () => {
     guard.beginNonOwnerTurn("t1", Date.now(), "desktop");
-    for (const name of [...DESKTOP_TOOL_NAMES, "desktop_some_future_op"]) {
-      if (name === "desktop_end_session") continue; // 下一条专测
+    for (const [name, args] of [
+      ["set_owner_note", { content: "x" }],
+      ["browser_evaluate", { expression: "1+1" }],
+      ["browser_storage", { action: "cookies_list" }],
+    ] as const) {
       const t = mkTool(name);
-      const txt = textOf(await call(t.tool, {}, "t1"));
+      const txt = textOf(await call(t.tool, { ...args }, "t1"));
       expect(txt, name).toContain("[DENIED]");
-      expect(txt, name).toContain("电脑操作");
       expect(t.handler, name).not.toHaveBeenCalled();
     }
   });
 
-  it("scope=desktop：收尾 desktop_end_session 放行（只会把电脑锁回去）；名字稍有出入的 desktop_* 照拒（精确名字，不是前缀）", async () => {
-    // 第三轮评审：恒拒它的话，属主的一轮中途读到群里别人的话（标记 scope=desktop）之后，AI 想把自动解锁的电脑锁回去也锁不了
-    guard.beginNonOwnerTurn("t1", Date.now(), "desktop");
-    const end = mkTool("desktop_end_session");
-    expect(textOf(await call(end.tool, {}, "t1"))).toBe("HANDLED:desktop_end_session");
-    expect(end.handler).toHaveBeenCalledTimes(1);
-    for (const name of ["desktop_end_session_now", "desktop_end", "desktop_end_session2", "desktop_end_sessions", "desktop_end_session "]) {
-      const t = mkTool(name);
-      expect(textOf(await call(t.tool, {}, "t1")), name).toContain("[DENIED]");
-      expect(t.handler, name).not.toHaveBeenCalled();
-    }
-  });
-
-  it("放行名单与判定口径：名单恰好只有 desktop_end_session；scope=all 一律拒（收尾也不例外）；没有标记的轮不拒；别的任务的标记不影响", () => {
-    expect([...DESKTOP_NON_OWNER_ALLOWED_TOOLS]).toEqual(["desktop_end_session"]);
-    expect(isDesktopToolAllowedInNonOwnerTurn("desktop_end_session")).toBe(true);
-    for (const n of ["desktop_status", "desktop_screenshot", "desktop_click", "desktop_end_session2", "end_session", "", "constructor", "toString"]) {
-      expect(isDesktopToolAllowedInNonOwnerTurn(n), n).toBe(false);
-    }
-    // 没有标记
-    expect(desktopDeniedInNonOwnerTurn("desktop_click", "t1")).toBe(false);
-    expect(desktopDeniedInNonOwnerTurn("desktop_click", undefined)).toBe(false);
-    // 同权轮
-    guard.beginNonOwnerTurn("t1", Date.now(), "desktop");
-    expect(desktopDeniedInNonOwnerTurn("desktop_click", "t1")).toBe(true);
-    expect(desktopDeniedInNonOwnerTurn("desktop_end_session", "t1")).toBe(false);
-    expect(desktopDeniedInNonOwnerTurn("desktop_click", "other")).toBe(false);
-    guard.clearNonOwnerTurn("t1");
-    // 「只答疑」轮（scope=all）：收尾也拒
-    guard.beginNonOwnerTurn("t1");
-    expect(desktopDeniedInNonOwnerTurn("desktop_end_session", "t1")).toBe(true);
-    expect(desktopDeniedInNonOwnerTurn("desktop_click", "t1")).toBe(true);
-  });
-
-  it("scope=all：每个 desktop_* 也拒（走原有白名单硬拒 → 文案是通用那条）", async () => {
-    guard.beginNonOwnerTurn("t1");
-    for (const name of DESKTOP_TOOL_NAMES) {
-      const t = mkTool(name);
-      expect(textOf(await call(t.tool, {}, "t1")), name).toContain("[DENIED]");
-      expect(t.handler, name).not.toHaveBeenCalled();
-    }
-  });
-
-  it("scope=desktop：非 desktop 的系统工具照常放行（同权的本意——只是不放开属主的电脑）", async () => {
+  it("scope=desktop：非受限的系统工具照常放行", async () => {
     guard.beginNonOwnerTurn("t1", Date.now(), "desktop");
     for (const name of ["submit_work", "ask_user", "schedule", "wait", "browser_click", "subagent"]) {
       const t = mkTool(name);
@@ -201,7 +144,7 @@ describe("invokeFlowshipTool 咽喉：电脑操作与「只答疑」开关解耦
     }
   });
 
-  it("scope=all：非 desktop 工具除白名单（wait）外照旧被拒（原有行为没变）", async () => {
+  it("scope=all：除白名单（wait）外照旧被拒（原有行为没变）", async () => {
     guard.beginNonOwnerTurn("t1");
     const sw = mkTool("submit_work");
     expect(textOf(await call(sw.tool, {}, "t1"))).toContain("[DENIED]");
@@ -210,33 +153,30 @@ describe("invokeFlowshipTool 咽喉：电脑操作与「只答疑」开关解耦
     expect(textOf(await call(wait.tool, {}, "t1"))).toBe("HANDLED:wait");
   });
 
-  it("没有标记的属主轮：desktop_* 正常进 handler", async () => {
-    const t = mkTool("desktop_click");
-    expect(textOf(await call(t.tool, {}, "t1"))).toBe("HANDLED:desktop_click");
+  it("没有标记的属主轮：受限工具正常进 handler", async () => {
+    const t = mkTool("browser_evaluate");
+    expect(textOf(await call(t.tool, { expression: "1+1" }, "t1"))).toBe("HANDLED:browser_evaluate");
     expect(t.handler).toHaveBeenCalledTimes(1);
   });
 
   it("只认 ctx.taskId：模型把 task_id 填成别的任务绕不过；也不会去拒别的任务的属主轮", async () => {
     guard.beginNonOwnerTurn("victim", Date.now(), "desktop");
-    // 受害任务自己的轮：入参里填别的 id 也一样被拒
-    const a = mkTool("desktop_click");
-    expect(textOf(await call(a.tool, { task_id: "other" }, "victim"))).toContain("[DENIED]");
+    const a = mkTool("browser_evaluate");
+    expect(textOf(await call(a.tool, { task_id: "other", expression: "1" }, "victim"))).toContain("[DENIED]");
     expect(a.handler).not.toHaveBeenCalled();
-    // 别的任务（属主轮）里，哪怕入参填了 victim 的 id，也不被误拒
-    const b = mkTool("desktop_click");
-    expect(textOf(await call(b.tool, { task_id: "victim" }, "other"))).toBe("HANDLED:desktop_click");
-    // 没有 ctx.taskId：不判（也就拒不了——桌面工具本身没 taskId 会在 run() 里报错）
-    const c = mkTool("desktop_click");
-    expect(textOf(await call(c.tool, { task_id: "victim" }, undefined))).toBe("HANDLED:desktop_click");
+    const b = mkTool("browser_evaluate");
+    expect(textOf(await call(b.tool, { task_id: "victim", expression: "1" }, "other"))).toBe("HANDLED:browser_evaluate");
+    const c = mkTool("browser_evaluate");
+    expect(textOf(await call(c.tool, { task_id: "victim", expression: "1" }, undefined))).toBe("HANDLED:browser_evaluate");
   });
 
-  it("被拒的调用本身也续期（同权轮里模型反复试探电脑操作，标记不会被 TTL 熬过期）", async () => {
+  it("被拒的调用本身也续期（同权轮里模型反复试探受限工具，标记不会被 TTL 熬过期）", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(T0);
     guard.beginNonOwnerTurn("t1", T0, "desktop");
     for (const mins of [30, 60, 90]) {
       vi.setSystemTime(T0 + mins * MIN);
-      expect(textOf(await call(mkTool("desktop_click").tool, {}, "t1"))).toContain("[DENIED]");
+      expect(textOf(await call(mkTool("browser_evaluate").tool, { expression: "1" }, "t1"))).toContain("[DENIED]");
     }
     expect(guard.isGroupNonOwnerTurnActive("t1", T0 + 100 * MIN)).toBe(true);
   });

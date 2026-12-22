@@ -17,12 +17,6 @@ import {
   restoreRepoTree,
   snapshotRepoTree,
 } from "@/lib/server/chat-checkpoint";
-import {
-  __resetDesktopOpenSessionsForTest,
-  hasOpenDesktopSession,
-  markDesktopSessionOpen,
-} from "@/lib/server/desktop/open-sessions";
-import { endDesktopSessionForTaskIfOpen } from "@/lib/server/desktop/tools";
 import { appendEvent, createTask, deleteTask, getTask } from "@/lib/server/task-fs";
 
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -143,26 +137,6 @@ describe("audit v1.11.5 Batch 2 回归测试", () => {
     });
   });
 
-  describe("#35 普通 Chat 结束时幂等回收桌面会话", () => {
-    it("未开过桌面会话或已失主时短路不发起请求", async () => {
-      __resetDesktopOpenSessionsForTest();
-      const r1 = await endDesktopSessionForTaskIfOpen("task_no_desktop");
-      expect(r1).toEqual({ attempted: false, ok: true });
-
-      markDesktopSessionOpen("task_owned_elsewhere");
-      expect(hasOpenDesktopSession("task_owned_elsewhere")).toBe(true);
-      const r2 = await endDesktopSessionForTaskIfOpen("task_owned_elsewhere", {
-        isStillOwner: () => false,
-      });
-      expect(r2).toEqual({ attempted: false, ok: true });
-      __resetDesktopOpenSessionsForTest();
-    });
-
-    it("chat-runner 在 finalizeChatRunIfCurrent 中接入 endDesktopSessionForTaskIfOpen", () => {
-      const src = readSrc("src/lib/server/chat-runner.ts");
-      expect(src).toContain("endDesktopSessionForTaskIfOpen(taskId");
-    });
-  });
 
   describe("#6 粘贴附件批次隔离与发送前等待契约", () => {
     it("图片、路径、富输入与发送入口具备提交批次与 waitForPendingAttachments", () => {

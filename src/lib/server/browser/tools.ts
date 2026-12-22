@@ -37,7 +37,6 @@ import type {
 } from "../flowship-tools";
 import { isGroupNonOwnerTurnActive } from "../non-owner-turn-guard";
 import { onWaitsCancelled } from "../session-wait";
-import { hasOpenDesktopSession, markDesktopSessionClosed } from "../desktop/open-sessions";
 import { appendUserActivity, fetchPendingUserActivity, TOOL_ACTIVITY_HEADER } from "./activity";
 import { getBrowserBridge, isBrowserBridgeAvailable } from "./bridge";
 import {
@@ -121,12 +120,8 @@ export const installBrowserStopHook = (): void => {
       st.inflightByScope.delete(key);
       return;
     }
-    // taskId：有挂起请求，或这个任务名下可能还开着电脑操作会话（模型想下一步的空档里没有请求在飞，
-    // 可电脑是我们解锁的、遮罩还盖着——不补这一发，停止后电脑要一直解着直到空闲超时）才发。
-    // 其它情况不发（cleanup 类路径会被频繁调用，别每次都给主进程发空 cancel）
-    const openDesktop = hasOpenDesktopSession(key);
-    if (openDesktop) markDesktopSessionClosed(key); // 我们这就通知主进程去结束它
-    if (openDesktop || bridge.pendingCount(key) > 0) bridge.cancel(key);
+    // taskId：有挂起请求才发 cancel（cleanup 类路径会被频繁调用，避免给主进程发空 cancel）
+    if (bridge.pendingCount(key) > 0) bridge.cancel(key);
   });
 };
 

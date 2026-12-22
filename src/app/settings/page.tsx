@@ -67,7 +67,6 @@ import { DataTransferCard } from "@/components/settings/data-transfer-card";
 import { GitLabSection } from "@/components/settings/git-card";
 import { PreferenceSections } from "@/components/settings/preference-card";
 import { BrowserSection } from "@/components/settings/browser-card";
-import { ComputerUseSection } from "@/components/settings/computer-use-card";
 import { CompanyEnvSection } from "@/components/settings/company-env-card";
 import { CheckUpdateButton } from "@/components/settings/check-update-button";
 import { DiagnosticsButton } from "@/components/settings/diagnostics-button";
@@ -77,14 +76,13 @@ import { useWhatsNew } from "@/components/whats-new-host";
 import { emptyCompanyEnv } from "@/lib/company-env";
 import { hasWhatsNewFor } from "@/lib/whats-new";
 
-// 左侧锚点导航（八组，顺序 = 卡片自上而下的顺序）：id 同 ?focus= 取值（card-<id>）
+// 左侧锚点导航（七组，顺序 = 卡片自上而下的顺序）：id 同 ?focus= 取值（card-<id>）
 const NAV_ITEMS: Array<{ focus: string; label: string }> = [
   { focus: "model", label: "模型" },
   { focus: "connect", label: "连接" },
   { focus: "team", label: "团队" },
   { focus: "prefs", label: "偏好" },
   { focus: "browser", label: "内置浏览器" },
-  { focus: "computer-use", label: "电脑操作" },
   { focus: "repos", label: "仓库" },
   { focus: "data", label: "数据" },
 ];
@@ -664,27 +662,6 @@ const SettingsPage = () => {
                 tabSaverKeepAlive={settings.browserTabSaverKeepAlive ?? []}
                 onTabSaverKeepAliveChange={(v) =>
                   saveFieldValue("browserTabSaverKeepAlive", v)
-                }
-              />
-            </CardContent>
-          </Card>,
-        )}
-
-        {/* ---- 电脑操作（桌面端）：总开关 + macOS 权限 + 「锁屏时也能用」；同内置浏览器卡、左侧导航有独立入口（id=card-computer-use）。
-             开关走 saveFieldValue 落盘；开机密码绝不进 settings、只经 window.__computerUse 进系统钥匙串 ---- */}
-        {wrapCard(
-          "computer-use",
-          <Card>
-            <CardHeader>
-              <CardTitle>电脑操作</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <ComputerUseSection
-                enabled={settings.computerUse === true}
-                onEnabledChange={(v) => saveFieldValue("computerUse", v)}
-                lockedAccess={settings.computerUseLockedAccess === true}
-                onLockedAccessChange={(v) =>
-                  saveFieldValue("computerUseLockedAccess", v)
                 }
               />
             </CardContent>

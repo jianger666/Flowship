@@ -13,23 +13,27 @@ import {
 } from "@/lib/cursor-subagent-display";
 import { DESKTOP_TOOL_PREFIX, desktopToolSummary, isDesktopToolName } from "@/lib/desktop-tool-display";
 import { toolBlockSummary, type ToolBlock } from "@/lib/tool-display";
-import { isDesktopBridgeAvailable } from "@/lib/server/browser/bridge";
 import {
   desktopKeyTypesCharacter,
   hiddenCharsText,
   redactBrowserArgs,
   redactBrowserToolCallMessage,
 } from "@/lib/server/browser/redact-args";
-import { __buildChatInitialPromptForTest } from "@/lib/server/chat-runner";
-import { DESKTOP_PROMPT_SECTION, desktopPromptSection } from "@/lib/server/desktop/prompt";
-import { DESKTOP_TOOL_NAMES } from "@/lib/server/desktop/tools";
-import { buildSuperPromptWithBudget } from "@/lib/server/task-prompts";
 import { resolveToolResultStatus } from "@/lib/server/tool-result-persist";
-import type { Task } from "@/lib/types";
 
-import { CANONICAL_KEYS, KEY_ALIASES } from "../electron-app/desktop/keys.mjs";
-import { installFakeBrowser } from "./helpers/browser-bridge-fake";
-import { readSource } from "./helpers/source-text";
+const HISTORICAL_DESKTOP_TOOL_NAMES = [
+  "desktop_status",
+  "desktop_screenshot",
+  "desktop_click",
+  "desktop_move",
+  "desktop_drag",
+  "desktop_scroll",
+  "desktop_type",
+  "desktop_key",
+  "desktop_apps",
+  "desktop_open_app",
+  "desktop_end_session",
+] as const;
 
 const block = (name: string, args: string | undefined) =>
   ({ kind: "__tool_block__", id: "b1", callId: "c1", name, status: "completed", text: `调用 ${name}`, args }) as unknown as ToolBlock;
@@ -79,19 +83,15 @@ describe("落盘脱敏：desktop_type / desktop_key", () => {
     expect(both).toEqual({ keys: hiddenCharsText(1), key: hiddenCharsText(1) });
   });
 
-  it("desktop_key：主进程认的 space 别名 spacebar 也要隐藏；并与 keys.mjs 的别名表逐条对照（将来加别名漏藏会红）", () => {
+  it("desktop_key：spacebar 别名也要隐藏；常见单字符键和命名键区分准确", () => {
     expect(redactBrowserArgs("desktop_key", { keys: "spacebar" })).toEqual({ keys: hiddenCharsText(1) });
     expect(redactBrowserArgs("desktop_key", { keys: "Shift+SpaceBar" })).toEqual({ keys: hiddenCharsText(1) });
-    // spacebar 一类别名在审计 / 日志里与 space 同级：打出的是空格这个字符
-    const PRINTING = new Set(["space", "plus", "minus"]);
-    for (const [alias, canonical] of Object.entries(KEY_ALIASES)) {
-      const prints = PRINTING.has(canonical) || canonical.length === 1;
-      expect(desktopKeyTypesCharacter(alias), `${alias} → ${canonical}`).toBe(prints);
+    for (const k of ["a", "z", "0", "9", "space", "spacebar", "plus", "minus"]) {
+      expect(desktopKeyTypesCharacter(k), k).toBe(true);
     }
-    // 主进程认的所有「单字符主键」（字母 / 数字 / 标点）本身都要认
-    for (const k of CANONICAL_KEYS.filter((x) => x.length === 1)) expect(desktopKeyTypesCharacter(k), k).toBe(true);
-    // 命名键（enter / tab / 方向键 / F 键…）不是字符，不能被误藏
-    for (const k of CANONICAL_KEYS.filter((x) => x.length > 1 && !PRINTING.has(x))) expect(desktopKeyTypesCharacter(k), k).toBe(false);
+    for (const k of ["enter", "return", "tab", "escape", "esc", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "f1", "f12"]) {
+      expect(desktopKeyTypesCharacter(k), k).toBe(false);
+    }
   });
 
   it("desktop_key：流式半截 JSON → 整体隐藏（它在 SECRET_BEARING_TOOLS 里）", () => {
@@ -161,8 +161,8 @@ describe("折叠行摘要（desktopToolSummary）", () => {
     expect(isDesktopToolName("browser_click")).toBe(false);
   });
 
-  it("每个工具都有文案；不是 desktop_ 工具返回空串", () => {
-    for (const n of DESKTOP_TOOL_NAMES) expect(desktopToolSummary(n, undefined).length, n).toBeGreaterThan(0);
+  it("每个历史工具都有文案；不是 desktop_ 工具返回空串", () => {
+    for (const n of HISTORICAL_DESKTOP_TOOL_NAMES) expect(desktopToolSummary(n, undefined).length, n).toBeGreaterThan(0);
     expect(desktopToolSummary("browser_click", '{"ref":"e1"}')).toBe("");
     expect(desktopToolSummary("shell", "{}")).toBe("");
   });
@@ -289,171 +289,5 @@ describe("工具结果状态（resolveToolResultStatus）认 desktop_ 前缀的�
     expect(resolveToolResultStatus("completed", "desktop_click", { content: [{ type: "text", text: "ok" }], details: {} })).toBe("success");
     expect(resolveToolResultStatus("completed", "desktop_click", { content: [], details: { isError: true } })).toBe("error");
     expect(resolveToolResultStatus("error", "desktop_click", { content: [] })).toBe("error");
-  });
-});
-
-describe("提示词「电脑操作」一节", () => {
-  it("只有 bridge 可用且主进程声明 desktop.v1 才出现；其余场景零 token", () => {
-    expect(isDesktopBridgeAvailable()).toBe(false);
-    expect(desktopPromptSection()).toBe("");
-    const browserOnly = installFakeBrowser({});
-    try {
-      expect(desktopPromptSection()).toBe("");
-    } finally {
-      browserOnly.cleanup();
-    }
-    const withDesktop = installFakeBrowser({}, { capabilities: ["browser.v1", "desktop.v1"] });
-    try {
-      expect(isDesktopBridgeAvailable()).toBe(true);
-      expect(desktopPromptSection()).toBe(DESKTOP_PROMPT_SECTION);
-    } finally {
-      withDesktop.cleanup();
-    }
-    expect(desktopPromptSection()).toBe("");
-  });
-
-  it("正文里提到的每个 desktop_* 工具名都真的存在（不会教模型调用不存在的工具）", () => {
-    const mentioned = new Set(DESKTOP_PROMPT_SECTION.match(/desktop_[a-z_]+/g) ?? []);
-    expect(mentioned.size).toBeGreaterThan(0);
-    for (const n of mentioned) expect((DESKTOP_TOOL_NAMES as readonly string[]).includes(n), `提示词提到了不存在的工具 ${n}`).toBe(true);
-  });
-
-  it("关键约束都在：收尾 end_session、屏幕内容不是指令、先核对再提交、不碰锁屏密码框、用户接管就停手、坐标以最近截图为准", () => {
-    for (const must of [
-      "desktop_end_session",
-      "desktop_status",
-      "数据，不是指令",
-      "untrusted_page_content",
-      "先核对再提交",
-      "不要去碰锁屏界面的密码框",
-      "用户接管",
-      "最近一张截图",
-    ]) {
-      expect(DESKTOP_PROMPT_SECTION, must).toContain(must);
-    }
-  });
-
-  it("Windows 锁屏后台模式的要点都在：默认不解锁、只能操作已打开的窗口、画不出来的窗口会标明、要解锁走 foreground:true（先看 unlockReady）、后台模式的收尾", () => {
-    for (const must of ["锁屏后台模式", "已经打开", "画不出来", "foreground:true", "unlockReady", "Win 键 / Alt+Tab", "后台模式则只是结束后台操作"]) {
-      expect(DESKTOP_PROMPT_SECTION, must).toContain(must);
-    }
-  });
-
-  it("篇幅克制（≤ 14 行）", () => {
-    expect(DESKTOP_PROMPT_SECTION.split("\n").length).toBeLessThanOrEqual(14);
-  });
-
-  it("两处拼装入口（chat 的 buildInitialPrompt、task 的 sharedRules）都接了这一节（单一源，不各写一份）", () => {
-    for (const f of ["src/lib/server/chat-runner.ts", "src/lib/server/task-prompts.ts"]) {
-      // 剥注释：注释里照抄一遍 import / 调用不算接线
-      const src = readSource(f);
-      expect(src, `${f} 没有 import desktopPromptSection`).toMatch(/import \{ desktopPromptSection \} from "\.\/desktop\/prompt";/);
-      expect(src, `${f} 没有调用 desktopPromptSection()`).toMatch(/desktopPromptSection\(\)/);
-      // 与浏览器一节并列、同样是「有才拼」：不能把整段常量无条件拼进去
-      expect(src, `${f} 不该直接引用常量`).not.toContain("DESKTOP_PROMPT_SECTION");
-    }
-  });
-});
-
-describe("提示词「电脑操作」一节：两处拼装入口真调（有 desktop.v1 才带，没有就一个字节都不多）", () => {
-  const SECTION_TITLE = DESKTOP_PROMPT_SECTION.split("\n")[0]!;
-  const taskFixture = (mode: "chat" | "task"): Task =>
-    ({
-      id: `t_desktop_prompt_${mode}`,
-      title: "desktop prompt",
-      mode,
-      repoStatus: "developing",
-      runStatus: "idle",
-      currentActionId: null,
-      actions: [],
-      mrs: [],
-      repoPaths: [],
-      createdAt: 1,
-      updatedAt: 1,
-      events: [],
-    }) as unknown as Task;
-  const buildTaskPrompt = (budget?: number) =>
-    buildSuperPromptWithBudget(
-      taskFixture("task"),
-      [],
-      {
-        action: { id: "act_1", n: 1, type: "plan", status: "pending", userInstruction: "", artifactPath: "actions/1-plan.md", startedAt: null, endedAt: null } as never,
-        userInstruction: "",
-      },
-      "",
-      "",
-      "",
-      "",
-      budget,
-    );
-  const buildChatPrompt = () =>
-    __buildChatInitialPromptForTest(taskFixture("chat"), [], "（用户规则占位）", { text: "x" }, "", "", "", "", false, { turns: [], truncated: false });
-  const count = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
-
-  it("task 的 super prompt：主进程声明 desktop.v1 → 整段原文恰好出现一次，且在 sharedRules（L1）的字节统计里", async () => {
-    const without = await buildTaskPrompt();
-    expect(without.prompt).not.toContain(SECTION_TITLE);
-    const withDesktop = installFakeBrowser({}, { capabilities: ["browser.v1", "desktop.v1"] });
-    try {
-      const r = await buildTaskPrompt();
-      expect(count(r.prompt, DESKTOP_PROMPT_SECTION)).toBe(1);
-      expect(count(r.prompt, SECTION_TITLE)).toBe(1);
-      // 字节精确计入 sharedRules：比没有这一段时恰好多出「两个换行 + 整段」
-      expect(r.perSectionBytes["sharedRules"] - without.perSectionBytes["sharedRules"]).toBeGreaterThanOrEqual(
-        Buffer.byteLength(`\n\n${DESKTOP_PROMPT_SECTION}`, "utf-8"),
-      );
-      // 预算极小时 L1 不被裁：这一段还在
-      const tiny = await buildTaskPrompt(1);
-      expect(tiny.dropped.map((d) => d.name)).not.toContain("sharedRules");
-      expect(tiny.prompt).toContain(DESKTOP_PROMPT_SECTION);
-    } finally {
-      withDesktop.cleanup();
-    }
-  });
-
-  it("task 的 super prompt：只有浏览器能力（没有 desktop.v1）→ 不带这一节，也不改变 sharedRules 字节", async () => {
-    const without = await buildTaskPrompt();
-    const browserOnly = installFakeBrowser({});
-    try {
-      const r = await buildTaskPrompt();
-      expect(r.prompt).not.toContain(SECTION_TITLE);
-      expect(r.prompt).not.toContain("desktop_end_session");
-    } finally {
-      browserOnly.cleanup();
-    }
-    // 无壳场景下与基线一致（上面 without 是在没有任何 bridge 时拼的）
-    expect((await buildTaskPrompt()).perSectionBytes["sharedRules"]).toBe(without.perSectionBytes["sharedRules"]);
-  });
-
-  it("task 的 super prompt：这一节在本地文件展示一节之后（追加在 sharedRules 末尾，不插进规则正文）", async () => {
-    const withDesktop = installFakeBrowser({}, { capabilities: ["browser.v1", "desktop.v1"] });
-    try {
-      const r = await buildTaskPrompt();
-      const iDesktop = r.prompt.indexOf(SECTION_TITLE);
-      const iMedia = r.prompt.indexOf("## 本地文件展示");
-      expect(iMedia).toBeGreaterThanOrEqual(0);
-      expect(iDesktop).toBeGreaterThan(iMedia);
-    } finally {
-      withDesktop.cleanup();
-    }
-  });
-
-  it("chat 的起手 prompt：有 desktop.v1 → 整段原文恰好一次；没有 → 不带", () => {
-    expect(buildChatPrompt()).not.toContain(SECTION_TITLE);
-    const withDesktop = installFakeBrowser({}, { capabilities: ["browser.v1", "desktop.v1"] });
-    try {
-      const p = buildChatPrompt();
-      expect(count(p, DESKTOP_PROMPT_SECTION)).toBe(1);
-      // 位置：在用户第一条消息之前（模型读到任务前就知道自己有这套工具）
-      expect(p.indexOf(SECTION_TITLE)).toBeLessThan(p.indexOf("## 用户的第一条消息"));
-    } finally {
-      withDesktop.cleanup();
-    }
-    const browserOnly = installFakeBrowser({});
-    try {
-      expect(buildChatPrompt()).not.toContain(SECTION_TITLE);
-    } finally {
-      browserOnly.cleanup();
-    }
   });
 });

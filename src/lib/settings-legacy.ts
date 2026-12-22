@@ -23,7 +23,18 @@ export const RETIRED_SETTINGS_KEYS = [
   "gitHost",
   "groupCollab",
   "customProvider",
+  "computerUse",
+  "computerUseLockedAccess",
 ] as const;
+
+/**
+ * 幂等剥离已退役设置键，同时保留其它字段（含未来新增键）。
+ */
+export const stripRetiredSettings = <T extends Record<string, unknown>>(raw: T): T => {
+  const out: Record<string, unknown> = { ...raw };
+  for (const k of RETIRED_SETTINGS_KEYS) delete out[k];
+  return out as T;
+};
 
 /**
  * defaultModel 读出校验：必须是 `{ id: string }` 形态，否则回 `{ id: "" }`。

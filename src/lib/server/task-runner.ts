@@ -266,13 +266,12 @@ import {
 } from "./task-prompts";
 import {
   BROWSER_SAFETY_SECTION,
-  DESKTOP_SAFETY_SECTION,
   normalizeGitlabAccessState,
   shortStableHash,
   type BackendContextKind,
 } from "./prompts/context-blocks";
 import { formatRepoSectionForPrompt } from "@/lib/path-utils";
-import { isBrowserBridgeAvailable, isDesktopBridgeAvailable } from "./browser/bridge";
+import { isBrowserBridgeAvailable } from "./browser/bridge";
 import {
   contextDocsSignature,
   formatDeliveredContextDocsSig,
@@ -5791,7 +5790,6 @@ export const startOneShotQuestion = (
       customActionRosterSig: string;
       contextDocsSig: string;
       hasBrowser: boolean;
-      hasDesktop: boolean;
       want: { providerId: string; modelKey: string; cwd: string } | null;
     } = {
       sent: false,
@@ -5802,7 +5800,6 @@ export const startOneShotQuestion = (
       customActionRosterSig: "",
       contextDocsSig: "",
       hasBrowser: false,
-      hasDesktop: false,
       want: null,
     };
     // instanceId 在受理段分配，catch/consume 共用——
@@ -6114,10 +6111,8 @@ export const startOneShotQuestion = (
             ...(scriptDirLine ? [`- ${scriptDirLine}`] : []),
           ];
           const hasBrowserTools = isBrowserBridgeAvailable();
-          const hasDesktopTools = isDesktopBridgeAvailable();
           const capabilitySafetyLines = [
             ...(hasBrowserTools ? [BROWSER_SAFETY_SECTION] : []),
-            ...(hasDesktopTools ? [DESKTOP_SAFETY_SECTION] : []),
           ];
           const oneshotDocsSection = renderContextDocsSection(task);
           const currentDocsSig = contextDocsSignature(task.contextDocs);
@@ -6227,9 +6222,7 @@ export const startOneShotQuestion = (
             resumedFrom !== null &&
             !matchesDeliveredContextDocsSig(resumedFrom.contextDocsSig ?? "", currentDocsSig);
           const capsChanged =
-            resumedFrom !== null &&
-            ((hasBrowserTools && !resumedFrom.hasBrowser) ||
-              (hasDesktopTools && !resumedFrom.hasDesktop));
+            resumedFrom !== null && hasBrowserTools && !resumedFrom.hasBrowser;
           const groupChanged =
             resumedFrom !== null && (resumedFrom.boundChatId !== boundChatId || (boundChatId !== null && mentionsGroup));
           // P2-3: followPrompt 同样经过预算裁剪，避免 docsChanged 时绕过 100KB 上限并误记完整签名
@@ -6352,7 +6345,6 @@ export const startOneShotQuestion = (
               : (resumedFrom.contextDocsSig ?? "")
             : formatDeliveredContextDocsSig(currentDocsSig, fullDocsDelivered);
           turn.hasBrowser = hasBrowserTools;
-          turn.hasDesktop = hasDesktopTools;
 
           // send resolve 后插桩；失主则 cancel + 关本地、不注册 runningTasks
           await failpoint("oneshot.afterSend");
@@ -6470,7 +6462,6 @@ export const startOneShotQuestion = (
               customActionRosterSig: turn.customActionRosterSig,
               contextDocsSig: turn.contextDocsSig,
               hasBrowser: turn.hasBrowser,
-              hasDesktop: turn.hasDesktop,
               turns: turn.turnsBefore + 1,
               savedAt: Date.now(),
             },
