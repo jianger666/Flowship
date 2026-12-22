@@ -86,19 +86,11 @@ describe("设置行文案数据：一句话 hint + 有限的 detail", () => {
     expect(findOverLimit(jsxItems)).toEqual([]);
   });
 
-  it("R20-13 JSX 扫描没有空转：量到了「解锁组件」一行、两个「锁屏时也能用」的说明（含 {常量} 解析）、装配失败态的两条常量说明", () => {
+  it("R20-13 JSX 扫描没有空转：量到了「默认分支命名模板」的 JSX 静态说明", () => {
     const texts = jsxItems.map((i) => i.hint ?? "");
-    // 解锁组件（可选）：JSX 片段里的静态文字
-    expect(texts.some((t) => t.startsWith("有些应用锁屏时画不出界面"))).toBe(true);
-    // Windows 的「锁屏时也能用」：hint 里是 {WINDOWS_LOCKED_DESC}（同文件字符串常量），要被解析出来
-    expect(texts.some((t) => t.startsWith("电脑锁屏时，AI 可以继续操作你锁屏前已经打开的应用"))).toBe(true);
-    // macOS 的「锁屏时也能用」：JSX 里写死的文字
-    expect(texts.some((t) => t.startsWith("电脑锁屏时，AI 会用你保存的开机密码自动解锁"))).toBe(true);
-    // 装配失败态：hint={常量名}
-    expect(texts.some((t) => t.startsWith("这项设置还开着，但「电脑操作」现在用不了"))).toBe(true);
-    expect(texts.some((t) => t.startsWith("「电脑操作」这次没能初始化"))).toBe(true);
-    // 量到的条数有下限（2026-11-24 实测 7 条非空；跳过的是三元 / 兜底 / 别处 import 的常量 / 纯动态，它们量不到，见头注释的边界）
-    expect(jsxItems.length).toBeGreaterThanOrEqual(7);
+    // computer-use-card 移除后，仅剩偏好卡「默认分支命名模板」一行是静态 JSX hint
+    expect(texts.some((t) => t.startsWith("占位符 {storyId}"))).toBe(true);
+    expect(jsxItems.length).toBeGreaterThanOrEqual(1);
   });
 
   it("上限数字本身被钉住：想调大要改这里并在评审里说理由（HINT_MAX = 68、DETAIL_MAX = 140，见 settings-copy-limits.ts 的来历）", () => {

@@ -10,6 +10,7 @@
 import type { Plugin } from "unified";
 
 import { toLoadableImageSrc } from "@/lib/local-image-src";
+import { isMediaPath } from "@/lib/media/media-kind";
 import { looksLikePath } from "@/lib/path-utils";
 import { isUncLikePath } from "@/lib/unc-path";
 
@@ -140,10 +141,14 @@ export const parseLocalFileLinkHref = (ref: unknown): string | null => {
   if (/^\/[a-zA-Z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
   if (!decoded) return null;
   // 单斜杠开头的 href 容易撞上站内路由（/about）或接口路径（/api/...），
-  // 非 file:// / 非 Windows 盘符时额外要求避开 /api/ 且通过 looksLikePath 校验。
+  // 非 file:// / 非 Windows 盘符时额外要求避开 /api/ 且通过 looksLikePath 校验；
+  // 本地音视频单斜杠链接（如 [成片](/abs/final.mp4#t=5)）也能直接过 sanitize，
+  // 留给 MarkdownLink 保留自定义链接文字渲染成播放入口。
   if (
     !isExplicitLocalScheme &&
-    (decoded.startsWith("/api/") || !looksLikePath(decoded))
+    (decoded.startsWith("/api/") ||
+      !looksLikePath(decoded) ||
+      isMediaPath(decoded))
   ) {
     return null;
   }

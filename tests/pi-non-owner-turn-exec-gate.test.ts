@@ -304,7 +304,7 @@ describe("闭包 token 接线（第二十轮评审 R20-5）：callerToken 入参
     const build = blockAfter(src, "const buildCustomTools = (");
     expect(
       build.match(/invokeFlowshipTool\(\s*t,\s*params as Record<string, unknown>,\s*callerToken,\s*\{/g)?.length,
-      "系统 / 浏览器 / 电脑操作三段映射各有一处、都用 buildCustomTools 的 callerToken 参数",
-    ).toBe(3);
+      "系统 / 浏览器两段映射各有一处、都用 buildCustomTools 的 callerToken 参数",
+    ).toBe(2);
   });
 });
