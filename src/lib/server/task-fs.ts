@@ -1649,6 +1649,15 @@ export const writeDeleteTombstone = async (taskId: string): Promise<void> => {
       err,
     );
   }
+  void import("./memory/store")
+    .then((m) =>
+      m.memoryStore.invalidateTaskEvidence({
+        taskId,
+        reason: "task_deleted",
+        removeSavedSources: true,
+      }),
+    )
+    .catch(() => {});
 };
 
 export const getTask = async (id: string): Promise<Task | null> => {
@@ -1920,6 +1929,9 @@ export const createTask = async (input: NewTaskInput): Promise<Task> => {
     ),
     model: input.model,
     provider: input.provider,
+    memoryPrivate: input.memoryPrivate || undefined,
+    memoryExcluded: input.memoryExcluded || undefined,
+    memoryTemporary: input.memoryTemporary || undefined,
     pinned: false,
     createdAt: now,
     updatedAt: now,
@@ -1987,6 +1999,15 @@ export const deleteTask = async (id: string, report?: DeleteWorktreeReport): Pro
       });
       // 文件真删后才清 seq——stop/cleanup 不再清
       clearEventSeqCounter(id);
+      void import("./memory/store")
+        .then((m) =>
+          m.memoryStore.invalidateTaskEvidence({
+            taskId: id,
+            reason: "task_deleted",
+            removeSavedSources: true,
+          }),
+        )
+        .catch(() => {});
       return true;
     } catch (err) {
       if (!isDeleteBusyError(err)) throw err;
@@ -4079,4 +4100,34 @@ export const upsertMRWithActionSideEffect = async (
     if (!committed) return null;
     const task = await hydrateTask(meta);
     return { task, mr: nextMR };
+  });
+
+/**
+ * 更新窗口级全局记忆控制标记（memoryPrivate / memoryExcluded / memoryTemporary）。
+ * 持 withTaskLock 原子写 meta.json。
+ */
+export const updateTaskMemoryFlags = async (
+  id: string,
+  patch: {
+    memoryPrivate?: boolean;
+    memoryExcluded?: boolean;
+    memoryTemporary?: boolean;
+  },
+): Promise<Task | null> =>
+  withTaskLock(id, async () => {
+    if (!assertTaskReadable(id)) return null;
+    const meta = await readMetaV06(id);
+    if (!meta) return null;
+    if (patch.memoryPrivate !== undefined) {
+      meta.memoryPrivate = patch.memoryPrivate ? true : undefined;
+    }
+    if (patch.memoryExcluded !== undefined) {
+      meta.memoryExcluded = patch.memoryExcluded ? true : undefined;
+    }
+    if (patch.memoryTemporary !== undefined) {
+      meta.memoryTemporary = patch.memoryTemporary ? true : undefined;
+    }
+    meta.updatedAt = Date.now();
+    await writeMeta(meta);
+    return hydrateTask(meta);
   });

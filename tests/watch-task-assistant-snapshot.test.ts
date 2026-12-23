@@ -30,6 +30,7 @@ vi.mock("@cursor/sdk", () => ({
   Agent: { create: vi.fn(), resume: vi.fn() },
 }));
 vi.mock("@/lib/server/tool-result-persist", () => ({
+  isSearchMemoryToolName: vi.fn(() => false),
   buildToolResultMeta: vi.fn(async () => ({
     callId: "c1",
     name: "shell",

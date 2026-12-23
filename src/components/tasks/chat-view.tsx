@@ -34,6 +34,7 @@ import {
   type ChatWorkdirPickerHandle,
 } from "@/components/tasks/chat-workdir-picker";
 import { ChatMcpPicker } from "@/components/tasks/chat-mcp-picker";
+import { MemoryWindowToggle } from "@/components/tasks/memory-window-toggle";
 import { ArchivedNotice } from "@/components/tasks/archived-bar";
 import { ChatQueueBanner } from "@/components/tasks/chat-queue-banner";
 import type { StreamActionsValue } from "@/components/tasks/event-stream/stream-actions";
@@ -937,6 +938,21 @@ export const ChatView = ({
                   task={task}
                   onTaskUpdate={onTaskUpdate}
                   keepAliveIdle={keepAliveIdle}
+                />
+                <MemoryWindowToggle
+                  taskId={task.id}
+                  isFeishuGroup={Boolean(task.feishuGroupChatId?.trim())}
+                  memoryPrivate={task.memoryPrivate}
+                  memoryExcluded={task.memoryExcluded}
+                  memoryTemporary={task.memoryTemporary}
+                  onUpdated={(next) =>
+                    onTaskUpdate({
+                      ...task,
+                      memoryPrivate: next.memoryPrivate || undefined,
+                      memoryExcluded: next.memoryExcluded || undefined,
+                      memoryTemporary: next.memoryTemporary || undefined,
+                    })
+                  }
                 />
               </>
             ),

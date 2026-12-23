@@ -7,15 +7,16 @@
  *   - L1 永不整段删、但允许压缩：sharedRules（连压缩都不做、全文永留）、
  *     rulesSection（全文→标题列表算压缩、允许；整段删除不允许）。
  *   - L2 允许压缩、压缩完还超才删：skillsSection、gitlab/lark/companyEnv。
- *   - L3 先砍：contextDocs 正文、actionHistory 用户指令。顺序永远 L3 → L2 → 停。
+ *   - L3 先砍：contextDocs 正文、actionHistory 用户指令。
+ *   - L4 最先砍：globalMemory 全局跨窗口记忆。顺序永远 L4 → L3 → L2 → 停。
  *
- * fail-open：L3+L2 全删完还超，保留 L0/L1 原样返回 overBudget=true，
+ * fail-open：L4+L3+L2 全删完还超，保留 L0/L1 原样返回 overBudget=true，
  * 调用方记 error 放行，绝不把 agent 搞瞎。
  */
 
 export const PROMPT_BUDGET_BYTES = 100 * 1024;
 
-export type PromptSectionTier = 0 | 1 | 2 | 3;
+export type PromptSectionTier = 0 | 1 | 2 | 3 | 4;
 
 export type PromptSection = {
   name: string;
@@ -146,9 +147,9 @@ export const applyPromptBudget = (
   }
   if (total <= budget) return finalize(total);
 
-  // 删除阶段：L3 先（按当前字节从大到小）、再 L2；L0/L1 永不进池
+  // 删除阶段：L4 先（全局记忆）→ L3（按当前字节从大到小）→ L2；L0/L1 永不进池
   const candidates = [...cur.entries()]
-    .filter(([, v]) => v.tier === 3 || v.tier === 2)
+    .filter(([, v]) => v.tier >= 2)
     .sort((a, b) => {
       if (a[1].tier !== b[1].tier) return b[1].tier - a[1].tier;
       return b[1].bytes - a[1].bytes;

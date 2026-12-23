@@ -1354,6 +1354,86 @@ const setOwnerNoteDef: FlowshipToolDef = {
   },
 };
 
+// ----------------- 只读历史记忆检索 search_memory -----------------
+
+export const SEARCH_MEMORY_TOOL_NAME = "search_memory";
+
+const searchMemoryDef: FlowshipToolDef = {
+  name: SEARCH_MEMORY_TOOL_NAME,
+  label: "检索跨窗口历史记忆（只读）",
+  description: [
+    "在当前用户授权的全局记忆与同项目历史对话中执行只读检索，补查早期技术决策、工作习惯或未完成事项。",
+    "仅在用户明确提到更早对话、过去决定，或首轮注入的记忆摘要不足以回答时调用；不要每次普通对话都调用。",
+    "返回内容已自动脱敏并限制在当前权限与项目范围内；不可用于修改或写入记忆。",
+  ].join("\n"),
+  parameters: TBObject({
+    task_id: TBString(),
+    query: TBString(),
+    before: TBOptional(TBString()),
+    after: TBOptional(TBString()),
+  }),
+  handler: async (args, callerToken, ctx) => {
+    const taskId = str(args.task_id) || ctx?.taskId || "";
+    if (!taskId || !matchExpectedCallerToken(taskId, callerToken)) {
+      return text(JSON.stringify({ ok: false, error: CALLER_MISMATCH_ERROR }));
+    }
+    if (isGroupNonOwnerTurnActive(ctx?.taskId) || isGroupNonOwnerTurnActive(taskId)) {
+      return text(
+        JSON.stringify({
+          ok: false,
+          error: groupOpenTurnToolDenied(SEARCH_MEMORY_TOOL_NAME, args) ?? "本轮由群里的非任务所有者触发，禁止检索个人记忆",
+        }),
+      );
+    }
+    const query = str(args.query).trim();
+    if (!query) {
+      return text(JSON.stringify({ ok: false, error: "query 不能为空" }));
+    }
+    try {
+      const [
+        { memoryService },
+        { resolveTaskRecipientKey, getOrCreateToolMemoryTurnId, isActiveMemoryTurnAllowedForTool },
+        { getTask },
+      ] = await Promise.all([
+        import("./memory/service"),
+        import("./memory/turn-bridge"),
+        import("./task-fs"),
+      ]);
+      const task = await getTask(taskId);
+      if (!task) {
+        return text(JSON.stringify({ ok: false, error: "任务不存在" }));
+      }
+      if (task.memoryExcluded || task.memoryTemporary || task.feishuGroupChatId) {
+        return text(JSON.stringify({ ok: false, error: "当前窗口已停用全局记忆" }));
+      }
+      const turnGate = isActiveMemoryTurnAllowedForTool(taskId);
+      if (!turnGate.allowed) {
+        return text(
+          JSON.stringify({
+            ok: false,
+            error: `当前轮次来源(${turnGate.trigger})不允许检索个人记忆`,
+          }),
+        );
+      }
+      const { recipientKey } = await resolveTaskRecipientKey(task);
+      const turnId = getOrCreateToolMemoryTurnId(taskId, callerToken);
+      const result = await memoryService.searchMemoryForTool({
+        taskId,
+        turnId,
+        recipientKey,
+        query,
+        before: str(args.before).trim() || undefined,
+        after: str(args.after).trim() || undefined,
+      });
+      return text(JSON.stringify(result));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[search_memory] 检索失败 task=${taskId}:`, msg);
+      return text(JSON.stringify({ ok: false, error: `检索历史记忆失败：${msg}` }));
+    }
+  },
+};
+
 /** Flowship 自有工具清单（cursor SDK customTools + pi customTools 共用） */
 export const flowShipTools: FlowshipToolDef[] = [
   submitWorkDef,
@@ -1369,6 +1449,7 @@ export const flowShipTools: FlowshipToolDef[] = [
   advanceNextDef,
   previewDef,
   setOwnerNoteDef,
+  searchMemoryDef,
 ];
 
 /**
@@ -1553,6 +1634,13 @@ const GROUP_OPEN_TURN_DENIED_RULES = new Map<string, GroupOpenTurnRule>([
       when: (args) => ["stop", "export", "export_activity"].includes(argWord(args.action)),
     },
   ],
+  [
+    SEARCH_MEMORY_TOOL_NAME,
+    {
+      reason:
+        "全局记忆属于任务所有者的私人历史与偏好，群里非任务所有者或外来内容轮次禁止检索",
+    },
+  ],
 ]);
 
 /**
@@ -1602,7 +1690,7 @@ export const isStaleSessionRestrictedCall = (
  */
 const staleSessionDenial = (toolName: string): FlowshipToolResult =>
   denial(
-    toolName === ADVANCE_NEXT_TOOL_NAME || toolName === OWNER_NOTE_TOOL_NAME
+    toolName === ADVANCE_NEXT_TOOL_NAME || toolName === OWNER_NOTE_TOOL_NAME || toolName === SEARCH_MEMORY_TOOL_NAME
       ? JSON.stringify({ ok: false, error: CALLER_MISMATCH_ERROR })
       : CALLER_MISMATCH_ERROR,
   );

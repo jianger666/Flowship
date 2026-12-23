@@ -33,6 +33,7 @@ export const CHAT_SYSTEM_TOOL_NAMES: readonly string[] = [
   SCHEDULE_TOOL_NAME,
   PREVIEW_TOOL_NAME,
   OWNER_NOTE_TOOL_NAME,
+  "search_memory",
 ];
 
 /** chat 不挂的系统工具；与上面一起恰好覆盖 `flowShipTools` 全集（tests/chat-system-tools.test.ts 钉着） */

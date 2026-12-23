@@ -20,6 +20,7 @@ export interface GroupBindingTaskLike {
   title?: string;
   feishuStoryUrl?: string;
   feishuGroupChatId?: string;
+  memoryPrivate?: boolean;
   repoStatus?: string;
   archived?: boolean;
   updatedAt?: number;
@@ -40,6 +41,7 @@ export interface CoBoundTask {
 export const isGroupRouteCandidate = (t: GroupBindingTaskLike): boolean =>
   ((t.feishuStoryUrl ?? "").trim().length > 0 ||
     (t.feishuGroupChatId ?? "").trim().length > 0) &&
+  !t.memoryPrivate &&
   t.repoStatus !== "merged" &&
   t.repoStatus !== "abandoned" &&
   !t.archived;

@@ -46,7 +46,7 @@ import {
 import { noteSubagentToolCall } from "./subagent-transcript";
 import { trackBackgroundShell } from "./shell-background-tracker";
 import { discardLiveShellOutput } from "./shell-output-bridge";
-import { buildToolResultMeta } from "./tool-result-persist";
+import { buildToolResultMeta, isSearchMemoryToolName } from "./tool-result-persist";
 
 /**
  * 交卷成功后的固定收尾文案（AI 播报形态、内容平台统一固定）。
@@ -1231,10 +1231,12 @@ export const handleSdkMessage = async (
       if (msg.status === "running") {
         // 同 callId 的二次 running（SDK 流式补 args）跳过，避免双工具块
         if (!tryMarkToolCallRunningSeen(taskId, msg.call_id)) break;
-        const { argsStr, truncateMax } = stringifyToolCallArgs(
-          msg.name,
-          msg.args,
-        );
+        const isSearchMemory =
+          isSearchMemoryToolName(msg.name) ||
+          (innerToolName ? isSearchMemoryToolName(innerToolName) : false);
+        const { argsStr, truncateMax } = isSearchMemory
+          ? { argsStr: "", truncateMax: 0 }
+          : stringifyToolCallArgs(msg.name, msg.args);
         if (!stillCurrent()) {
           unmarkToolCallRunningSeen(taskId, msg.call_id);
           return;
@@ -1242,14 +1244,20 @@ export const handleSdkMessage = async (
         await commitToolCallRunning(taskId, msg.call_id, stillCurrent, () =>
           writeEv({
             kind: "tool_call",
-            text: `调用 ${msg.name}${argsStr ? `:${truncate(argsStr, 120)}` : ""}`,
+            text: isSearchMemory
+              ? "查找历史记忆"
+              : `调用 ${msg.name}${argsStr ? `:${truncate(argsStr, 120)}` : ""}`,
             // callId 供前端与 tool_result / tool_output_delta 配对；
             // innerToolName 给兜底 A 精确识别 MCP 工具（勿解析 truncate 后的 text）
             meta: {
               callId: msg.call_id,
               name: msg.name,
               innerToolName: innerToolName || undefined,
-              args: argsStr ? truncate(argsStr, truncateMax) : undefined,
+              args: isSearchMemory
+                ? undefined
+                : argsStr
+                  ? truncate(argsStr, truncateMax)
+                  : undefined,
             },
           }),
         );

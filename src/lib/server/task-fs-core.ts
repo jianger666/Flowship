@@ -232,6 +232,12 @@ export interface TaskMetaV06 {
   feishuGroupChatName?: string;
   /** 群答疑回复是否流式的任务级覆盖（详见 types.ts Task.feishuGroupStreaming；缺省 = 跟随全局） */
   feishuGroupStreaming?: boolean;
+  /** 全局记忆：仅本机对话（允许本机读写全局记忆，仅禁止飞书同步/外发） */
+  memoryPrivate?: boolean;
+  /** 全局记忆：排除窗口（不参与索引与召回） */
+  memoryExcluded?: boolean;
+  /** 全局记忆：临时无记忆窗口 */
+  memoryTemporary?: boolean;
   /** 手填的 wk 需求编号（详见 types.ts Task.reqId；空 = 这个 task 没有 REQ-ID） */
   reqId?: string;
   contextDocs?: TaskContextDoc[];
@@ -1914,6 +1920,41 @@ export const withEventAppendChain = async <T>(
  *   回调自己抛错会被吞掉（不得盖掉原始写盘错误、更不得断链）。ENOENT（目录已删）不走这里。
  * @returns true=已 append；false=lease 拒写或 ENOENT
  */
+/**
+ * events.jsonl 写入后的增量脏标记监听集合（挂 globalThis，避免 task-fs-core 反向依赖 memory 形成环）。
+ */
+const EVENT_DIRTY_LISTENERS_KEY = "__flowshipEventDirtyListenersV1__";
+const getEventDirtyListeners = (): Set<(taskId: string) => void> => {
+  const g = globalThis as unknown as Record<
+    string,
+    Set<(taskId: string) => void> | undefined
+  >;
+  if (!g[EVENT_DIRTY_LISTENERS_KEY]) g[EVENT_DIRTY_LISTENERS_KEY] = new Set();
+  return g[EVENT_DIRTY_LISTENERS_KEY]!;
+};
+
+export const registerEventDirtyListener = (
+  listener: (taskId: string) => void,
+): (() => void) => {
+  const set = getEventDirtyListeners();
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+  };
+};
+
+const notifyEventDirtyListeners = (taskId: string): void => {
+  const set = getEventDirtyListeners();
+  if (set.size === 0) return;
+  for (const listener of set) {
+    try {
+      listener(taskId);
+    } catch {
+      /* O(1) 异步通知，不得影响主链路 */
+    }
+  }
+};
+
 export const appendEventLine = async (
   id: string,
   ev: TaskEvent,
@@ -1982,6 +2023,8 @@ export const appendEventLine = async (
         err,
       );
     }
+    // 通知全局记忆增量索引（O(1) fire-and-forget，不阻塞事件主链）
+    notifyEventDirtyListeners(id);
     return true;
   };
   return withEventAppendChain(id, run);
@@ -2036,6 +2079,9 @@ export const assembleTask = (
   feishuGroupChatId: meta.feishuGroupChatId,
   feishuGroupChatName: meta.feishuGroupChatName,
   feishuGroupStreaming: meta.feishuGroupStreaming,
+  memoryPrivate: meta.memoryPrivate,
+  memoryExcluded: meta.memoryExcluded,
+  memoryTemporary: meta.memoryTemporary,
   reqId: meta.reqId,
   contextDocs: meta.contextDocs,
   disabledMcpServers: meta.disabledMcpServers,
@@ -2117,6 +2163,9 @@ export const hydrateTaskSummary = (meta: TaskMetaV06): TaskSummary => {
     feishuGroupChatId: meta.feishuGroupChatId,
     feishuGroupChatName: meta.feishuGroupChatName,
     feishuGroupStreaming: meta.feishuGroupStreaming,
+    memoryPrivate: meta.memoryPrivate,
+    memoryExcluded: meta.memoryExcluded,
+    memoryTemporary: meta.memoryTemporary,
     // 列表摘要不携带完整 contextDocs 正文与 deliveredContextDocsSig，避免 /api/tasks 随大文档膨胀；详情页从 getTask 读取
     disabledMcpServers: meta.disabledMcpServers,
     pinned: meta.pinned,

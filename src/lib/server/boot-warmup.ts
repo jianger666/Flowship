@@ -127,5 +127,18 @@ export const runBootWarmup = (): void => {
       );
     });
 
+  // 全局记忆系统：注册 events.jsonl 增量脏标记监听 + 启动后台低优先级历史回填
+  void Promise.all([import("./task-fs-core"), import("./memory")])
+    .then(([fsCore, memory]) => {
+      fsCore.registerEventDirtyListener(memory.notifyTaskEventsDirty);
+      memory.scheduleBackfill();
+    })
+    .catch((err) => {
+      console.warn(
+        "[boot-warmup] 全局记忆后台回填启动失败（不阻断启动）:",
+        err instanceof Error ? err.message : err,
+      );
+    });
+
   done();
 };

@@ -59,6 +59,7 @@ vi.mock("@/lib/server/feishu-bridge/lark-api", () => ({
   updateCardEntity: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   deliverChatAskReply,
   hasChatSession,
 }));

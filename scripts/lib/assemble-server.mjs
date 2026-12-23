@@ -366,6 +366,11 @@ export const assembleServerLayout = async (rootDir, destDir) => {
     path.join(rootDir, "scripts", "pg-exec.mjs"),
     path.join(destDir, "scripts", "pg-exec.mjs"),
   );
+  // memory-worker.mjs：全局记忆独立 SQLite Worker 进程
+  await cp(
+    path.join(rootDir, "scripts", "memory-worker.mjs"),
+    path.join(destDir, "scripts", "memory-worker.mjs"),
+  );
   // ship-repo-push.sh：提测推仓辅助脚本（action-ship / action-ship-update 用绝对路径调用）
   if (await exists(path.join(rootDir, "scripts", "ship-repo-push.sh"))) {
     await cp(

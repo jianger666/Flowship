@@ -115,6 +115,35 @@ const readSanitizedConfig = async (): Promise<string> => {
   }
 };
 
+/** 仅输出全局记忆的非敏感健康状态与计数（绝不含任何记忆正文、查询词或对话片段） */
+const readSanitizedMemoryHealth = async (): Promise<string> => {
+  try {
+    const { memoryService } = await import("./memory/service");
+    const status = await Promise.race([
+      memoryService.getStatusSummary(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    if (!status) return "（读取超时，已跳过）";
+    return [
+      `health: ${status.health}`,
+      `enabled: ${String(status.policy.enabled)}`,
+      `useSaved: ${String(status.policy.useSaved)}`,
+      `useHistory: ${String(status.policy.useHistory)}`,
+      `semanticEnabled: ${String(status.policy.semanticEnabled)}`,
+      `autoExtract: ${String(status.policy.autoExtract)}`,
+      `sqliteSupported: ${String(status.sqliteSupported)}`,
+      `fts5Supported: ${String(status.fts5Supported)}`,
+      `indexedTasks: ${status.counts.indexedTasks} / ${status.counts.totalEligibleTasks}`,
+      `evidenceChunks: ${status.counts.evidenceChunks}`,
+      `savedActive: ${status.counts.savedActive}`,
+      `savedPending: ${status.counts.savedPending}`,
+      `semanticVectors: ${status.counts.semanticVectors}`,
+    ].join("\n");
+  } catch {
+    return "（不可用）";
+  }
+};
+
 // 内部版本：同时返回裁掉残缺首行前的原始读取字节数（供 readMainLogTail 准确判断主文件是否已满 300KB）
 const readFileTailWithBytes = async (
   file: string,
@@ -233,6 +262,9 @@ export const exportDiagnostics = async (appVersion?: string): Promise<string> =>
     "",
     "===== 配置概要（已脱敏） =====",
     config,
+    "",
+    "===== 全局记忆健康状态（仅计数与状态，不含正文） =====",
+    await readSanitizedMemoryHealth(),
     "",
     ...(installerLog === null
       ? []

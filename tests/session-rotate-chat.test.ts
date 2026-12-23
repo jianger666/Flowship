@@ -64,6 +64,7 @@ vi.mock("@/lib/server/task-artifacts", () => ({
   saveImageAttachments: vi.fn(async () => []),
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   cancelChatRun,
   forceClearChatRun: vi.fn(),
   // 上下文文档只在起会话时进 prompt；改了要懒重启（chat-inject 的 contextDocsUnchanged）

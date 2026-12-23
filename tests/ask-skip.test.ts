@@ -117,6 +117,7 @@ vi.mock("@/lib/server/task-runner", () => ({
   TASK_OP_STALE_HTTP_MESSAGE: "任务状态刚变化、请重新发送",
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   deliverChatAskReply,
   hasChatSession,
 }));

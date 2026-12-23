@@ -265,6 +265,13 @@ import {
   type ResumeActionWakeReason,
 } from "./task-prompts";
 import {
+  prepareMemoryForTurn,
+  reserveAndCheckMemoryBeforeSend,
+  resolveEffectiveMemorySection,
+  resolveMemoryTriggerFromOptions,
+  settleTurnMemory,
+} from "./memory/turn-bridge";
+import {
   BROWSER_SAFETY_SECTION,
   normalizeGitlabAccessState,
   shortStableHash,
@@ -3183,12 +3190,55 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
               isCursorProvider(createdProviderId),
               { backendKind: taskBackendKind, gitlabState },
             );
-            const superPrompt = superPromptBuilt.prompt;
+            // 正式任务动作：异步注入已确认的全局记忆（仅非外源/属主轮，fail-open）
+            let superPrompt = superPromptBuilt.prompt;
+            const actionInstanceKey = String(sessionRecord.instanceId);
+            let actionMem: Awaited<ReturnType<typeof prepareMemoryForTurn>> | null = null;
+            let actionMemSettled = false;
+            const settleActionMem = (outcome: "delivered" | "failed"): void => {
+              if (!actionMem || actionMemSettled) return;
+              actionMemSettled = true;
+              settleTurnMemory(actionMem, outcome, actionInstanceKey);
+            };
+            try {
+              const actionMemTrigger = resolveMemoryTriggerFromOptions({
+                foreignContentTurn: input.foreignContentTurn,
+                isInternal: input.wakeReason === "rotate",
+                text: userInstruction || task.title || "",
+              });
+              const remainingPromptBytes = Math.max(
+                0,
+                PROMPT_BUDGET_BYTES - Buffer.byteLength(superPrompt, "utf-8") - 2,
+              );
+              actionMem = await prepareMemoryForTurn({
+                task,
+                channel: "task-action",
+                trigger: actionMemTrigger,
+                originalText: userInstruction || task.title || "",
+                providerId: createdProviderId,
+                remainingPromptBytes,
+              });
+              const actionMemGate = await reserveAndCheckMemoryBeforeSend(
+                actionMem,
+                actionInstanceKey,
+                created.agentId,
+                { taskId: task.id },
+              );
+              const effectiveActionMem = resolveEffectiveMemorySection(actionMemGate);
+              if (effectiveActionMem) {
+                superPrompt = `${superPrompt}\n\n${effectiveActionMem}`;
+              }
+            } catch {
+              // fail-open：不影响任务主流程
+            }
             await failpoint("start.afterPrompt");
             const perfPromptMs = Date.now() - perfPromptStart;
 
             // prompt 素材 await 期间后继可能已接管
-            if (yieldStartIfLostOwner()) return null;
+            if (yieldStartIfLostOwner()) {
+              settleActionMem("failed");
+              return null;
+            }
 
             // V1：prompt await 后再查一次——此间 stop 完成则不得 send
             if (
@@ -3202,6 +3252,7 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
                 opHandle,
               )
             ) {
+              settleActionMem("failed");
               unsetChatAwaitingNotifierIf(task.id, bridges.awaitingNotifier);
               unsetChatTaskActionHandlerIf(task.id, bridges.taskActionHandler);
               return null;
@@ -3249,25 +3300,32 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
             } else {
               clearNonOwnerTurn(task.id);
             }
-            const run = await withSdkDeadline(
-              created.send(superPrompt, {
-                onDelta: composeOnDelta(
-                  perfTracker.onDelta,
-                  // shell delta 绑本启动链 op lease——失主迟到 flush 丢弃
-                  createShellOutputDeltaPublisher(
-                    task.id,
-                    () => !!opHandle && isTaskOpCurrent(opHandle),
+            let run: SessionRun;
+            try {
+              run = await withSdkDeadline(
+                created.send(superPrompt, {
+                  onDelta: composeOnDelta(
+                    perfTracker.onDelta,
+                    // shell delta 绑本启动链 op lease——失主迟到 flush 丢弃
+                    createShellOutputDeltaPublisher(
+                      task.id,
+                      () => !!opHandle && isTaskOpCurrent(opHandle),
+                    ),
+                    createSdkSummaryDeltaPublisher(
+                      task.id,
+                      () => !!opHandle && isTaskOpCurrent(opHandle),
+                    ),
                   ),
-                  createSdkSummaryDeltaPublisher(
-                    task.id,
-                    () => !!opHandle && isTaskOpCurrent(opHandle),
-                  ),
-                ),
-                onStep: perfTracker.onStep,
-              }),
-              SDK_SEND_TIMEOUT_MS,
-              "agent.send",
-            );
+                  onStep: perfTracker.onStep,
+                }),
+                SDK_SEND_TIMEOUT_MS,
+                "agent.send",
+              );
+            } catch (sendErr) {
+              settleActionMem("failed");
+              throw sendErr;
+            }
+            settleActionMem("delivered");
             await failpoint("start.afterSend");
             perfTracker.attachRun(run);
             const perfSendMs = Date.now() - perfSendStart;

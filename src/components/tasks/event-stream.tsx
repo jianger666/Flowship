@@ -1148,6 +1148,22 @@ const EventStreamImpl = ({
     [jumpToItem],
   );
 
+  // 全局记忆来源跳转：URL 带 ?focusEvent=<eventId> 时复用时间线翻页定位，并在定位触发后清理 URL 参数
+  const handledFocusEventRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const targetId = url.searchParams.get("focusEvent");
+    if (!targetId) return;
+    const key = `${task.id}:${targetId}`;
+    if (handledFocusEventRef.current === key) return;
+    handledFocusEventRef.current = key;
+    url.searchParams.delete("focusEvent");
+    const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(null, "", nextUrl);
+    void jumpToOutlineItemRef.current(targetId);
+  }, [task.id]);
+
   const goToSearchHit = useCallback(
     (index: number) => {
       if (index < 0 || index >= searchOccurrences.length) return;

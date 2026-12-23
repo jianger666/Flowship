@@ -174,6 +174,7 @@ const MODE_CACHE_TTL_MS = 30_000;
 
 type ModeCacheEntry = {
   isChat: boolean;
+  memoryPrivate?: boolean;
   title: string;
   modelId?: string;
   at: number;
@@ -191,6 +192,11 @@ const setModeCache = (taskId: string, entry: ModeCacheEntry): void => {
     if (oldest === undefined) break;
     modeCache.delete(oldest);
   }
+};
+
+/** 窗口 memoryPrivate 等隐私边界变更时立即失效飞书出站缓存，防止 30 秒 TTL 穿透 */
+export const invalidateFeishuOutboundTaskCache = (taskId: string): void => {
+  modeCache.delete(taskId);
 };
 
 const resolveTaskInfo = async (
@@ -218,6 +224,7 @@ const resolveTaskInfo = async (
 
 const taskInfoFromTask = (task: Task, at = Date.now()): ModeCacheEntry => ({
   isChat: task.mode === "chat",
+  memoryPrivate: task.memoryPrivate === true,
   title: task.title?.trim() || "Flowship 对话",
   modelId: task.model?.id,
   at,
@@ -1779,7 +1786,7 @@ export const handleFeishuOutboundEvent = async (
     }
 
     const info = await resolveTaskInfo(taskId);
-    if (!info?.isChat) return;
+    if (!info?.isChat || info.memoryPrivate) return;
 
     // —— user_reply：开新轮 / 累积 echo ——
     if (ev.kind === "event" && ev.event.kind === "user_reply") {

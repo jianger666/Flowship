@@ -47,7 +47,7 @@ const textOf = (r: { content: Array<{ type: string; text?: string }> }) => r.con
  * 闸拒绝时的文本：`advance_next` / `set_owner_note` 的 handler 自己核对 token 失败时回的是 JSON `{ ok:false, error }`（工具描述里写给模型的契约），
  * 闸站在 handler 前面，形状要跟它一致；其余被圈的（desktop_* / browser_* / create_custom_action / schedule）纯文本。
  */
-const JSON_FAILURE_TOOLS = new Set(["advance_next", "set_owner_note"]);
+const JSON_FAILURE_TOOLS = new Set(["advance_next", "set_owner_note", "search_memory"]);
 const mismatchText = (name: string): string =>
   JSON_FAILURE_TOOLS.has(name) ? JSON.stringify({ ok: false, error: CALLER_MISMATCH_ERROR }) : CALLER_MISMATCH_ERROR;
 /** taskId 传 null = 没有 ctx.taskId（注意不能传 undefined：会命中参数默认值） */
@@ -78,6 +78,7 @@ const RESTRICTED: Array<[string, Record<string, unknown>]> = [
   ["browser_permissions", { action: "grant" }],
   ["browser_user_activity", {}],
   ["browser_record", { action: "export_activity" }],
+  ["search_memory", { task_id: TASK, query: "x" }],
 ];
 
 /** 同权轮本来就放行的、不在闸管辖内的调用 */
@@ -216,8 +217,8 @@ describe("invokeFlowshipTool 咽喉：调用方 token 必须是该任务当前�
       ).toBe("error");
       checked++;
     }
-    // 防空转：RESTRICTED 里的自有工具（set_owner_note / schedule / advance_next / create_custom_action）一个都不能漏
-    expect(checked, "被圈的自有工具数").toBe(4);
+    // 防空转：RESTRICTED 里的自有工具（set_owner_note / schedule / advance_next / create_custom_action / search_memory）一个都不能漏
+    expect(checked, "被圈的自有工具数").toBe(5);
   });
 
   it("收尾 desktop_end_session 对过期会话也放行（它只会把电脑锁回去）；同权轮本来就放行的浏览器操作 / wait / 交卷也不受这道闸影响", async () => {

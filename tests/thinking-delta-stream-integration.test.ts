@@ -43,6 +43,7 @@ vi.mock("@/lib/server/failpoints", () => ({
 }));
 
 vi.mock("@/lib/server/tool-result-persist", () => ({
+  isSearchMemoryToolName: vi.fn(() => false),
   buildToolResultMeta: vi.fn(async () => ({
     callId: "c1",
     name: "shell",

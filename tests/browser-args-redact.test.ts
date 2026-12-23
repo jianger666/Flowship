@@ -36,6 +36,7 @@ vi.mock("@/lib/server/task-stream", async (importOriginal) => {
   };
 });
 vi.mock("@/lib/server/tool-result-persist", () => ({
+  isSearchMemoryToolName: vi.fn(() => false),
   buildToolResultMeta: vi.fn(async (input: { callId: string; rawName: string; msgStatus: string }) => ({
     callId: input.callId,
     name: input.rawName,

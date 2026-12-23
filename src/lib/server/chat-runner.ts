@@ -223,6 +223,14 @@ import {
   type TaskStreamEvent,
 } from "./task-stream";
 import { MCP_HEALTH_LABEL } from "@/lib/types";
+import {
+  prepareMemoryForTurn,
+  reserveAndCheckMemoryBeforeSend,
+  resolveEffectiveMemorySection,
+  resolveMemoryTriggerFromOptions,
+  settleTurnMemory,
+} from "./memory/turn-bridge";
+import type { MemoryTrigger } from "./memory/contracts";
 import type { FeAiFlowSettings, Task } from "@/lib/types";
 import {
   DANGLING_TASK_PROVIDER_MESSAGE,
@@ -572,6 +580,10 @@ export const isChatQueueDraining = (taskId: string): boolean =>
  */
 export const hasChatSession = (taskId: string): boolean =>
   runningChats.has(taskId);
+
+/** 返回当前活跃 chat 会话的真实内存实例代际（供记忆暴露闸与热续接统一对齐，禁止用字符串占位） */
+export const getChatRunInstanceId = (taskId: string): number | null =>
+  runningChats.get(taskId)?.instanceId ?? null;
 
 // ----------------- 关会话时的后台子代理善后（取消提示 / 结果暂存） -----------------
 
@@ -1555,6 +1567,7 @@ const buildInitialPrompt = (
     backendKind?: BackendContextKind;
     gitlabState?: GitlabAccessState;
     onBudgetResult?: (meta: { contextDocsFullDelivered: boolean }) => void;
+    memorySection?: string;
   },
 ): string => {
   const backendKind = resolveBackendContextKind(extraOpts?.backendKind, isCursorBackend);
@@ -1725,6 +1738,10 @@ const buildInitialPrompt = (
     ...(contextDocsSection
       ? [sec("contextDocs", 3, contextDocsSection, `（上下文文档已因预算精简，定位索引：${docNames.join("；")}）`)]
       : []),
+    // globalMemory 优先级低于 contextDocs (3)，预算紧张时优先保住项目上下文文档
+    ...(extraOpts?.memorySection?.trim()
+      ? [sec("globalMemory", 4, extraOpts.memorySection.trim())]
+      : []),
     sec("openingStance", 0, openingStanceBlock),
     ...(keepAliveBlock ? [sec("keepAlive", 0, keepAliveBlock)] : []),
   ];
@@ -1822,6 +1839,8 @@ export interface RunChatInput {
   model: ModelSelection;
   // 用户首条消息（绝大多数 chat 启动场景都有）、直接拼进 prompt
   firstMessage?: InitialUserMessage;
+  // 首条消息的用户原文（当 firstMessage.text 包含上下文/引用包装时专供记忆检索与明确指令识别）
+  firstMessageDisplayText?: string;
   // 当前这句对应的 user_reply 事件 id（启 run 前已落盘）。接续注入时用来从切片里去掉这句、避免和「用户的新消息」重复。
   firstMessageEventId?: string;
   /**
@@ -1843,6 +1862,8 @@ export interface RunChatInput {
    * - 已有会话在跑（并发首条）→ 首条改入队时带着这个标志，出队送达时再登记，不丢保护。
    */
   foreignContentTurn?: boolean;
+  /** 服务端权威触发来源（飞书/定时/自动化/外来内容必须透传，禁止冷启动丢失后退回 local-user） */
+  memoryTrigger?: MemoryTrigger;
 }
 
 /**
@@ -1861,10 +1882,12 @@ export const runChatSession = async (
     apiKey,
     model,
     firstMessage,
+    firstMessageDisplayText,
     firstMessageEventId,
     startToken,
     clientItemId,
     foreignContentTurn,
+    memoryTrigger,
   } = input;
 
   // 已把 run 交给 consumeChatRun（从此中途标记的清除归它：finalize / finally）。见本函数末尾 finally
@@ -1921,6 +1944,7 @@ export const runChatSession = async (
         skipPersistEvent: true,
         // 首条是别人的内容：改入队后保护不能丢——出队送达（sendChatMessage / flush）时再登记标记
         ...(foreignContentTurn === true ? { foreignContentTurn: true } : {}),
+        ...(memoryTrigger ? { memoryTrigger } : {}),
       });
       console.warn(
         `[chat-runner] runChatSession task=${task.id} 已在跑、首条消息改入队（skipPersistEvent）`,
@@ -1980,6 +2004,9 @@ export const runChatSession = async (
   runningChats.set(task.id, myRec);
   // 占位已转正 → 启动预约完成使命（带 token 精确释放；finally 再 release 也幂等）
   releaseChatStart(task.id, startToken);
+
+  let preparedMemory: Awaited<ReturnType<typeof prepareMemoryForTurn>> = null;
+  let memorySettled = false;
 
   try {
     // 兜底：注册占位后、Agent.create 前复查任务是否仍存在（DELETE 可能已 tombstone）。
@@ -2267,6 +2294,29 @@ export const runChatSession = async (
         ? "antigravity"
         : "pi";
     let contextDocsFullDelivered = true;
+    const coldMemText = firstMessageDisplayText ?? firstMessage?.text;
+    const coldMemTrigger = resolveMemoryTriggerFromOptions({
+      explicitTrigger: memoryTrigger,
+      foreignContentTurn,
+      text: coldMemText,
+    });
+    preparedMemory = coldMemText
+      ? await prepareMemoryForTurn({
+          task,
+          channel: "chat",
+          trigger: coldMemTrigger,
+          originalText: coldMemText,
+          providerId,
+          eventId: firstMessageEventId,
+          policyDegraded: Boolean(historyInject.omittedForPolicyBlock),
+        })
+      : null;
+    const memGate = await reserveAndCheckMemoryBeforeSend(
+      preparedMemory,
+      String(myInstanceId),
+      agent.agentId,
+      { taskId: task.id },
+    );
     const initialPrompt = buildInitialPrompt(
       task,
       skills,
@@ -2283,6 +2333,7 @@ export const runChatSession = async (
       {
         backendKind: chatBackendKind,
         gitlabState: gitlabAccessResolved.state,
+        memorySection: resolveEffectiveMemorySection(memGate),
         onBudgetResult: ({ contextDocsFullDelivered: full }) => {
           contextDocsFullDelivered = full;
         },
@@ -2384,8 +2435,12 @@ export const runChatSession = async (
       return "started";
     }
 
-    // 仅在 agent.send 成功返回 run 且实例仍 current 后提交 handedOff
+    // 仅在 agent.send 成功返回 run 且实例仍 current 后提交 handedOff 与记忆 delivered 结算
     settleFirstOp("delivered");
+    if (preparedMemory && !memorySettled) {
+      memorySettled = true;
+      settleTurnMemory(preparedMemory, "delivered", String(myInstanceId));
+    }
 
     // 回填真实 agentId / agent 实例（占位注册时是空串 / null）——从此会话可被 send 续接。
     // agentId 同步落盘（V0.11.1 会话持久化）：服务重启后 Agent.resume 接回；
@@ -2440,6 +2495,10 @@ export const runChatSession = async (
     settleFirstOp("startup_failed");
     await handleChatRunFailure(task, err, myInstanceId);
   } finally {
+    if (preparedMemory && !memorySettled) {
+      memorySettled = true;
+      settleTurnMemory(preparedMemory, "failed", String(myInstanceId));
+    }
     // 首条消息是「别人的内容」（非属主答了 ask_user / 所有者空 @ 引用别人）时调用方在送达前补登了中途标记，
     // 正常 run 由 consumeChatRun 的 finally 清；但起会话阶段失败 / 被停 / 换实例等**没走到 consume** 的出口没人清——
     // 标记会一直挂着（至多 TTL，run 探针还会因后继的活 run 续命），属主的下一轮 desktop_* / set_owner_note 被误拒（第三轮评审）。
@@ -4122,9 +4181,11 @@ export const composeChatPrompt = (
    */
   loopWaitCurl?: string,
   /** 去重选项：复用已有会话且前序轮次已注入过对应规则时，跳过重复追加，避免长对话上下文线性膨胀 */
-  opts?: { omitMediaReminder?: boolean; omitKeepAlive?: boolean },
+  opts?: { omitMediaReminder?: boolean; omitKeepAlive?: boolean; memorySection?: string },
 ): string => {
-  const lines: string[] = [text];
+  const lines: string[] = opts?.memorySection?.trim()
+    ? [opts.memorySection.trim(), "", text]
+    : [text];
   // 附件段走共享拼装（保活直送 / 队列取件也用同一份，别各写一遍——忘了拼 = 模型看不到用户贴的图）
   const attachments = formatAttachmentsBlock({ imagePaths, attachmentPaths });
   if (attachments) lines.push(attachments);
@@ -4266,17 +4327,38 @@ export const takeQueuedTextForKeepAlive = async (
 ): Promise<{ kind: "text"; text: string } | { kind: "defer_to_flush" } | null> => {
   const head = peekQueuedChatHead(taskId);
   if (!head) return null;
-  // 别人的内容不能走这条路（评审 P1-B）：它的中途标记（scope=desktop）按约定要在 agent.send 前一刻
-  // 由 sendChatMessage 同步登记；这里喂给模型等于绕开标记、fail-open。
-  // 改成让本轮收尾（skip）：收尾链里的 flushChatQueue 会带着标记按序把它送出。
-  if (head.foreignContentTurn === true) {
+  // 别人的内容或非本机用户来源（飞书/定时/自动化）不能绕过 flush：交给 flushChatQueue 走完整来源隔离与记忆门禁
+  const headTrigger = resolveMemoryTriggerFromOptions({
+    explicitTrigger: head.memoryTrigger,
+    foreignContentTurn: head.foreignContentTurn,
+    userReplyMetaExtra: head.extraMeta,
+    text: head.displayText || head.agentText,
+  });
+  if (head.foreignContentTurn === true || headTrigger !== "local-user") {
     return { kind: "defer_to_flush" };
+  }
+  // 若当前保活会话已被标记记忆失效，同样退回 flush 以重建干净会话
+  const liveRecForKa = runningChats.get(taskId);
+  if (liveRecForKa) {
+    const kaCheck = await reserveAndCheckMemoryBeforeSend(
+      null,
+      String(liveRecForKa.instanceId),
+      liveRecForKa.agentId,
+      { taskId },
+    );
+    if (kaCheck.decision === "restart") {
+      return { kind: "defer_to_flush" };
+    }
   }
   const taken = takeQueuedChatMessage(taskId, head.itemId);
   if (!taken) return null;
   if (!taken.skipPersistEvent) {
     try {
+      const taskForMeta = await getTask(taskId).catch(() => null);
       const meta: Record<string, unknown> = { ...(taken.extraMeta ?? {}) };
+      if (taskForMeta?.memoryExcluded || taskForMeta?.memoryTemporary) {
+        meta.memoryExcluded = true;
+      }
       meta.queueItemId = taken.itemId;
       if (taken.savedImages && taken.savedImages.length > 0) {
         meta.images = taken.savedImages;
@@ -4480,7 +4562,7 @@ export const sendChatMessage = async (
   text: string,
   imagePaths?: string[],
   attachmentPaths?: string[],
-  opts?: { ownerInstanceId?: number; foreignContentTurn?: boolean },
+  opts?: { ownerInstanceId?: number; foreignContentTurn?: boolean; memorySection?: string },
 ): Promise<SendChatMessageResult> => {
   const ownerInstanceId = opts?.ownerInstanceId;
   const rec = runningChats.get(task.id);
@@ -4581,7 +4663,7 @@ export const sendChatMessage = async (
       attachmentPaths,
       keepAlivePrompt,
       loopWaitCurl,
-      { omitMediaReminder, omitKeepAlive },
+      { omitMediaReminder, omitKeepAlive, memorySection: opts?.memorySection },
     );
     const perfTracker = createRunPerfTracker({
       taskId: task.id,
@@ -4988,9 +5070,13 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
         // 先落盘再 send——堵死「agent 已收到、磁盘/UI 无记录」出口。
         // checkpoint 绑 user_reply 事件 id：先落盘再 persistCheckpoint 反而更正确。
         // 入队方已落过 user_reply（skipPersistEvent）→ 跳过重复气泡 / checkpoint。
+        let flushedEventId: string | undefined;
         if (!msg.skipPersistEvent) {
           // extraMeta（飞书 source / feishuMessageId）浅合并进 user_reply.meta
           const meta: Record<string, unknown> = { ...(msg.extraMeta ?? {}) };
+          if (task.memoryExcluded || task.memoryTemporary) {
+            meta.memoryExcluded = true;
+          }
           if (msg.savedImages && msg.savedImages.length > 0) {
             meta.images = msg.savedImages;
           }
@@ -5064,6 +5150,7 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
           if (checkpointPersisted && preEventId) {
             await commitStagedCheckpoint(taskId, preEventId);
           }
+          flushedEventId = replyEvent.id;
           replyPersisted = true;
           // 落盘只到 persisted；handoff（send===sent）后才 delivered
           if (msg.itemId) markMessagePersisted(taskId, msg.itemId);
@@ -5075,6 +5162,89 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
         // 测试可在 persisted 后、send 前挂起（注入 stop / owner 失效）
         await failpoint("flushChatQueue.afterPersist");
 
+        const flushTrigger = resolveMemoryTriggerFromOptions({
+          explicitTrigger: msg.memoryTrigger,
+          foreignContentTurn: msg.foreignContentTurn,
+          userReplyMetaExtra: msg.extraMeta,
+          text: msg.displayText || msg.agentText,
+        });
+        const flushMem = await prepareMemoryForTurn({
+          task,
+          channel: "chat",
+          trigger: flushTrigger,
+          originalText: msg.displayText || msg.agentText,
+          eventId: flushedEventId,
+        });
+        const liveRecForFlush = runningChats.get(taskId);
+        const flushInstanceKey = liveRecForFlush ? String(liveRecForFlush.instanceId) : "";
+        const flushGate = await reserveAndCheckMemoryBeforeSend(
+          flushMem,
+          flushInstanceKey,
+          liveRecForFlush?.agentId ?? task.sessionAgentId ?? undefined,
+          { taskId },
+        );
+        if (flushGate.decision === "restart") {
+          settleTurnMemory(flushMem, "failed");
+          const restartModelFallback = liveRecForFlush?.model;
+          cancelChatRun(taskId, { reason: "restart" });
+          forceClearChatRun(taskId);
+          // 销毁旧污染会话后，直接为当前队首消息拉起干净新会话（后续排队消息会在新会话首轮结束后继续 flush）
+          let restarted = false;
+          try {
+            const creds = await readServerChatCreds(task);
+            const restartApiKey = creds?.apiKey;
+            const restartModel = creds?.model ?? restartModelFallback;
+            if (restartApiKey !== undefined && restartModel) {
+              const startToken = tryReserveChatStart(taskId);
+              if (startToken !== null) {
+                try {
+                  const runningTask = await setTaskRunStatus(taskId, "running");
+                  if (runningTask && isChatStartLeaseValid(taskId, startToken)) {
+                    publish(taskId, { kind: "task", task: runningTask });
+                    void runChatSession({
+                      task: runningTask,
+                      apiKey: restartApiKey,
+                      model: restartModel,
+                      firstMessage: {
+                        text: msg.agentText || msg.displayText,
+                        imagePaths: msg.imageAbsPaths,
+                        attachmentPaths: msg.attachmentAbsPaths,
+                      },
+                      firstMessageDisplayText: msg.displayText,
+                      firstMessageEventId: flushedEventId,
+                      clientItemId: msg.itemId,
+                      startToken,
+                      ...(msg.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
+                      memoryTrigger: flushTrigger,
+                    }).catch((err) => {
+                      console.error(
+                        `[chat-runner] flushChatQueue restart runChatSession task=${taskId} failed:`,
+                        err,
+                      );
+                    });
+                    restarted = true;
+                    delivered = true;
+                  }
+                } finally {
+                  releaseChatStart(taskId, startToken);
+                }
+              }
+            }
+          } catch (restartErr) {
+            console.warn(`[chat-runner] flushChatQueue 重建会话失败 task=${taskId}:`, restartErr);
+          }
+          if (restarted) {
+            emitQueuedMessageFlushed(taskId, msg);
+          } else {
+            requeueIfSameGen(
+              replyPersisted ? { ...msg, skipPersistEvent: true } : msg,
+              "记忆暴露已失效，重建会话",
+            );
+          }
+          return;
+        }
+
+        const effectiveFlushMem = resolveEffectiveMemorySection(flushGate);
         // 外来内容（所有者空 @ / 一句话再引用别人，入队时带的 foreignContentTurn）：标记由 sendChatMessage 在 agent.send 前一刻登记、
         // 没送出去时它自己回滚；这里只管透传，别在这一行之前自己登记（上面有落盘 / failpoint 的 await，会被上一轮收尾按名清掉）
         const sent = await sendChatMessage(
@@ -5082,8 +5252,12 @@ export const flushChatQueue = async (taskId: string): Promise<void> => {
           msg.agentText || msg.displayText,
           msg.imageAbsPaths,
           msg.attachmentAbsPaths,
-          msg.foreignContentTurn === true ? { foreignContentTurn: true } : undefined,
+          {
+            ...(msg.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
+            ...(effectiveFlushMem ? { memorySection: effectiveFlushMem } : {}),
+          },
         );
+        settleTurnMemory(flushMem, sent === "sent" ? "delivered" : "failed", flushInstanceKey);
         if (sent !== "sent") {
           // 未 handoff → skipPersist 重排（禁止先记 delivered）
           requeueIfSameGen(

@@ -622,6 +622,7 @@ const FLOWSHIP_OWN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "advance_next",
   "preview",
   "set_owner_note",
+  "search_memory",
 ]);
 
 /** 自有工具的裸名（`schedule` / `mcp:custom-user-tools:schedule` → `schedule`）；不是自有工具返回 null */
@@ -641,6 +642,45 @@ const ownToolBaseName = (name: string): string | null => {
 
 export const isFlowshipOwnToolName = (name: string): boolean =>
   ownToolBaseName(name) !== null;
+
+export const isSearchMemoryToolName = (name: string): boolean =>
+  ownToolBaseName(name) === "search_memory";
+
+/**
+ * 对 search_memory 工具输出做强脱敏摘要（docs/GLOBAL-MEMORY.md §11.3）：
+ * 绝不将跨窗口召回的私有历史正文、查询词或错误原文落盘到目标窗口的 events.jsonl 或 tool-outputs/。
+ */
+const redactSearchMemoryOutput = (
+  outputText: string,
+  status: ToolResultStatus,
+): string => {
+  if (status !== "success") {
+    return status === "interrupted"
+      ? "查找历史已中断（详情已脱敏）"
+      : "查找历史失败（详情已脱敏）";
+  }
+  try {
+    const parsed = JSON.parse(outputText) as {
+      ok?: boolean;
+      count?: number;
+      snippets?: Array<{ ref?: string }>;
+    };
+    if (parsed && parsed.ok === false) {
+      return "查找历史失败（详情已脱敏）";
+    }
+    const snippets = Array.isArray(parsed?.snippets) ? parsed.snippets : [];
+    const count = typeof parsed?.count === "number" ? parsed.count : snippets.length;
+    const refs = snippets
+      .map((s) => (typeof s?.ref === "string" ? s.ref : ""))
+      .filter(Boolean);
+    if (count <= 0) return "查找历史 · 未找到相关历史";
+    return refs.length > 0
+      ? `查找历史 · 找到 ${count} 段（${refs.join("、")}）`
+      : `查找历史 · 找到 ${count} 段`;
+  } catch {
+    return "查找历史完成（正文已脱敏）";
+  }
+};
 
 /** 自有工具的 JSON 正文再大也只是几行状态，超过这个长度肯定不是它们的失败回包，不值得 parse */
 const OWN_TOOL_FAIL_PAYLOAD_MAX_CHARS = 64 * 1024;
@@ -1052,6 +1092,12 @@ export const buildToolResultMeta = async (
   );
   // 抽文本按 SDK 原始工具名（shell/read/edit…）；MCP 走 stringify 兜底
   const outputText = extractToolOutputText(input.rawName, input.result);
+  // search_memory 严禁落外置文件或写入原文片段，直接输出脱敏摘要
+  if (isSearchMemoryToolName(name) || isSearchMemoryToolName(input.rawName)) {
+    return finishMeta(input, name, status, {
+      output: redactSearchMemoryOutput(outputText, status),
+    });
+  }
   // shell 预览取头 + 尾（报错常在尾部）；其余工具只取头部
   const mode = previewModeFor(input.rawName);
   // V2 fast path：同一引用直连落盘路径（P2-2）——8~64KB 频段（如 read 到的源码文件）
@@ -1102,6 +1148,11 @@ export const buildInlineToolResultMeta = (
     input.result,
   );
   const outputText = extractToolOutputText(input.rawName, input.result);
+  if (isSearchMemoryToolName(name) || isSearchMemoryToolName(input.rawName)) {
+    return finishMeta(input, name, status, {
+      output: redactSearchMemoryOutput(outputText, status),
+    });
+  }
   const persisted =
     utf8ByteLength(outputText) > TOOL_RESULT_OUTPUT_LIMIT
       ? {

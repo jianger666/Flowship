@@ -179,6 +179,12 @@ export interface Task {
    * 只管群里的回复；飞书私聊（单聊）的流式只看全局开关。
    */
   feishuGroupStreaming?: boolean;
+  /** 全局记忆：私密窗口标记（默认不参与全局记忆读取、不回填，且禁止向飞书外发/群回流） */
+  memoryPrivate?: boolean;
+  /** 全局记忆：排除记忆标记（历史与新增消息均不参与全局记忆索引与召回） */
+  memoryExcluded?: boolean;
+  /** 全局记忆：临时无记忆窗口标记（本窗口不读取也不写入全局记忆） */
+  memoryTemporary?: boolean;
   /**
    * 团队 wk-harness 规范的需求编号（**只认用户手填、系统不派生**、见 `req-id.ts`）。
    * - 新建表单 / 详情页编辑弹窗都能填、两处输入框都默认留空
@@ -304,6 +310,9 @@ export type NewTaskInput = Pick<
   | "repoBranchTemplates"
   | "isolateWorktree"
   | "workRole"
+  | "memoryPrivate"
+  | "memoryExcluded"
+  | "memoryTemporary"
 > & {
   mode?: TaskMode;
 };

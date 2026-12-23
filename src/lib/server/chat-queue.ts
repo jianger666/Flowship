@@ -39,6 +39,7 @@ import type {
   MessageOpOutcome as WireMessageOpOutcome,
 } from "@/lib/message-op-schema";
 
+import type { MemoryTrigger } from "./memory/contracts";
 import type { ImageAttachmentSaved } from "./task-artifacts";
 import type { AttachmentMeta } from "./route-helpers";
 import { publish } from "./task-stream";
@@ -241,6 +242,8 @@ export type QueuedChatMsg = {
    * 缺省 = 不是外来内容，对既有调用方零行为变化。
    */
   foreignContentTurn?: boolean;
+  /** 服务端来源标记（防排队/冷启动/保活丢失来源默认放行 local-user） */
+  memoryTrigger?: MemoryTrigger;
 };
 
 /** 入队入参：itemId 可选（缺则自动分配） */

@@ -103,6 +103,7 @@ vi.mock("@/lib/server/chat-pending", () => ({
 }));
 
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   deliverChatAskReply,
   hasChatSession,
 }));

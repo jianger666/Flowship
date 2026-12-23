@@ -29,7 +29,8 @@ import {
 const { takeQueuedTextForKeepAlive } = vi.hoisted(() => ({
   takeQueuedTextForKeepAlive: vi.fn<() => Promise<unknown>>(async () => null),
 }));
-vi.mock("@/lib/server/chat-runner", () => ({ takeQueuedTextForKeepAlive }));
+vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null), takeQueuedTextForKeepAlive }));
 
 const waitDef = flowShipTools.find((t) => t.name === WAIT_TOOL_NAME)!;
 

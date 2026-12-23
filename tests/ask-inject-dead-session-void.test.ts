@@ -42,6 +42,7 @@ vi.mock("@/lib/server/feishu-bridge/lark-api", () => ({
 }));
 vi.mock("@/lib/server/task-runner", () => ({ deliverAskReply }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   deliverChatAskReply,
   hasChatSession,
 }));

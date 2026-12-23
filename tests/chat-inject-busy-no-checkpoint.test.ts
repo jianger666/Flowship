@@ -75,6 +75,7 @@ vi.mock("@/lib/server/task-artifacts", () => ({
   saveImageAttachments: vi.fn(async () => []),
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   cancelChatRun: vi.fn(),
   // 保活直送要用它拼附件段（真实实现是纯字符串拼装，这里直接给一份等价的）
   composeChatPrompt: (

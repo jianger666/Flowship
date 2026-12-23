@@ -61,6 +61,7 @@ import {
 import { WorktreeLeaseLostError } from "@/lib/server/task-worktrees";
 import {
   abortStuckRunForSend,
+  closeTaskSession,
   deliverTaskQuestion,
   guardTaskBranchForUserTurn,
   isTaskOpStale,
@@ -68,6 +69,7 @@ import {
   startOneShotQuestion,
   TASK_OP_STALE_HTTP_MESSAGE,
 } from "@/lib/server/task-runner";
+import { newEventId } from "@/lib/server/task-fs-core";
 import {
   agentSessions,
   flushRunningTaskPartialOutput,
@@ -110,6 +112,13 @@ import {
   parseAndValidateSkills,
 } from "@/lib/server/route-helpers";
 import type { Task } from "@/lib/types";
+import {
+  prepareMemoryForTurn,
+  reserveAndCheckMemoryBeforeSend,
+  resolveEffectiveMemorySection,
+  resolveMemoryTriggerFromOptions,
+  settleTurnMemory,
+} from "@/lib/server/memory/turn-bridge";
 import {
   enqueueTalkMessage,
   hasTalkQueueAhead,
@@ -1274,6 +1283,51 @@ const runTaskQuestionInject = async (
   // （冷启动首条由 runner 的 buildOpeningStanceSection 自带「(空文本、看下方附件)」+ 附件清单兜底）；
   // task 这里组装时一次垫好，后面的三条分流共用同一份。占位句只进 agent.send——落盘的用户气泡仍是原文（见下面 user_reply 的 text）。
   const hasAttachments = images.length > 0 || attachmentPaths.length > 0;
+  // 属主本地任务问答 / one-shot 问答：按全局记忆策略异步准备记忆片段（非本机来源也会登记当前轮次来源供 search_memory 门禁校验）
+  const replyEventId = newEventId();
+  const taskMemTrigger = resolveMemoryTriggerFromOptions({
+    foreignContentTurn: options.foreignContentTurn,
+    groupNonOwner: Boolean(options.restrictToQuestion),
+    correlatedAnswer: options.correlatedAnswer,
+    scheduledTrigger: options.scheduledTrigger,
+    triggerSource: options.triggerSource,
+    userReplyMetaExtra: options.userReplyMetaExtra,
+    text,
+  });
+  const liveTaskSessForMem = agentSessions.get(task.id);
+  const taskInstanceKey = liveTaskSessForMem ? String(liveTaskSessForMem.instanceId) : "";
+  const taskMemPrepared = await prepareMemoryForTurn({
+    task,
+    channel: "task-question",
+    trigger: taskMemTrigger,
+    originalText: text,
+    eventId: replyEventId,
+  });
+  const taskMemGate = await reserveAndCheckMemoryBeforeSend(
+    taskMemPrepared,
+    taskInstanceKey,
+    liveTaskSessForMem?.agentId ?? task.sessionAgentId ?? undefined,
+    { taskId: task.id },
+  );
+  if (taskMemGate.decision === "restart" && liveTaskSessForMem) {
+    // 原 SDK 会话记忆暴露已失效：立即销毁旧会话并放弃 keepalive/steer 复用，落入干净唤醒路径
+    closeTaskSession(task.id, liveTaskSessForMem.agentId, {
+      expectedSessionInstanceId: liveTaskSessForMem.instanceId,
+    });
+    keepAlivePlan = false;
+    steerPlan = false;
+  }
+  const taskMemorySection = resolveEffectiveMemorySection(taskMemGate);
+  let taskMemSettled = false;
+  const settleTaskMem = (outcome: "delivered" | "failed"): void => {
+    if (!taskMemPrepared || taskMemSettled) return;
+    taskMemSettled = true;
+    const finalInst = taskInstanceKey || String(agentSessions.get(task.id)?.instanceId ?? "");
+    if (finalInst) {
+      settleTurnMemory(taskMemPrepared, outcome, finalInst);
+    }
+  };
+  try {
   const agentText =
     composeUserTurnText({
       prefix:
@@ -1282,7 +1336,7 @@ const runTaskQuestionInject = async (
           : "") + (askSkip?.hint ?? ""),
       skillDirective: buildSkillDirective(skills),
       text,
-      contexts: [options.agentContext, browserNote],
+      contexts: [options.agentContext, browserNote, taskMemorySection],
       hasAttachments,
     }) || attachmentOnlyFallback(text, hasAttachments);
 
@@ -1371,12 +1425,14 @@ const runTaskQuestionInject = async (
   const persistUserReply = async (): Promise<unknown> => {
     if (options.skipPersistUserReply) return true;
     return await writeUserEventAndPublishStrict(task.id, {
+      id: replyEventId,
       kind: "user_reply",
       actionId: task.currentActionId ?? undefined,
       // 纯附件消息气泡不放占位文案（2026-07-20 用户拍板，chat 同口径）——缩略图 / chip 本身就是内容
       text,
       meta: {
         kind: "question",
+        ...(task.memoryExcluded || task.memoryTemporary ? { memoryExcluded: true } : {}),
         ...(savedImages && savedImages.length > 0 ? { images: savedImages } : {}),
         // 前端 extractUserReplyAttachments 读 meta.attachments（对象数组）渲染路径 chips
         ...(attachmentPaths.length > 0
@@ -1446,6 +1502,7 @@ const runTaskQuestionInject = async (
         kaAttachments ? `${kaBody}\n${kaAttachments}` : kaBody,
       );
       if (!delivered) return busyResponse("agent 正在跑、等它说完这轮再问");
+      settleTaskMem("delivered");
       timing?.("keepalive=delivered");
       const fresh = await getTaskMeta(task.id).catch(() => null);
       return new Response(
@@ -1508,6 +1565,19 @@ const runTaskQuestionInject = async (
       console.warn(`[question] 插话异常 task=${task.id}、按未送达处理:`, err);
       return "followup";
     });
+    if (taskMemPrepared && !taskMemSettled) {
+      taskMemSettled = true;
+      void settled.then((r) => {
+        const finalInst = taskInstanceKey || String(agentSessions.get(task.id)?.instanceId ?? "");
+        if (finalInst) {
+          settleTurnMemory(
+            taskMemPrepared,
+            r === "delivered" ? "delivered" : "failed",
+            finalInst,
+          );
+        }
+      });
+    }
     if (options.steerIfBusy) {
       options.steerIfBusy.onSettled(settled, {
         browserNote,
@@ -1618,6 +1688,9 @@ const runTaskQuestionInject = async (
   // 409 让群入向回一句人话；群入向本来就只在有活会话时才选这条路径。
   if (liveSessionOnly && !sent) {
     return errorResponse(NON_OWNER_NO_SESSION_MESSAGE, 409);
+  }
+  if (sent) {
+    settleTaskMem("delivered");
   }
 
   // 会话接不回时的分流（V0.11.9 用户拍板「输入条覆盖旧重启、不多一条 action 链」）：
@@ -1848,6 +1921,7 @@ const runTaskQuestionInject = async (
       }
       return errorResponse(`唤醒当前阶段失败：${message}`, 500);
     }
+    settleTaskMem("delivered");
     return new Response(JSON.stringify({ ok: true, task: resumedTask }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -1931,10 +2005,14 @@ const runTaskQuestionInject = async (
       options.foreignContentTurn === true,
       keepAliveOn,
     );
+    settleTaskMem("delivered");
   }
 
   return new Response(JSON.stringify({ ok: true, task: updated }), {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
+  } finally {
+    if (!taskMemSettled) settleTaskMem("failed");
+  }
 };

@@ -40,6 +40,7 @@ vi.mock("@/lib/server/keep-alive", () => ({
   keepAliveEnabledNow: () => false,
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   takeQueuedTextForKeepAlive: takeChatMock,
 }));
 vi.mock("@/lib/server/task-question-inject", () => ({

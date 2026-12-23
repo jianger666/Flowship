@@ -40,7 +40,8 @@ const {
 });
 
 vi.mock("@/lib/server/task-runner", () => ({ deliverAskReply }));
-vi.mock("@/lib/server/chat-runner", () => ({ deliverChatAskReply, hasChatSession }));
+vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null), deliverChatAskReply, hasChatSession }));
 vi.mock("@/lib/server/task-artifacts", () => ({ saveImageAttachments }));
 vi.mock("@/lib/server/task-fs", () => ({ getTask, syncTaskPendingAskId }));
 vi.mock("@/lib/server/task-stream", () => ({

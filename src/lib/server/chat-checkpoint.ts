@@ -1824,9 +1824,29 @@ const finishRewind = async (
     restoredRepos: RestoreReposDetail[];
     truncatedEventCount: number;
     keptEventCount: number;
+    truncatedEventIds?: string[];
   },
   infoText: string,
 ): Promise<RewindResult> => {
+  // 回退已提交：同步等待被截断事件关联的长期记忆与历史证据失效，并触发剩余事件的增量重索引
+  try {
+    const m = await import("./memory/store");
+    if (m.hasMemoryDbSync()) {
+      await m.memoryStore.invalidateTruncatedEvents({
+        taskId,
+        truncatedEventIds: core.truncatedEventIds ?? [],
+        reason: "chat_rewind",
+      });
+      const obs = await import("./memory/observe");
+      obs.notifyTaskEventsDirty(taskId);
+    }
+  } catch (err) {
+    console.warn(
+      `[chat-checkpoint] 记忆回退失效失败（忽略）task=${taskId}:`,
+      err instanceof Error ? err.message : err,
+    );
+  }
+
   // info 缺失无伤：锁外写失败只 warn，不把整次 rewind 判失败
   try {
     await deps.appendInfoEvent(taskId, infoText, {
@@ -1997,13 +2017,17 @@ export const executeChatRewind = async (
         }
       }
       const eventsPreflight = await readEvents(taskId);
-      if (!eventsPreflight.some((e) => e.id === eventId)) {
+      const preflightIdx = eventsPreflight.findIndex((e) => e.id === eventId);
+      if (preflightIdx < 0) {
         throw new RewindError(
           "no_checkpoint",
           `events.jsonl 里没有 eventId=${eventId}`,
           404,
         );
       }
+      const truncatedEventIds = eventsPreflight
+        .slice(preflightIdx)
+        .map((e) => e.id);
 
       // 1) rewind 前安全快照 —— 先落盘再破坏；任一预期 Git 仓失败则中止（尚未做破坏性操作）
       // 明确记录在 nonGitRepoPaths 里的普通目录在打点时就被跳过、不参与文件回退（#39）；
@@ -2191,6 +2215,7 @@ export const executeChatRewind = async (
           restoredRepos,
           truncatedEventCount: trunc.truncatedCount,
           keptEventCount: trunc.kept.length,
+          truncatedEventIds,
           checkpointAt: lockedTarget.createdAt,
         };
       } catch (err) {
@@ -2233,6 +2258,7 @@ export const executeChatRewind = async (
             restoredRepos,
             truncatedEventCount: truncCount,
             keptEventCount: keptCount,
+            truncatedEventIds,
             checkpointAt: lockedTarget.createdAt,
           };
         }
@@ -2403,6 +2429,7 @@ export const executeChatConversationRewind = async (
         restoredRepos: [] as RestoreReposDetail[],
         truncatedEventCount: trunc.truncatedCount,
         keptEventCount: trunc.kept.length,
+        truncatedEventIds: [...truncatedIds],
       };
     });
 

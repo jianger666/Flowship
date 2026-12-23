@@ -62,6 +62,7 @@ vi.mock("@/lib/server/task-artifacts", () => ({
   saveImageAttachments: vi.fn(async () => []),
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   // 「答完保持连接」直达路径（chat-inject 会读）：本文件不涉及
   isWaitingForNextMessage: vi.fn(() => false),
   deliverToKeepAliveWait: vi.fn(async () => false),

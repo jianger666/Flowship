@@ -23,6 +23,7 @@ vi.mock("@/lib/server/task-fs", () => ({
   setTaskLastRewind: (...a: unknown[]) => setTaskLastRewind(...a),
 }));
 vi.mock("@/lib/server/chat-runner", () => ({
+  getChatRunInstanceId: vi.fn(() => null),
   closeChatSessionUnconditional: vi.fn(),
   isChatQueueDraining: vi.fn(() => false),
   isChatRunActive: vi.fn(() => false),

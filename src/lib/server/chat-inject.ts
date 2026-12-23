@@ -37,6 +37,7 @@ import {
   getChatRunContextDocsSignature,
   getChatRunDisabledMcp,
   getChatRunMcpConfigSig,
+  getChatRunInstanceId,
   getChatRunModel,
   getChatRunProvider,
   getChatRunRepoPaths,
@@ -134,6 +135,13 @@ import {
   stringSetEquals,
 } from "@/lib/server/route-helpers";
 import { TASK_INJECT_BUSY_CODE } from "./task-inject-shared";
+import {
+  prepareMemoryForTurn,
+  reserveAndCheckMemoryBeforeSend,
+  resolveEffectiveMemorySection,
+  resolveMemoryTriggerFromOptions,
+  settleTurnMemory,
+} from "@/lib/server/memory/turn-bridge";
 import {
   beginForeignContentMidRun,
   isLiveMarkerToken,
@@ -585,12 +593,23 @@ const runChatReplyInject = async (
   // checkpointed:true → 批 B 前端据此显示「回退到这里」
   // 用户原文走 strict——IO 失败抛错，不得吞成「成功但无气泡」
   // direct 路径也写 meta.queueItemId（与 queued 同字段、前端 id 对账）
+  const chatMemTrigger = resolveMemoryTriggerFromOptions({
+    foreignContentTurn: options.foreignContentTurn,
+    scheduledTrigger: options.scheduledTrigger,
+    triggerSource: options.triggerSource,
+    userReplyMetaExtra: options.userReplyMetaExtra,
+    text: text || fallbackText,
+  });
+
   const persistUserReply = async (checkpointed: boolean, presetId?: string) => {
     // userReplyMetaExtra（飞书 source / feishuMessageId）并进 meta——直连与起会话路径共用
     const meta: Record<string, unknown> = {
       ...userReplyMeta,
       ...(options.userReplyMetaExtra ?? {}),
     };
+    if (task.memoryExcluded || task.memoryTemporary) {
+      meta.memoryExcluded = true;
+    }
     if (checkpointed) meta.checkpointed = true;
     if (clientItemId) meta.queueItemId = clientItemId;
     return writeUserEventAndPublishStrict(task.id, {
@@ -605,11 +624,12 @@ const runChatReplyInject = async (
   /** 落 user_reply +（可选）rewind 点；两阶段暂存 rewind 点，成功才转正裁剪、失败/取消撤销不挤掉旧点（#40） */
   const persistReplyAndCheckpoint = async (
     capture: CaptureCheckpointResult,
+    explicitEventId?: string,
   ) => {
     if (!capture.ok) {
-      return await sendTimed("persistUserReply", persistUserReply(false));
+      return await sendTimed("persistUserReply", persistUserReply(false, explicitEventId));
     }
-    const presetId = newEventId();
+    const presetId = explicitEventId ?? newEventId();
     const checkpointPersisted = await sendTimed(
       "persistCheckpoint",
       stageCheckpointForReply(task.id, presetId, capture),
@@ -701,6 +721,7 @@ const runChatReplyInject = async (
       attachmentMetas:
         attachmentAbsPaths.length > 0 ? attachResult.metas : undefined,
       enqueuedAt: Date.now(),
+      memoryTrigger: chatMemTrigger,
       // 来源标记跟着队列走：flush / 队列优先补给落 user_reply 时合并进 meta
       extraMeta:
         options.userReplyMetaExtra &&
@@ -1038,6 +1059,7 @@ const runChatReplyInject = async (
       // 判定后 run 恰好结束的窄窗口由 run 末尾的「放 runActive → 同步 flush」兜住（排队时 runActive 仍为 true）。
       // 保活直送失败回落时用：气泡已落过盘就别在入队后重复写（见 enqueueOrReject 的 skipPersistEvent）
       let keepAlivePersisted = false;
+      let memoryRestartedFromKeepAlive = false;
       if (
         !resumedAsOwner &&
         (getChatQueueCount(task.id) > 0 ||
@@ -1054,49 +1076,81 @@ const runChatReplyInject = async (
           !options.foreignContentTurn &&
           isWaitingForNextMessage(task.id)
         ) {
-          const ka = await deliverToKeepAliveWait(task.id, {
-            // 附件段必须在这里拼上：`agentText`（composeUserTurnText）只出正文 + 上下文尾巴，
-            // 图片 / 文件是**靠绝对路径 + `read`** 交给模型的——不拼的话保活挂着时用户贴的截图模型完全看不到。
-            // 第 4 个参数（keepalive 段）不传：要不要再挂由 `[WAIT_MESSAGE]` 的返回文案说，避免双份。
-            text: composeChatPrompt(
-              agentText || fallbackText,
-              imageAbsPaths,
-              attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
-            ),
-            // 不打 git 快照（与上面的 busy 入队同口径：这一轮结束时间不可预知，快照会白打）
-            persist: () => persistReplyAndCheckpoint(KEEPALIVE_NO_CHECKPOINT),
+          const kaEventId = newEventId();
+          const kaInstanceId = getChatRunInstanceId(task.id);
+          const kaInstanceKey = kaInstanceId !== null ? String(kaInstanceId) : "";
+          const kaMem = await prepareMemoryForTurn({
+            task,
+            channel: "chat",
+            trigger: chatMemTrigger,
+            originalText: text || fallbackText,
+            eventId: kaEventId,
           });
-          if (ka.delivered) {
-            if (clientItemId) {
-              settleMessageHandedOff(task.id, clientItemId);
+          const kaGate = await reserveAndCheckMemoryBeforeSend(
+            kaMem,
+            kaInstanceKey,
+            task.sessionAgentId ?? undefined,
+            { taskId: task.id },
+          );
+          if (kaGate.decision === "restart") {
+            // 原会话暴露记忆已失效：彻底销毁旧保活上下文，落入下方 Mode 2 干净重建新会话
+            settleTurnMemory(kaMem, "failed");
+            interruptWaits(task.id, "skip");
+            cancelChatRun(task.id);
+            forceClearChatRun(task.id);
+            memoryRestartedFromKeepAlive = true;
+          } else {
+            const ka = await deliverToKeepAliveWait(task.id, {
+              // 附件段必须在这里拼上：`agentText`（composeUserTurnText）只出正文 + 上下文尾巴，
+              // 图片 / 文件是**靠绝对路径 + `read`** 交给模型的——不拼的话保活挂着时用户贴的截图模型完全看不到。
+              // 第 4 个参数（keepalive 段）不传：要不要再挂由 `[WAIT_MESSAGE]` 的返回文案说，避免双份。
+              text: composeChatPrompt(
+                agentText || fallbackText,
+                imageAbsPaths,
+                attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
+                false,
+                undefined,
+                { memorySection: resolveEffectiveMemorySection(kaGate) },
+              ),
+              // 不打 git 快照（与上面的 busy 入队同口径：这一轮结束时间不可预知，快照会白打）
+              persist: () => persistReplyAndCheckpoint(KEEPALIVE_NO_CHECKPOINT, kaEventId),
+            });
+            if (ka.delivered) {
+              settleTurnMemory(kaMem, "delivered", kaInstanceKey);
+              if (clientItemId) {
+                settleMessageHandedOff(task.id, clientItemId);
+              }
+              // agent 已接管这条消息 → 那组没答的提问就此跳过
+              await askSkip.commit();
+              const fresh = await getTask(task.id);
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  task: fresh ?? task,
+                  autoStarted: false,
+                  ...(clientItemId
+                    ? { itemId: clientItemId, settled: true, outcome: "delivered" }
+                    : {}),
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
             }
-            // agent 已接管这条消息 → 那组没答的提问就此跳过
-            await askSkip.commit();
-            const fresh = await getTask(task.id);
-            return new Response(
-              JSON.stringify({
-                ok: true,
-                task: fresh ?? task,
-                autoStarted: false,
-                ...(clientItemId
-                  ? { itemId: clientItemId, settled: true, outcome: "delivered" }
-                  : {}),
-              }),
-              { status: 200, headers: { "Content-Type": "application/json" } },
-            );
+            settleTurnMemory(kaMem, "failed");
+            // 没送达（等待在这几个 await 里被 abort / 兜底定时器收尾）→ 落回入队。
+            // 气泡已经落过盘的话必须带 skipPersistEvent，否则 flush 时再写一条一模一样的
+            //（用户看到自己那句话两遍）。
+            keepAlivePersisted = ka.persisted;
           }
-          // 没送达（等待在这几个 await 里被 abort / 兜底定时器收尾）→ 落回入队。
-          // 气泡已经落过盘的话必须带 skipPersistEvent，否则 flush 时再写一条一模一样的
-          //（用户看到自己那句话两遍）。
-          keepAlivePersisted = ka.persisted;
         }
-        // 别人的内容不能直送（直送不经过中途标记 = 无标记送达；见 ChatInjectOptions.foreignContentTurn），
-        // 但它也不能光排队：keepalive 下这一轮永远不会自己收尾，队列就永远不 flush。
-        // 所以先把那个等待结束掉（叫醒 = 本轮正常收尾 → 收尾链里的 flushChatQueue 会把这条按序送出）。
-        if (options.foreignContentTurn && isWaitingForNextMessage(task.id)) {
-          interruptWaits(task.id, "skip");
+        if (!memoryRestartedFromKeepAlive) {
+          // 别人的内容不能直送（直送不经过中途标记 = 无标记送达；见 ChatInjectOptions.foreignContentTurn），
+          // 但它也不能光排队：keepalive 下这一轮永远不会自己收尾，队列就永远不 flush。
+          // 所以先把那个等待结束掉（叫醒 = 本轮正常收尾 → 收尾链里的 flushChatQueue 会把这条按序送出）。
+          if (options.foreignContentTurn && isWaitingForNextMessage(task.id)) {
+            interruptWaits(task.id, "skip");
+          }
+          return enqueueOrReject({ skipPersistEvent: keepAlivePersisted });
         }
-        return enqueueOrReject({ skipPersistEvent: keepAlivePersisted });
       }
       // owner 场景 unchanged 必为 true：会话刚用本请求 bootArgs.model / 当前 task 设置建的。
       // try/catch：resume→send 之间任一 throw 必须释放认领；send 成功后勿释放（已是真 run）。
@@ -1124,17 +1178,52 @@ const runChatReplyInject = async (
         });
         // 「别人的内容在驱动」的一轮：标记在这里、紧贴送达登记（不在入口登记：上面的快照要等一阵，上一轮 run 的收尾会把早登记的标记清掉）。
         // 与下面 sendChatMessage 之间不得有 await
-        registerForeignMark();
-        const sent = await sendTimed(
-          "sendChatMessage",
-          sendChatMessage(
+        let sent: Awaited<ReturnType<typeof sendChatMessage>>;
+        const sendEventId = newEventId();
+        if (memoryRestartedFromKeepAlive) {
+          sent = "no_session";
+        } else {
+          const sendMem = await prepareMemoryForTurn({
             task,
-            agentText || fallbackText,
-            imageAbsPaths,
-            attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
-            ownerInstanceId !== null ? { ownerInstanceId } : undefined,
-          ),
-        );
+            channel: "chat",
+            trigger: chatMemTrigger,
+            originalText: text || fallbackText,
+            eventId: sendEventId,
+          });
+          const liveSendInstanceId = ownerInstanceId ?? getChatRunInstanceId(task.id);
+          const sendInstanceKey = liveSendInstanceId !== null ? String(liveSendInstanceId) : "";
+          const sendGate = await reserveAndCheckMemoryBeforeSend(
+            sendMem,
+            sendInstanceKey,
+            task.sessionAgentId ?? undefined,
+            { taskId: task.id },
+          );
+          if (sendGate.decision === "restart") {
+            // 已暴露记忆失效：放弃旧会话并回落到干净新会话
+            settleTurnMemory(sendMem, "failed");
+            cancelChatRun(task.id);
+            forceClearChatRun(task.id);
+            sent = "no_session";
+          } else {
+            registerForeignMark();
+            sent = await sendTimed(
+              "sendChatMessage",
+              sendChatMessage(
+                task,
+                agentText || fallbackText,
+                imageAbsPaths,
+                attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
+                {
+                  ...(ownerInstanceId !== null ? { ownerInstanceId } : {}),
+                  ...(resolveEffectiveMemorySection(sendGate)
+                    ? { memorySection: resolveEffectiveMemorySection(sendGate) }
+                    : {}),
+                },
+              ),
+            );
+            settleTurnMemory(sendMem, sent === "sent" ? "delivered" : "failed", sendInstanceKey);
+          }
+        }
         if (sent === "sent") {
           sentOk = true;
           // 已送达 = 内容进了正在跑的那一轮，那一轮靠这个标记限制 desktop_* 等；标记从这一刻起归 run 收尾按名清。
@@ -1150,7 +1239,7 @@ const runChatReplyInject = async (
           // send 后落盘——失败不能伪装未发送；带 persistWarning
           let persistWarning: string | undefined;
           try {
-            const replyEvent = await persistReplyAndCheckpoint(capture);
+            const replyEvent = await persistReplyAndCheckpoint(capture, sendEventId);
             if (replyEvent && clientItemId) {
               // 已 handedOff；markPersisted 对终态 no-op，保留调用语义清晰
               markMessagePersisted(task.id, clientItemId);
@@ -1494,6 +1583,7 @@ const runChatReplyInject = async (
           // 队首是外来内容（它可能是更早入队的、不一定是当前这条）：runner 在首包 agent.send 之前一刻登记中途标记，
           // 没送出去的出口由 runner 自己清（第五轮评审 N1）
           ...(head.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
+          ...(head.memoryTrigger ? { memoryTrigger: head.memoryTrigger } : {}),
         });
         sessionPromise.catch((err) => {
           console.error(
@@ -1619,6 +1709,7 @@ const runChatReplyInject = async (
       // 并发首条撞上已在跑的会话时 runner 会把首条改入队：带上外来标志，出队送达时再登记标记，保护不丢（第五轮评审 N1）。
       // 上面 registerForeignMark 已登记过时，runner 内部登记因已有活标记而沿用、不重复
       ...(options.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
+      memoryTrigger: chatMemTrigger,
     });
     sessionPromise.catch((err) => {
       console.error(`[chat-reply] runChatSession task=${task.id} failed:`, err);
