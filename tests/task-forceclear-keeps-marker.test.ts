@@ -781,7 +781,7 @@ describe("强清不碰标记、属主新启动在首次 send 前才清（第十�
       // 这个位置是新启动「接管 task 上标记」的唯一位置，与 created.send 之间不得有 await（有了就又多一个窗口：旧 run 受限的状态在这里
       // 要么被提前解除、要么外来内容先于标记到达 agent）。此前没有任何用例钉着（第十六轮评审 P3-T3）；读剥掉注释的源码，只能防回退
       expect(src).toMatch(
-        /if \(input\.foreignContentTurn\) \{\s*foreignContentToken = beginNonOwnerTurn\(task\.id, Date\.now\(\), input\.foreignContentScope \?\? "desktop"\);\s*\} else \{\s*clearNonOwnerTurn\(task\.id\);\s*\}\s*const run = await withSdkDeadline\(\s*created\.send\(superPrompt,/,
+        /if \(input\.foreignContentTurn\) \{\s*foreignContentToken = beginNonOwnerTurn\(task\.id, Date\.now\(\), input\.foreignContentScope \?\? "desktop"\);\s*\} else \{\s*clearNonOwnerTurn\(task\.id\);\s*\}\s*let run: SessionRun;\s*try \{\s*run = await withSdkDeadline\(\s*created\.send\(superPrompt,/,
       );
       expect(src.match(/foreignContentToken = beginNonOwnerTurn\(/g)?.length, "internalStartAgent 里登记 token 的位置").toBe(1);
       // 收尾：finally 里按同一个 token 收（TB6 的行为用例钉的是它的效果；这里钉它还在这个 finally 里、紧挨着 endTaskStarting）

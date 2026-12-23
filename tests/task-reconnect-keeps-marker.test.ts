@@ -726,6 +726,7 @@ describe("task 自动重连：标记跟着续上的那一轮走（第十三轮�
         }
         expect(found, "closeTaskSession 调用点（文件 → 所在顶层函数 → 个数；注释不算）").toEqual({
           "src/app/api/tasks/[id]/route.ts": { PATCH: 1 }, // 任务的仓库绑定变了（reposChanged）：锁外关内存会话
+          "src/lib/server/task-question-inject.ts": { runTaskQuestionInject: 1 }, // 全局记忆失效时关闭旧会话触发重建
           "src/lib/server/task-runner.ts": {
             SESSION_SWEEPER_KEY: 1, // 空闲会话回收（定时器回调）
             cancelTaskRun: 1,

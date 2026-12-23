@@ -126,7 +126,7 @@ const BARE_FAMILY_NAME = /\bbrowser_[a-z0-9_]+\b/g;
  * `wait` / `schedule` / `preview` 这类单词名是普通英文词，当裸名去匹配会误伤自然语言，不扫——仍只靠 NAMED_AS_TOOL 的人工清单与 md 里的反引号形态管。
  * 新增系统工具用了表里没有的动词 → 下面「形状没漏」那条会红，逼人把动词加进来。
  */
-const SYSTEM_TOOL_VERBS = ["ask", "submit", "set", "create", "share", "notify", "expect", "advance"] as const;
+const SYSTEM_TOOL_VERBS = ["ask", "submit", "set", "create", "share", "notify", "expect", "advance", "search"] as const;
 const BARE_SYSTEM_NAME = new RegExp(String.raw`\b(?:${SYSTEM_TOOL_VERBS.join("|")})_[a-z0-9_]+\b`, "g");
 
 /** 一段文字里没有反引号的裸工具名（两个家族：`browser_*` / `desktop_*` 前缀 + 系统工具的「动词_宾语」形状），每处一条 */
@@ -150,6 +150,9 @@ const NOT_TOOL_NAMES: Record<string, string> = {
   set_model: "Antigravity CLI ACP 协议 JSON-RPC 方法名（`session/set_model`，antigravity-agent-backend.ts），不是 Flowship 工具",
   browser_handback: "触发源枚举值（triggerSource: \"browser_handback\"，browser/handback.ts / chat-inject.ts / task-question-inject.ts），不是工具名",
   browser_advanced: "pi 动态工具分组名（DynamicToolGroup 枚举值，dynamic-tool-loading.ts），不是工具名",
+  // 以下是 search_ 动词加入 SYSTEM_TOOL_VERBS 后命中的非工具名：
+  search_hint: "飞书桥卡片 / 面板的状态提示字段名（feishu-bridge/card-action.ts / chats-panel.ts / types.ts），不是工具名",
+  search_replace: "Cursor SDK 内置的「查找替换」类工具名（sdk-message-handler.ts），不是 Flowship 注册的工具",
 };
 
 /** 一个 TS 源文件里全部字符串 / 模板字面量的文本与起始行号（`${}` 表达式不算；注释和标识符都不是字面量——注释里点名工具不算在教模型） */

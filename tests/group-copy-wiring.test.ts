@@ -112,6 +112,7 @@ describe("设置页文案 ↔ 实现", () => {
     BROWSER_PERMISSIONS_TOOL_NAME: "授予 / 拒绝 / 重置页面权限",
     BROWSER_USER_ACTIVITY_TOOL_NAME: "你在浏览器里的操作记录",
     BROWSER_RECORD_TOOL_NAME: "你在浏览器里的操作记录",
+    SEARCH_MEMORY_TOOL_NAME: "跨窗口历史记忆",
   };
   /** 恒拒表里每条规则的第一个元素（工具名常量）：形如 `[\n    OWNER_NOTE_TOOL_NAME,\n    {` */
   const ruleKeys = (tools: string): string[] => {

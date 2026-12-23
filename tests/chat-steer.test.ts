@@ -356,7 +356,7 @@ describe("composeChatPrompt：与普通 send 同口径", () => {
     const body = src.slice(start, src.indexOf("\nexport const ", start + 10));
     // keepalive 开关是第 4 个参数（同步快照读，不进 await 链）；第 5 个是保活通道的 shell curl；第 6 个是同会话去重选项；允许换行
     expect(body).toMatch(
-      /composeChatPrompt\(\s*text,\s*imagePaths,\s*attachmentPaths,\s*keepAlivePrompt,\s*loopWaitCurl,\s*\{\s*omitMediaReminder,\s*omitKeepAlive\s*\},\s*\)/,
+      /composeChatPrompt\(\s*text,\s*imagePaths,\s*attachmentPaths,\s*keepAlivePrompt,\s*loopWaitCurl,\s*\{\s*omitMediaReminder,\s*omitKeepAlive(?:,\s*memorySection:\s*opts\?\.memorySection)?\s*\},\s*\)/,
     );
     // 附件段文案不许在 sendChatMessage 里再拼一份（steer 与普通 send 喂给模型的文本必须一致）
     expect(body).not.toContain("[ATTACHED_IMAGES]");

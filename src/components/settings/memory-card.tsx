@@ -707,7 +707,7 @@ export function MemoryCard() {
 
               <SettingRow
                 label="语义增强检索"
-                hint="开启向量混合召回；支持本地轻量 n-gram、真实本地 ONNX Embedding 或显式配置的远程/本地兼容 Embedding API。"
+                hint="开启向量混合召回，支持本地 n-gram、ONNX 或兼容 Embedding API。"
                 control={
                   <Switch
                     checked={policy.semanticEnabled}
@@ -1135,6 +1135,7 @@ export function MemoryCard() {
                             <Button
                               size="sm"
                               variant="secondary"
+                              aria-label="保存修改"
                               onClick={() => void handleSaveEdit(item)}
                             >
                               <Check className="h-3.5 w-3.5" />
@@ -1142,6 +1143,7 @@ export function MemoryCard() {
                             <Button
                               size="sm"
                               variant="ghost"
+                              aria-label="取消编辑"
                               onClick={() => setEditingId(null)}
                             >
                               <X className="h-3.5 w-3.5" />
