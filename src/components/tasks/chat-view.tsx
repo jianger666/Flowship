@@ -34,7 +34,6 @@ import {
   type ChatWorkdirPickerHandle,
 } from "@/components/tasks/chat-workdir-picker";
 import { ChatMcpPicker } from "@/components/tasks/chat-mcp-picker";
-import { MemoryWindowToggle } from "@/components/tasks/memory-window-toggle";
 import { ArchivedNotice } from "@/components/tasks/archived-bar";
 import { ChatQueueBanner } from "@/components/tasks/chat-queue-banner";
 import type { StreamActionsValue } from "@/components/tasks/event-stream/stream-actions";
@@ -865,6 +864,39 @@ export const ChatView = ({
               <Badge variant="outline" size="xs">
                 对话
               </Badge>
+              {(task.memoryExcluded || task.memoryTemporary) && !task.feishuGroupChatId?.trim() && (
+                <Tooltip content="此对话不使用也不会写入记忆，点击可恢复">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const res = await fetch(
+                          `/api/memory/windows/${encodeURIComponent(task.id)}`,
+                          {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ memoryExcluded: false }),
+                          },
+                        );
+                        if (!res.ok) throw new Error("恢复记忆失败");
+                        onTaskUpdate({
+                          ...task,
+                          memoryExcluded: undefined,
+                          memoryTemporary: undefined,
+                        });
+                        toast.success("已恢复此对话记忆");
+                      } catch (err) {
+                        toast.error(
+                          err instanceof Error ? err.message : "恢复记忆失败",
+                        );
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center rounded-md border border-border/80 bg-muted/60 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    无记忆
+                  </button>
+                </Tooltip>
+              )}
               {headerRunBadge.kind === "badge" && (
                 <Badge variant={headerRunBadge.variant} size="xs">
                   {headerRunBadge.label}
@@ -938,21 +970,6 @@ export const ChatView = ({
                   task={task}
                   onTaskUpdate={onTaskUpdate}
                   keepAliveIdle={keepAliveIdle}
-                />
-                <MemoryWindowToggle
-                  taskId={task.id}
-                  isFeishuGroup={Boolean(task.feishuGroupChatId?.trim())}
-                  memoryPrivate={task.memoryPrivate}
-                  memoryExcluded={task.memoryExcluded}
-                  memoryTemporary={task.memoryTemporary}
-                  onUpdated={(next) =>
-                    onTaskUpdate({
-                      ...task,
-                      memoryPrivate: next.memoryPrivate || undefined,
-                      memoryExcluded: next.memoryExcluded || undefined,
-                      memoryTemporary: next.memoryTemporary || undefined,
-                    })
-                  }
                 />
               </>
             ),

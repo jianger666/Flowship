@@ -14,6 +14,11 @@ import type { TaskEvent } from "@/lib/types";
 import { EVENTS_FILE, readMetaV06, taskDir } from "../task-fs-core";
 import { getTaskVisibility } from "../task-fs";
 import type { MemoryDeliveryRef } from "./contracts";
+import {
+  isForeignOrMixedEvent,
+  isMemoryExcludedEvent,
+  isScheduledSystemEvent,
+} from "./observe";
 import { chunkSanitizedText, sanitizeMemoryText } from "./sanitize";
 import { memoryStore, type EvidenceRow } from "./store";
 
@@ -70,12 +75,16 @@ export async function verifyEvidenceRow(
     return null;
   }
 
-  // 2. 检查事件级与任务级屏蔽
-  const [taskSup, evSup] = await Promise.all([
+  // 2. 检查事件级与任务级屏蔽及窗口排除状态/区间
+  const [taskSup, evSup, tp] = await Promise.all([
     memoryStore.isSuppressed("task", row.taskId, { dataRoot: opts.dataRoot }),
     memoryStore.isSuppressed("event", `${row.taskId}:${row.eventId}`, { dataRoot: opts.dataRoot }),
+    memoryStore.getTaskPolicy(row.taskId, { dataRoot: opts.dataRoot }),
   ]);
-  if (taskSup.suppressed || evSup.suppressed) {
+  if (taskSup.suppressed || evSup.suppressed || tp?.isExcluded || tp?.isTemporary) {
+    return null;
+  }
+  if (tp?.excludedRanges?.some((r) => row.ts >= r.from && (r.to === null || row.ts <= r.to))) {
     return null;
   }
 
@@ -91,6 +100,19 @@ export async function verifyEvidenceRow(
 
   const expectedKind = row.role === "user" ? "user_reply" : "assistant_message";
   if (ev.kind !== expectedKind) {
+    return null;
+  }
+  if (
+    isForeignOrMixedEvent(ev) ||
+    isMemoryExcludedEvent(ev) ||
+    (ev.kind === "user_reply" && isScheduledSystemEvent(ev))
+  ) {
+    return null;
+  }
+  if (
+    typeof ev.ts === "number" &&
+    tp?.excludedRanges?.some((r) => ev.ts >= r.from && (r.to === null || ev.ts <= r.to))
+  ) {
     return null;
   }
 
@@ -170,9 +192,12 @@ async function readSafeNeighborEvents(
     for (const i of candidateIndices) {
       const ev = parsed[i]!;
       if (ev.kind !== "user_reply" && ev.kind !== "assistant_message") continue;
-      const meta = ev.meta as Record<string, unknown> | undefined;
-      // 绝不跨过群聊或飞书外部来源
-      if (meta?.source === "feishu_group" || meta?.source === "feishu_p2p" || meta?.feishuGroup) {
+      // 绝不跨过群聊、飞书外部来源、排除事件或定时系统事件
+      if (
+        isForeignOrMixedEvent(ev) ||
+        isMemoryExcludedEvent(ev) ||
+        (ev.kind === "user_reply" && isScheduledSystemEvent(ev))
+      ) {
         continue;
       }
       const sup = await memoryStore.isSuppressed("event", `${taskId}:${ev.id}`, {
@@ -250,6 +275,36 @@ export async function resolveDeliveryReferences(
         });
         continue;
       }
+      let sourceTaskId: string | undefined;
+      let sourceTaskTitle: string | undefined;
+      let sourceEventId: string | undefined;
+      for (const s of found.sources ?? []) {
+        if (
+          !s?.taskId ||
+          !s?.eventId ||
+          s.eventId.startsWith("turn:") ||
+          s.eventId.startsWith("task:")
+        ) {
+          continue;
+        }
+        if (getTaskVisibility(s.taskId) !== "readable") continue;
+        const [taskSup, evSup, tp] = await Promise.all([
+          memoryStore.isSuppressed("task", s.taskId, { dataRoot: opts.dataRoot }),
+          memoryStore.isSuppressed("event", `${s.taskId}:${s.eventId}`, { dataRoot: opts.dataRoot }),
+          memoryStore.getTaskPolicy(s.taskId, { dataRoot: opts.dataRoot }),
+        ]);
+        if (taskSup.suppressed || evSup.suppressed || tp?.isExcluded || tp?.isTemporary) {
+          continue;
+        }
+        const meta = await readMetaV06(s.taskId).catch(() => null);
+        if (!meta || meta.memoryExcluded || meta.memoryTemporary || meta.feishuGroupChatId) {
+          continue;
+        }
+        sourceTaskId = s.taskId;
+        sourceTaskTitle = meta.title || "未命名对话";
+        sourceEventId = s.eventId;
+        break;
+      }
       results.push({
         refId: r.refId,
         available: true,
@@ -260,6 +315,7 @@ export async function resolveDeliveryReferences(
         savedId: found.id,
         excerpt: found.body,
         stale: found.stale,
+        ...(sourceTaskId ? { taskId: sourceTaskId, taskTitle: sourceTaskTitle, eventId: sourceEventId } : {}),
       });
       continue;
     }
@@ -360,18 +416,12 @@ async function readVerifiedEventExcerpt(taskId: string, eventId: string): Promis
         const ev = JSON.parse(line) as TaskEvent;
         if (ev.id !== eventId) continue;
         if (ev.kind !== "user_reply" && ev.kind !== "assistant_message") return null;
-        const evMeta = ev.meta as Record<string, unknown> | undefined;
-        if (evMeta) {
-          const src = evMeta.source ?? evMeta.trigger;
-          if (
-            src === "feishu_group" ||
-            src === "feishu_p2p" ||
-            src === "foreign" ||
-            evMeta.feishuGroup === true ||
-            evMeta.fromFeishu === true
-          ) {
-            return null;
-          }
+        if (
+          isForeignOrMixedEvent(ev) ||
+          isMemoryExcludedEvent(ev) ||
+          (ev.kind === "user_reply" && isScheduledSystemEvent(ev))
+        ) {
+          return null;
         }
         const clean = sanitizeMemoryText(ev.text || "", { stripForeign: true, maxChars: 300 });
         return clean.ok ? clean.text : null;

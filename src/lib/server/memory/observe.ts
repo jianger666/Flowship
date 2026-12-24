@@ -34,7 +34,8 @@ import { isMemoryPotentiallyEnabledSync, memoryStore } from "./store";
 import {
   buildFtsTermsString,
   detectExplicitMemoryCommand,
-  extractRuleBasedCandidates,
+  extractV2LearningSignals,
+  type V2LearningSignal,
 } from "./terms";
 
 const DIRTY_STATE_KEY = "__flowshipMemoryDirtyQueueV1__";
@@ -106,7 +107,8 @@ async function drainDirtyTasks(): Promise<void> {
             semanticModelId: policy.semanticModelId,
             semanticBaseUrl: policy.semanticBaseUrl,
             semanticApiKey: policy.semanticApiKey,
-            autoExtract: policy.autoExtract,
+            useSaved: policy.useSaved,
+            autoExtract: policy.useSaved && policy.autoExtract && !policy.userOverrides?.explicitAutoExtractOff,
             includeLegacy: policy.includeLegacyBeforeEnable,
             enabledSince: policy.enabledSince,
             clearBoundaryTs: policy.clearBoundaryTs,
@@ -133,7 +135,7 @@ async function drainDirtyTasks(): Promise<void> {
 }
 
 /** 判断单条事件是否为系统自动触发的定时任务消息（绝不当作用户原话入库） */
-function isScheduledSystemEvent(ev: TaskEvent): boolean {
+export function isScheduledSystemEvent(ev: TaskEvent): boolean {
   if (typeof ev.text === "string" && isScheduleBoilerplateText(ev.text)) {
     return true;
   }
@@ -156,7 +158,7 @@ function isScheduledSystemEvent(ev: TaskEvent): boolean {
 }
 
 /** 判断单条事件是否暴露了群聊、飞书私聊/桥接或外部混合来源（命中后整任务隔离排除） */
-function isForeignOrMixedEvent(ev: TaskEvent): boolean {
+export function isForeignOrMixedEvent(ev: TaskEvent): boolean {
   const meta = ev.meta as Record<string, unknown> | undefined;
   if (!meta) return false;
   const src = meta.source ?? meta.trigger ?? (meta.memoryOrigin as Record<string, unknown> | undefined)?.source;
@@ -186,7 +188,7 @@ function isForeignOrMixedEvent(ev: TaskEvent): boolean {
 }
 
 /** 判断单条事件是否在无记忆模式期间产生（产生时显式标记 memoryExcluded / memoryTemporary / quotable: false） */
-function isMemoryExcludedEvent(ev: TaskEvent): boolean {
+export function isMemoryExcludedEvent(ev: TaskEvent): boolean {
   const meta = ev.meta as Record<string, unknown> | undefined;
   if (!meta) return false;
   if (meta.memoryExcluded === true || meta.memoryTemporary === true) {
@@ -274,6 +276,7 @@ export interface IndexTaskOptions {
   semanticModelId?: string;
   semanticBaseUrl?: string;
   semanticApiKey?: string;
+  useSaved?: boolean;
   autoExtract?: boolean;
   includeLegacy?: boolean;
   enabledSince?: number | null;
@@ -331,6 +334,9 @@ async function indexTaskIncrementalInner(
     rawOpts.semanticEnabled === undefined ||
     rawOpts.semanticProvider === undefined ||
     rawOpts.semanticBaseUrl === undefined ||
+    rawOpts.useSaved === undefined ||
+    rawOpts.autoExtract === undefined ||
+    rawOpts.autoExtract === true ||
     rawOpts.includeLegacy === undefined ||
     rawOpts.enabledSince === undefined ||
     rawOpts.clearBoundaryTs === undefined ||
@@ -338,13 +344,20 @@ async function indexTaskIncrementalInner(
   const livePolicy = needsPolicy
     ? await memoryStore.getPolicy({ dataRoot: rawOpts.dataRoot }).catch(() => null)
     : null;
+  const useSaved = rawOpts.useSaved ?? livePolicy?.useSaved ?? false;
+  const policyVerifiedForAutoExtract =
+    livePolicy !== null && !livePolicy.userOverrides?.explicitAutoExtractOff;
+  const autoExtractAllowed =
+    useSaved &&
+    (rawOpts.autoExtract ?? livePolicy?.autoExtract ?? false) &&
+    policyVerifiedForAutoExtract;
   const opts = {
     semanticEnabled: rawOpts.semanticEnabled ?? livePolicy?.semanticEnabled ?? false,
     semanticProvider: rawOpts.semanticProvider ?? livePolicy?.semanticProvider,
     semanticModelId: rawOpts.semanticModelId ?? livePolicy?.semanticModelId,
     semanticBaseUrl: rawOpts.semanticBaseUrl ?? livePolicy?.semanticBaseUrl,
     semanticApiKey: rawOpts.semanticApiKey ?? livePolicy?.semanticApiKey,
-    autoExtract: rawOpts.autoExtract ?? livePolicy?.autoExtract ?? false,
+    autoExtract: autoExtractAllowed,
     includeLegacy: rawOpts.includeLegacy ?? livePolicy?.includeLegacyBeforeEnable ?? false,
     enabledSince: rawOpts.enabledSince !== undefined ? rawOpts.enabledSince : (livePolicy?.enabledSince ?? null),
     clearBoundaryTs: rawOpts.clearBoundaryTs !== undefined ? rawOpts.clearBoundaryTs : (livePolicy?.clearBoundaryTs ?? null),
@@ -551,11 +564,10 @@ async function indexTaskIncrementalInner(
         vectorModelId?: string;
         vectorRevision?: string;
       }> = [];
-      const extractedCandidates: Array<{
-        kind: "preference" | "fact" | "decision" | "convention";
-        slot: string | null;
-        value: string;
+      const extractedSignals: Array<{
+        signal: V2LearningSignal;
         eventId: string;
+        ts: number;
       }> = [];
 
       let recordsProcessed = 0;
@@ -685,11 +697,14 @@ async function indexTaskIncrementalInner(
           });
         }
 
-        // 自动提炼（仅开启时，且仅针对非遗留的本人新原话，默认规则引擎产生 pending 候选）
+        // V2 静默自动学习（§3.2：旧对话只建 evidence 索引供回忆检索，回填本身不批量创建长期画像；仅对新对话静默学习）
         if (opts.autoExtract && role === "user" && !isLegacyEvent) {
-          const cands = extractRuleBasedCandidates(sanitized.text);
-          for (const c of cands) {
-            extractedCandidates.push({ ...c, eventId: ev.id });
+          const sigs = extractV2LearningSignals(sanitized.text, {
+            hasProjectScope: scopeRecord.kind === "project",
+            nowMs: eventTs || Date.now(),
+          });
+          for (const signal of sigs) {
+            extractedSignals.push({ signal, eventId: ev.id, ts: eventTs || Date.now() });
           }
         }
 
@@ -774,23 +789,59 @@ async function indexTaskIncrementalInner(
       }
       totalInserted += upsertRes.inserted ?? 0;
 
-      // 写入自动提炼的 pending 候选（绝不自动 active）
-      for (const cand of extractedCandidates) {
-        await memoryStore
-          .createSaved(
-            {
-              requestId: `auto:${taskId}:${cand.eventId}:${cand.slot || cand.kind}`,
-              scopeId: scopeRecord.id,
-              slot: cand.slot,
-              kind: cand.kind,
-              body: cand.value,
-              state: "pending",
-              origin: "suggested",
-              sources: [{ taskId, eventId: cand.eventId }],
-            },
-            { dataRoot: opts.dataRoot },
-          )
-          .catch(() => {});
+      // V2 静默自动学习落库：强信号直接 active，弱信号入 weak_signal（30 天内 2 个独立对话重复后才转正），绝不生成 pending
+      if (extractedSignals.length > 0) {
+        let personalScopeId: string | null = scopeRecord.kind === "personal" ? scopeRecord.id : null;
+        const resolveTargetScopeId = async (hint: "personal" | "project"): Promise<string> => {
+          if (hint === "project" && scopeRecord.kind === "project") return scopeRecord.id;
+          if (!personalScopeId) {
+            const ps = await memoryStore.ensureScope(
+              { kind: "personal", locator: "personal", displayName: "个人" },
+              { dataRoot: opts.dataRoot },
+            );
+            personalScopeId = ps.id;
+          }
+          return personalScopeId;
+        };
+        for (const item of extractedSignals) {
+          const targetScopeId = await resolveTargetScopeId(item.signal.scopeHint).catch(
+            () => scopeRecord.id,
+          );
+          if (item.signal.tier === "strong") {
+            await memoryStore
+              .createSaved(
+                {
+                  requestId: `v2auto:${taskId}:${item.eventId}:${item.signal.slot || item.signal.kind}:${item.signal.body.slice(0, 24)}`,
+                  scopeId: targetScopeId,
+                  slot: item.signal.slot,
+                  kind: item.signal.kind,
+                  body: item.signal.body,
+                  state: "active",
+                  origin: "suggested",
+                  effectiveAt: item.ts,
+                  sources: [{ taskId, eventId: item.eventId }],
+                },
+                { dataRoot: opts.dataRoot },
+              )
+              .catch(() => {});
+          } else {
+            await memoryStore
+              .recordWeakSignal(
+                {
+                  scopeId: targetScopeId,
+                  slot: item.signal.slot,
+                  valueKey: item.signal.valueKey,
+                  body: item.signal.body,
+                  kind: item.signal.kind,
+                  taskId,
+                  eventId: item.eventId,
+                  nowMs: item.ts,
+                },
+                { dataRoot: opts.dataRoot },
+              )
+              .catch(() => {});
+          }
+        }
       }
 
       startOffset = nextOffset;

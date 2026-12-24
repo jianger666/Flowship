@@ -264,13 +264,32 @@ import {
   selectProjectRulesFiles,
   type ResumeActionWakeReason,
 } from "./task-prompts";
+import type { MemoryTrigger } from "./memory/contracts";
 import {
+  preMarkTurnMemoryDelivered,
   prepareMemoryForTurn,
   reserveAndCheckMemoryBeforeSend,
   resolveEffectiveMemorySection,
   resolveMemoryTriggerFromOptions,
   settleTurnMemory,
+  type PreparedTurnMemory,
 } from "./memory/turn-bridge";
+
+export interface TaskMemoryHandoff {
+  originalText: string;
+  eventId?: string;
+  trigger: MemoryTrigger;
+  excludeThisTurn?: boolean;
+  skipExplicitCommand?: boolean;
+  inheritedExplicitCommandNote?: string;
+  noMemoryThisTurn?: boolean;
+}
+
+export interface OneShotMemoryHandoff {
+  prepared: PreparedTurnMemory | null;
+  allowMemory: boolean;
+  explicitCommandNote?: string;
+}
 import {
   BROWSER_SAFETY_SECTION,
   normalizeGitlabAccessState,
@@ -1543,6 +1562,8 @@ export interface ResumeCurrentActionInput {
    * 缺省不阻塞。回调里不要 throw——后面还要起 agent。
    */
   onRunningCommitted?: (task: Task) => void;
+  /** 来自 task-question-inject 的回合记忆接力，避免在外层与 internalStartAgent 之间重复注入或重复结算 */
+  memoryHandoff?: TaskMemoryHandoff;
   /**
    * 「别人写的内容在驱动」的一轮（所有者空 @ 引用了别人的消息等）：唤醒出来的新 agent 这一轮登记「群成员触发」标记
    * （scope 见 {@link foreignContentScope}，缺省 desktop），见 non-owner-turn-guard。
@@ -1813,6 +1834,7 @@ const resumeCurrentActionCore = async (
     ...(input.foreignContentTurn
       ? { foreignContentTurn: true, ...(input.foreignContentScope ? { foreignContentScope: input.foreignContentScope } : {}) }
       : {}),
+    ...(input.memoryHandoff ? { memoryHandoff: input.memoryHandoff } : {}),
   });
 };
 
@@ -2067,6 +2089,8 @@ interface StartAgentInput {
    * **没带这个标志 = 属主自己的新启动**：首次 send 之前把这个 task 上残留的旧标记清掉（见 internalStartAgent 里 send 之前那一段）。
    */
   foreignContentTurn?: boolean;
+  /** 来自 task-question-inject 的回合记忆接力，作为本次新启动的唯一记忆准备与结算入口 */
+  memoryHandoff?: TaskMemoryHandoff;
   /** 配合 {@link foreignContentTurn}：登记的标记范围，缺省 `desktop`（压缩续接会原样沿用旧标记的范围，见 ResumeCurrentActionInput.foreignContentScope） */
   foreignContentScope?: NonOwnerTurnScope;
   /** A3：写入 running 前锁定的唤醒原因（review / interrupted / rotate） */
@@ -3194,6 +3218,7 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
             let superPrompt = superPromptBuilt.prompt;
             const actionInstanceKey = String(sessionRecord.instanceId);
             let actionMem: Awaited<ReturnType<typeof prepareMemoryForTurn>> | null = null;
+            let actionMemAllow = false;
             let actionMemSettled = false;
             const settleActionMem = (outcome: "delivered" | "failed"): void => {
               if (!actionMem || actionMemSettled) return;
@@ -3201,11 +3226,14 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
               settleTurnMemory(actionMem, outcome, actionInstanceKey);
             };
             try {
-              const actionMemTrigger = resolveMemoryTriggerFromOptions({
-                foreignContentTurn: input.foreignContentTurn,
-                isInternal: input.wakeReason === "rotate",
-                text: userInstruction || task.title || "",
-              });
+              const handoff = input.memoryHandoff;
+              const actionMemTrigger = handoff
+                ? handoff.trigger
+                : resolveMemoryTriggerFromOptions({
+                    foreignContentTurn: input.foreignContentTurn,
+                    isInternal: input.wakeReason === "rotate",
+                    text: userInstruction || task.title || "",
+                  });
               const remainingPromptBytes = Math.max(
                 0,
                 PROMPT_BUDGET_BYTES - Buffer.byteLength(superPrompt, "utf-8") - 2,
@@ -3214,9 +3242,16 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
                 task,
                 channel: "task-action",
                 trigger: actionMemTrigger,
-                originalText: userInstruction || task.title || "",
+                originalText: handoff ? handoff.originalText : (userInstruction || task.title || ""),
+                eventId: handoff?.eventId,
                 providerId: createdProviderId,
                 remainingPromptBytes,
+                ...(handoff?.excludeThisTurn ? { excludeThisTurn: true } : {}),
+                ...(handoff?.skipExplicitCommand ? { skipExplicitCommand: true } : {}),
+                ...(handoff?.inheritedExplicitCommandNote
+                  ? { inheritedExplicitCommandNote: handoff.inheritedExplicitCommandNote }
+                  : {}),
+                ...(handoff?.noMemoryThisTurn ? { noMemoryThisTurn: true } : {}),
               });
               const actionMemGate = await reserveAndCheckMemoryBeforeSend(
                 actionMem,
@@ -3224,6 +3259,7 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
                 created.agentId,
                 { taskId: task.id },
               );
+              actionMemAllow = actionMemGate.decision === "allow";
               const effectiveActionMem = resolveEffectiveMemorySection(actionMemGate);
               if (effectiveActionMem) {
                 superPrompt = `${superPrompt}\n\n${effectiveActionMem}`;
@@ -3299,6 +3335,9 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
               foreignContentToken = beginNonOwnerTurn(task.id, Date.now(), input.foreignContentScope ?? "desktop");
             } else {
               clearNonOwnerTurn(task.id);
+            }
+            if (actionMemAllow) {
+              preMarkTurnMemoryDelivered(actionMem);
             }
             let run: SessionRun;
             try {
@@ -5825,6 +5864,8 @@ export const startOneShotQuestion = (
   foreignContent?: boolean,
   /** P1-6: 调用方显式传入保活态，不再嗅探正文子串 */
   keepAliveActive?: boolean,
+  /** 来自 task-question-inject 的记忆接力，由本函数在真实 agent.agentId 创建/恢复后登记暴露并结算 */
+  memoryHandoff?: OneShotMemoryHandoff,
 ): void => {
   const prevRunStatus = task.runStatus === "running" ? "idle" : task.runStatus;
   // 同步捕获（路由可提前传入）；V2：纳入 startingTasks
@@ -5869,6 +5910,14 @@ export const startOneShotQuestion = (
     let oneshotNotifier: AwaitingNotifier | undefined;
     // 「别人的内容在驱动」时登记的标记 token（foreignContent；finally 按 token 摘，不误清后继）
     let oneshotForeignToken: string | undefined;
+    // 来自 task-question-inject 的记忆接力状态：保证只在真实 agent 创建后 reserve/preMark/settle，失败/早退时统一收尾
+    let oneshotMemSettled = false;
+    let oneshotMemInstanceKey: string | undefined;
+    const settleOneshotMem = (outcome: "delivered" | "failed"): void => {
+      if (!memoryHandoff?.prepared || oneshotMemSettled) return;
+      oneshotMemSettled = true;
+      settleTurnMemory(memoryHandoff.prepared, outcome, oneshotMemInstanceKey);
+    };
     /**
      * stale 中止只关自己的 agent / 飞行窗——不写 task 级 runStatus。
      * 状态归 bump 方（stop/DELETE）收尾；旧 one-shot 无条件恢复 prevRunStatus
@@ -6366,10 +6415,54 @@ export const startOneShotQuestion = (
           // 清得越晚，被强清放弃的旧 run 受限的时间越长；让位 return 都在上面，让位的 one-shot 不是这一轮的主人、不碰标记）。
           // 外来内容那一支（foreignContent）已在上面 begin 过自己的标记（覆盖旧标记），不能清。
           // 残余（同 internalStartAgent 的属主新启动，见 task-forceclear-keeps-marker 与守卫头注释）：被强清放弃、但没真停的旧 run 在这里之后不再受限。
+          type OneshotMemGate = Awaited<ReturnType<typeof reserveAndCheckMemoryBeforeSend>>;
+          const reserveOneshotMem = async (agent: AgentInstance): Promise<OneshotMemGate> => {
+            if (!memoryHandoff?.prepared || !memoryHandoff.allowMemory) {
+              return {
+                decision: "drop",
+                ...(memoryHandoff?.explicitCommandNote
+                  ? { explicitCommandNote: memoryHandoff.explicitCommandNote }
+                  : {}),
+              };
+            }
+            oneshotMemInstanceKey = `oneshot:${oneshotInstanceId ?? Date.now()}`;
+            return reserveAndCheckMemoryBeforeSend(
+              memoryHandoff.prepared,
+              oneshotMemInstanceKey,
+              agent.agentId,
+              { taskId: task.id },
+            );
+          };
+          const appendOneshotMem = (basePrompt: string, gate: OneshotMemGate): string => {
+            const effectiveSec = resolveEffectiveMemorySection(gate);
+            return effectiveSec ? `${basePrompt}\n\n${effectiveSec}` : basePrompt;
+          };
+          let oneshotMemGate = await reserveOneshotMem(created);
+          if (oneshotMemGate.decision === "restart" && resumedFrom) {
+            discardOneShotMemory(task.id);
+            abortStaleQuietly();
+            resumedFrom = null;
+            if (
+              isTaskOpStale(task.id, admissionOpGen) ||
+              !isTaskOpCurrent(oneshotOpHandle)
+            ) {
+              settleOneshotMem("failed");
+              return null;
+            }
+            created = await openFreshAgent();
+            agentBox.current = created;
+            oneshotMemGate = await reserveOneshotMem(created);
+          }
+          if (oneshotMemGate.decision === "allow" && memoryHandoff?.prepared) {
+            preMarkTurnMemoryDelivered(memoryHandoff.prepared);
+          }
           if (!foreignContent) clearNonOwnerTurn(task.id);
           let run: SessionRun;
           try {
-            run = await sendTurn(created, resumedFrom ? followPrompt : fullPrompt);
+            run = await sendTurn(
+              created,
+              appendOneshotMem(resumedFrom ? followPrompt : fullPrompt, oneshotMemGate),
+            );
           } catch (err) {
             if (!resumedFrom) throw err;
             // 接回来的会话送不进去（存储被清 / 会话状态坏了）：这条记忆不再信任，关掉它，
@@ -6384,12 +6477,18 @@ export const startOneShotQuestion = (
               isTaskOpStale(task.id, admissionOpGen) ||
               !isTaskOpCurrent(oneshotOpHandle)
             ) {
+              settleOneshotMem("failed");
               return null;
             }
             created = await openFreshAgent();
             agentBox.current = created;
-            run = await sendTurn(created, fullPrompt);
+            const fallbackMemGate = await reserveOneshotMem(created);
+            if (fallbackMemGate.decision === "allow" && memoryHandoff?.prepared) {
+              preMarkTurnMemoryDelivered(memoryHandoff.prepared);
+            }
+            run = await sendTurn(created, appendOneshotMem(fullPrompt, fallbackMemGate));
           }
+          settleOneshotMem("delivered");
           // 已经送出去：收尾时（finally）按这一轮是否干净结束决定记下 agent 还是丢掉记忆
           turn.sent = true;
           turn.turnsBefore = resumedFrom?.turns ?? 0;
@@ -6499,6 +6598,7 @@ export const startOneShotQuestion = (
         publish(task.id, { kind: "done", task: restored ?? task, ok: false });
       }
     } finally {
+      if (!oneshotMemSettled) settleOneshotMem("failed");
       // 聊天记忆：干净答完 → 记下这一轮的 agentId，下一条消息 Agent.resume 接着聊；
       // 送出去了但没干净结束（出错 / 被停 / 失主）→ 这条记忆不再信任，下一条冷启动。
       // 没送出去（早退让位等）→ 什么都没变，不动。记忆是锦上添花，绝不挡收尾

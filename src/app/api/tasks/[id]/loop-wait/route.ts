@@ -67,7 +67,9 @@ const drainQueuedForKeepAlive = async (
       return;
     }
     // steer 原因对 until-message 等待 = 「用户下一条消息到了」：runWait 以 message 收尾并带回正文
-    interruptWaits(taskId, "steer", { message: queued.text });
+    const woken = interruptWaits(taskId, "steer", { message: queued.text });
+    if (woken > 0) queued.commitDelivered?.();
+    else queued.abortDelivered?.();
     return;
   }
   if (mode !== "task") return;

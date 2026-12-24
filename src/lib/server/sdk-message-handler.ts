@@ -46,6 +46,7 @@ import {
 import { noteSubagentToolCall } from "./subagent-transcript";
 import { trackBackgroundShell } from "./shell-background-tracker";
 import { discardLiveShellOutput } from "./shell-output-bridge";
+import { getDeliveredMemoryTurnIdForTask } from "./memory/service";
 import { buildToolResultMeta, isSearchMemoryToolName } from "./tool-result-persist";
 
 /**
@@ -744,6 +745,7 @@ export const flushAssistantSegment = async (
   ctx.assistantEventId = undefined;
   if (!origin) discardLiveAssistant(taskId);
   if (trimmed.length === 0) return;
+  const memoryTurnId = !origin ? getDeliveredMemoryTurnIdForTask(taskId) : undefined;
   await writeOwnedEventAndPublish(
     taskId,
     lease,
@@ -751,6 +753,7 @@ export const flushAssistantSegment = async (
       kind: "assistant_message",
       text: trimmed,
       ...(eventId ? { id: eventId } : {}),
+      ...(memoryTurnId ? { meta: { memoryTurnId } } : {}),
     },
     origin,
   );

@@ -11,7 +11,7 @@
  * - getStatusSummary()       设置页与状态接口完整健康/进度/统计汇总
  */
 
-import { readMetaV06 } from "../task-fs-core";
+import { readEventsTail, readMetaV06 } from "../task-fs-core";
 import { listTasks } from "../task-fs";
 import { getBackfillProgress, scheduleBackfill } from "./backfill";
 import {
@@ -38,11 +38,18 @@ import { renderMemoryBlock } from "./render";
 import { retrieveMemoryForTurn } from "./retrieve";
 import { sanitizeMemoryText, sanitizeQueryText } from "./sanitize";
 import { resolveEmbedderFromPolicy } from "./semantic/embedder";
-import { getSyncInvalidationSnapshot, hasMemoryDbSync, memoryStore } from "./store";
-import { classifyMemoryIntent, detectExplicitMemoryCommand, parseTemporalFilter } from "./terms";
+import { getSyncInvalidationSnapshot, hasMemoryDbSync, memoryStore, syncBlockInProcess } from "./store";
+import {
+  classifyMemoryIntent,
+  detectExplicitMemoryCommand,
+  extractV2LearningSignals,
+  parseTemporalFilter,
+  tokenizeText,
+} from "./terms";
 
 /** 本进程待 settle 的计划缓存（仅存内存，TTL 过期自动清理） */
 const ACTIVE_PLANS_KEY = "__flowshipMemoryActivePlansV1__";
+const DELIVERED_TURNS_KEY = "__flowshipMemoryDeliveredTurnsV1__";
 const TOOL_BUDGET_KEY = "__flowshipMemoryToolBudgetsV1__";
 const TURN_SESSIONS_KEY = "__flowshipMemoryTurnSessionsV1__";
 
@@ -76,6 +83,44 @@ function getBoundTurnSessions(): Map<string, BoundTurnSession> {
   const g = globalThis as unknown as Record<string, Map<string, BoundTurnSession> | undefined>;
   if (!g[TURN_SESSIONS_KEY]) g[TURN_SESSIONS_KEY] = new Map();
   return g[TURN_SESSIONS_KEY]!;
+}
+
+function getDeliveredTurns(): Map<string, { turnId: string; at: number }> {
+  const g = globalThis as unknown as Record<
+    string,
+    Map<string, { turnId: string; at: number }> | undefined
+  >;
+  if (!g[DELIVERED_TURNS_KEY]) g[DELIVERED_TURNS_KEY] = new Map();
+  return g[DELIVERED_TURNS_KEY]!;
+}
+
+export function markTurnMemoryDelivered(taskId: string, turnId: string): void {
+  if (!taskId || !turnId) return;
+  const map = getDeliveredTurns();
+  if (map.size > 500) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(taskId, { turnId, at: Date.now() });
+}
+
+export function getDeliveredMemoryTurnIdForTask(taskId: string): string | undefined {
+  const entry = getDeliveredTurns().get(taskId);
+  if (!entry) return undefined;
+  if (Date.now() - entry.at > 15 * 60_000) {
+    getDeliveredTurns().delete(taskId);
+    return undefined;
+  }
+  return entry.turnId;
+}
+
+export function clearDeliveredMemoryTurnId(taskId: string, turnId?: string): void {
+  const map = getDeliveredTurns();
+  const entry = map.get(taskId);
+  if (!entry) return;
+  if (!turnId || entry.turnId === turnId) {
+    map.delete(taskId);
+  }
 }
 
 function makeEmptyPlan(
@@ -352,12 +397,16 @@ class FlowshipMemoryService implements MemoryService {
         return null;
       }
     }
-    const exp = await memoryStore
-      .getExposure(
+    let exp: Record<string, unknown> | null;
+    try {
+      exp = await memoryStore.getExposure(
         { taskId, instanceKey, agentAnchor: opts?.agentAnchor },
         { dataRoot: explicitDataRoot, timeoutMs: 1500 },
-      )
-      .catch(() => null);
+      );
+    } catch {
+      // RPC 超时或 Worker 异常时保持 fail-closed，绝不清空进程内失效标记
+      return null;
+    }
     if (exp && (exp as { state?: string }).state === "needs_rebuild") {
       snap.invalidatedInstances.add(instId);
       snap.freshlyReservedInstances.delete(instId);
@@ -488,6 +537,7 @@ class FlowshipMemoryService implements MemoryService {
       revision: s.revision,
     }));
 
+    markTurnMemoryDelivered(plan.taskId, plan.turnId);
     void memoryStore
       .recordDeliveryRefs(
         {
@@ -660,6 +710,7 @@ class FlowshipMemoryService implements MemoryService {
           )
           .catch(() => {});
       }
+      markTurnMemoryDelivered(params.taskId, params.turnId);
       await memoryStore
         .recordDeliveryRefs(
           {
@@ -677,8 +728,8 @@ class FlowshipMemoryService implements MemoryService {
   }
 
   /**
-   * 产品层处理用户明确记忆指令（「记住...」「改用...」「忘掉...」）。
-   * 绝不交由模型自行声称已保存或已删除。
+   * 产品层处理用户明确记忆指令（「记住...」「改用...」「忘掉...」「你记得我什么」「这不是我的偏好」「这段别记」「下条消息不要记」「这次别参考以前的对话」「清空所有记忆」）。
+   * 绝不交由模型自行声称已保存或已删除，只有本地实际提交成功后才返回已生效回执。
    */
   async handleExplicitCommand(params: {
     taskId: string;
@@ -688,45 +739,314 @@ class FlowshipMemoryService implements MemoryService {
     dataRoot?: string;
   }): Promise<{
     handled: boolean;
-    action?: "saved" | "pending_candidate" | "forget_requires_confirm" | "rejected_secret" | "disabled";
+    action?:
+      | "saved"
+      | "updated"
+      | "forgotten"
+      | "listed"
+      | "retracted"
+      | "excluded_current"
+      | "excluded_next"
+      | "no_memory_this_turn"
+      | "pending_candidate"
+      | "forget_requires_confirm"
+      | "ambiguous_target"
+      | "not_found"
+      | "rejected_secret"
+      | "disabled";
     itemId?: string;
     message?: string;
     remainderTaskText?: string;
+    skipRecall?: boolean;
+    skipLearning?: boolean;
   }> {
     const cmd = detectExplicitMemoryCommand(params.text);
     if (!cmd) return { handled: false };
+
+    // 单轮不用记忆 / 行内排除不依赖 useSaved 开关
+    if (cmd.action === "no_memory_this_turn") {
+      return {
+        handled: true,
+        action: "no_memory_this_turn",
+        skipRecall: true,
+        skipLearning: true,
+        message: "本轮不使用过往记忆。",
+      };
+    }
+    if (cmd.action === "exclude_next") {
+      return {
+        handled: true,
+        action: "excluded_next",
+        skipLearning: true,
+        message: "好的，下一条消息不会记入记忆。",
+      };
+    }
+    if (cmd.action === "exclude_current") {
+      const eventIdsToSuppress: string[] = [];
+      if (params.eventId) eventIdsToSuppress.push(params.eventId);
+      // 若用户单独发送「这段别记」「刚才那句别记」等回指上一条的排除指令，同时抑制紧邻的上一条本人 user_reply
+      const isStandaloneBackref =
+        /^(?:这段|这句话|这句|这条|上面这段|刚才这段|刚才那句|上条)?(?:别记|不要记|别记住|不要记住)[。！!\s]*$/.test(
+          params.text.trim(),
+        );
+      if (isStandaloneBackref) {
+        try {
+          const { events } = await readEventsTail(params.taskId, 20);
+          for (let i = events.length - 1; i >= 0; i--) {
+            const ev = events[i];
+            if (ev?.kind === "user_reply" && ev.id && ev.id !== params.eventId) {
+              eventIdsToSuppress.push(ev.id);
+              break;
+            }
+          }
+        } catch {
+          // ignore missing events file
+        }
+      }
+      for (const evId of eventIdsToSuppress) {
+        syncBlockInProcess(
+          { kind: "event_suppress", taskId: params.taskId, eventId: evId },
+          params.dataRoot,
+        );
+        try {
+          const preview = await memoryStore.previewForget(
+            { mode: "event", taskId: params.taskId, eventId: evId },
+            { dataRoot: params.dataRoot },
+          );
+          await memoryStore.commitForget(
+            { confirmToken: preview.confirmToken },
+            { dataRoot: params.dataRoot },
+          );
+        } catch {
+          // best-effort suppress
+        }
+      }
+      return {
+        handled: true,
+        action: "excluded_current",
+        skipLearning: true,
+        message: "好的，这段内容不记入记忆。",
+      };
+    }
 
     const policy = await memoryStore.getPolicy({ dataRoot: params.dataRoot }).catch(() => null);
     if (!policy || !policy.enabled || !policy.useSaved) {
       return {
         handled: true,
         action: "disabled",
-        message: "全局记忆当前未开启，请在「设置 → 记忆」中开启后再保存",
+        message: "记忆当前已暂停，请在「设置 → 偏好设置 → 记忆」中开启。",
         remainderTaskText: cmd.remainderTaskText,
       };
     }
 
-    // 校验当前窗口资格（排除/临时/已绑飞书群窗口绝不允许写入长期记忆）
+    // 校验当前窗口资格（排除/临时/已绑飞书群窗口绝不允许读写长期记忆）
     const meta = await readMetaV06(params.taskId).catch(() => null);
-    const taskPolicy = await memoryStore.getTaskPolicy(params.taskId, { dataRoot: params.dataRoot }).catch(() => null);
+    const taskPolicy = await memoryStore
+      .getTaskPolicy(params.taskId, { dataRoot: params.dataRoot })
+      .catch(() => null);
     const elig = evaluateTaskMemoryEligibility(meta, taskPolicy);
     if (!elig.canRead) {
       return {
         handled: true,
         action: "disabled",
-        message: "当前窗口处于无记忆或群聊隔离状态，不能保存长期记忆",
+        message: "当前对话处于无记忆或群聊隔离状态，不能读取或保存长期记忆。",
         remainderTaskText: cmd.remainderTaskText,
       };
     }
 
-    if (cmd.action === "forget") {
+    // 解析当前窗口可见范围（个人 + 当前项目）
+    const personalScope = await memoryStore.ensureScope(
+      { kind: "personal", locator: "personal", displayName: "个人" },
+      { dataRoot: params.dataRoot },
+    );
+    const visibleScopeIds = [personalScope.id];
+    let projectScope: { id: string; displayName: string } | null = null;
+    if (meta?.repoPaths?.length) {
+      const projInfo = resolveScopeLocator(meta.repoPaths);
+      if (projInfo.ok && projInfo.kind === "project") {
+        const ensuredProj = await memoryStore.ensureScope(
+          { kind: "project", locator: projInfo.locator, displayName: projInfo.displayName },
+          { dataRoot: params.dataRoot },
+        );
+        projectScope = {
+          id: ensuredProj.id,
+          displayName: ensuredProj.displayName || projInfo.displayName,
+        };
+        visibleScopeIds.unshift(projectScope.id);
+      }
+    }
+
+    // 清空全部记忆：高影响操作仍须二次确认，绝不静默删光
+    if (cmd.action === "clear_all") {
       return {
         handled: true,
         action: "forget_requires_confirm",
-        message: "遗忘操作需要确认影响范围，请在记忆管理面板或确认卡片中完成删除",
+        message: "清空全部记忆需要你二次确认后才会执行（原聊天记录会保留）。请前往「设置 → 偏好设置 → 记忆 → 管理」点击清空记忆。",
       };
     }
 
+    // 查看当前已生效记忆（「你记得我什么？」）
+    if (cmd.action === "list") {
+      const items = await memoryStore.getActiveSavedForScopes(
+        { scopeIds: visibleScopeIds },
+        { dataRoot: params.dataRoot },
+      );
+      if (items.length === 0) {
+        return {
+          handled: true,
+          action: "listed",
+          message: "目前还没有为你保存长期记忆。",
+        };
+      }
+      const lines = items
+        .slice(0, 12)
+        .map((it) => `- [${it.scopeName || "个人"}] ${it.body}`)
+        .join("\n");
+      return {
+        handled: true,
+        action: "listed",
+        message: `当前在本对话可见范围内记住了以下 ${items.length} 条内容（如实向用户概括，不编造额外条目）：\n${lines}`,
+      };
+    }
+
+    // 撤销最近一轮刚参考的记忆（「这不是我的偏好，是客户的要求」「刚才那条别再用了」）
+    if (cmd.action === "retract_recent") {
+      const recentRefs = await memoryStore
+        .getRecentDeliveryRefsForTask(params.taskId, 8, { dataRoot: params.dataRoot })
+        .catch(() => []);
+      const savedRefs = recentRefs.filter((r) => r.sourceType === "saved" && r.savedId);
+      const targetRefs = savedRefs.length > 0 ? savedRefs : recentRefs;
+      if (targetRefs.length === 0) {
+        return {
+          handled: true,
+          action: "not_found",
+          message: "刚才的回复没有引用过往记忆，因此没有可撤销的条目。",
+        };
+      }
+      if (targetRefs.length === 1) {
+        const ref = targetRefs[0]!;
+        try {
+          const preview = ref.savedId
+            ? await memoryStore.previewForget(
+                { mode: "saved", savedId: ref.savedId },
+                { dataRoot: params.dataRoot },
+              )
+            : ref.sourceTaskId && ref.sourceEventId
+              ? await memoryStore.previewForget(
+                  { mode: "event", taskId: ref.sourceTaskId, eventId: ref.sourceEventId },
+                  { dataRoot: params.dataRoot },
+                )
+              : null;
+          if (preview) {
+            const committed = await memoryStore.commitForget(
+              { confirmToken: preview.confirmToken },
+              { dataRoot: params.dataRoot },
+            );
+            if (committed.committed) {
+              return {
+                handled: true,
+                action: "retracted",
+                itemId: ref.savedId ?? undefined,
+                message: "已移除刚才参考的那条记忆，后续不会再沿用。",
+              };
+            }
+          }
+        } catch {
+          // fall through
+        }
+        return {
+          handled: true,
+          action: "not_found",
+          message: "未能移除刚才那条记忆，你可以在「设置 → 偏好设置 → 记忆 → 管理」中手动删除。",
+        };
+      }
+      const labels = targetRefs
+        .slice(0, 5)
+        .map(
+          (r, i) =>
+            `${i + 1}. ${r.scopeLabel}（${r.sourceType === "saved" ? "已记住的偏好或决策" : "过往对话片段"}）`,
+        )
+        .join("、");
+      return {
+        handled: true,
+        action: "ambiguous_target",
+        message: `上一轮参考了多条记录（${labels}），请说明要忘掉哪一条，或直接在消息下方的「查看依据」里点「不再参考」。`,
+      };
+    }
+
+    // 单条明确遗忘（「忘掉我对回复顺序的偏好」「忘掉我喜欢用英文这件事」）
+    if (cmd.action === "forget") {
+      const activeItems = await memoryStore.getActiveSavedForScopes(
+        { scopeIds: visibleScopeIds },
+        { dataRoot: params.dataRoot },
+      );
+      const targetLower = cmd.body.toLowerCase();
+      const targetTerms = tokenizeText(cmd.body, { forQuery: true }).effectiveTerms;
+      const scored = activeItems
+        .map((item) => {
+          let score = 0;
+          if (cmd.slot && item.slot === cmd.slot) score += 10;
+          const bodyLower = item.body.toLowerCase();
+          if (bodyLower.includes(targetLower) || targetLower.includes(bodyLower)) score += 6;
+          for (const t of targetTerms) {
+            if (bodyLower.includes(t.toLowerCase())) score += 2;
+          }
+          return { item, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+
+      if (scored.length === 0) {
+        return {
+          handled: true,
+          action: "not_found",
+          message: "当前没有找到与之对应的已保存记忆。",
+        };
+      }
+
+      // 若最高分明显唯一（仅一条匹配，或第一名严格领先第二名 >= 4 分），直接完成单条预览+提交
+      const top = scored[0]!;
+      const isUnique = scored.length === 1 || top.score - scored[1]!.score >= 4;
+      if (!isUnique) {
+        const choices = scored
+          .slice(0, 4)
+          .map((s, idx) => `${idx + 1}. ${s.item.body}`)
+          .join("；");
+        return {
+          handled: true,
+          action: "ambiguous_target",
+          message: `匹配到多条相近记忆（${choices}），请告诉我具体要忘掉哪一条。`,
+        };
+      }
+
+      try {
+        const preview = await memoryStore.previewForget(
+          { mode: "saved", savedId: top.item.id },
+          { dataRoot: params.dataRoot },
+        );
+        const committed = await memoryStore.commitForget(
+          { confirmToken: preview.confirmToken },
+          { dataRoot: params.dataRoot },
+        );
+        if (committed.committed) {
+          return {
+            handled: true,
+            action: "forgotten",
+            itemId: top.item.id,
+            message: `已忘掉这条记忆：${top.item.body}`,
+          };
+        }
+      } catch {
+        // fall through
+      }
+      return {
+        handled: true,
+        action: "not_found",
+        message: "未能完成遗忘操作，请稍后再试或在记忆管理中删除。",
+      };
+    }
+
+    // 明确记住 / 更新（V2：直接 active 生效，绝不产生 pending）
     const clean = sanitizeMemoryText(cmd.body, { stripForeign: true });
     if (!clean.ok) {
       return {
@@ -734,51 +1054,155 @@ class FlowshipMemoryService implements MemoryService {
         action: "rejected_secret",
         message:
           clean.droppedReason === "secret"
-            ? "出于安全考虑，不能将疑似密钥、密码或敏感凭据保存为长期记忆"
-            : "记忆内容为空，未保存",
+            ? "出于安全考虑，不能将疑似密钥、密码或敏感凭据保存为长期记忆。"
+            : "记忆内容为空，未保存。",
         remainderTaskText: cmd.remainderTaskText,
       };
     }
-    const scopeInfo =
-      cmd.scopeHint === "project" && meta?.repoPaths?.length
-        ? resolveScopeLocator(meta.repoPaths)
-        : ({ ok: true, kind: "personal", locator: "personal", displayName: "个人", repoPaths: [] } as const);
+    const targetScope =
+      cmd.scopeHint === "project" && projectScope ? projectScope : personalScope;
 
-    if (!scopeInfo.ok) {
-      return { handled: false };
-    }
-    const scope = await memoryStore.ensureScope(
-      { kind: scopeInfo.kind, locator: scopeInfo.locator, displayName: scopeInfo.displayName },
-      { dataRoot: params.dataRoot },
-    );
-
-    const state = cmd.directSaveEligible ? "active" : "pending";
     const sourceEventId =
       params.eventId || (params.turnId ? `turn:${params.turnId}` : `task:${params.taskId}`);
     const res = await memoryStore.createSaved(
       {
         requestId: params.eventId ? `cmd:${params.taskId}:${params.eventId}` : undefined,
-        scopeId: scope.id,
+        scopeId: targetScope.id,
         slot: cmd.slot,
         kind: cmd.kind,
         body: clean.text,
-        state,
+        state: "active",
         origin: "explicit",
         sources: [{ taskId: params.taskId, eventId: sourceEventId }],
       },
       { dataRoot: params.dataRoot },
     );
 
+    if (!res.item) {
+      return {
+        handled: true,
+        action: "not_found",
+        message: "未能保存这条记忆，请稍后再试。",
+        remainderTaskText: cmd.remainderTaskText,
+      };
+    }
+
     return {
       handled: true,
-      action: state === "active" ? "saved" : "pending_candidate",
-      itemId: res.item?.id,
+      action: cmd.action === "update" ? "updated" : "saved",
+      itemId: res.item.id,
       message:
-        state === "active"
-          ? `已记住 · ${scope.displayName}`
-          : `已生成待确认记忆 · ${scope.displayName}`,
+        cmd.action === "update"
+          ? `已更新偏好（${targetScope.displayName}）。`
+          : `已记住（${targetScope.displayName}）。`,
       remainderTaskText: cmd.remainderTaskText,
     };
+  }
+
+  /**
+   * V2 静默自动学习入口（在本地用户正常发言时同步/异步执行，零回执、零弹窗、零 pending）：
+   * - 尊重老用户显式关闭自动提炼的意愿（userOverrides.explicitAutoExtractOff）
+   * - 强信号直接 active；弱信号入 weak_signal（30 天内 2 个独立对话重复后自动转正）
+   */
+  async processSilentAutoLearning(params: {
+    taskId: string;
+    eventId?: string;
+    turnId?: string;
+    text: string;
+    nowMs?: number;
+    dataRoot?: string;
+  }): Promise<{ savedCount: number; weakCount: number }> {
+    const policy = await memoryStore.getPolicy({ dataRoot: params.dataRoot }).catch(() => null);
+    if (
+      !policy ||
+      !policy.enabled ||
+      !policy.useSaved ||
+      !policy.autoExtract ||
+      policy.userOverrides?.explicitAutoExtractOff
+    ) {
+      return { savedCount: 0, weakCount: 0 };
+    }
+
+    const meta = await readMetaV06(params.taskId).catch(() => null);
+    const taskPolicy = await memoryStore
+      .getTaskPolicy(params.taskId, { dataRoot: params.dataRoot })
+      .catch(() => null);
+    const elig = evaluateTaskMemoryEligibility(meta, taskPolicy);
+    if (!elig.canRead || !elig.canWriteHistory) {
+      return { savedCount: 0, weakCount: 0 };
+    }
+
+    const hasProjectScope = Boolean(meta?.repoPaths?.length);
+    const signals = extractV2LearningSignals(params.text, {
+      hasProjectScope,
+      nowMs: params.nowMs,
+    });
+    if (signals.length === 0) return { savedCount: 0, weakCount: 0 };
+
+    const personalScope = await memoryStore.ensureScope(
+      { kind: "personal", locator: "personal", displayName: "个人" },
+      { dataRoot: params.dataRoot },
+    );
+    let projectScope: { id: string } | null = null;
+    if (hasProjectScope && meta?.repoPaths?.length) {
+      const scopeInfo = resolveScopeLocator(meta.repoPaths);
+      if (scopeInfo.ok && scopeInfo.kind === "project") {
+        projectScope = await memoryStore.ensureScope(
+          { kind: "project", locator: scopeInfo.locator, displayName: scopeInfo.displayName },
+          { dataRoot: params.dataRoot },
+        );
+      }
+    }
+
+    const sourceEventId =
+      params.eventId || (params.turnId ? `turn:${params.turnId}` : `task:${params.taskId}`);
+    let savedCount = 0;
+    let weakCount = 0;
+
+    for (const sig of signals) {
+      const clean = sanitizeMemoryText(sig.body, { stripForeign: true });
+      if (!clean.ok || !clean.text) continue;
+      const targetScopeId =
+        sig.scopeHint === "project" && projectScope ? projectScope.id : personalScope.id;
+      if (sig.tier === "strong") {
+        const res = await memoryStore
+          .createSaved(
+            {
+              requestId: `v2auto:${params.taskId}:${sourceEventId}:${sig.slot || sig.kind}:${clean.text.slice(0, 24)}`,
+              scopeId: targetScopeId,
+              slot: sig.slot,
+              kind: sig.kind,
+              body: clean.text,
+              state: "active",
+              origin: "suggested",
+              effectiveAt: params.nowMs ?? Date.now(),
+              sources: [{ taskId: params.taskId, eventId: sourceEventId }],
+            },
+            { dataRoot: params.dataRoot },
+          )
+          .catch(() => ({ committed: false }));
+        if (res.committed) savedCount++;
+      } else {
+        const res = await memoryStore
+          .recordWeakSignal(
+            {
+              scopeId: targetScopeId,
+              slot: sig.slot,
+              valueKey: sig.valueKey,
+              body: clean.text,
+              kind: sig.kind,
+              taskId: params.taskId,
+              eventId: sourceEventId,
+              nowMs: params.nowMs ?? Date.now(),
+            },
+            { dataRoot: params.dataRoot },
+          )
+          .catch(() => ({ promoted: false, count: 0 }));
+        if (res.promoted) savedCount++;
+        else if ((res.count ?? 0) > 0) weakCount++;
+      }
+    }
+    return { savedCount, weakCount };
   }
 
   /** 获取完整状态汇总（设置页 & GET /api/memory/status） */
@@ -809,6 +1233,10 @@ class FlowshipMemoryService implements MemoryService {
         dailyExtractUsed: 0,
         dailyExtractResetAt: 0,
         remoteBudgetUsd: 0,
+        policyVersion: 2,
+        configMode: "custom" as const,
+        userOverrides: {},
+        migrationNotice: null,
       };
       return {
         health: health.health,

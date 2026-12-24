@@ -228,6 +228,19 @@ export type QueuedChatMsg = {
    */
   skipPersistEvent?: boolean;
   /**
+   * 当 skipPersistEvent 为 true 时携带已落盘的真实 user_reply 事件 ID，
+   * 供后续重试/出队路径传给记忆系统（避免退化为伪 turn:... ID 导致事件级撤回失效）。
+   */
+  persistedEventId?: string;
+  /** 本条消息已绑定「不记本轮」（如 memory gate restart 后随消息重排/冷启），避免写回任务级 excludeNext 被并发请求抢走 */
+  excludeMemoryThisTurn?: boolean;
+  /** 本条消息已执行过显式记忆指令（如 restart / 回落重排），重入 prepareMemoryForTurn 时跳过重复执行 */
+  skipExplicitMemoryCommand?: boolean;
+  /** 与 skipExplicitMemoryCommand 配套：保留首次执行产生的显式记忆指令回执 */
+  inheritedExplicitCommandNote?: string;
+  /** 本条消息已判定跳过本轮记忆召回并封禁 search_memory（如「这次别参考以前的对话」触发重启/重排后必须透传） */
+  noMemoryThisTurn?: boolean;
+  /**
    * 额外并进 user_reply.meta 的字段（如飞书桥接的 `{ source: "feishu" }`）。
    * flush 落事件时浅合并；缺省 = 不合并、对既有调用方零行为变化。
    */

@@ -906,6 +906,16 @@ const waitDef: FlowshipToolDef = {
         }
       }
       if (queued?.kind === "text") {
+        if (ctx?.signal?.aborted) {
+          queued.abortDelivered?.();
+          return text(
+            formatWaitResult(
+              { status: "cancel", elapsedMs: 0, plannedMs: null },
+              { reason },
+            ),
+          );
+        }
+        queued.commitDelivered?.();
         return text(
           formatWaitResult(
             { status: "message", elapsedMs: 0, plannedMs: null, message: queued.text },

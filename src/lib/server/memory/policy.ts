@@ -137,10 +137,27 @@ export function normalizeRecipientKey(input: {
   return `${provider}@${endpoint}${acct}`;
 }
 
+/** V2 内置可信回答服务（切换时零配置，自定义服务仍走精确 allowlist） */
+export const V2_BUILTIN_RECIPIENT_KEYS: ReadonlySet<string> = new Set([
+  "cursor@default",
+  "antigravity@default",
+  "pi@default",
+]);
+
 /** 判断某接收端是否已在策略中获准接收记忆 */
 export function isRecipientAllowed(policy: MemoryPolicy, recipientKey: string): boolean {
   if (!recipientKey) return false;
-  return policy.allowedRecipients.some((r) => r.recipientKey === recipientKey);
+  if (policy.allowedRecipients.some((r) => r.recipientKey === recipientKey)) {
+    return true;
+  }
+  if (
+    policy.configMode === "auto" &&
+    V2_BUILTIN_RECIPIENT_KEYS.has(recipientKey) &&
+    !(policy.userOverrides?.revokedRecipients ?? []).includes(recipientKey)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**

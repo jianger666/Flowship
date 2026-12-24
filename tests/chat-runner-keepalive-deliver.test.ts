@@ -120,7 +120,7 @@ describe("takeQueuedTextForKeepAlive（真实现）", () => {
     expect(chatQueue.getChatQueueCount(taskId)).toBe(1);
   });
 
-  it("普通项 → 落盘 + settleMessageHandedOff + 返回 agentText", async () => {
+  it("普通项 → 落盘 + 返回 agentText，commitDelivered 后才 settleMessageHandedOff", async () => {
     const taskId = freshTaskId();
     const { itemId } = enqueue(taskId, { agentText: "进 agent 的文本" }) as { itemId: string };
     const wrote = vi
@@ -138,11 +138,13 @@ describe("takeQueuedTextForKeepAlive（真实现）", () => {
       text: "气泡原文",
       meta: expect.objectContaining({ queueItemId: itemId }),
     });
+    expect(settled).not.toHaveBeenCalled();
+    if (res?.kind === "text") res.commitDelivered();
     expect(settled).toHaveBeenCalledWith(taskId, itemId);
     expect(chatQueue.getChatQueueCount(taskId)).toBe(0);
   });
 
-  it("skipPersistEvent 项 → 不重复落盘，但仍 settle + 返回文本", async () => {
+  it("skipPersistEvent 项 → 不重复落盘，commitDelivered 后 settle + 返回文本", async () => {
     const taskId = freshTaskId();
     const { itemId } = enqueue(taskId, {
       skipPersistEvent: true,
@@ -157,6 +159,8 @@ describe("takeQueuedTextForKeepAlive（真实现）", () => {
     expect(res?.kind).toBe("text");
     expect(res?.kind === "text" ? res.text : "").toContain("已经落过气泡的那条");
     expect(wrote).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+    if (res?.kind === "text") res.commitDelivered();
     expect(settled).toHaveBeenCalledWith(taskId, itemId);
   });
 

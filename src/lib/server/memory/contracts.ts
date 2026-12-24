@@ -156,8 +156,24 @@ export interface SemanticRuntimeStatus {
   fallbackReason?: string;
 }
 
+export interface MemoryUserOverrides {
+  explicitDisabled?: boolean;
+  explicitUseHistoryOff?: boolean;
+  explicitIncludeLegacyOff?: boolean;
+  explicitAutoExtractOff?: boolean;
+  revokedRecipients?: string[];
+  importedReset?: boolean;
+  legacyRestricted?: boolean;
+}
+
+export type MemoryConfigMode = "auto" | "custom";
+
 export interface MemoryPolicy {
   profileId: string;
+  policyVersion: number;
+  configMode: MemoryConfigMode;
+  userOverrides: MemoryUserOverrides;
+  migrationNotice: string | null;
   enabled: boolean;
   useSaved: boolean;
   useHistory: boolean;
@@ -197,6 +213,7 @@ export interface TaskMemoryPolicy {
   sourceEpoch: number;
   firstPrivateDeliveryTs: number | null;
   scopeConfirmed: boolean;
+  excludeNext?: boolean;
 }
 
 export interface MemoryTurn {

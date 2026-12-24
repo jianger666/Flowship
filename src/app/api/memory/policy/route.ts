@@ -48,6 +48,7 @@ const UpdatePolicySchema = z.object({
     .optional(),
   dailyExtractLimit: z.number().int().min(0).max(500).optional(),
   remoteBudgetUsd: z.number().min(0).max(1000).optional(),
+  resetToAuto: z.boolean().optional(),
 });
 
 const sanitizePolicyForClient = (
@@ -80,7 +81,7 @@ export async function PATCH(req: Request) {
     }
 
     const { allowedRecipients, expectedEpoch, ...rest } = parsed.data;
-    const patch: Partial<MemoryPolicy> = { ...rest };
+    const patch: Partial<MemoryPolicy> & { resetToAuto?: boolean } = { ...rest };
     if (allowedRecipients !== undefined) {
       const now = Date.now();
       patch.allowedRecipients = allowedRecipients.map(
@@ -131,7 +132,8 @@ export async function PATCH(req: Request) {
         void triggerIndexRebuild().catch(() => {});
       } else if (
         !prev.enabled ||
-        (policy.includeLegacyBeforeEnable && !prev.includeLegacyBeforeEnable)
+        (policy.includeLegacyBeforeEnable && !prev.includeLegacyBeforeEnable) ||
+        (policy.useHistory && !prev.useHistory)
       ) {
         scheduleBackfill();
       }

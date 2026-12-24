@@ -136,6 +136,7 @@ import {
 } from "@/lib/server/route-helpers";
 import { TASK_INJECT_BUSY_CODE } from "./task-inject-shared";
 import {
+  preMarkTurnMemoryDelivered,
   prepareMemoryForTurn,
   reserveAndCheckMemoryBeforeSend,
   resolveEffectiveMemorySection,
@@ -665,6 +666,12 @@ const runChatReplyInject = async (
 
   /** 队列优先启动路径复用「刚入队的当前条」itemId */
   let lastEnqueuedItemId: string | undefined;
+  // 若热续接/保活因 memory gate decision=restart 回落到 Mode 2，复用同一个 eventId 与消息级不记本轮标记（保证 event_suppress 对齐且不被并发请求抢走）
+  let restartedEventId: string | undefined;
+  let restartedExcludeMemoryThisTurn = false;
+  let restartedSkipExplicitMemoryCommand = false;
+  let restartedInheritedExplicitCommandNote: string | undefined;
+  let restartedNoMemoryThisTurn = false;
 
   /**
    * rewind 门闩下不得入队。入队是同步内存操作，检查与 enqueue 之间无 await 即原子；
@@ -677,6 +684,11 @@ const runChatReplyInject = async (
    */
   const enqueueOrReject = async (opts?: {
     skipPersistEvent?: boolean;
+    persistedEventId?: string;
+    excludeMemoryThisTurn?: boolean;
+    skipExplicitMemoryCommand?: boolean;
+    inheritedExplicitCommandNote?: string;
+    noMemoryThisTurn?: boolean;
   }): Promise<Response> => {
     // 与 rewind 占门闩后复查 queueCount 交叉闭合：门闩已占则绝不入队
     //（否则 202 后 rewind 清队列，消息静默消失）
@@ -730,8 +742,15 @@ const runChatReplyInject = async (
           : undefined,
       // 外来内容：出队送达时再登记中途标记（见上、QueuedChatMsg.foreignContentTurn）
       ...(options.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
-      // 气泡已落过（保活直送失败回落）：别在 flush 时再写一条
+      // 气泡已落过（保活直送失败回落）：别在 flush 时再写一条，同时保留真实事件 ID 与不记本轮标记
       ...(opts?.skipPersistEvent === true ? { skipPersistEvent: true } : {}),
+      ...((opts?.persistedEventId ?? restartedEventId) ? { persistedEventId: opts?.persistedEventId ?? restartedEventId } : {}),
+      ...(opts?.excludeMemoryThisTurn || restartedExcludeMemoryThisTurn ? { excludeMemoryThisTurn: true } : {}),
+      ...(opts?.skipExplicitMemoryCommand || restartedSkipExplicitMemoryCommand ? { skipExplicitMemoryCommand: true } : {}),
+      ...((opts?.inheritedExplicitCommandNote ?? restartedInheritedExplicitCommandNote)
+        ? { inheritedExplicitCommandNote: opts?.inheritedExplicitCommandNote ?? restartedInheritedExplicitCommandNote }
+        : {}),
+      ...(opts?.noMemoryThisTurn || restartedNoMemoryThisTurn ? { noMemoryThisTurn: true } : {}),
     });
     if (!queued.ok) {
       // 同 id 已在 recentSettled → 终态 JSON（禁止再 append）
@@ -981,6 +1000,8 @@ const runChatReplyInject = async (
     }
   }
 
+
+
   // 决定模式（V0.11）：有存活会话且没 run 在跑 → send 续接；否则 → 起新会话
   if (hasChatSession(task.id)) {
     // 切模型 / 切 MCP / 切 workdir 懒重启：用户可能在上轮答完后改了设置
@@ -1059,6 +1080,8 @@ const runChatReplyInject = async (
       // 判定后 run 恰好结束的窄窗口由 run 末尾的「放 runActive → 同步 flush」兜住（排队时 runActive 仍为 true）。
       // 保活直送失败回落时用：气泡已落过盘就别在入队后重复写（见 enqueueOrReject 的 skipPersistEvent）
       let keepAlivePersisted = false;
+      let keepAlivePersistedEventId: string | undefined;
+      let keepAliveExcludeMemoryThisTurn = false;
       let memoryRestartedFromKeepAlive = false;
       if (
         !resumedAsOwner &&
@@ -1094,12 +1117,20 @@ const runChatReplyInject = async (
           );
           if (kaGate.decision === "restart") {
             // 原会话暴露记忆已失效：彻底销毁旧保活上下文，落入下方 Mode 2 干净重建新会话
+            restartedEventId = kaEventId;
+            restartedExcludeMemoryThisTurn = Boolean(kaMem?.hadExcludeNext);
+            restartedSkipExplicitMemoryCommand = true;
+            restartedInheritedExplicitCommandNote = kaMem?.explicitCommandNote;
+            restartedNoMemoryThisTurn = Boolean(kaMem?.noMemoryThisTurn);
             settleTurnMemory(kaMem, "failed");
             interruptWaits(task.id, "skip");
-            cancelChatRun(task.id);
+            cancelChatRun(task.id, { reason: "restart" });
             forceClearChatRun(task.id);
             memoryRestartedFromKeepAlive = true;
           } else {
+            if (kaGate.decision === "allow") {
+              preMarkTurnMemoryDelivered(kaMem);
+            }
             const ka = await deliverToKeepAliveWait(task.id, {
               // 附件段必须在这里拼上：`agentText`（composeUserTurnText）只出正文 + 上下文尾巴，
               // 图片 / 文件是**靠绝对路径 + `read`** 交给模型的——不拼的话保活挂着时用户贴的截图模型完全看不到。
@@ -1137,9 +1168,14 @@ const runChatReplyInject = async (
             }
             settleTurnMemory(kaMem, "failed");
             // 没送达（等待在这几个 await 里被 abort / 兜底定时器收尾）→ 落回入队。
-            // 气泡已经落过盘的话必须带 skipPersistEvent，否则 flush 时再写一条一模一样的
-            //（用户看到自己那句话两遍）。
+            // 气泡已经落过盘的话必须带 skipPersistEvent；无论是否已落盘都必须保留 kaEventId 与 hadExcludeNext，
+            // 确保先前针对 kaEventId 的 event_suppress 与后续落盘事件 ID 严格对齐。
             keepAlivePersisted = ka.persisted;
+            keepAlivePersistedEventId = kaEventId;
+            keepAliveExcludeMemoryThisTurn = Boolean(kaMem?.hadExcludeNext);
+            restartedSkipExplicitMemoryCommand = true;
+            restartedInheritedExplicitCommandNote = kaMem?.explicitCommandNote;
+            restartedNoMemoryThisTurn = Boolean(kaMem?.noMemoryThisTurn);
           }
         }
         if (!memoryRestartedFromKeepAlive) {
@@ -1149,9 +1185,15 @@ const runChatReplyInject = async (
           if (options.foreignContentTurn && isWaitingForNextMessage(task.id)) {
             interruptWaits(task.id, "skip");
           }
-          return enqueueOrReject({ skipPersistEvent: keepAlivePersisted });
+          return enqueueOrReject({
+            skipPersistEvent: keepAlivePersisted,
+            persistedEventId: keepAlivePersistedEventId,
+            ...(keepAliveExcludeMemoryThisTurn ? { excludeMemoryThisTurn: true } : {}),
+          });
         }
       }
+      // 保活分支已因 memory gate restart 销毁旧会话时，直接跳过热发送与重复 checkpoint，落入下方 Mode 2 干净重建
+      if (!memoryRestartedFromKeepAlive) {
       // owner 场景 unchanged 必为 true：会话刚用本请求 bootArgs.model / 当前 task 设置建的。
       // try/catch：resume→send 之间任一 throw 必须释放认领；send 成功后勿释放（已是真 run）。
       let sentOk = false;
@@ -1180,49 +1222,53 @@ const runChatReplyInject = async (
         // 与下面 sendChatMessage 之间不得有 await
         let sent: Awaited<ReturnType<typeof sendChatMessage>>;
         const sendEventId = newEventId();
-        if (memoryRestartedFromKeepAlive) {
+        const sendMem = await prepareMemoryForTurn({
+          task,
+          channel: "chat",
+          trigger: chatMemTrigger,
+          originalText: text || fallbackText,
+          eventId: sendEventId,
+        });
+        const liveSendInstanceId = ownerInstanceId ?? getChatRunInstanceId(task.id);
+        const sendInstanceKey = liveSendInstanceId !== null ? String(liveSendInstanceId) : "";
+        const sendGate = await reserveAndCheckMemoryBeforeSend(
+          sendMem,
+          sendInstanceKey,
+          task.sessionAgentId ?? undefined,
+          { taskId: task.id },
+        );
+        if (sendGate.decision === "restart") {
+          // 已暴露记忆失效：放弃旧会话并回落到干净新会话
+          restartedEventId = sendEventId;
+          restartedExcludeMemoryThisTurn = Boolean(sendMem?.hadExcludeNext);
+          restartedSkipExplicitMemoryCommand = true;
+          restartedInheritedExplicitCommandNote = sendMem?.explicitCommandNote;
+          restartedNoMemoryThisTurn = Boolean(sendMem?.noMemoryThisTurn);
+          settleTurnMemory(sendMem, "failed");
+          cancelChatRun(task.id, { reason: "restart" });
+          forceClearChatRun(task.id);
           sent = "no_session";
         } else {
-          const sendMem = await prepareMemoryForTurn({
-            task,
-            channel: "chat",
-            trigger: chatMemTrigger,
-            originalText: text || fallbackText,
-            eventId: sendEventId,
-          });
-          const liveSendInstanceId = ownerInstanceId ?? getChatRunInstanceId(task.id);
-          const sendInstanceKey = liveSendInstanceId !== null ? String(liveSendInstanceId) : "";
-          const sendGate = await reserveAndCheckMemoryBeforeSend(
-            sendMem,
-            sendInstanceKey,
-            task.sessionAgentId ?? undefined,
-            { taskId: task.id },
-          );
-          if (sendGate.decision === "restart") {
-            // 已暴露记忆失效：放弃旧会话并回落到干净新会话
-            settleTurnMemory(sendMem, "failed");
-            cancelChatRun(task.id);
-            forceClearChatRun(task.id);
-            sent = "no_session";
-          } else {
-            registerForeignMark();
-            sent = await sendTimed(
-              "sendChatMessage",
-              sendChatMessage(
-                task,
-                agentText || fallbackText,
-                imageAbsPaths,
-                attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
-                {
-                  ...(ownerInstanceId !== null ? { ownerInstanceId } : {}),
-                  ...(resolveEffectiveMemorySection(sendGate)
-                    ? { memorySection: resolveEffectiveMemorySection(sendGate) }
-                    : {}),
-                },
-              ),
-            );
-            settleTurnMemory(sendMem, sent === "sent" ? "delivered" : "failed", sendInstanceKey);
+          if (sendGate.decision === "allow") {
+            preMarkTurnMemoryDelivered(sendMem);
           }
+          registerForeignMark();
+          sent = await sendTimed(
+            "sendChatMessage",
+            sendChatMessage(
+              task,
+              agentText || fallbackText,
+              imageAbsPaths,
+              attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
+              {
+                ...(ownerInstanceId !== null ? { ownerInstanceId } : {}),
+                ...(resolveEffectiveMemorySection(sendGate)
+                  ? { memorySection: resolveEffectiveMemorySection(sendGate) }
+                  : {}),
+              },
+            ),
+          );
+          settleTurnMemory(sendMem, sent === "sent" ? "delivered" : "failed", sendInstanceKey);
         }
         if (sent === "sent") {
           sentOk = true;
@@ -1285,6 +1331,13 @@ const runChatReplyInject = async (
             409,
           );
         }
+        // 未送达回落（busy 入队、no_session / send_failed 入队或落入 Mode 2 冷启动）：
+        // 继承预生成 sendEventId 与 hadExcludeNext，确保 event_suppress 与最终落盘事件 ID 对齐。
+        restartedEventId = sendEventId;
+        restartedExcludeMemoryThisTurn = Boolean(sendMem?.hadExcludeNext);
+        restartedSkipExplicitMemoryCommand = true;
+        restartedInheritedExplicitCommandNote = sendMem?.explicitCommandNote;
+        restartedNoMemoryThisTurn = Boolean(sendMem?.noMemoryThisTurn);
         // busy：run 在跑 / rewind 门闩中 → P5.1 入队（202）；
         // owner 早退路径已在 sendChatMessage 内释放认领
         if (sent === "busy") {
@@ -1310,6 +1363,7 @@ const runChatReplyInject = async (
           releaseChatRunClaim(task.id, ownerInstanceId);
         }
         throw err;
+      }
       }
     } else {
       // owner 理论上不会进懒重启（会话刚用本请求设置建的）；防御释放认领
@@ -1430,6 +1484,7 @@ const runChatReplyInject = async (
       // head 已出队；抛错 / lease 失效须塞回，但 generation 变了
       // 或已真终态（handedOff/failed）不得复活。persisted 非终态 → 允许 skipPersist 重排。
       let replyEventPersisted = false;
+      let firstMessageEventId: string | undefined = head.persistedEventId;
       const requeueHeadIfSameGen = (): void => {
         if (getChatQueueGeneration(task.id) !== genAtDequeue) {
           // 已被 stop/DELETE 等 sink 清掉——只收尾 in-flight，禁止 enqueueFront 复活
@@ -1441,7 +1496,10 @@ const runChatReplyInject = async (
           endChatQueueInFlight(task.id);
           return;
         }
-        if (replyEventPersisted) head.skipPersistEvent = true;
+        if (replyEventPersisted) {
+          head.skipPersistEvent = true;
+          if (firstMessageEventId) head.persistedEventId = firstMessageEventId;
+        }
         enqueueChatMessageFront(task.id, head);
         endChatQueueInFlight(task.id);
       };
@@ -1465,7 +1523,6 @@ const runChatReplyInject = async (
         requeueHeadIfSameGen();
       };
       try {
-        let firstMessageEventId: string | undefined;
         if (head.skipPersistEvent) {
           // 入队方已落过 user_reply：不落事件、不打 checkpoint，直接以其内容起会话
           // 仍是 persisted，handoff 成功后才 settle delivered
@@ -1482,10 +1539,10 @@ const runChatReplyInject = async (
             return abortLeaseAndRequeue();
           }
           // 两阶段暂存 rewind 点：未确认落盘前不挤掉既有有效点，lease 失效或落盘失败即撤销（#40）
-          let preEventId: string | undefined;
+          let preEventId: string | undefined = head.persistedEventId;
           let checkpointPersisted = false;
           if (capture.ok) {
-            const eventId = newEventId();
+            const eventId = preEventId ?? newEventId();
             preEventId = eventId;
             checkpointPersisted = await stageCheckpointForReply(task.id, eventId, capture);
             if (!checkpointPersisted) {
@@ -1577,6 +1634,7 @@ const runChatReplyInject = async (
             imagePaths: head.imageAbsPaths,
             attachmentPaths: head.attachmentAbsPaths,
           },
+          firstMessageDisplayText: head.displayText || head.agentText,
           firstMessageEventId,
           startToken,
           clientItemId: head.itemId,
@@ -1584,6 +1642,10 @@ const runChatReplyInject = async (
           // 没送出去的出口由 runner 自己清（第五轮评审 N1）
           ...(head.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
           ...(head.memoryTrigger ? { memoryTrigger: head.memoryTrigger } : {}),
+          ...(head.excludeMemoryThisTurn ? { excludeMemoryThisTurn: true } : {}),
+          ...(head.skipExplicitMemoryCommand ? { skipExplicitMemoryCommand: true } : {}),
+          ...(head.inheritedExplicitCommandNote ? { inheritedExplicitCommandNote: head.inheritedExplicitCommandNote } : {}),
+          ...(head.noMemoryThisTurn ? { noMemoryThisTurn: true } : {}),
         });
         sessionPromise.catch((err) => {
           console.error(
@@ -1642,7 +1704,7 @@ const runChatReplyInject = async (
     // start 前落盘失败 → 5xx、不起 session（finally release）
     let replyEvent;
     try {
-      replyEvent = await persistReplyAndCheckpoint(capture);
+      replyEvent = await persistReplyAndCheckpoint(capture, restartedEventId);
     } catch (persistErr) {
       console.error(
         `[chat-reply] 起会话前落盘失败 task=${task.id}:`,
@@ -1700,6 +1762,7 @@ const runChatReplyInject = async (
         attachmentPaths:
           attachmentAbsPaths.length > 0 ? attachmentAbsPaths : undefined,
       },
+      firstMessageDisplayText: text || fallbackText,
       // 首条消息的 user_reply 事件 id（上面刚写）传给 runner、写进「Chat 任务启动」meta、
       // 兜底 A 据此精确定位本轮回答义务、不靠位置巧合
       firstMessageEventId: replyEvent?.id,
@@ -1710,6 +1773,10 @@ const runChatReplyInject = async (
       // 上面 registerForeignMark 已登记过时，runner 内部登记因已有活标记而沿用、不重复
       ...(options.foreignContentTurn === true ? { foreignContentTurn: true } : {}),
       memoryTrigger: chatMemTrigger,
+      ...(restartedExcludeMemoryThisTurn ? { excludeMemoryThisTurn: true } : {}),
+      ...(restartedSkipExplicitMemoryCommand ? { skipExplicitMemoryCommand: true } : {}),
+      ...(restartedInheritedExplicitCommandNote ? { inheritedExplicitCommandNote: restartedInheritedExplicitCommandNote } : {}),
+      ...(restartedNoMemoryThisTurn ? { noMemoryThisTurn: true } : {}),
     });
     sessionPromise.catch((err) => {
       console.error(`[chat-reply] runChatSession task=${task.id} failed:`, err);

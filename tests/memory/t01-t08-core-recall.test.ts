@@ -274,7 +274,7 @@ describe("T01–T08: 全局记忆核心召回与隔离验收", () => {
       dataRoot: TMP_ROOT,
     });
     expect(r2.handled).toBe(true);
-    expect(r2.action).toBe("saved");
+    expect(r2.action).toBe("updated");
 
     const list = await memoryStore.listSaved({ state: "active" }, { dataRoot: TMP_ROOT });
     expect(list.items.some((i) => i.body.includes("先给结论"))).toBe(true);

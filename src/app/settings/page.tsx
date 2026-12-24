@@ -64,7 +64,6 @@ import {
 } from "@/components/settings/custom-provider-card";
 import { RepoCard } from "@/components/settings/repo-card";
 import { DataTransferCard } from "@/components/settings/data-transfer-card";
-import { MemoryCard } from "@/components/settings/memory-card";
 import { GitLabSection } from "@/components/settings/git-card";
 import { PreferenceSections } from "@/components/settings/preference-card";
 import { BrowserSection } from "@/components/settings/browser-card";
@@ -83,7 +82,6 @@ const NAV_ITEMS: Array<{ focus: string; label: string }> = [
   { focus: "connect", label: "连接" },
   { focus: "team", label: "团队" },
   { focus: "prefs", label: "偏好" },
-  { focus: "memory", label: "记忆" },
   { focus: "browser", label: "内置浏览器" },
   { focus: "repos", label: "仓库" },
   { focus: "data", label: "数据" },
@@ -99,6 +97,7 @@ const LEGACY_FOCUS: Record<string, string> = {
   env: "connect",
   profile: "prefs",
   preference: "prefs",
+  memory: "prefs",
 };
 
 // 能力类 focus（已迁去 /actions 能力页）→ 对应 tab 的重定向表
@@ -620,8 +619,6 @@ const SettingsPage = () => {
           </Card>,
         )}
 
-        {/* ---- 全局记忆：长期偏好、跨窗口历史召回与来源检索 ---- */}
-        {wrapCard("memory", <MemoryCard />)}
 
         {/* ---- 内置浏览器（桌面端）：AI 权限开关 + 标签页上限 + 清登录态；左侧导航有独立入口（id=card-browser） ---- */}
         {wrapCard(

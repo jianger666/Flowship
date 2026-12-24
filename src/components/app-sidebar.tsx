@@ -420,11 +420,39 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
       active={t.id === activeId}
       onPin={handlePin}
       onArchive={handleArchive}
-      // 重命名是 grok 化的 chat 专属入口；task（工作台）行保持改造前无菜单
+      // 重命名与无记忆切换是 chat 专属入口；task（工作台）行保持无菜单
       onRename={mode === "chat" ? handleRename : undefined}
+      onToggleMemory={mode === "chat" ? handleToggleMemory : undefined}
       archiveDisabled={archivingIds.has(t.id)}
     />
   );
+
+  // 侧栏切换单个对话是否使用记忆
+  const handleToggleMemory = async (task: TaskSummary) => {
+    const nextExcluded = !(task.memoryExcluded || task.memoryTemporary);
+    try {
+      const res = await fetch(
+        `/api/memory/windows/${encodeURIComponent(task.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ memoryExcluded: nextExcluded }),
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || "更新对话记忆状态失败");
+      }
+      upsertTask({
+        ...task,
+        memoryExcluded: nextExcluded || undefined,
+        memoryTemporary: undefined,
+      });
+      toast.success(nextExcluded ? "已设为无记忆对话" : "已恢复此对话记忆");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新对话记忆状态失败");
+    }
+  };
 
   // 侧栏重命名（仅 chat 行有入口）：复用 chat-view 同源 updateTaskFields + prompt
   const handleRename = async (task: TaskSummary) => {

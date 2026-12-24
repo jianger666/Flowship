@@ -14,6 +14,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
   Ban,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -120,6 +121,7 @@ import { Collapse } from "./collapse";
 import { DroppedQueueCard } from "./dropped-queue-card";
 import { ErrorCard } from "./error-card";
 import { LiveThinkingTail } from "./live-thinking-tail";
+import { MemoryReferencesDialog } from "./memory-references-dialog";
 import {
   CollapseChevron,
   PROCESS_BODY_RAIL,
@@ -690,6 +692,12 @@ const EventRowImpl = ({
   // 分享到需求群：飞行中 spinner 防双击
   // guideDialog = bot 不在群时的手动添加引导（平时是 null、只在两个能分享的分支里渲染）
   const { runShare, guideDialog } = useShareToGroup();
+  // 本轮参考了记忆时，消息操作栏按需提供「查看依据」
+  const memoryTurnId =
+    typeof ev.meta?.memoryTurnId === "string" && ev.meta.memoryTurnId.length > 0
+      ? ev.meta.memoryTurnId
+      : null;
+  const [memoryRefsOpen, setMemoryRefsOpen] = useState(false);
   // 「分享到需求群」要不要出：看这个会话有没有需求群入口（task 恒有、chat 只有绑了飞书链接才有），
   // 判定收口在 lib/lightweight-task 的 hasRequirementGroupEntry——不看版式。
   const canShareToGroup = hasRequirementGroupEntry(task);
@@ -916,6 +924,12 @@ const EventRowImpl = ({
       disabled: !ev.text.trim(),
       busy: sharingMessage,
     },
+    Boolean(memoryTurnId) && {
+      key: "memory-refs",
+      icon: <BookOpen className="size-3" />,
+      label: "查看依据",
+      onClick: () => setMemoryRefsOpen(true),
+    },
     onRegenerate && {
       key: "regenerate",
       icon: <RotateCcw className="size-3" />,
@@ -1026,6 +1040,13 @@ const EventRowImpl = ({
             assistantBody
           )}
           {guideDialog}
+          {memoryTurnId && memoryRefsOpen && (
+            <MemoryReferencesDialog
+              turnId={memoryTurnId}
+              open={memoryRefsOpen}
+              onOpenChange={setMemoryRefsOpen}
+            />
+          )}
         </div>
       );
     }

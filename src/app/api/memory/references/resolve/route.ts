@@ -3,6 +3,12 @@ import { readEvents, readMetaV06 } from "@/lib/server/task-fs-core";
 import { getTaskVisibility } from "@/lib/server/task-fs";
 import { memoryStore } from "@/lib/server/memory/store";
 import { readEventAtByteRange } from "@/lib/server/memory/references";
+import {
+  isForeignOrMixedEvent,
+  isMemoryExcludedEvent,
+  isScheduledSystemEvent,
+} from "@/lib/server/memory/observe";
+import { isTimestampExcludedByPolicy } from "@/lib/server/memory/policy";
 import { sanitizeMemoryText } from "@/lib/server/memory/sanitize";
 import { memoryError, memoryJson } from "../../_shared";
 
@@ -31,7 +37,8 @@ export async function POST(req: Request) {
     if (getTaskVisibility(taskId) !== "readable") {
       return memoryJson({ ok: true, valid: false, reason: "原对话已被删除或不可访问" });
     }
-    const [meta, taskSup, evSup, tp] = await Promise.all([
+    const [policy, meta, taskSup, evSup, tp] = await Promise.all([
+      memoryStore.getPolicy(),
       readMetaV06(taskId).catch(() => null),
       memoryStore.isSuppressed("task", taskId),
       memoryStore.isSuppressed("event", `${taskId}:${eventId}`),
@@ -61,6 +68,26 @@ export async function POST(req: Request) {
 
     if (!ev) {
       return memoryJson({ ok: true, valid: false, reason: "原消息已被删除或回退" });
+    }
+
+    if (
+      (ev.kind !== "user_reply" && ev.kind !== "assistant_message") ||
+      isForeignOrMixedEvent(ev) ||
+      isMemoryExcludedEvent(ev) ||
+      (ev.kind === "user_reply" && isScheduledSystemEvent(ev))
+    ) {
+      return memoryJson({ ok: true, valid: false, reason: "来源已被排除或遗忘" });
+    }
+
+    const evTs = typeof ev.ts === "number" ? ev.ts : 0;
+    const isLegacyEvent = Boolean(
+      policy.enabledSince !== null && (evTs === 0 || evTs < policy.enabledSince),
+    );
+    if (
+      isTimestampExcludedByPolicy(evTs, policy, isLegacyEvent) ||
+      tp?.excludedRanges?.some((r) => evTs >= r.from && (r.to === null || evTs <= r.to))
+    ) {
+      return memoryJson({ ok: true, valid: false, reason: "来源已被排除或遗忘" });
     }
 
     const clean = sanitizeMemoryText(typeof ev.text === "string" ? ev.text : "", {

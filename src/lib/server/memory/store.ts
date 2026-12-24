@@ -22,6 +22,7 @@ import {
   type SavedMemoryItem,
   type TaskMemoryPolicy,
 } from "./contracts";
+import { V2_BUILTIN_RECIPIENT_KEYS } from "./policy";
 
 export interface WorkerHealthInfo {
   health: MemoryHealthStatus;
@@ -267,7 +268,14 @@ function syncPolicyToSnapshot(slot: WorkerSlot, policy: MemoryPolicy): void {
   }
   slot.snapshot.policyEpoch = policy.policyEpoch;
   slot.snapshot.enabled = policy.enabled;
-  slot.snapshot.allowedRecipientKeys = new Set(policy.allowedRecipients.map((r) => r.recipientKey));
+  const allowed = new Set(policy.allowedRecipients.map((r) => r.recipientKey));
+  if (policy.configMode === "auto") {
+    const revoked = new Set(policy.userOverrides?.revokedRecipients ?? []);
+    for (const key of V2_BUILTIN_RECIPIENT_KEYS) {
+      if (!revoked.has(key)) allowed.add(key);
+    }
+  }
+  slot.snapshot.allowedRecipientKeys = allowed;
 }
 
 /** 同步读取当前数据根的进程内失效快照（零 DB IO，专供 checkBeforeSend 使用） */
@@ -289,7 +297,19 @@ export function isMemoryPotentiallyEnabledSync(explicitDataRoot?: string): boole
     return slot.snapshot.enabled && !slot.snapshot.hardBlockedInProcess;
   }
   try {
-    return fs.existsSync(path.join(abs, "memory", "memory.sqlite"));
+    const memDir = path.join(abs, "memory");
+    const hasDb = fs.existsSync(path.join(memDir, "memory.sqlite"));
+    if (hasDb) return true;
+    // 导入重置或丢库（仅有 memory.key 无库）时默认不自动开启
+    if (
+      fs.existsSync(path.join(memDir, ".import-reset.json")) ||
+      fs.existsSync(path.join(abs, "flowship-data.json")) ||
+      fs.existsSync(path.join(memDir, "memory.key"))
+    ) {
+      return false;
+    }
+    // V2 新安装默认开启：首次对话无需访问设置页即可自动建库并启用
+    return true;
   } catch {
     return false;
   }
@@ -339,8 +359,6 @@ export function syncBlockInProcess(
     clearFreshForTask(action.taskId);
   } else if (action.kind === "event_suppress") {
     snap.suppressedEventKeys.add(`${action.taskId}:${action.eventId}`);
-    snap.invalidatedTaskAllInstances.add(action.taskId);
-    clearFreshForTask(action.taskId);
   } else if (action.kind === "invalidate_instance") {
     if (action.instanceKey) {
       const instId = `${action.taskId}:${action.instanceKey}`;
@@ -405,7 +423,11 @@ export const memoryStore = {
   },
 
   async updatePolicy(
-    params: { expectedEpoch?: number; patch: Partial<MemoryPolicy>; nowMs?: number },
+    params: {
+      expectedEpoch?: number;
+      patch: Partial<MemoryPolicy> & { resetToAuto?: boolean };
+      nowMs?: number;
+    },
     opts?: { dataRoot?: string },
   ): Promise<{ policy: MemoryPolicy; affectedSessions: number }> {
     const res = await callWorker<{ policy: MemoryPolicy; affectedSessions: number }>(
@@ -642,8 +664,32 @@ export const memoryStore = {
       sources?: Array<{ taskId: string; eventId: string; sourceDigest?: string }>;
     },
     opts?: { dataRoot?: string },
-  ): Promise<{ committed: boolean; merged?: boolean; reason?: string; item?: SavedMemoryItem }> {
-    return callWorker("createSaved", params, opts);
+  ): Promise<{
+    committed: boolean;
+    merged?: boolean;
+    reason?: string;
+    item?: SavedMemoryItem;
+    affectedTaskIds?: string[];
+  }> {
+    const res = await callWorker<{
+      committed: boolean;
+      merged?: boolean;
+      reason?: string;
+      item?: SavedMemoryItem;
+      affectedTaskIds?: string[];
+    }>("createSaved", params, opts);
+    if (res.affectedTaskIds && res.affectedTaskIds.length > 0) {
+      const snap = getSlot(opts?.dataRoot).snapshot;
+      for (const tid of res.affectedTaskIds) {
+        snap.invalidatedTaskAllInstances.add(tid);
+        snap.tasksWithPendingExposureCheck.add(tid);
+        const prefix = `${tid}:`;
+        for (const k of snap.freshlyReservedInstances) {
+          if (k.startsWith(prefix)) snap.freshlyReservedInstances.delete(k);
+        }
+      }
+    }
+    return res;
   },
 
   async updateSaved(
@@ -657,8 +703,24 @@ export const memoryStore = {
       scopeId?: string;
     },
     opts?: { dataRoot?: string },
-  ): Promise<{ committed: boolean; item: SavedMemoryItem }> {
-    return callWorker("updateSaved", params, opts);
+  ): Promise<{ committed: boolean; item: SavedMemoryItem; affectedTaskIds?: string[] }> {
+    const res = await callWorker<{ committed: boolean; item: SavedMemoryItem; affectedTaskIds?: string[] }>(
+      "updateSaved",
+      params,
+      opts,
+    );
+    if (res.affectedTaskIds && res.affectedTaskIds.length > 0) {
+      const snap = getSlot(opts?.dataRoot).snapshot;
+      for (const tid of res.affectedTaskIds) {
+        snap.invalidatedTaskAllInstances.add(tid);
+        snap.tasksWithPendingExposureCheck.add(tid);
+        const prefix = `${tid}:`;
+        for (const k of snap.freshlyReservedInstances) {
+          if (k.startsWith(prefix)) snap.freshlyReservedInstances.delete(k);
+        }
+      }
+    }
+    return res;
   },
 
   async decideSaved(
@@ -670,8 +732,24 @@ export const memoryStore = {
       body?: string;
     },
     opts?: { dataRoot?: string },
-  ): Promise<{ committed: boolean; item: SavedMemoryItem }> {
-    return callWorker("decideSaved", params, opts);
+  ): Promise<{ committed: boolean; item: SavedMemoryItem; affectedTaskIds?: string[] }> {
+    const res = await callWorker<{
+      committed: boolean;
+      item: SavedMemoryItem;
+      affectedTaskIds?: string[];
+    }>("decideSaved", params, opts);
+    if (res.affectedTaskIds && res.affectedTaskIds.length > 0) {
+      const snap = getSlot(opts?.dataRoot).snapshot;
+      for (const tid of res.affectedTaskIds) {
+        snap.invalidatedTaskAllInstances.add(tid);
+        snap.tasksWithPendingExposureCheck.add(tid);
+        const prefix = `${tid}:`;
+        for (const k of snap.freshlyReservedInstances) {
+          if (k.startsWith(prefix)) snap.freshlyReservedInstances.delete(k);
+        }
+      }
+    }
+    return res;
   },
 
   async getSavedById(
@@ -831,6 +909,58 @@ export const memoryStore = {
     opts?: { dataRoot?: string },
   ): Promise<MemoryDeliveryRef[]> {
     return callWorker("getDeliveryRefsByTurn", { turnId }, opts);
+  },
+
+  async getRecentDeliveryRefsForTask(
+    taskId: string,
+    limit = 10,
+    opts?: { dataRoot?: string },
+  ): Promise<MemoryDeliveryRef[]> {
+    return callWorker("getRecentDeliveryRefsForTask", { taskId, limit }, opts);
+  },
+
+  async recordWeakSignal(
+    params: {
+      scopeId: string;
+      slot: string;
+      valueKey: string;
+      body: string;
+      kind: "preference" | "fact" | "decision" | "convention";
+      taskId: string;
+      eventId: string;
+      nowMs?: number;
+    },
+    opts?: { dataRoot?: string },
+  ): Promise<{
+    promoted: boolean;
+    merged?: boolean;
+    conflicted?: boolean;
+    count?: number;
+    reason?: string;
+    affectedTaskIds?: string[];
+    item?: SavedMemoryItem;
+  }> {
+    const res = await callWorker<{
+      promoted: boolean;
+      merged?: boolean;
+      conflicted?: boolean;
+      count?: number;
+      reason?: string;
+      affectedTaskIds?: string[];
+      item?: SavedMemoryItem;
+    }>("recordWeakSignal", params, opts);
+    if (res.affectedTaskIds && res.affectedTaskIds.length > 0) {
+      const snap = getSlot(opts?.dataRoot).snapshot;
+      for (const tid of res.affectedTaskIds) {
+        snap.invalidatedTaskAllInstances.add(tid);
+        snap.tasksWithPendingExposureCheck.add(tid);
+        const prefix = `${tid}:`;
+        for (const k of snap.freshlyReservedInstances) {
+          if (k.startsWith(prefix)) snap.freshlyReservedInstances.delete(k);
+        }
+      }
+    }
+    return res;
   },
 
   async enqueueCleanupJob(

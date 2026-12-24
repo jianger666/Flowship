@@ -142,8 +142,13 @@ export const applyPendingImportOnBoot = async (): Promise<{ applied: boolean; ba
     if (await pathExists(root)) await renameWithRetry(root, backupPath);
     await renameWithRetry(ready, root);
     await hardenPathMode(root, 0o700);
-    // 清除导入包内可能夹带的 memory/（本地派生索引与密钥不跨机迁移，启动后由后台回填重建）
-    await fs.rm(path.join(root, "memory"), { recursive: true, force: true }).catch(() => {});
+    // 清除导入包内可能夹带的 memory/（本地派生索引与密钥不跨机迁移），并写入导入重置标记避免被误判为全新安装自动开启
+    const memDir = path.join(root, "memory");
+    await fs.rm(memDir, { recursive: true, force: true }).catch(() => {});
+    await ensurePrivateDir(memDir);
+    await writeJsonAtomic(path.join(memDir, ".import-reset.json"), {
+      importedAt: Date.now(),
+    });
   } catch (err) {
     // 换到一半失败：原数据已改名走、新数据没就位 → 把备份搬回来，保住能启动
     try {

@@ -74,12 +74,24 @@ export async function PATCH(
 
     const prevTask = await getTask(taskId);
     if (!prevTask) return memoryError("窗口不存在", 404);
-    if (Boolean(prevTask.feishuGroupChatId?.trim()) && flags.memoryPrivate === true) {
+    const isFeishuGroup = Boolean(prevTask.feishuGroupChatId?.trim());
+    if (isFeishuGroup && flags.memoryPrivate === true) {
       return memoryError(
         "群聊窗口已隔离全局记忆，无法设为仅本机对话",
         400,
         "FEISHU_GROUP_ISOLATED",
       );
+    }
+    if (isFeishuGroup && flags.memoryExcluded === false) {
+      return memoryError(
+        "群聊窗口已隔离全局记忆，无法开启记忆",
+        400,
+        "FEISHU_GROUP_ISOLATED",
+      );
+    }
+    // 单字段恢复记忆（memoryExcluded: false）时顺带清除遗留的 memoryTemporary，绝不改动 memoryPrivate
+    if (parsed.data.mode === undefined && flags.memoryExcluded === false && prevTask.memoryTemporary === true) {
+      flags = { ...flags, memoryTemporary: false };
     }
     const updated = await updateTaskMemoryFlags(taskId, flags);
     if (!updated) return memoryError("窗口不存在", 404);

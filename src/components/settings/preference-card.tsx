@@ -11,6 +11,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -19,6 +20,8 @@ import { Input } from "@/components/ui/input";
 import { Picker } from "@/components/ui/picker";
 import { SettingRow } from "@/components/ui/setting-row";
 import { Switch } from "@/components/ui/switch";
+import { MemoryManageDrawer } from "@/components/settings/memory-manage-drawer";
+import type { MemoryStatusSummary } from "@/lib/server/memory/contracts";
 import {
   findUnknownPlaceholders,
   renderBranchName,
@@ -114,6 +117,51 @@ export const PreferenceSections = ({
   // 开机自启：undefined = 非桌面端 / 尚未读到 → 不渲染
   const [autoLaunch, setAutoLaunch] = useState<boolean | undefined>(undefined);
   const [autoLaunchBusy, setAutoLaunchBusy] = useState(false);
+  // 全局记忆：单行开关 + 管理弹窗（不做定时轮询）
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatusSummary | null>(null);
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
+
+  const refreshMemoryStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/memory/status");
+      const json = (await res.json()) as Partial<MemoryStatusSummary> & {
+        ok?: boolean;
+        status?: MemoryStatusSummary;
+      };
+      if (!json.ok) return;
+      const summary = json.status ?? (json.policy ? (json as MemoryStatusSummary) : null);
+      if (summary) {
+        setMemoryStatus(summary);
+      }
+    } catch {
+      // 不阻断设置页
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMemoryStatus();
+  }, [refreshMemoryStatus]);
+
+  const handleMemoryToggle = async (next: boolean) => {
+    setMemorySaving(true);
+    try {
+      const res = await fetch("/api/memory/policy", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: next }),
+      });
+      if (!res.ok) {
+        toast.error("更新记忆开关失败");
+        return;
+      }
+      await refreshMemoryStatus();
+    } catch {
+      toast.error("更新记忆开关失败");
+    } finally {
+      setMemorySaving(false);
+    }
+  };
 
   useEffect(() => {
     const api = window.__menuBarIcon;
@@ -236,8 +284,55 @@ export const PreferenceSections = ({
     [branchTemplate],
   );
 
+  const memoryEnabled = memoryStatus?.policy.enabled ?? null;
+
   return (
     <div className="divide-y">
+      <div id="setting-row-memory" className="scroll-mt-28">
+        <SettingRow
+          label="记忆"
+          hint={
+            memoryEnabled === null
+              ? "新对话会沿用你的偏好，并参考相关的过往对话。"
+              : memoryEnabled
+                ? "新对话会沿用你的偏好，并参考相关的过往对话。"
+                : "已暂停。暂停期间的对话不会加入记忆。"
+          }
+          control={
+            <div className="flex items-center gap-3">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 gap-0.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setMemoryDrawerOpen(true)}
+              >
+                管理
+                <ChevronRight className="size-3.5" aria-hidden="true" />
+              </Button>
+              {memoryEnabled === null ? (
+                <div
+                  aria-hidden="true"
+                  className="h-5 w-9 rounded-full bg-muted/80"
+                />
+              ) : (
+                <Switch
+                  checked={memoryEnabled}
+                  disabled={memorySaving}
+                  onCheckedChange={(v) => void handleMemoryToggle(v)}
+                />
+              )}
+            </div>
+          }
+        />
+      </div>
+      <MemoryManageDrawer
+        open={memoryDrawerOpen}
+        onOpenChange={setMemoryDrawerOpen}
+        status={memoryStatus}
+        onStatusRefresh={refreshMemoryStatus}
+      />
+
       <SettingRow
         label="我的角色"
         hint="用于告诉 AI 你的工作视角/身份（注入任务与对话的发起人信息）"

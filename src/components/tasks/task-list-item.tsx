@@ -29,6 +29,7 @@ import Link from "next/link";
 import { useCallback, useSyncExternalStore } from "react";
 import {
   Archive,
+  Brain,
   ListTodo,
   Loader2,
   MessageCircle,
@@ -177,6 +178,8 @@ interface TaskListItemProps {
   onPin?: (task: TaskSummary) => void;
   // 侧栏重命名（菜单「重命名」；双击入口已砍——误触且会先导航）；不传则无入口
   onRename?: (task: TaskSummary) => void;
+  // 侧栏会话级无记忆开关（「此对话不用记忆」/「恢复此对话记忆」）
+  onToggleMemory?: (task: TaskSummary) => void;
 }
 
 export const TaskListItem = ({
@@ -187,8 +190,12 @@ export const TaskListItem = ({
   archiveDisabled,
   onPin,
   onRename,
+  onToggleMemory,
 }: TaskListItemProps) => {
-  const hasMenu = !!onRename;
+  const canToggleMemory =
+    !!onToggleMemory && task.mode === "chat" && !task.feishuGroupChatId?.trim();
+  const memoryOff = Boolean(task.memoryExcluded || task.memoryTemporary);
+  const hasMenu = !!onRename || canToggleMemory;
   const hasActions = !!(onPin || onArchive || hasMenu);
   // 订阅已读：打开详情 markTaskSeen 后本行立刻重算、熄灭琥珀点
   const seenAt = useTaskSeenAt(task.id);
@@ -293,14 +300,25 @@ export const TaskListItem = ({
                   <MoreHorizontal className="size-3.5" />
                 </DropdownMenuTrigger>
               </Tooltip>
-              <DropdownMenuContent align="end" side="bottom" className="min-w-28">
-                <DropdownMenuItem
-                  onClick={() => onRename?.(task)}
-                  className="gap-2"
-                >
-                  <Pencil className="size-3.5" />
-                  重命名
-                </DropdownMenuItem>
+              <DropdownMenuContent align="end" side="bottom" className="min-w-36">
+                {onRename && (
+                  <DropdownMenuItem
+                    onClick={() => onRename(task)}
+                    className="gap-2"
+                  >
+                    <Pencil className="size-3.5" />
+                    重命名
+                  </DropdownMenuItem>
+                )}
+                {canToggleMemory && (
+                  <DropdownMenuItem
+                    onClick={() => onToggleMemory?.(task)}
+                    className="gap-2"
+                  >
+                    <Brain className="size-3.5" />
+                    {memoryOff ? "恢复此对话记忆" : "此对话不用记忆"}
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           )}

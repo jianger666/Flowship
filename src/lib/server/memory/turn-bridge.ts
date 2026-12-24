@@ -19,8 +19,9 @@ import type {
   MemoryTurn,
 } from "./contracts";
 import { normalizeRecipientKey } from "./policy";
-import { memoryService } from "./service";
-import { isMemoryPotentiallyEnabledSync } from "./store";
+import { clearDeliveredMemoryTurnId, markTurnMemoryDelivered, memoryService } from "./service";
+export { clearDeliveredMemoryTurnId } from "./service";
+import { isMemoryPotentiallyEnabledSync, memoryStore, syncBlockInProcess } from "./store";
 
 export interface PreparedTurnMemory {
   turnId: string;
@@ -29,17 +30,23 @@ export interface PreparedTurnMemory {
   renderedBlock?: string;
   /** 明确记忆管理指令产生的简短回执提示（可附加在记忆段末尾供模型确认） */
   explicitCommandNote?: string;
+  /** 本轮是否消费了上一轮遗留的「下条消息不要记」标记（供 restart 降级重建时恢复） */
+  hadExcludeNext?: boolean;
+  /** 本轮是否显式要求不参考过往记忆（如「这次别参考以前的对话」） */
+  noMemoryThisTurn?: boolean;
 }
 
 export const newMemoryTurnId = (): string =>
   `mt_${Date.now()}_${randomBytes(4).toString("hex")}`;
 
 const ACTIVE_TURN_IDS_KEY = "__flowshipMemoryActiveTurnIdsV1__";
+const EXCLUDE_NEXT_TASKS_KEY = "__flowshipMemoryExcludeNextTasksV1__";
 const ACTIVE_TURN_TTL_MS = 15 * 60_000;
 
 interface ActiveTurnEntry {
   turnId: string;
   trigger: MemoryTrigger;
+  noMemoryThisTurn?: boolean;
   updatedAt: number;
 }
 
@@ -47,6 +54,19 @@ function getActiveTurnIds(): Map<string, ActiveTurnEntry> {
   const g = globalThis as unknown as Record<string, Map<string, ActiveTurnEntry> | undefined>;
   if (!g[ACTIVE_TURN_IDS_KEY]) g[ACTIVE_TURN_IDS_KEY] = new Map();
   return g[ACTIVE_TURN_IDS_KEY]!;
+}
+
+function getExcludeNextTasks(): Map<string, number> {
+  const g = globalThis as unknown as Record<string, Map<string, number> | undefined>;
+  if (!g[EXCLUDE_NEXT_TASKS_KEY]) g[EXCLUDE_NEXT_TASKS_KEY] = new Map();
+  return g[EXCLUDE_NEXT_TASKS_KEY]!;
+}
+
+/** 在热续接/保活触发 memory gate restart 降级到新会话时，恢复本轮已消费的 excludeNext 标记 */
+export async function restoreExcludeNextForTask(taskId: string): Promise<void> {
+  if (!taskId) return;
+  getExcludeNextTasks().set(taskId, Date.now());
+  await memoryStore.upsertTaskPolicy(taskId, { excludeNext: true }).catch(() => {});
 }
 
 export function setActiveMemoryTurnId(
@@ -70,6 +90,18 @@ export function setActiveMemoryTurnId(
   memoryService.resetToolBudgetForTask(taskId, prevTurnId !== turnId ? prevTurnId : undefined);
 }
 
+/** 在无记忆重启路径上保持本轮禁止 search_memory 工具的状态 */
+export function markActiveTurnNoMemory(taskId: string, trigger: MemoryTrigger): void {
+  if (!taskId) return;
+  const map = getActiveTurnIds();
+  map.set(taskId, {
+    turnId: newMemoryTurnId(),
+    trigger,
+    noMemoryThisTurn: true,
+    updatedAt: Date.now(),
+  });
+}
+
 /** 记录非 local-user 轮次（飞书/定时/自动化/外来内容）的触发来源，供 search_memory 工具硬拦截 */
 export function recordActiveMemoryTurnTrigger(
   taskId: string,
@@ -87,7 +119,7 @@ export function isActiveMemoryTurnAllowedForTool(taskId: string): {
 } {
   const cur = getActiveTurnIds().get(taskId);
   if (!cur) return { allowed: true };
-  if (cur.trigger !== "local-user") {
+  if (cur.trigger !== "local-user" || cur.noMemoryThisTurn) {
     return {
       allowed: false,
       trigger: cur.trigger,
@@ -267,13 +299,22 @@ export async function prepareMemoryForTurn(params: {
   policyDegraded?: boolean;
   recentUserTexts?: string[];
   alreadyInWindowEventIds?: Set<string>;
+  /** 本条消息已绑定「不记本轮」（如 memory gate restart 重入），直接沿用而不再次消耗任务级 excludeNext */
+  excludeThisTurn?: boolean;
+  /** 本条消息已执行过显式指令（如 memory gate restart 重入），跳过重复执行 handleExplicitCommand，避免覆写成功回执 */
+  skipExplicitCommand?: boolean;
+  /** 与 skipExplicitCommand 配套：继承首次执行产生的显式指令回执 */
+  inheritedExplicitCommandNote?: string;
+  /** 本轮已判定跳过记忆召回（如无记忆重启透传） */
+  noMemoryThisTurn?: boolean;
   signal?: AbortSignal;
 }): Promise<PreparedTurnMemory | null> {
   const { task, channel, trigger, originalText } = params;
   const turnId = params.turnId || newMemoryTurnId();
 
-  // 无论全局记忆是否开启或是否拦截，都必须先登记本轮服务端真实来源，供 search_memory 工具硬拦截
+  // 无论全局记忆是否开启或是否拦截，都必须先登记本轮服务端真实来源并清除上一轮的引用标记
   setActiveMemoryTurnId(task.id, turnId, trigger);
+  clearDeliveredMemoryTurnId(task.id);
 
   // 全局记忆未启用时零开销同步早退，绝不阻塞热路径或无谓拉起 Worker
   if (!isMemoryPotentiallyEnabledSync()) {
@@ -289,29 +330,128 @@ export async function prepareMemoryForTurn(params: {
   const trimmed = originalText.trim();
   if (!trimmed) return null;
 
+  // 若本条消息已绑定 excludeThisTurn，直接沿用而不消耗任务级 excludeNext；
+  // 否则消费上一轮用户设置的「下条消息不要记」（内存态 + SQLite 持久化）并同步等待抑制完成，不参与学习与索引
+  const excludeNextMap = getExcludeNextTasks();
+  let memExcludeNext = false;
+  let persistedExcludeNext = false;
+  if (!params.excludeThisTurn) {
+    memExcludeNext = excludeNextMap.delete(task.id);
+    try {
+      const tp = await memoryStore.getTaskPolicy(task.id);
+      persistedExcludeNext = Boolean(tp?.excludeNext);
+    } catch {
+      // fail-open
+    }
+  }
+  const hadExcludeNext = Boolean(params.excludeThisTurn) || memExcludeNext || persistedExcludeNext;
+  if (hadExcludeNext) {
+    if (persistedExcludeNext) {
+      await memoryStore.upsertTaskPolicy(task.id, { excludeNext: false }).catch(() => {});
+    }
+    if (params.eventId) {
+      syncBlockInProcess({ kind: "event_suppress", taskId: task.id, eventId: params.eventId });
+      try {
+        const p = await memoryStore.previewForget({
+          mode: "event",
+          taskId: task.id,
+          eventId: params.eventId,
+        });
+        await memoryStore.commitForget({ confirmToken: p.confirmToken });
+      } catch {
+        // fail-open
+      }
+    }
+  }
+
   try {
     const { providerId, recipientKey } = await resolveTaskRecipientKey(
       task,
       params.providerId,
     );
 
-    // 1. 先检查是否为用户的明确「记住 / 更新 / 忘掉」控制指令
-    let explicitCommandNote: string | undefined;
-    try {
-      const cmdRes = await memoryService.handleExplicitCommand({
-        taskId: task.id,
-        eventId: params.eventId,
-        turnId,
-        text: trimmed,
-      });
-      if (cmdRes.handled && cmdRes.message) {
-        explicitCommandNote = `[全局记忆系统回执] ${cmdRes.message}`;
+    // 1. 先检查用户的明确自然语言控制指令（「记住/改用/忘掉/你记得我什么/这不是我的偏好/这段别记/下条消息不要记/这次别参考以前的对话」）
+    let explicitCommandNote: string | undefined = params.inheritedExplicitCommandNote;
+    let skipRecall = Boolean(params.noMemoryThisTurn);
+    let skipLearning =
+      hadExcludeNext ||
+      Boolean(params.skipExplicitCommand) ||
+      Boolean(params.noMemoryThisTurn);
+    if (skipRecall) {
+      const active = getActiveTurnIds().get(task.id);
+      if (active && active.turnId === turnId) {
+        active.noMemoryThisTurn = true;
       }
-    } catch {
-      // 显式指令处理失败不阻断本轮
+    }
+    if (!params.skipExplicitCommand) {
+      try {
+        const cmdRes = await memoryService.handleExplicitCommand({
+          taskId: task.id,
+          eventId: params.eventId,
+          turnId,
+          text: trimmed,
+        });
+        if (cmdRes.handled) {
+          skipLearning = true;
+          if (cmdRes.action === "excluded_next") {
+            excludeNextMap.set(task.id, Date.now());
+            await memoryStore.upsertTaskPolicy(task.id, { excludeNext: true }).catch(() => {});
+          }
+          if (cmdRes.skipRecall) {
+            skipRecall = true;
+            const active = getActiveTurnIds().get(task.id);
+            if (active && active.turnId === turnId) {
+              active.noMemoryThisTurn = true;
+            }
+          }
+          if (cmdRes.message) {
+            explicitCommandNote = `[全局记忆系统回执] ${cmdRes.message}`;
+          }
+        }
+      } catch {
+        // 显式指令处理失败不阻断本轮
+      }
     }
 
-    // 2. 异步准备记忆召回计划（内置超时与策略门禁）
+    // 2. V2 静默自动学习（零回执、零弹窗、零 pending；不阻断主对话）
+    if (!skipLearning) {
+      try {
+        await memoryService.processSilentAutoLearning({
+          taskId: task.id,
+          eventId: params.eventId,
+          turnId,
+          text: trimmed,
+        });
+      } catch {
+        // fail-open
+      }
+    }
+
+    // 3. 若用户指定本轮不用记忆，跳过本轮跨窗口召回与补搜（不改变全局策略）
+    if (skipRecall) {
+      const emptyPlan: MemoryPlan = {
+        taskId: task.id,
+        turnId,
+        recipientKey,
+        status: "off",
+        intent: "unrelated-oneshot",
+        policyEpoch: 0,
+        scopeIds: [],
+        sources: [],
+        expiresAt: Date.now() + 60_000,
+        reason: "no_memory_this_turn",
+      };
+      return {
+        turnId,
+        plan: emptyPlan,
+        renderedBlock: explicitCommandNote,
+        explicitCommandNote,
+        hadExcludeNext,
+        noMemoryThisTurn: true,
+      };
+    }
+
+    // 4. 异步准备记忆召回计划（内置超时与策略门禁）
     const turn: MemoryTurn = {
       taskId: task.id,
       turnId,
@@ -342,6 +482,7 @@ export async function prepareMemoryForTurn(params: {
       plan,
       renderedBlock: parts.length > 0 ? parts.join("\n\n") : undefined,
       explicitCommandNote,
+      hadExcludeNext,
     };
   } catch {
     return null;
@@ -421,12 +562,16 @@ export async function reserveAndCheckMemoryBeforeSend(
         dataRoot: context?.dataRoot,
       });
     } else {
-      await memoryService.verifyExposureIfPending(
+      const exp = await memoryService.verifyExposureIfPending(
         prepared.plan.taskId,
         instanceKey,
         context?.dataRoot,
         { force: true, agentAnchor },
       );
+      // 若用户本轮要求「这次别参考以前的对话」，且该活跃会话此前已暴露过记忆，则要求干净重建以免模型从旧上下文继续引用
+      if (activeEntry?.noMemoryThisTurn && exp) {
+        return { decision: "restart" };
+      }
     }
     const decision = memoryService.checkBeforeSend(
       prepared.plan,
@@ -456,6 +601,14 @@ export async function reserveAndCheckMemoryBeforeSend(
   }
 }
 
+/** 在发送/投递消息给 Agent 前提前登记本轮已交付的 memoryTurnId，消除首个助手事件先落盘导致的竞态漏显 */
+export function preMarkTurnMemoryDelivered(prepared: PreparedTurnMemory | null): void {
+  if (!prepared) return;
+  if (prepared.plan.status === "ready" && prepared.plan.sources.length > 0) {
+    markTurnMemoryDelivered(prepared.plan.taskId, prepared.plan.turnId);
+  }
+}
+
 /** 在 SDK 确认受理/失败后结算本轮记忆交付状态 */
 export function settleTurnMemory(
   prepared: PreparedTurnMemory | null,
@@ -463,9 +616,12 @@ export function settleTurnMemory(
   instanceKey?: string,
 ): void {
   if (!prepared) return;
-  // 仅当本轮未真正送达 Agent（failed）时立即释放活跃 turnId；delivered 时保留供本轮运行中的 search_memory 共享单轮预算
+  // 仅当本轮未真正送达 Agent（failed）时立即释放活跃 turnId；非 delivered 时回滚提前登记的 deliveredMemoryTurnId
   if (outcome === "failed") {
     clearActiveMemoryTurnId(prepared.plan.taskId, prepared.turnId);
+  }
+  if (outcome !== "delivered") {
+    clearDeliveredMemoryTurnId(prepared.plan.taskId, prepared.plan.turnId);
   }
   try {
     memoryService.settle(prepared.turnId, outcome, instanceKey);

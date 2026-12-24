@@ -2880,8 +2880,8 @@ const snapshotWorktreeTaskLike = (meta: TaskMetaV06): WorktreeTaskLike => ({
 export const setTaskGroupAssociation = async (
   id: string,
   assoc: { chatId: string; chatName?: string } | null,
-): Promise<Task | null> =>
-  withTaskLock(id, async () => {
+): Promise<Task | null> => {
+  const task = await withTaskLock(id, async () => {
     const meta = await readMetaV06(id);
     if (!meta) return null;
     if (assoc) {
@@ -2896,6 +2896,31 @@ export const setTaskGroupAssociation = async (
     await writeMeta(meta);
     return hydrateTask(meta);
   });
+  // 绑定飞书群时立即失效记忆证据、排除任务策略并标脏会话暴露状态；取消群关联保持保守、不自动解除排除
+  if (task && assoc) {
+    try {
+      const m = await import("./memory/store");
+      if (m.hasMemoryDbSync()) {
+        await Promise.all([
+          m.memoryStore.upsertTaskPolicy(id, {
+            isExcluded: true,
+            historyIncluded: false,
+            excludeReason: "feishu_group_bound",
+            bumpSourceEpoch: true,
+          }),
+          m.memoryStore.invalidateTaskEvidence({
+            taskId: id,
+            reason: "feishu_group_bound",
+            removeSavedSources: true,
+          }),
+        ]);
+      }
+    } catch {
+      // best-effort：记忆失效异常不阻断群绑定主流程
+    }
+  }
+  return task;
+};
 
 /**
  * 写本任务「群答疑回复是否流式」的任务级覆盖（需求群弹窗里的开关）。

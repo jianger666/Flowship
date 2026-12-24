@@ -9,6 +9,11 @@
  * - 发送前全部候选按字节偏移回查原文与 HMAC 校验
  */
 
+import fs from "node:fs/promises";
+import path from "node:path";
+import { EVENTS_FILE, taskDir } from "../task-fs-core";
+import { getTaskVisibility, listTasks } from "../task-fs";
+import type { TaskEvent } from "@/lib/types";
 import {
   EXPLICIT_RECALL_BUDGET,
   MAX_TWO_HOP_CANDIDATES,
@@ -19,6 +24,7 @@ import {
   type MemoryPolicy,
   type SavedMemoryItem,
 } from "./contracts";
+import { evaluateTaskMemoryEligibility, resolveScopeLocator } from "./policy";
 import {
   buildContinuationView,
   evaluateTermCoverage,
@@ -26,16 +32,22 @@ import {
   selectAndOrderEvidence,
 } from "./rank";
 import { verifyEvidenceRow, type VerifiedEvidence } from "./references";
-import { sanitizeQueryText } from "./sanitize";
+import { sanitizeMemoryText, sanitizeQueryText } from "./sanitize";
 import {
   clearEmbedderRuntimeFailure,
   recordEmbedderRuntimeFailure,
   resolveEmbedderFromPolicy,
 } from "./semantic/embedder";
+import {
+  isForeignOrMixedEvent,
+  isMemoryExcludedEvent,
+  isScheduledSystemEvent,
+} from "./observe";
 import { memoryStore, type EvidenceRow } from "./store";
 import {
   buildSafeFtsMatchQuery,
   classifyMemoryIntent,
+  detectExplicitMemoryCommand,
   extractSecondHopEntities,
   parseTemporalFilter,
   tokenizeText,
@@ -120,7 +132,13 @@ export async function retrieveMemoryForTurn(params: RetrieveParams): Promise<Ret
       { dataRoot: params.dataRoot, signal: params.signal, timeoutMs: params.timeoutMs },
     );
 
-    const selectedSaved = rankSavedItems(savedItems, effectiveQuery, params.primaryScopeId, budget.maxSaved);
+    const selectedSaved = rankSavedItems(
+      savedItems,
+      effectiveQuery,
+      params.primaryScopeId,
+      budget.maxSaved,
+      intent,
+    );
     for (const item of selectedSaved) {
       const dedupKey = `saved:${item.id}:v${item.revision}`;
       if (params.sessionDeliveredKeys?.has(dedupKey)) {
@@ -443,6 +461,30 @@ export async function retrieveMemoryForTurn(params: RetrieveParams): Promise<Ret
     });
   }
 
+  // V2 即时可用兜底：当后台尚未完成增量索引或回填时，扫描同范围最近未索引对话的 events.jsonl 尾部
+  if (!params.signal?.aborted && qualifying.length < budget.maxHistory && historyScopeIds.length > 0) {
+    const alreadyKeys = new Set(qualifying.map((q) => `${q.row.taskId}:${q.row.eventId}`));
+    const liveFallback = await scanRecentUnindexedFallback({
+      currentTaskId: params.taskId,
+      historyScopeIds,
+      policy: params.policy,
+      effectiveTerms: tokenized.effectiveTerms,
+      identifiers: tokenized.identifiers,
+      df: dfInfo.df,
+      totalDocs: dfInfo.totalDocs,
+      isExplicit,
+      intent,
+      allowAssistant,
+      afterTs,
+      beforeTs,
+      alreadyKeys,
+      alreadyInWindowEventIds: params.alreadyInWindowEventIds,
+      dataRoot: params.dataRoot,
+      signal: params.signal,
+    });
+    qualifying.push(...liveFallback);
+  }
+
   const chosen = selectAndOrderEvidence(qualifying, budget.maxHistory, 2);
 
   for (const item of chosen) {
@@ -486,6 +528,7 @@ function rankSavedItems(
   query: string,
   primaryScopeId: string,
   maxCount: number,
+  intent: MemoryIntent,
 ): SavedMemoryItem[] {
   if (items.length === 0) return [];
   const qLower = query.toLowerCase();
@@ -511,27 +554,309 @@ function rankSavedItems(
   }
 
   const deduped = [...bySlot.values(), ...slotless];
-  const scored = deduped.map((item) => {
+  const scored: Array<{ item: SavedMemoryItem; score: number }> = [];
+  for (const item of deduped) {
+    const itemTerms = tokenizeText(item.body, { forQuery: false }).effectiveTerms;
+    let overlap = 0;
+    for (const t of itemTerms) {
+      if (qTerms.has(t) || qLower.includes(t)) overlap++;
+    }
+    const isAlwaysApplicable =
+      item.origin === "manual" ||
+      item.origin === "explicit" ||
+      item.kind === "preference" ||
+      item.slot === "user.name" ||
+      item.slot === "user.background" ||
+      item.slot === "build.package_manager" ||
+      Boolean(item.slot?.startsWith("reply.")) ||
+      Boolean(item.slot?.startsWith("code."));
+
+    // 自动学习到的项目事实/决策/代号/工具约定仅在查询相关（有词项重合）或接续意图时注入，避免污染无关问题
+    if (!isAlwaysApplicable && overlap === 0 && intent !== "continuation") {
+      continue;
+    }
+
     let score = 1;
     // 同项目优先于个人通用
     if (item.scopeId === primaryScopeId && item.scopeKind === "project") score += 2.5;
-    // 通用回复格式/语言/风格偏好在所有正常对话中默认适用（不要求查询包含偏好关键词）
+    // 通用回复格式/语言/风格偏好在所有正常对话中默认适用
     if (
       item.kind === "preference" &&
       (!item.slot || item.slot.startsWith("reply.") || item.slot.startsWith("code."))
     ) {
       score += 2.0;
     }
-    // 关键词重合加分
-    const itemTerms = tokenizeText(item.body, { forQuery: false }).effectiveTerms;
-    let overlap = 0;
-    for (const t of itemTerms) {
-      if (qTerms.has(t) || qLower.includes(t)) overlap++;
-    }
     score += Math.min(overlap, 4) * 0.8;
-    return { item, score };
-  });
+    scored.push({ item, score });
+  }
 
   scored.sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt);
   return scored.slice(0, maxCount).map((s) => s.item);
+}
+
+/**
+ * 即时可用兜底：扫描同范围内最近活跃但尚未落索引的对话 events.jsonl 尾部，
+ * 保证用户在窗口 A 刚聊完立刻切到窗口 B 时，无需等待后台回填完成也能命中刚讨论的内容。
+ * 严格复用与主索引一致的权限、排除区间、遗忘抑制、清空边界和脱敏门禁。
+ */
+async function scanRecentUnindexedFallback(params: {
+  currentTaskId: string;
+  historyScopeIds: string[];
+  policy: MemoryPolicy;
+  effectiveTerms: string[];
+  identifiers: string[];
+  df: Record<string, number>;
+  totalDocs: number;
+  isExplicit: boolean;
+  intent: MemoryIntent;
+  allowAssistant: boolean;
+  afterTs?: number;
+  beforeTs?: number;
+  alreadyKeys: Set<string>;
+  alreadyInWindowEventIds?: Set<string>;
+  dataRoot?: string;
+  signal?: AbortSignal;
+}): Promise<Array<{ row: EvidenceRow; text: string; score: number; verified: VerifiedEvidence }>> {
+  const results: Array<{ row: EvidenceRow; text: string; score: number; verified: VerifiedEvidence }> = [];
+  if (params.effectiveTerms.length === 0 && params.identifiers.length === 0 && params.intent !== "continuation") {
+    return results;
+  }
+
+  let tasks;
+  let allScopes;
+  let scanStates: Array<Record<string, unknown>> = [];
+  try {
+    [tasks, allScopes, scanStates] = await Promise.all([
+      listTasks(),
+      memoryStore.listScopes({ dataRoot: params.dataRoot }),
+      memoryStore.listScanStates({ dataRoot: params.dataRoot }).catch(() => [] as Array<Record<string, unknown>>),
+    ]);
+  } catch {
+    return results;
+  }
+
+  const scanStateByTaskId = new Map<string, Record<string, unknown>>();
+  for (const s of scanStates) {
+    const tid = String(s.task_id ?? s.taskId ?? "");
+    if (tid) scanStateByTaskId.set(tid, s);
+  }
+
+  const scopeLocatorById = new Map<string, { kind: string; locator: string }>();
+  for (const s of allScopes) {
+    if (params.historyScopeIds.includes(s.id)) {
+      scopeLocatorById.set(s.id, { kind: s.kind, locator: s.locator });
+    }
+  }
+  if (scopeLocatorById.size === 0) return results;
+
+  const recentTasks = tasks
+    .filter((t) => t.id !== params.currentTaskId && getTaskVisibility(t.id) === "readable")
+    .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
+    .slice(0, 10);
+
+  let fakeRid = -1;
+  for (const task of recentTasks) {
+    if (params.signal?.aborted) break;
+    const scopeInfo = resolveScopeLocator(task.repoPaths);
+    if (!scopeInfo.ok) continue;
+    let matchedScopeId: string | null = null;
+    for (const [sid, loc] of scopeLocatorById) {
+      if (loc.kind === scopeInfo.kind && loc.locator === scopeInfo.locator) {
+        matchedScopeId = sid;
+        break;
+      }
+    }
+    if (!matchedScopeId) continue;
+
+    const taskPolicy = await memoryStore
+      .getTaskPolicy(task.id, { dataRoot: params.dataRoot })
+      .catch(() => null);
+    const elig = evaluateTaskMemoryEligibility(task, taskPolicy);
+    if (elig.isExcluded || !elig.canWriteHistory) continue;
+
+    const supTask = await memoryStore
+      .isSuppressed("task", task.id, { dataRoot: params.dataRoot })
+      .catch(() => ({ suppressed: false }));
+    if (supTask.suppressed) continue;
+
+    const filePath = path.join(taskDir(task.id), EVENTS_FILE);
+    let rawTail = "";
+    const ss = scanStateByTaskId.get(task.id);
+    let startOffset = 0;
+    try {
+      const st = await fs.stat(filePath);
+      if (st.size === 0) continue;
+      const indexedOffset = Number(ss?.byte_offset ?? ss?.byteOffset ?? 0);
+      const pubGen = Number(ss?.published_generation ?? ss?.publishedGeneration ?? 0);
+      const scanStatus = String(ss?.status ?? "");
+      // 已完整索引至 EOF 且无新增字节的任务直接跳过，避免热路径每轮重复读盘
+      if (
+        pubGen > 0 &&
+        indexedOffset >= st.size &&
+        (scanStatus === "done" || scanStatus === "ok" || scanStatus === "idle")
+      ) {
+        continue;
+      }
+      if (st.size > 64 * 1024) {
+        if (
+          pubGen > 0 &&
+          indexedOffset > 0 &&
+          st.size > indexedOffset &&
+          st.size - indexedOffset <= 64 * 1024
+        ) {
+          // 前部已由后台索引器校验入库，仅扫描新增的 <=64 KiB 尾部
+          startOffset = indexedOffset;
+        } else {
+          // 超过 64 KiB 且未完成前缀校验的大文件交给后台索引器处理，防止漏判前部的飞书/混合来源事件
+          continue;
+        }
+      } else if (pubGen > 0 && indexedOffset > 0 && indexedOffset < st.size) {
+        startOffset = indexedOffset;
+      }
+      const readLen = st.size - startOffset;
+      if (readLen <= 0) continue;
+      const handle = await fs.open(filePath, "r");
+      try {
+        const buf = Buffer.allocUnsafe(readLen);
+        const { bytesRead } = await handle.read(buf, 0, readLen, startOffset);
+        rawTail = buf.subarray(0, bytesRead).toString("utf-8");
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    } catch {
+      continue;
+    }
+
+    const lines = rawTail.split("\n");
+    const excludedRanges = taskPolicy?.excludedRanges ?? [];
+    const firstPrivateBoundary = taskPolicy?.firstPrivateDeliveryTs ?? null;
+
+    // 先按时间正序过滤：与 observe.ts 保持完全一致的混合来源整任务拒绝与定时消息配对暂停逻辑
+    const eligibleEvents: Array<{ ev: TaskEvent; role: "user" | "assistant"; ts: number; text: string }> = [];
+    let foundMixed = false;
+    let pauseAssistantPairing =
+      startOffset > 0 &&
+      Boolean(ss?.pause_assistant_pairing ?? ss?.pauseAssistantPairing);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]?.trim();
+      if (!line) continue;
+      let ev: TaskEvent;
+      try {
+        ev = JSON.parse(line) as TaskEvent;
+      } catch {
+        pauseAssistantPairing = true;
+        continue;
+      }
+      if (!ev || typeof ev.id !== "string" || typeof ev.kind !== "string") continue;
+      if (isForeignOrMixedEvent(ev)) {
+        foundMixed = true;
+        break;
+      }
+      if (ev.kind !== "user_reply" && ev.kind !== "assistant_message") continue;
+      if (ev.kind === "user_reply" && isScheduledSystemEvent(ev)) {
+        pauseAssistantPairing = true;
+        continue;
+      }
+      const ts = typeof ev.ts === "number" && ev.ts > 0 ? ev.ts : (task.createdAt || 0);
+      if (
+        isMemoryExcludedEvent(ev) ||
+        params.policy.excludedTimeRanges.some((r) => ts >= r.from && (r.to === null || ts <= r.to)) ||
+        excludedRanges.some((r) => ts >= r.from && (r.to === null || ts <= r.to))
+      ) {
+        if (ev.kind === "user_reply") pauseAssistantPairing = true;
+        continue;
+      }
+      if (
+        !params.policy.includeLegacyBeforeEnable &&
+        params.policy.enabledSince !== null &&
+        (ts === 0 || ts < params.policy.enabledSince)
+      ) {
+        if (ev.kind === "user_reply") pauseAssistantPairing = true;
+        continue;
+      }
+      const role: "user" | "assistant" = ev.kind === "user_reply" ? "user" : "assistant";
+      if (role === "user") {
+        pauseAssistantPairing = false;
+      } else {
+        if (pauseAssistantPairing) continue;
+        if (firstPrivateBoundary !== null && ts >= firstPrivateBoundary) continue;
+      }
+      if (params.policy.clearBoundaryTs !== null && (ts === 0 || ts <= params.policy.clearBoundaryTs)) {
+        continue;
+      }
+      if (params.afterTs !== undefined && ts < params.afterTs) continue;
+      if (params.beforeTs !== undefined && ts > params.beforeTs) continue;
+      if (role === "assistant" && !params.allowAssistant && !params.isExplicit) continue;
+      if (params.alreadyKeys.has(`${task.id}:${ev.id}`)) continue;
+      if (params.alreadyInWindowEventIds?.has(ev.id)) continue;
+
+      const rawText = typeof ev.text === "string" ? ev.text : "";
+      if (role === "user" && detectExplicitMemoryCommand(rawText)) continue;
+      const sanitized = sanitizeMemoryText(rawText, { stripForeign: true });
+      if (!sanitized.ok || !sanitized.text) continue;
+      eligibleEvents.push({ ev, role, ts, text: sanitized.text });
+    }
+    if (foundMixed) continue;
+
+    for (let i = eligibleEvents.length - 1; i >= 0; i--) {
+      const { ev, role, ts, text: cleanText } = eligibleEvents[i]!;
+      const sanitized = { ok: true, text: cleanText };
+
+      const cov = evaluateTermCoverage(
+        sanitized.text,
+        params.effectiveTerms,
+        params.identifiers,
+        params.df,
+        params.totalDocs,
+      );
+      let passes = false;
+      if (cov.matchedIdentifier) {
+        passes = true;
+      } else if (params.isExplicit) {
+        passes = cov.distinctAnchorCount >= 1 || params.intent === "continuation";
+      } else {
+        passes = cov.distinctAnchorCount >= 2 && cov.weightedCoverage >= 0.6;
+      }
+      if (!passes) continue;
+
+      const supEvent = await memoryStore
+        .isSuppressed("event", `${task.id}:${ev.id}`, { dataRoot: params.dataRoot })
+        .catch(() => ({ suppressed: false }));
+      if (supEvent.suppressed) continue;
+
+      const row: EvidenceRow = {
+        rid: fakeRid--,
+        taskId: task.id,
+        scopeId: matchedScopeId,
+        generation: 0,
+        eventId: ev.id,
+        part: 0,
+        role,
+        ts,
+        byteStart: 0,
+        byteEnd: 0,
+        sourceDigest: `live_${ev.id}`,
+        terms: "",
+        isLegacy: false,
+      };
+      const baseScore =
+        (cov.matchedIdentifier ? 0.09 : 0.02) +
+        cov.weightedCoverage * 0.04 +
+        (cov.hasDecisionCue && role === "user" ? 0.03 : 0);
+      results.push({
+        row,
+        text: sanitized.text,
+        score: role === "assistant" ? baseScore * 0.7 : baseScore,
+        verified: {
+          row,
+          text: sanitized.text,
+          taskTitle: task.title || "未命名对话",
+          neighborTexts: [],
+        },
+      });
+      params.alreadyKeys.add(`${task.id}:${ev.id}`);
+      if (results.length >= 6) return results;
+    }
+  }
+  return results;
 }

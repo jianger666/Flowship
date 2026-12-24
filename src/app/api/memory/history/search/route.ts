@@ -41,6 +41,9 @@ export async function POST(req: Request) {
     }
 
     const policy = await memoryStore.getPolicy();
+    if (!policy.enabled || !policy.useHistory) {
+      return memoryJson({ ok: true, results: [], total: 0 });
+    }
     const scopes = await memoryStore.listScopes();
     const scopeIds = scopeId ? [scopeId] : scopes.map((s) => s.id);
     if (scopeIds.length === 0) {

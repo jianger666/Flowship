@@ -8,7 +8,7 @@
 
 import { listTasks } from "../task-fs";
 import { indexTaskIncremental } from "./observe";
-import { hasMemoryDbSync, memoryStore } from "./store";
+import { isMemoryPotentiallyEnabledSync, memoryStore } from "./store";
 
 export interface BackfillRuntimeState {
   state: "idle" | "running" | "paused" | "error";
@@ -161,8 +161,8 @@ export async function triggerIndexRebuild(explicitDataRoot?: string): Promise<vo
 
 async function runBackfillLoop(explicitDataRoot?: string): Promise<void> {
   const s = getBackfillState();
-  // 默认关闭且尚未建库时零开销早退，绝不在启动预热阶段无谓拉起 Worker 或创建 memory.sqlite
-  if (!hasMemoryDbSync(explicitDataRoot)) {
+  // 若当前数据目录已明确停用或处于导入/丢库重置态，零开销早退；新安装 V2 自动模式则正常建库并启动后台整理
+  if (!isMemoryPotentiallyEnabledSync(explicitDataRoot)) {
     s.state = "idle";
     return;
   }

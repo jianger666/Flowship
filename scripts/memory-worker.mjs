@@ -351,7 +351,8 @@ function runMigrations(database) {
           excluded_ranges_json TEXT NOT NULL DEFAULT '[]',
           source_epoch INTEGER NOT NULL DEFAULT 1,
           first_private_delivery_ts INTEGER,
-          scope_confirmed INTEGER NOT NULL DEFAULT 1
+          scope_confirmed INTEGER NOT NULL DEFAULT 1,
+          exclude_next INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS scan_state (
@@ -453,13 +454,18 @@ function runMigrations(database) {
     }
   }
 
-  // 兼容已存在的 v1 数据库：平滑补齐增量列
+  // 兼容已存在的 v1 数据库：平滑补齐增量列与 V2 弱信号表
   const alterStmts = [
     "ALTER TABLE scan_state ADD COLUMN pause_assistant_pairing INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE profile_policy ADD COLUMN semantic_provider TEXT NOT NULL DEFAULT 'local-ngram';",
     "ALTER TABLE profile_policy ADD COLUMN semantic_base_url TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE profile_policy ADD COLUMN semantic_api_key TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE task_policy ADD COLUMN excluded_ranges_json TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE profile_policy ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 1;",
+    "ALTER TABLE profile_policy ADD COLUMN config_mode TEXT NOT NULL DEFAULT 'custom';",
+    "ALTER TABLE profile_policy ADD COLUMN user_overrides_json TEXT NOT NULL DEFAULT '{}';",
+    "ALTER TABLE profile_policy ADD COLUMN migration_notice TEXT;",
+    "ALTER TABLE task_policy ADD COLUMN exclude_next INTEGER NOT NULL DEFAULT 0;",
   ];
   for (const stmt of alterStmts) {
     try {
@@ -468,24 +474,154 @@ function runMigrations(database) {
       // 列已存在时忽略
     }
   }
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS weak_signal (
+      id TEXT PRIMARY KEY NOT NULL,
+      scope_id TEXT NOT NULL REFERENCES scope(id) ON DELETE CASCADE,
+      slot TEXT NOT NULL,
+      value_key TEXT NOT NULL,
+      body TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('preference','fact','decision','convention')),
+      task_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      source_digest TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      UNIQUE(scope_id, slot, value_key, task_id)
+    );
+    CREATE INDEX IF NOT EXISTS weak_signal_lookup ON weak_signal(scope_id, slot, expires_at);
+  `);
 }
 
-function ensureProfilePolicy(database) {
-  const row = database.prepare("SELECT * FROM profile_policy LIMIT 1").get();
-  if (row) {
-    profileId = row.profile_id;
-    return row;
+function defaultV2BuiltinRecipients(now) {
+  return [
+    { recipientKey: "cursor@default", providerId: "cursor", label: "Cursor", allowedAt: now },
+    { recipientKey: "antigravity@default", providerId: "antigravity", label: "Antigravity", allowedAt: now },
+    { recipientKey: "pi@default", providerId: "pi", label: "pi", allowedAt: now },
+  ];
+}
+
+function ensureProfilePolicy(database, dataRoot, bootMeta = {}) {
+  const now = Date.now();
+  const existing = database.prepare("SELECT * FROM profile_policy LIMIT 1").get();
+  if (existing) {
+    profileId = existing.profile_id;
+    // 幂等 V1 -> V2 升级迁移
+    if (Number(existing.policy_version ?? 1) < 2) {
+      database.exec("BEGIN IMMEDIATE;");
+      try {
+        const row = database.prepare("SELECT * FROM profile_policy WHERE profile_id = ?").get(profileId);
+        if (Number(row.policy_version ?? 1) < 2) {
+          let excludedRanges = [];
+          try {
+            const parsed = JSON.parse(row.excluded_ranges_json || "[]");
+            if (Array.isArray(parsed)) excludedRanges = parsed;
+          } catch {
+            excludedRanges = [];
+          }
+          // 闭合旧版未结束的暂停区间，避免旧版暂停状态阻塞升级后的新对话
+          const closedExcludedRanges = excludedRanges.map((r) =>
+            r && typeof r.from === "number" && r.to === null ? { from: r.from, to: now } : r,
+          );
+
+          // V1 -> V2 统一重置为 V2 自动默认配置（一视同仁，不受 v1.12.0 旧开关/授权/远程配置影响），
+          // 同时保留既有 active 记忆、task_policy、suppression 与 clear_boundary_ts 隐私底线。
+          database
+            .prepare(
+              `UPDATE profile_policy SET
+                enabled = 1,
+                use_saved = 1,
+                use_history = 1,
+                include_legacy = 1,
+                auto_extract = 1,
+                semantic_enabled = 1,
+                semantic_provider = 'local-ngram',
+                semantic_model_id = 'local-ngram-v1',
+                semantic_base_url = '',
+                semantic_api_key = '',
+                remote_budget_usd = 0,
+                allowed_recipients_json = ?,
+                excluded_ranges_json = ?,
+                enabled_since = ?,
+                policy_epoch = policy_epoch + 1,
+                policy_version = 2,
+                config_mode = 'auto',
+                user_overrides_json = '{}',
+                migration_notice = NULL
+               WHERE profile_id = ?`,
+            )
+            .run(
+              JSON.stringify(defaultV2BuiltinRecipients(now)),
+              JSON.stringify(closedExcludedRanges),
+              now,
+              profileId,
+            );
+
+          // 若旧版关闭过历史/旧对话回填或使用过其他向量模型，重置扫描游标以便按 V2 统一回填
+          if (
+            !row.enabled ||
+            !row.use_history ||
+            !row.include_legacy ||
+            (row.semantic_provider && row.semantic_provider !== "local-ngram") ||
+            (row.semantic_model_id && row.semantic_model_id !== "local-ngram-v1")
+          ) {
+            database.exec(
+              "UPDATE scan_state SET file_identity = '', byte_offset = 0, pending_generation = 0, status = 'idle';",
+            );
+          }
+
+          // V2 不再保留待确认队列：迁移时清理旧版遗留 pending 候选
+          database.prepare("DELETE FROM saved WHERE state = 'pending'").run();
+        }
+        database.exec("COMMIT;");
+      } catch (err) {
+        try { database.exec("ROLLBACK;"); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+    return database.prepare("SELECT * FROM profile_policy WHERE profile_id = ?").get(profileId);
   }
+
+  // 全新初始化（区分：真正新安装 vs 导入数据重置 vs 丢库重置）
   profileId = `prof_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-  database
-    .prepare(
-      `INSERT INTO profile_policy (
-        profile_id, enabled, use_saved, use_history, include_legacy, auto_extract,
-        semantic_enabled, semantic_model_id, allowed_recipients_json, excluded_ranges_json,
-        policy_epoch, privacy_version, daily_extract_limit, daily_extract_used, daily_extract_reset_at, remote_budget_usd
-      ) VALUES (?, 0, 1, 1, 1, 0, 1, 'local-ngram-v1', '[]', '[]', 1, 1, 20, 0, ?, 0)`,
-    )
-    .run(profileId, Date.now());
+  const memDir = path.join(dataRoot, "memory");
+  const importResetMarker = path.join(memDir, ".import-reset.json");
+  const dataManifest = path.join(dataRoot, "flowship-data.json");
+  const isImported = fs.existsSync(importResetMarker) || (!bootMeta.dbExisted && fs.existsSync(dataManifest));
+  const isLostDb = !bootMeta.dbExisted && Boolean(bootMeta.keyExisted) && !isImported;
+
+  if (isImported || isLostDb) {
+    const overrides = isImported
+      ? { importedReset: true, legacyRestricted: true }
+      : { legacyRestricted: true };
+    const notice = isImported
+      ? "导入数据后已暂停记忆并清空旧授权，确认后可在管理中开启自动设置。"
+      : "检测到记忆库缺失或已重置，已暂停自动发送，可在管理中恢复自动设置。";
+    const pausedExcludedRanges = JSON.stringify([{ from: now, to: null }]);
+    database
+      .prepare(
+        `INSERT INTO profile_policy (
+          profile_id, enabled, use_saved, use_history, include_legacy, auto_extract,
+          semantic_enabled, semantic_model_id, allowed_recipients_json, excluded_ranges_json,
+          policy_epoch, privacy_version, daily_extract_limit, daily_extract_used, daily_extract_reset_at, remote_budget_usd,
+          policy_version, config_mode, user_overrides_json, migration_notice
+        ) VALUES (?, 0, 1, 1, 1, 0, 1, 'local-ngram-v1', '[]', ?, 1, 1, 20, 0, ?, 0, 2, 'custom', ?, ?)`,
+      )
+      .run(profileId, pausedExcludedRanges, now, JSON.stringify(overrides), notice);
+    try { fs.rmSync(importResetMarker, { force: true }); } catch { /* ignore */ }
+  } else {
+    // 真正的新安装：V2 自动模式默认开启
+    database
+      .prepare(
+        `INSERT INTO profile_policy (
+          profile_id, enabled, use_saved, use_history, include_legacy, auto_extract,
+          semantic_enabled, semantic_model_id, allowed_recipients_json, excluded_ranges_json,
+          enabled_since, policy_epoch, privacy_version, daily_extract_limit, daily_extract_used, daily_extract_reset_at, remote_budget_usd,
+          policy_version, config_mode, user_overrides_json, migration_notice
+        ) VALUES (?, 1, 1, 1, 1, 1, 1, 'local-ngram-v1', ?, '[]', ?, 1, 1, 20, 0, ?, 0, 2, 'auto', '{}', NULL)`,
+      )
+      .run(profileId, JSON.stringify(defaultV2BuiltinRecipients(now)), now, now);
+  }
 
   // Ensure default personal scope exists
   const personalScopeId = `scope_personal_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -510,6 +646,7 @@ function inferSemanticProvider(provider, modelId) {
 function rowToPolicy(row) {
   let allowedRecipients = [];
   let excludedTimeRanges = [];
+  let userOverrides = {};
   try {
     allowedRecipients = JSON.parse(row.allowed_recipients_json || "[]");
   } catch {
@@ -520,9 +657,18 @@ function rowToPolicy(row) {
   } catch {
     excludedTimeRanges = [];
   }
+  try {
+    userOverrides = JSON.parse(row.user_overrides_json || "{}") || {};
+  } catch {
+    userOverrides = {};
+  }
   const semanticModelId = row.semantic_model_id || "local-ngram-v1";
   return {
     profileId: row.profile_id,
+    policyVersion: Number(row.policy_version ?? 1),
+    configMode: row.config_mode === "auto" ? "auto" : "custom",
+    userOverrides,
+    migrationNotice: typeof row.migration_notice === "string" && row.migration_notice ? row.migration_notice : null,
     enabled: Boolean(row.enabled),
     useSaved: Boolean(row.use_saved),
     useHistory: Boolean(row.use_history),
@@ -571,6 +717,7 @@ function rowToTaskPolicy(row) {
     sourceEpoch: Number(row.source_epoch),
     firstPrivateDeliveryTs: row.first_private_delivery_ts ?? null,
     scopeConfirmed: Boolean(row.scope_confirmed),
+    excludeNext: Boolean(row.exclude_next),
   };
 }
 
@@ -643,8 +790,10 @@ async function initialize(dataRoot) {
   }
 
   try {
-    hmacKey = loadOrCreateHmacKey(memDir);
+    const keyExisted = fs.existsSync(path.join(memDir, "memory.key"));
     dbPath = path.join(memDir, "memory.sqlite");
+    const dbExisted = fs.existsSync(dbPath);
+    hmacKey = loadOrCreateHmacKey(memDir);
     db = new probe.DatabaseSync(dbPath);
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec("PRAGMA secure_delete = ON;");
@@ -665,12 +814,14 @@ async function initialize(dataRoot) {
     }
 
     runMigrations(db);
-    ensureProfilePolicy(db);
+    ensureProfilePolicy(db, dataRoot, { dbExisted, keyExisted });
     secureDbFiles();
 
-    // Clean up expired pending candidates (> 30 days)
-    const expireCutoff = Date.now() - CANDIDATE_EXPIRE_MS;
+    // Clean up expired pending candidates & weak signals (> 30 days)
+    const nowTs = Date.now();
+    const expireCutoff = nowTs - CANDIDATE_EXPIRE_MS;
     db.prepare("DELETE FROM saved WHERE state = 'pending' AND updated_at < ?").run(expireCutoff);
+    db.prepare("DELETE FROM weak_signal WHERE expires_at < ?").run(nowTs);
     // Clean up expired forget tokens
     db.prepare("DELETE FROM forget_token WHERE expires_at < ?").run(Date.now());
     // Prune old idempotency operation records (> 7 days)
@@ -797,16 +948,32 @@ const handlers = {
         throw err;
       }
 
-      const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled;
-      const nextUseSaved = patch.useSaved !== undefined ? Boolean(patch.useSaved) : current.useSaved;
-      const nextUseHistory =
-        patch.useHistory !== undefined ? Boolean(patch.useHistory) : current.useHistory;
-      const nextIncludeLegacy =
-        patch.includeLegacyBeforeEnable !== undefined
+      const isResetToAuto = patch.resetToAuto === true;
+      const nextEnabled = isResetToAuto
+        ? true
+        : patch.enabled !== undefined
+          ? Boolean(patch.enabled)
+          : current.enabled;
+      const nextUseSaved = isResetToAuto
+        ? true
+        : patch.useSaved !== undefined
+          ? Boolean(patch.useSaved)
+          : current.useSaved;
+      const nextUseHistory = isResetToAuto
+        ? true
+        : patch.useHistory !== undefined
+          ? Boolean(patch.useHistory)
+          : current.useHistory;
+      const nextIncludeLegacy = isResetToAuto
+        ? true
+        : patch.includeLegacyBeforeEnable !== undefined
           ? Boolean(patch.includeLegacyBeforeEnable)
           : current.includeLegacyBeforeEnable;
-      const nextAutoExtract =
-        patch.autoExtract !== undefined ? Boolean(patch.autoExtract) : current.autoExtract;
+      const nextAutoExtract = isResetToAuto
+        ? true
+        : patch.autoExtract !== undefined
+          ? Boolean(patch.autoExtract)
+          : current.autoExtract;
       const nextSemantic =
         patch.semanticEnabled !== undefined
           ? Boolean(patch.semanticEnabled)
@@ -835,8 +1002,53 @@ const handlers = {
           : endpointOrProviderChanged
             ? ""
             : current.semanticApiKey;
-      const nextAllowedRecipients =
-        patch.allowedRecipients !== undefined ? patch.allowedRecipients : current.allowedRecipients;
+
+      let nextAllowedRecipients = current.allowedRecipients;
+      if (isResetToAuto) {
+        const existingMap = new Map(current.allowedRecipients.map((r) => [r.recipientKey, r]));
+        for (const b of defaultV2BuiltinRecipients(now)) {
+          if (!existingMap.has(b.recipientKey)) existingMap.set(b.recipientKey, b);
+        }
+        nextAllowedRecipients = [...existingMap.values()];
+      } else if (patch.allowedRecipients !== undefined) {
+        nextAllowedRecipients = patch.allowedRecipients;
+      }
+
+      let nextConfigMode = current.configMode;
+      const nextUserOverrides = { ...(current.userOverrides || {}) };
+      let nextMigrationNotice = current.migrationNotice;
+
+      if (isResetToAuto) {
+        nextConfigMode = "auto";
+        delete nextUserOverrides.explicitDisabled;
+        delete nextUserOverrides.explicitUseHistoryOff;
+        delete nextUserOverrides.explicitIncludeLegacyOff;
+        delete nextUserOverrides.explicitAutoExtractOff;
+        delete nextUserOverrides.revokedRecipients;
+        delete nextUserOverrides.importedReset;
+        delete nextUserOverrides.legacyRestricted;
+        nextMigrationNotice = null;
+      } else {
+        if (patch.enabled === false) {
+          nextUserOverrides.explicitDisabled = true;
+        } else if (patch.enabled === true) {
+          delete nextUserOverrides.explicitDisabled;
+        }
+        if (patch.allowedRecipients !== undefined) {
+          nextConfigMode = "custom";
+          const nextKeySet = new Set(nextAllowedRecipients.map((r) => r.recipientKey));
+          const revoked = ["cursor@default", "antigravity@default", "pi@default"].filter((k) => !nextKeySet.has(k));
+          if (revoked.length > 0) {
+            nextUserOverrides.revokedRecipients = revoked;
+          } else {
+            delete nextUserOverrides.revokedRecipients;
+          }
+        }
+        if (patch.useHistory === false) { nextConfigMode = "custom"; nextUserOverrides.explicitUseHistoryOff = true; }
+        if (patch.includeLegacyBeforeEnable === false) { nextConfigMode = "custom"; nextUserOverrides.explicitIncludeLegacyOff = true; }
+        if (patch.autoExtract === false) { nextConfigMode = "custom"; nextUserOverrides.explicitAutoExtractOff = true; }
+      }
+
       let nextExcludedRanges =
         patch.excludedTimeRanges !== undefined
           ? [...patch.excludedTimeRanges]
@@ -882,7 +1094,8 @@ const handlers = {
             semantic_enabled = ?, semantic_provider = ?, semantic_model_id = ?, semantic_base_url = ?, semantic_api_key = ?,
             allowed_recipients_json = ?,
             excluded_ranges_json = ?, enabled_since = ?, clear_boundary_ts = ?,
-            policy_epoch = ?, daily_extract_limit = ?, remote_budget_usd = ?
+            policy_epoch = ?, daily_extract_limit = ?, remote_budget_usd = ?,
+            policy_version = 2, config_mode = ?, user_overrides_json = ?, migration_notice = ?
            WHERE profile_id = ?`,
         )
         .run(
@@ -903,6 +1116,9 @@ const handlers = {
           nextEpoch,
           nextDailyLimit,
           nextRemoteBudget,
+          nextConfigMode,
+          JSON.stringify(nextUserOverrides),
+          nextMigrationNotice,
           profileId,
         );
 
@@ -1063,6 +1279,12 @@ const handlers = {
             : existing
               ? Boolean(existing.scope_confirmed)
               : true,
+        excludeNext:
+          patch.excludeNext !== undefined
+            ? Boolean(patch.excludeNext)
+            : existing
+              ? Boolean(existing.exclude_next)
+              : false,
       };
       const nextDisabled = next.isExcluded || next.isTemporary;
       let nextRanges = Array.isArray(patch.excludedRanges) ? [...patch.excludedRanges] : [...prevRanges];
@@ -1080,8 +1302,8 @@ const handlers = {
         .prepare(
           `INSERT INTO task_policy (
             task_id, scope_id, history_included, is_private, is_temporary, is_excluded,
-            exclude_reason, excluded_ranges_json, source_epoch, first_private_delivery_ts, scope_confirmed
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            exclude_reason, excluded_ranges_json, source_epoch, first_private_delivery_ts, scope_confirmed, exclude_next
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(task_id) DO UPDATE SET
             scope_id = excluded.scope_id,
             history_included = excluded.history_included,
@@ -1092,7 +1314,8 @@ const handlers = {
             excluded_ranges_json = excluded.excluded_ranges_json,
             source_epoch = excluded.source_epoch,
             first_private_delivery_ts = excluded.first_private_delivery_ts,
-            scope_confirmed = excluded.scope_confirmed`,
+            scope_confirmed = excluded.scope_confirmed,
+            exclude_next = excluded.exclude_next`,
         )
         .run(
           taskId,
@@ -1106,11 +1329,13 @@ const handlers = {
           next.sourceEpoch,
           next.firstPrivateDeliveryTs,
           next.scopeConfirmed ? 1 : 0,
+          next.excludeNext ? 1 : 0,
         );
 
       if (next.isExcluded || next.isTemporary) {
         database.prepare("DELETE FROM evidence WHERE task_id = ?").run(taskId);
         database.prepare("DELETE FROM topic_summary WHERE task_id = ?").run(taskId);
+        database.prepare("DELETE FROM weak_signal WHERE task_id = ?").run(taskId);
         database
           .prepare(
             "UPDATE delivery_ref SET status = 'invalidated' WHERE source_task_id = ?",
@@ -1406,6 +1631,7 @@ const handlers = {
     try {
       database.prepare("DELETE FROM evidence WHERE task_id = ?").run(taskId);
       database.prepare("DELETE FROM topic_summary WHERE task_id = ?").run(taskId);
+      database.prepare("DELETE FROM weak_signal WHERE task_id = ?").run(taskId);
       database
         .prepare(
           "UPDATE scan_state SET byte_offset = 0, published_generation = 0, pending_generation = 0, pause_assistant_pairing = 0, status = 'stale', updated_at = ? WHERE task_id = ?",
@@ -1505,6 +1731,9 @@ const handlers = {
         const deleteSource = database.prepare(
           "DELETE FROM saved_source WHERE task_id = ? AND event_id = ?",
         );
+        const deleteWeakSignal = database.prepare(
+          "DELETE FROM weak_signal WHERE task_id = ? AND event_id = ?",
+        );
         const countRemaining = database.prepare(
           "SELECT COUNT(*) AS cnt FROM saved_source WHERE saved_id = ?",
         );
@@ -1522,6 +1751,7 @@ const handlers = {
           const linked = selectLinked.all(taskId, evId);
           for (const row of linked) touchedSavedIds.add(row.saved_id);
           deleteSource.run(taskId, evId);
+          deleteWeakSignal.run(taskId, evId);
         }
 
         for (const savedId of touchedSavedIds) {
@@ -1816,8 +2046,21 @@ const handlers = {
         }
       }
 
-      // Idempotent merge for same scope + slot + identical body
+      // Check text suppression for auto-inferred items (forgotten values cannot be revived by weak/old inference)
+      if (origin === "suggested") {
+        const textDigest = keyedDigest("suppression_text", body.trim());
+        const textSup = database
+          .prepare("SELECT through_ts FROM suppression WHERE profile_id = ? AND kind = 'text' AND key_digest = ?")
+          .get(profileId, textDigest);
+        if (textSup && now <= Number(textSup.through_ts)) {
+          database.exec("ROLLBACK;");
+          return { committed: false, reason: "text_suppressed" };
+        }
+      }
+
+      // Idempotent merge & precedence check for same scope + slot
       let supersedesId = null;
+      const affectedTaskIds = new Set();
       if (normalizedSlot && targetState === "active") {
         const existingActive = database
           .prepare(
@@ -1849,11 +2092,66 @@ const handlers = {
             database.exec("COMMIT;");
             return res;
           }
+          // 优先级与时间顺序保护（V2 §3.2 #4）：
+          // 1) 自动推断不能覆盖用户手动修改（manual）或明确表达（explicit）
+          // 2) 旧回填/延迟事件（effectiveAt < existing.effective_at）不能覆盖更新的有效值
+          if (
+            origin === "suggested" &&
+            (existingActive.origin === "manual" || existingActive.origin === "explicit")
+          ) {
+            database.exec("ROLLBACK;");
+            return {
+              committed: false,
+              reason: existingActive.origin === "manual" ? "manual_precedence" : "explicit_precedence",
+            };
+          }
+          if (now < Number(existingActive.effective_at) && origin !== "manual") {
+            database.exec("ROLLBACK;");
+            return { committed: false, reason: "older_than_active" };
+          }
           // Supersede old active value in same transaction
           supersedesId = existingActive.id;
           database
             .prepare("UPDATE saved SET state = 'superseded', valid_until = ?, updated_at = ? WHERE id = ?")
             .run(Math.max(Number(existingActive.effective_at), now), now, existingActive.id);
+          const delivTasks = database
+            .prepare("SELECT DISTINCT task_id FROM delivery_ref WHERE saved_id = ?")
+            .all(existingActive.id);
+          for (const d of delivTasks) {
+            affectedTaskIds.add(d.task_id);
+          }
+          database
+            .prepare("UPDATE delivery_ref SET status = 'invalidated' WHERE saved_id = ?")
+            .run(existingActive.id);
+        }
+      } else if (!normalizedSlot && targetState === "active") {
+        const existingNoSlot = database
+          .prepare(
+            "SELECT * FROM saved WHERE scope_id = ? AND slot IS NULL AND state = 'active' AND TRIM(body) = ? LIMIT 1",
+          )
+          .get(scopeId, body.trim());
+        if (existingNoSlot) {
+          if (sources && sources.length > 0) {
+            const insSrc = database.prepare(
+              "INSERT OR IGNORE INTO saved_source (saved_id, task_id, event_id, source_digest) VALUES (?, ?, ?, ?)",
+            );
+            for (const s of sources) {
+              insSrc.run(
+                existingNoSlot.id,
+                s.taskId,
+                s.eventId,
+                s.sourceDigest || keyedDigest("source", `${s.taskId}:${s.eventId}`),
+              );
+            }
+          }
+          const res = {
+            committed: true,
+            merged: true,
+            item: rowToSaved(existingNoSlot),
+          };
+          recordIdempotency(database, requestId, "create_saved", { scopeId, slot: normalizedSlot, body }, res);
+          database.exec("COMMIT;");
+          return res;
         }
       }
 
@@ -1880,6 +2178,15 @@ const handlers = {
         }
       }
 
+      if (affectedTaskIds.size > 0) {
+        const updExp = database.prepare(
+          "UPDATE session_exposure SET state = 'needs_rebuild', updated_at = ? WHERE task_id = ?",
+        );
+        for (const tid of affectedTaskIds) {
+          updExp.run(now, tid);
+        }
+      }
+
       const insertedRow = database
         .prepare(
           `SELECT sv.*, s.kind AS scope_kind, s.display_name AS scope_name
@@ -1900,6 +2207,7 @@ const handlers = {
             sourceDigest: r.source_digest,
           })),
         ),
+        affectedTaskIds: [...affectedTaskIds],
       };
       recordIdempotency(database, requestId, "create_saved", { scopeId, slot: normalizedSlot, body }, res);
       database.exec("COMMIT;");
@@ -1954,7 +2262,28 @@ const handlers = {
       const nextScopeId = scopeId !== undefined ? scopeId : existing.scope_id;
       const nextRev = Number(existing.revision) + 1;
 
+      const affectedTaskIds = new Set();
+      const selfDelivered = database
+        .prepare("SELECT DISTINCT task_id FROM delivery_ref WHERE saved_id = ?")
+        .all(id);
+      for (const d of selfDelivered) affectedTaskIds.add(d.task_id);
+
       if (nextSlot && existing.state === "active") {
+        const supersededRows = database
+          .prepare(
+            "SELECT id FROM saved WHERE scope_id = ? AND slot = ? AND state = 'active' AND id != ?",
+          )
+          .all(nextScopeId, nextSlot, id);
+        const selDeliv = database.prepare(
+          "SELECT DISTINCT task_id FROM delivery_ref WHERE saved_id = ?",
+        );
+        const invDeliv = database.prepare(
+          "UPDATE delivery_ref SET status = 'invalidated' WHERE saved_id = ?",
+        );
+        for (const row of supersededRows) {
+          for (const d of selDeliv.all(row.id)) affectedTaskIds.add(d.task_id);
+          invDeliv.run(row.id);
+        }
         database
           .prepare(
             "UPDATE saved SET state = 'superseded', valid_until = ?, updated_at = ? WHERE scope_id = ? AND slot = ? AND state = 'active' AND id != ?",
@@ -1964,16 +2293,17 @@ const handlers = {
 
       database
         .prepare(
-          "UPDATE saved SET body = ?, kind = ?, slot = ?, scope_id = ?, revision = ?, updated_at = ? WHERE id = ?",
+          "UPDATE saved SET body = ?, kind = ?, slot = ?, scope_id = ?, origin = 'manual', effective_at = ?, revision = ?, updated_at = ? WHERE id = ?",
         )
-        .run(nextBody, nextKind, nextSlot, nextScopeId, nextRev, now, id);
+        .run(nextBody, nextKind, nextSlot, nextScopeId, now, nextRev, now, id);
 
-      // Invalidate sessions that already received this saved item
-      database
-        .prepare(
-          "UPDATE session_exposure SET state = 'needs_rebuild', updated_at = ? WHERE task_id IN (SELECT DISTINCT task_id FROM delivery_ref WHERE saved_id = ?)",
-        )
-        .run(now, id);
+      // Invalidate sessions that already received this saved item or any superseded same-slot item
+      if (affectedTaskIds.size > 0) {
+        const markExp = database.prepare(
+          "UPDATE session_exposure SET state = 'needs_rebuild', updated_at = ? WHERE task_id = ?",
+        );
+        for (const tid of affectedTaskIds) markExp.run(now, tid);
+      }
 
       const updated = database
         .prepare(
@@ -1981,7 +2311,7 @@ const handlers = {
            FROM saved sv JOIN scope s ON s.id = sv.scope_id WHERE sv.id = ?`,
         )
         .get(id);
-      const res = { committed: true, item: rowToSaved(updated) };
+      const res = { committed: true, item: rowToSaved(updated), affectedTaskIds: [...affectedTaskIds] };
       recordIdempotency(database, requestId, "update_saved", idempotencyPayload, res);
       database.exec("COMMIT;");
       return res;
@@ -2022,6 +2352,7 @@ const handlers = {
       }
       const now = Date.now();
       const nextRev = Number(existing.revision) + 1;
+      const affectedTaskIds = new Set();
       if (decision === "dismiss") {
         database
           .prepare("UPDATE saved SET state = 'dismissed', revision = ?, updated_at = ? WHERE id = ?")
@@ -2046,17 +2377,41 @@ const handlers = {
           throw err;
         }
         if (existing.slot) {
+          const oldActives = database
+            .prepare(
+              "SELECT id FROM saved WHERE scope_id = ? AND slot = ? AND state = 'active' AND id != ?",
+            )
+            .all(existing.scope_id, existing.slot, id);
           database
             .prepare(
               "UPDATE saved SET state = 'superseded', valid_until = ?, updated_at = ? WHERE scope_id = ? AND slot = ? AND state = 'active' AND id != ?",
             )
             .run(now, now, existing.scope_id, existing.slot, id);
+          for (const old of oldActives) {
+            const delivTasks = database
+              .prepare("SELECT DISTINCT task_id FROM delivery_ref WHERE saved_id = ?")
+              .all(old.id);
+            for (const d of delivTasks) {
+              affectedTaskIds.add(d.task_id);
+            }
+            database
+              .prepare("UPDATE delivery_ref SET status = 'invalidated' WHERE saved_id = ?")
+              .run(old.id);
+          }
         }
         database
           .prepare(
             "UPDATE saved SET state = 'active', body = ?, revision = ?, effective_at = ?, updated_at = ? WHERE id = ?",
           )
           .run(finalBody, nextRev, now, now, id);
+        if (affectedTaskIds.size > 0) {
+          const updExp = database.prepare(
+            "UPDATE session_exposure SET state = 'needs_rebuild', updated_at = ? WHERE task_id = ?",
+          );
+          for (const tid of affectedTaskIds) {
+            updExp.run(now, tid);
+          }
+        }
       }
       const updated = database
         .prepare(
@@ -2064,7 +2419,11 @@ const handlers = {
            FROM saved sv JOIN scope s ON s.id = sv.scope_id WHERE sv.id = ?`,
         )
         .get(id);
-      const res = { committed: true, item: rowToSaved(updated) };
+      const res = {
+        committed: true,
+        item: rowToSaved(updated),
+        affectedTaskIds: [...affectedTaskIds],
+      };
       recordIdempotency(database, requestId, "decide_saved", idempotencyPayload, res);
       database.exec("COMMIT;");
       return res;
@@ -2118,8 +2477,11 @@ const handlers = {
       params.push(kind);
     }
     if (query && query.trim()) {
-      conds.push("sv.body LIKE ?");
-      params.push(`%${query.trim()}%`);
+      const pattern = `%${query.trim().toLowerCase()}%`;
+      conds.push(
+        "(LOWER(sv.body) LIKE ? OR LOWER(COALESCE(sv.slot, '')) LIKE ? OR LOWER(sv.kind) LIKE ? OR LOWER(COALESCE(s.display_name, '')) LIKE ?)",
+      );
+      params.push(pattern, pattern, pattern, pattern);
     }
     const whereSql = conds.join(" AND ");
     const rows = database
@@ -2355,10 +2717,13 @@ const handlers = {
               now,
               now,
             );
-            // Also physically delete superseded historical versions of same slot
+            // Also physically delete superseded historical versions and pending weak signals of same slot
             database
               .prepare("DELETE FROM saved WHERE scope_id = ? AND slot = ? AND id != ?")
               .run(sv.scope_id, sv.slot, sv.id);
+            database
+              .prepare("DELETE FROM weak_signal WHERE scope_id = ? AND slot = ?")
+              .run(sv.scope_id, sv.slot);
           }
           // Suppress and purge linked source events
           const srcs = database
@@ -2377,6 +2742,9 @@ const handlers = {
               .run(s.task_id, s.event_id);
             deletedEvidence += Number(delEv.changes ?? 0);
             database
+              .prepare("DELETE FROM weak_signal WHERE task_id = ? AND event_id = ?")
+              .run(s.task_id, s.event_id);
+            database
               .prepare(
                 "UPDATE delivery_ref SET status = 'invalidated' WHERE source_task_id = ? AND source_event_id = ?",
               )
@@ -2391,6 +2759,7 @@ const handlers = {
                 )
                 .run(s.task_id);
               database.prepare("DELETE FROM evidence WHERE task_id = ?").run(s.task_id);
+              database.prepare("DELETE FROM weak_signal WHERE task_id = ?").run(s.task_id);
             }
           }
           const delivered = database
@@ -2416,6 +2785,9 @@ const handlers = {
           .prepare("DELETE FROM evidence WHERE task_id = ? AND event_id = ?")
           .run(target.taskId, target.eventId);
         deletedEvidence = Number(delEv.changes ?? 0);
+        database
+          .prepare("DELETE FROM weak_signal WHERE task_id = ? AND event_id = ?")
+          .run(target.taskId, target.eventId);
         const linked = database
           .prepare("SELECT DISTINCT saved_id FROM saved_source WHERE task_id = ? AND event_id = ?")
           .all(target.taskId, target.eventId);
@@ -2464,6 +2836,7 @@ const handlers = {
         const delEv = database.prepare("DELETE FROM evidence WHERE task_id = ?").run(target.taskId);
         deletedEvidence = Number(delEv.changes ?? 0);
         database.prepare("DELETE FROM topic_summary WHERE task_id = ?").run(target.taskId);
+        database.prepare("DELETE FROM weak_signal WHERE task_id = ?").run(target.taskId);
         const linked = database
           .prepare("SELECT DISTINCT saved_id FROM saved_source WHERE task_id = ?")
           .all(target.taskId);
@@ -2503,12 +2876,26 @@ const handlers = {
         database.exec(
           "UPDATE scan_state SET byte_offset = 0, published_generation = 0, pending_generation = 0, status = 'idle';",
         );
-        // Disable memory & set global clear boundary
+        database.exec("DELETE FROM weak_signal;");
+        // Disable memory, set global clear boundary, and open an excluded time range for the pause window
+        const curPolRow = database
+          .prepare("SELECT excluded_ranges_json FROM profile_policy WHERE profile_id = ?")
+          .get(profileId);
+        let nextExcludedRanges = [];
+        try {
+          const parsed = JSON.parse(curPolRow?.excluded_ranges_json || "[]");
+          if (Array.isArray(parsed)) nextExcludedRanges = parsed;
+        } catch {
+          nextExcludedRanges = [];
+        }
+        if (!nextExcludedRanges.some((r) => r && r.to === null)) {
+          nextExcludedRanges.push({ from: now, to: null });
+        }
         database
           .prepare(
-            "UPDATE profile_policy SET enabled = 0, clear_boundary_ts = ?, policy_epoch = policy_epoch + 1 WHERE profile_id = ?",
+            "UPDATE profile_policy SET enabled = 0, clear_boundary_ts = ?, excluded_ranges_json = ?, policy_epoch = policy_epoch + 1, config_mode = 'custom', user_overrides_json = '{\"explicitDisabled\":true,\"legacyRestricted\":true}' WHERE profile_id = ?",
           )
-          .run(now, profileId);
+          .run(now, JSON.stringify(nextExcludedRanges), profileId);
         const exposed = database.prepare("SELECT DISTINCT task_id FROM session_exposure").all();
         for (const e of exposed) affectedTaskIds.add(e.task_id);
       }
@@ -2526,7 +2913,7 @@ const handlers = {
         for (const tid of affectedTaskIds) {
           stmt.run(now, tid);
         }
-      } else {
+      } else if (target.mode === "all") {
         database
           .prepare("UPDATE session_exposure SET state = 'needs_rebuild', updated_at = ?")
           .run(now);
@@ -2942,7 +3329,13 @@ const handlers = {
     const now = Date.now();
     database.exec("BEGIN IMMEDIATE;");
     try {
-      // Always disable memory & reset recipient allowlist on import
+      // Always disable memory, open a pause exclusion window, and reset recipient allowlist on import
+      const importedRanges = Array.isArray(snapshot.excludedTimeRanges)
+        ? [...snapshot.excludedTimeRanges]
+        : [];
+      if (!importedRanges.some((r) => r && r.to === null)) {
+        importedRanges.push({ from: now, to: null });
+      }
       database
         .prepare(
           `UPDATE profile_policy SET
@@ -2950,12 +3343,16 @@ const handlers = {
             allowed_recipients_json = '[]',
             clear_boundary_ts = COALESCE(?, clear_boundary_ts),
             excluded_ranges_json = ?,
-            policy_epoch = policy_epoch + 1
+            policy_epoch = policy_epoch + 1,
+            policy_version = 2,
+            config_mode = 'custom',
+            user_overrides_json = '{"importedReset":true,"legacyRestricted":true}',
+            migration_notice = '导入数据后已暂停记忆并清空旧授权，确认后可在管理中开启自动设置。'
            WHERE profile_id = ?`,
         )
         .run(
           snapshot.clearBoundaryTs ?? null,
-          JSON.stringify(snapshot.excludedTimeRanges ?? []),
+          JSON.stringify(importedRanges),
           profileId,
         );
 
@@ -2971,6 +3368,7 @@ const handlers = {
              ON CONFLICT(task_id) DO UPDATE SET is_excluded = 1, exclude_reason = 'imported_exclusion', source_epoch = source_epoch + 1`,
           )
           .run(taskId);
+        database.prepare("DELETE FROM weak_signal WHERE task_id = ?").run(taskId);
       }
       for (const taskId of snapshot.privateTaskIds ?? []) {
         database
@@ -2993,6 +3391,284 @@ const handlers = {
       }
       throw err;
     }
+  },
+
+  recordWeakSignal({ scopeId, slot, valueKey, body, kind, taskId, eventId, nowMs }) {
+    const database = requireDb();
+    const now = nowMs ?? Date.now();
+    const expiresAt = now + CANDIDATE_EXPIRE_MS;
+    database.exec("BEGIN IMMEDIATE;");
+    try {
+      // 检查遗忘屏蔽（task_policy / task / slot / event / text）
+      const tp = database.prepare("SELECT is_excluded, is_temporary FROM task_policy WHERE task_id = ?").get(taskId);
+      if (tp && (tp.is_excluded || tp.is_temporary)) {
+        database.exec("ROLLBACK;");
+        return { promoted: false, reason: "task_excluded" };
+      }
+      const taskDigest = keyedDigest("suppression_task", taskId);
+      if (
+        database
+          .prepare("SELECT 1 FROM suppression WHERE profile_id = ? AND kind = 'task' AND key_digest = ?")
+          .get(profileId, taskDigest)
+      ) {
+        database.exec("ROLLBACK;");
+        return { promoted: false, reason: "task_suppressed" };
+      }
+      const slotDigest = keyedDigest("suppression_slot", `${scopeId}:${slot}`);
+      const slotSup = database
+        .prepare("SELECT through_ts FROM suppression WHERE profile_id = ? AND kind = 'slot' AND key_digest = ?")
+        .get(profileId, slotDigest);
+      if (slotSup && now <= Number(slotSup.through_ts)) {
+        database.exec("ROLLBACK;");
+        return { promoted: false, reason: "slot_suppressed" };
+      }
+      const evDigest = keyedDigest("suppression_event", `${taskId}:${eventId}`);
+      if (
+        database
+          .prepare("SELECT 1 FROM suppression WHERE profile_id = ? AND kind = 'event' AND key_digest = ?")
+          .get(profileId, evDigest)
+      ) {
+        database.exec("ROLLBACK;");
+        return { promoted: false, reason: "source_suppressed" };
+      }
+      const textDigest = keyedDigest("suppression_text", body.trim());
+      const textSup = database
+        .prepare("SELECT through_ts FROM suppression WHERE profile_id = ? AND kind = 'text' AND key_digest = ?")
+        .get(profileId, textDigest);
+      if (textSup && now <= Number(textSup.through_ts)) {
+        database.exec("ROLLBACK;");
+        return { promoted: false, reason: "text_suppressed" };
+      }
+
+      const affectedTaskIds = new Set();
+      const invalidateSupersededSaved = (savedId) => {
+        if (!savedId) return;
+        const delivered = database
+          .prepare("SELECT DISTINCT task_id FROM delivery_ref WHERE saved_id = ?")
+          .all(savedId);
+        for (const d of delivered) affectedTaskIds.add(d.task_id);
+        database
+          .prepare("UPDATE delivery_ref SET status = 'invalidated' WHERE saved_id = ?")
+          .run(savedId);
+        if (delivered.length > 0) {
+          const markExp = database.prepare(
+            "UPDATE session_exposure SET state = 'needs_rebuild', updated_at = ? WHERE task_id = ?",
+          );
+          for (const d of delivered) markExp.run(now, d.task_id);
+        }
+      };
+
+      // 清理过期弱信号
+      database.prepare("DELETE FROM weak_signal WHERE expires_at < ?").run(now);
+
+      // 若同槽位已有用户手动修改（manual）或明确表达（explicit）的 active 记录，自动弱信号不覆盖
+      const existingActive = database
+        .prepare("SELECT * FROM saved WHERE scope_id = ? AND slot = ? AND state = 'active'")
+        .get(scopeId, slot);
+      if (
+        existingActive &&
+        (existingActive.origin === "manual" || existingActive.origin === "explicit")
+      ) {
+        database.exec("ROLLBACK;");
+        return {
+          promoted: false,
+          reason: existingActive.origin === "manual" ? "manual_precedence" : "explicit_precedence",
+        };
+      }
+
+      // 纵深防御：读取历史弱信号时过滤已被排除/临时窗口或 suppression 屏蔽的残留来源并顺手清理
+      const checkTaskPolicy = database.prepare(
+        "SELECT is_excluded, is_temporary FROM task_policy WHERE task_id = ?",
+      );
+      const checkSup = database.prepare(
+        "SELECT 1 FROM suppression WHERE profile_id = ? AND kind = ? AND key_digest = ?",
+      );
+      const deleteWeakById = database.prepare("DELETE FROM weak_signal WHERE id = ?");
+      const filterActiveWeakRows = (rows) => {
+        const valid = [];
+        for (const r of rows) {
+          const tp = checkTaskPolicy.get(r.task_id);
+          const blocked =
+            Boolean(tp && (tp.is_excluded || tp.is_temporary)) ||
+            Boolean(checkSup.get(profileId, "task", keyedDigest("suppression_task", r.task_id))) ||
+            Boolean(
+              checkSup.get(
+                profileId,
+                "event",
+                keyedDigest("suppression_event", `${r.task_id}:${r.event_id}`),
+              ),
+            );
+          if (blocked) {
+            deleteWeakById.run(r.id);
+          } else {
+            valid.push(r);
+          }
+        }
+        return valid;
+      };
+
+      // 检查 30 天内是否存在相反弱信号（不同 valueKey）
+      const conflictRows = filterActiveWeakRows(
+        database
+          .prepare(
+            "SELECT id, task_id, event_id FROM weak_signal WHERE scope_id = ? AND slot = ? AND value_key != ? AND expires_at >= ?",
+          )
+          .all(scopeId, slot, valueKey, now),
+      );
+      if (conflictRows.length > 0) {
+        // 推断相互矛盾：清理冲突弱信号；若当前有效值是自动推断则停用，等待自然出现的新证据
+        database.prepare("DELETE FROM weak_signal WHERE scope_id = ? AND slot = ?").run(scopeId, slot);
+        if (existingActive && existingActive.origin === "suggested") {
+          database
+            .prepare("UPDATE saved SET state = 'superseded', valid_until = ?, updated_at = ? WHERE id = ?")
+            .run(Math.max(Number(existingActive.effective_at), now), now, existingActive.id);
+          invalidateSupersededSaved(existingActive.id);
+        }
+        database.exec("COMMIT;");
+        return {
+          promoted: false,
+          conflicted: true,
+          reason: "conflicting_weak_signals",
+          affectedTaskIds: [...affectedTaskIds],
+        };
+      }
+
+      // 同窗口重复/重试只计一次（UNIQUE(scope_id, slot, value_key, task_id)）
+      const sigId = `ws_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+      const srcDigest = keyedDigest("source", `${taskId}:${eventId}`);
+      database
+        .prepare(
+          `INSERT OR IGNORE INTO weak_signal (
+            id, scope_id, slot, value_key, body, kind, task_id, event_id, source_digest, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(sigId, scopeId, slot, valueKey, body, kind, taskId, eventId, srcDigest, now, expiresAt);
+
+      const matches = filterActiveWeakRows(
+        database
+          .prepare(
+            "SELECT * FROM weak_signal WHERE scope_id = ? AND slot = ? AND value_key = ? AND expires_at >= ? ORDER BY created_at ASC",
+          )
+          .all(scopeId, slot, valueKey, now),
+      );
+
+      if (matches.length < 2) {
+        database.exec("COMMIT;");
+        return { promoted: false, count: matches.length };
+      }
+
+      // 达到 2 次不同对话独立表达：静默升级为 active
+      let supersedesId = null;
+      if (existingActive) {
+        if (existingActive.body.trim() === body.trim()) {
+          const insSrc = database.prepare(
+            "INSERT OR IGNORE INTO saved_source (saved_id, task_id, event_id, source_digest) VALUES (?, ?, ?, ?)",
+          );
+          for (const m of matches) {
+            insSrc.run(existingActive.id, m.task_id, m.event_id, m.source_digest);
+          }
+          database
+            .prepare("DELETE FROM weak_signal WHERE scope_id = ? AND slot = ? AND value_key = ?")
+            .run(scopeId, slot, valueKey);
+          database.exec("COMMIT;");
+          return { promoted: true, merged: true, item: rowToSaved(existingActive) };
+        }
+        // 乱序/延迟弱信号保护：禁止旧时间戳弱信号覆盖更新的 active 记录
+        if (now < Number(existingActive.effective_at)) {
+          database.exec("ROLLBACK;");
+          return { promoted: false, reason: "older_than_active" };
+        }
+        supersedesId = existingActive.id;
+        database
+          .prepare("UPDATE saved SET state = 'superseded', valid_until = ?, updated_at = ? WHERE id = ?")
+          .run(Math.max(Number(existingActive.effective_at), now), now, existingActive.id);
+        invalidateSupersededSaved(existingActive.id);
+      }
+
+      const id = `mem_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+      database
+        .prepare(
+          `INSERT INTO saved (
+            id, scope_id, slot, kind, body, state, origin, revision, effective_at, valid_until, supersedes, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'active', 'suggested', 1, ?, NULL, ?, ?)`,
+        )
+        .run(id, scopeId, slot, kind, body, now, supersedesId, now);
+
+      const insSrc = database.prepare(
+        "INSERT OR IGNORE INTO saved_source (saved_id, task_id, event_id, source_digest) VALUES (?, ?, ?, ?)",
+      );
+      for (const m of matches) {
+        insSrc.run(id, m.task_id, m.event_id, m.source_digest);
+      }
+      database
+        .prepare("DELETE FROM weak_signal WHERE scope_id = ? AND slot = ? AND value_key = ?")
+        .run(scopeId, slot, valueKey);
+
+      const insertedRow = database
+        .prepare(
+          `SELECT sv.*, s.kind AS scope_kind, s.display_name AS scope_name
+           FROM saved sv JOIN scope s ON s.id = sv.scope_id WHERE sv.id = ?`,
+        )
+        .get(id);
+      const srcRows = database
+        .prepare("SELECT task_id, event_id, source_digest FROM saved_source WHERE saved_id = ?")
+        .all(id);
+      database.exec("COMMIT;");
+      return {
+        promoted: true,
+        merged: false,
+        affectedTaskIds: [...affectedTaskIds],
+        item: rowToSaved(
+          insertedRow,
+          srcRows.map((r) => ({
+            taskId: r.task_id,
+            eventId: r.event_id,
+            sourceDigest: r.source_digest,
+          })),
+        ),
+      };
+    } catch (err) {
+      try { database.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+  },
+
+  getRecentDeliveryRefsForTask({ taskId, limit }) {
+    const database = requireDb();
+    const lim = Math.min(Math.max(1, limit ?? 10), 50);
+    const latestTurn = database
+      .prepare(
+        `SELECT turn_id FROM delivery_ref
+         WHERE task_id = ? AND status = 'delivered'
+         ORDER BY delivered_at DESC
+         LIMIT 1`,
+      )
+      .get(taskId);
+    if (!latestTurn?.turn_id) return [];
+    const rows = database
+      .prepare(
+        `SELECT * FROM delivery_ref
+         WHERE task_id = ? AND turn_id = ? AND status = 'delivered'
+         ORDER BY ref_id ASC
+         LIMIT ?`,
+      )
+      .all(taskId, latestTurn.turn_id, lim);
+    return rows.map((r) => ({
+      turnId: r.turn_id,
+      refId: r.ref_id,
+      taskId: r.task_id,
+      sourceKey: r.source_key,
+      sourceType: r.source_type,
+      sourceTaskId: r.source_task_id ?? undefined,
+      sourceEventId: r.source_event_id ?? undefined,
+      savedId: r.saved_id ?? undefined,
+      role: r.role,
+      scopeLabel: r.scope_label,
+      at: Number(r.at_ts),
+      revision: r.revision,
+      status: r.status,
+      deliveredAt: Number(r.delivered_at),
+    }));
   },
 
   close() {
