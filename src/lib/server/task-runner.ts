@@ -3331,13 +3331,13 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
             //    task 的属主 send 起点（sendToTaskSessionBody）不是这样——它先清标记、续接时才装 token，靠强清当场同步作废旧 token（R19-3）兜住。
             //    **仍有一条更窄的残留**：闸只圈 desktop_* 与 groupOpenTurnToolDenied 那批（圈外的 browser_navigate / click / type / upload 等 handler 不核对 token，旧 run 清标记之后仍不受限，R20-7）；
             //    abortStuckRunForSend（假死恢复）刻意保留会话给后继 send 复用、新旧 run 共用同一个 token，闸区分不了。详见 non-owner-turn-guard.ts 头注释。
+            if (actionMemAllow) {
+              preMarkTurnMemoryDelivered(actionMem);
+            }
             if (input.foreignContentTurn) {
               foreignContentToken = beginNonOwnerTurn(task.id, Date.now(), input.foreignContentScope ?? "desktop");
             } else {
               clearNonOwnerTurn(task.id);
-            }
-            if (actionMemAllow) {
-              preMarkTurnMemoryDelivered(actionMem);
             }
             let run: SessionRun;
             try {

@@ -44,7 +44,7 @@ describe("到点消息走普通用户消息的路径，但不抢用户的东西�
     expect(s).toMatch(
       /\btiming,\s*isScheduledMemo,\s*nonOwner\s*\?\s*\{[\s\S]*?\}\s*:\s*undefined,\s*branchGuarded,\s*keepAliveOn,\s*\),/,
     );
-    expect(s).toMatch(/\bopGen,\s*isScheduledMemo,\s*options\.foreignContentTurn === true,\s*keepAliveOn,\s*\);/);
+    expect(s).toMatch(/\bopGen,\s*isScheduledMemo,\s*options\.foreignContentTurn === true,\s*keepAliveOn(?:,\s*oneshotMemHandoff)?,\s*\);/);
     const runner = src("src/lib/server/task-runner.ts");
     // 两处 user_message 封装都带 scheduled
     const userMessageCalls = runner.match(/buildAgentMessage\(\{\s*kind: "user_message",[\s\S]*?\}\)/g) ?? [];
