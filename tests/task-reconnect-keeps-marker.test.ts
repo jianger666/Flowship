@@ -674,7 +674,7 @@ describe("task 自动重连：标记跟着续上的那一轮走（第十三轮�
       // ④ 紧贴首次 send：语句与 `await sendTurn(` 之间只隔着 `let run` / `try {`，不得再插别的语句（尤其是 await——清得越晚，被强清放弃的旧 run 受限越久）；
       //   `sendTurn` 在被调用时同步执行到 `agent.send`，所以这就是「清除与首次 send 之间没有 await」
       expect(src).toMatch(
-        /if \(!foreignContent\) clearNonOwnerTurn\(task\.id\);\s*let run: SessionRun;\s*try \{\s*run = await sendTurn\(created, resumedFrom \? followPrompt : fullPrompt\);/,
+        /if \(!foreignContent\) clearNonOwnerTurn\(task\.id\);\s*let run: SessionRun;\s*try \{\s*run = await sendTurn\(\s*created,\s*(?:appendOneshotMem\()?resumedFrom \? followPrompt : fullPrompt(?:,\s*oneshotMemGate\))?,?\s*\);/,
       );
       // 外来内容那一支是在 Agent.create 之前就登记的（begin 覆盖旧标记），不能被上面的属主清除误清自己的：清除必须带 `!foreignContent` 条件
       expect(src).toMatch(/if \(foreignContent\) oneshotForeignToken = beginNonOwnerTurn\(task\.id, Date\.now\(\), "desktop"\);/);

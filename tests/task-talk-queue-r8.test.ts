@@ -29,6 +29,18 @@ import type { ChatLifecyclePhase } from "@/lib/server/chat-gate";
 const TMP_ROOT = mkdtempSync(path.join(os.tmpdir(), "fe-tq-r8-"));
 process.env.FLOWSHIP_DATA_DIR = path.join(TMP_ROOT, "data");
 
+// 全局记忆 V2 默认开启，prepareMemoryForTurn 会拉起真实 SQLite Worker 子进程，
+// 拖垮本单测在 fake timers 下的 setImmediate / flush 同步点；此单测只测队列与 stop 409 状态机，mock 掉记忆准备。
+vi.mock("@/lib/server/memory/turn-bridge", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("@/lib/server/memory/turn-bridge")
+  >();
+  return {
+    ...actual,
+    prepareMemoryForTurn: async () => null,
+  };
+});
+
 const { runningTasks } = await import("@/lib/server/task-stream");
 const taskStream = await import("@/lib/server/task-stream");
 const taskFs = await import("@/lib/server/task-fs");
