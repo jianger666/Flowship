@@ -11,7 +11,7 @@
  *      「先给目录、再列一串文件名」的反例必须写清；
  *   3. 接线对：chat 起手 prompt（真调拼装函数）和任务 super prompt（真调 buildSuperPromptWithBudget，含预算字节、极小预算也不被裁）
  *      都带主提示词；skill 在 chat / task 的 skill 索引里可见、随包；群答疑只读 prompt / 其他 prompt 不带，
- *      且全仓只有三个文件引用这个 helper（chat-runner / task-prompts / chat-pending；新增引用方必须有人来改这条测试 = 有人 review）。
+ *      且全仓只有四个文件引用这个 helper（chat-runner / task-prompts / task-runner / chat-pending；新增引用方必须有人来改这条测试 = 有人 review）。
  *   4. 每轮路径提醒（2026-11-30：起手规则在长会话里会漂、对已经在跑的会话更是根本没有）：chat 的 composeChatPrompt、
  *      任务 / one-shot 的 buildAgentMessage（user_message / next_action / user_reply 三种）每轮末尾带同一句；
  *      回复会原文发到飞书群的不带：群里别人发来的 user_message（标志位）、属主在群里说的话（尾注带群规则，看最终文本，第 35 轮 P2-1）；
@@ -850,7 +850,7 @@ describe("每轮路径提醒（mediaDisplayReminder）", () => {
 });
 
 describe("不该注入的地方没注入", () => {
-  it("全仓只有 chat-runner / task-prompts / chat-pending 引用这个 helper（新增引用方要来改这条测试）", () => {
+  it("全仓只有 chat-runner / task-prompts / task-runner / chat-pending 引用这个 helper（新增引用方要来改这条测试）", () => {
     const hits: string[] = [];
     const walk = (dir: string) => {
       for (const name of readdirSync(dir)) {
@@ -867,6 +867,7 @@ describe("不该注入的地方没注入", () => {
       "src/lib/server/chat-runner.ts",
       "src/lib/server/media-display-prompt.ts",
       "src/lib/server/task-prompts.ts",
+      "src/lib/server/task-runner.ts",
     ]);
   });
 
