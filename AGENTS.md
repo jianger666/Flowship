@@ -65,4 +65,9 @@
 ## 发版流程（用户说发版才做）
 
 - **用户说「发版」只授权打 tag + push，不等于同意弹窗文案**：`src/lib/whats-new.ts` 本版条目草稿必须先给用户过目，**用户亲口说行才能 tag**（2026-09-03 v1.9.7 踩过：直接 tag 了才想起来文案没确认）。
-- 顺序：门禁（单测/tsc/eslint）→ whats-new 草稿给用户看 → 用户同意 → commit → tag → push。缺“用户同意文案”这一步，tag 绝不动手。
+- **硬门禁（禁止绕过、禁止只跑子集测试）**：
+  - 禁止手敲 `git tag vX.Y.Z` 发版，**一律使用 `pnpm release:tag vX.Y.Z`**（重打已有标签加 `--force`）。
+  - 该脚本强制校验工作区干净、`src/lib/whats-new.ts` 已包含目标版本条目，并按与 `.github/workflows/ci.yml` 完全一致的口径跑完**全量** `pnpm typecheck && pnpm lint && pnpm test`（不接受测试文件过滤），全绿后才写入当前 `HEAD` 的验签戳并打 tag。
+  - 打完 tag 后，必须把 `pnpm release:tag` 终端输出里的 `Test Files ... passed` 汇总原样回报给用户，再给出推送命令。
+  - 仓库已配 `.githooks/pre-push`（本机通过 `pnpm hooks:install` 启用）：任何未命中当前 commit 全量门禁验签戳的 `refs/tags/vX.Y.Z` 推送都会被本地直接拦截，日常推分支不受影响。
+- 顺序：whats-new 草稿给用户看 → 用户同意 → commit → `pnpm release:tag vX.Y.Z`（全量门禁 + 打标）→ 推送 `main` 与 tag。缺“用户同意文案”或“全量门禁通过”任一步，tag 绝不动手。

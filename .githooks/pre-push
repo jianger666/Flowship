@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 紧急人工绕过开关（仅限人工排障，勿写进 Agent 规范）
+if [[ "${SKIP_RELEASE_GATE:-0}" == "1" ]]; then
+  echo "[release-gate] SKIP_RELEASE_GATE=1，跳过发版标签门禁校验。"
+  exit 0
+fi
+
+# 兼容非登录 shell / GUI Git 客户端：如 PATH 中找不到 node，则自动补全常见目录与 nvm 默认/最新 Node 22+
+if ! command -v node >/dev/null 2>&1; then
+  for dir in /opt/homebrew/bin /usr/local/bin "$HOME/.volta/bin" "$HOME/.fnm/current/bin"; do
+    [[ -d "$dir" ]] && PATH="$dir:$PATH"
+  done
+  if ! command -v node >/dev/null 2>&1 && [[ -d "$HOME/.nvm/versions/node" ]]; then
+    latest_nvm_bin="$(ls -d "$HOME/.nvm/versions/node"/v*/bin 2>/dev/null | sort -V | tail -n 1 || true)"
+    [[ -n "$latest_nvm_bin" ]] && PATH="$latest_nvm_bin:$PATH"
+  fi
+  export PATH
+fi
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+RELEASE_TAGS=()
+RELEASE_SHAS=()
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -z "${local_ref:-}" ]] && continue
+  # 删除远程 tag 不拦
+  [[ "$local_sha" == "$ZERO_SHA" ]] && continue
+  # 仅拦截发版语义化标签 refs/tags/vX.Y.Z
+  if [[ "$local_ref" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    commit_sha="$(git rev-list -n 1 "$local_sha")"
+    RELEASE_TAGS+=("${local_ref#refs/tags/}")
+    RELEASE_SHAS+=("$commit_sha")
+  fi
+done
+
+# 日常推分支秒放行
+if [[ ${#RELEASE_TAGS[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[release-gate] ✗ 找不到 node，无法校验发版门禁，已阻止推送发版标签。"
+  exit 1
+fi
+
+for i in "${!RELEASE_TAGS[@]}"; do
+  tag="${RELEASE_TAGS[$i]}"
+  target_sha="${RELEASE_SHAS[$i]}"
+  short_sha="${target_sha:0:8}"
+
+  if node scripts/release-gate.mjs check-stamp "$target_sha"; then
+    echo "[release-gate] 放行发版标签 $tag ($short_sha)。"
+    continue
+  fi
+
+  head_sha="$(git rev-parse HEAD)"
+  dirty="$(git status --porcelain)"
+
+  if [[ "$target_sha" != "$head_sha" ]]; then
+    echo ""
+    echo "[release-gate] ✗ 拒绝推送发版标签 $tag：它指向 $short_sha，不是当前 HEAD (${head_sha:0:8})，且未通过本地全量门禁。"
+    echo "[release-gate] 请切到目标提交并运行：pnpm release:tag $tag --force"
+    exit 1
+  fi
+
+  if [[ -n "$dirty" ]]; then
+    echo ""
+    echo "[release-gate] ✗ 拒绝推送发版标签 $tag：尚未通过本地全量门禁，且当前工作区存在未提交改动。"
+    echo "[release-gate] 请先提交或清理工作区，再运行：pnpm release:tag $tag --force"
+    exit 1
+  fi
+
+  echo ""
+  echo "[release-gate] 检测到推送发版标签 $tag ($short_sha) 但尚未通过本地全量门禁，自动执行验证..."
+  node scripts/release-gate.mjs verify --no-cache
+  echo "[release-gate] 放行发版标签 $tag ($short_sha)。"
+done
