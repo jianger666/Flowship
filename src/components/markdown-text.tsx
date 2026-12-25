@@ -62,7 +62,10 @@ import {
   parsePathSegments,
   pathDisplayLabel,
 } from "@/lib/path-utils";
-import { wrapLocalMarkdownImageDestinations } from "@/lib/local-image-src";
+import {
+  wrapLocalMarkdownImageDestinations,
+  wrapLocalMarkdownLinkDestinations,
+} from "@/lib/local-image-src";
 import { parseMediaRefToken, resolveMediaRef } from "@/lib/media/media-ref";
 import { remarkCodeReference } from "@/lib/remark-code-reference";
 import { remarkKeepTrailingUnderscore } from "@/lib/remark-keep-trailing-underscore";
@@ -308,9 +311,12 @@ const MarkdownTextImpl = ({
     () => buildMarkdownComponents(linker, size, blockImages),
     [linker, size, blockImages],
   );
-  // Application Support 等路径带空格：裸 markdown 图 destination 会被截断，包 <> 后再解析
+  // Application Support 等路径带空格：裸 markdown 图片 / 文件链接 destination 会被截断，包 <> 后再解析
   const displayText = useMemo(
-    () => wrapLocalMarkdownImageDestinations(text),
+    () =>
+      wrapLocalMarkdownLinkDestinations(
+        wrapLocalMarkdownImageDestinations(text),
+      ),
     [text],
   );
   // 搜索高亮不在这里做：事件流 / 产物栏统一走 DOM 的 CSS Custom Highlight（lib/dom-text-search），

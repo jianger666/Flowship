@@ -28,12 +28,14 @@ import {
 } from "@/lib/types";
 import { repoTail as repoPathTail } from "@/lib/path-utils";
 import { starredIdsForProvider } from "@/lib/starred-models";
+import { isThinkingParamId } from "@/lib/custom-effort";
 import {
   createTask,
   getTask,
   listTasks,
   setTaskModel,
 } from "@/lib/server/task-fs";
+import { publishTaskStreamEvent } from "@/lib/server/task-stream";
 import {
   getCurrentChatTaskId,
   getEndedChatTaskIds,
@@ -820,12 +822,21 @@ export const setPanelChatModel = async (
   if (task.runStatus === "running") {
     return { ok: false, error: "这轮还没跑完，等跑完再切（切模型下一轮才生效）" };
   }
+  // 飞书卡片面板未提供 fast 开关，跨模型切换时有意仅沿用思考档（thinking/effort）、不透传旧模型的 fast 等特有参数，
+  // 避免用户在面板上看不到也关不掉被静默带过去的参数
+  const preservedParams =
+    task.model?.id === id
+      ? task.model.params
+      : task.model?.params?.filter((p) => isThinkingParamId(p.id));
   try {
     const next = await getDeps().setTaskModel(taskId, {
       id,
-      ...(task.model?.params ? { params: task.model.params } : {}),
+      ...(preservedParams && preservedParams.length > 0
+        ? { params: preservedParams }
+        : {}),
     });
     if (!next) return { ok: false, error: "这个对话不在了" };
+    publishTaskStreamEvent(taskId, { kind: "task", task: next });
   } catch (err) {
     return { ok: false, error: `切换失败：${err instanceof Error ? err.message : String(err)}` };
   }

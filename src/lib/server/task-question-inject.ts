@@ -108,6 +108,7 @@ import {
 } from "@/lib/server/user-turn";
 import {
   errorResponse,
+  modelEquals,
   parseAndValidateAttachments,
   parseAndValidateImages,
   parseAndValidateSkills,
@@ -1021,6 +1022,15 @@ const runTaskQuestionInject = async (
     // 这一轮能 steer（Cursor 本地 run）、属主自己的消息、没显式换模型 → 不回 busy，往下照常处理（存图 / 分支守卫 / 落气泡），
     // 在送达点分叉成「直接塞进当前这一轮」。其余仍走旧路径：回 busy，调用方按「忙」停掉再发。
     // 没有未答提问由外层 `!pendingAskOpen` 保证（有未答提问时这条话本来就是答 / 跳过那组提问，不进这个分支）。
+    const liveSession = agentSessions.get(task.id);
+    const resolvedTargetModel = resolveSessionModel(task);
+    const pinnedModelChanged = Boolean(
+      resolvedTargetModel?.id?.trim() &&
+        liveSession &&
+        (liveSession.model
+          ? !modelEquals(liveSession.model, resolvedTargetModel)
+          : Boolean(liveSession.modelId && liveSession.modelId !== resolvedTargetModel.id)),
+    );
     const steerable =
       !!options.steerIfBusy &&
       !waitingForDrain &&
@@ -1030,6 +1040,7 @@ const runTaskQuestionInject = async (
       options.foreignContentTurn !== true &&
       // 与排队快照的 hasForceModel 同一个判据（客户端据它预判「立即发送」会不会打断，不能两边各写一份）
       !bodyHasForceModel(body) &&
+      !pinnedModelChanged &&
       drainStatus === "running" &&
       canSteerTaskRun(task.id);
     // 「答完保持连接」：这一轮正挂在 wait(until_message=true) 上等用户下一条消息——
@@ -1044,16 +1055,17 @@ const runTaskQuestionInject = async (
     const keepAliveQueueAhead =
       options.keepAliveHeadReplay !== true && hasTalkQueueAhead(task.id, "app");
     // 这一条本来**就进不了那个 wait** 的几种情形（与 keepAliveDelivery 的排除项同一张表）：
-    // 外来内容不能绕过中途标记、回执 / 定时不是属主对话、forceModel 要起新 agent。
+    // 外来内容不能绕过中途标记、回执 / 定时不是属主对话、forceModel / 已切模型要切到新模型。
     // 它们也不能落到下面的「等收尾 20s」：模型正挂在 wait 里、不会自己收尾 → 20 秒后 abortStuckRunForSend
     // 强杀并写一条「上一轮疑似假死」的假告警（评审 P3）；drainStatus=running 时更会掉进队列黑洞（drain 不跑、熬到 TTL 丢弃）。
-    // 所以统一：先把保持连接结束掉，让本轮正常收尾，后面的 drain / forceModel 才走得通。
+    // 所以统一：先把保持连接结束掉，让本轮正常收尾，后面的 drain / forceModel / 新模型发送才走得通。
     const cannotDeliverIntoWait =
       guarded ||
       !!options.correlatedAnswer ||
       isNonBlockingTrigger ||
       options.foreignContentTurn === true ||
-      bodyHasForceModel(body);
+      bodyHasForceModel(body) ||
+      pinnedModelChanged;
     if (hadKeepAlive && (keepAliveQueueAhead || cannotDeliverIntoWait)) {
       interruptWaits(task.id, "skip");
     }
@@ -1714,7 +1726,7 @@ const runTaskQuestionInject = async (
                 ? undefined
                 : {
                     apiKey,
-                    model,
+                    model: fallbackModel ?? model,
                     // 恢复会话时 submit_mr 桥要用（与下面唤醒分支同口径）；
                     // 入口没带也不要紧——resumeTaskSession 会回落服务端 config.json
                     gitToken: body.bootArgs?.gitToken?.trim() || undefined,

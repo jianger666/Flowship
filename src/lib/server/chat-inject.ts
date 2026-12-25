@@ -22,6 +22,7 @@ import {
   BOOT_TEXT_SEND,
   publishBootProgress,
 } from "@/lib/server/boot-progress";
+import { isCursorProvider } from "@/lib/types";
 import { saveImageAttachments } from "@/lib/server/task-artifacts";
 import { contextDocsSignature, matchesDeliveredContextDocsSig, signedContextDocs } from "@/lib/context-docs-signature";
 import {
@@ -858,18 +859,25 @@ const runChatReplyInject = async (
   let ownerInstanceId: number | null = null;
   // 冷路径里与 resume 并行跑的发送前快照（见下面 resume 分支）。非冷路径恒为 null
   let earlyCapture: Promise<CaptureCheckpointResult> | null = null;
+  // 服务端已显式切换模型（modelPinned=true）时，优先以服务端持久化模型为准，防止飞书群 @ 或旧标签页的陈旧 bootArgs.model 覆盖新模型
+  const effectiveModel =
+    task.modelPinned && isValidModel(task.model)
+      ? task.model
+      : isValidModel(bootArgs?.model)
+        ? bootArgs!.model
+        : undefined;
   // 自定义允许空 Key（本地无鉴权端点）；只要求 bootArgs 结构合法，不要用 truthy 挡空串
   const hasBootArgs =
     !!bootArgs &&
     typeof bootArgs.apiKey === "string" &&
-    isValidModel(bootArgs.model);
+    isValidModel(effectiveModel);
 
   if (
     !hasChatSession(task.id) &&
     task.sessionAgentId &&
+    hasBootArgs &&
     bootArgs &&
-    typeof bootArgs.apiKey === "string" &&
-    isValidModel(bootArgs.model)
+    typeof bootArgs.apiKey === "string"
   ) {
     // A4: 若已持久化上次成功投递的资料签名且与当前磁盘不一致，直接跳过无效 resume、重建会话
     const currentDocsSig = contextDocsSignature(task.contextDocs);
@@ -896,7 +904,7 @@ const runChatReplyInject = async (
           task,
           {
             apiKey: bootArgs.apiKey,
-            model: bootArgs.model,
+            model: effectiveModel!,
           },
           { claimRun: true },
         ),
@@ -1055,10 +1063,18 @@ const runChatReplyInject = async (
         `${new Date().toISOString()} [rotation] task=${task.id} via=chat-lazy-restart mem=${isSessionRotationDue(rotationUsageOf(task))} perf=${isPerfRotationDue(rotationUsageOf(task))} heap=${heapPressure().ratio.toFixed(2)} sessionInputTokens=${rotationUsageOf(task).sessionInputTokens ?? -1}`,
       ]);
     }
+    // Cursor 原生支持 agent.send(prompt, { model }) 热切换：常规发消息仅切模型时无需销毁重建会话，
+    // 直接复用当前会话并由 sendChatMessage 透传新模型；非 Cursor 提供方仍需懒重启。
+    const cursorHotSwitch =
+      providerUnchanged &&
+      runProvider !== null &&
+      isCursorProvider(runProvider) &&
+      !!task.model?.id?.trim() &&
+      modelEquals(task.model, effectiveModel!);
     const unchanged =
       !runModel ||
       !canRestart ||
-      (modelEquals(runModel, bootArgs!.model!) &&
+      ((modelEquals(runModel, effectiveModel!) || cursorHotSwitch) &&
         mcpUnchanged &&
         reposUnchanged &&
         providerUnchanged &&
@@ -1422,7 +1438,7 @@ const runChatReplyInject = async (
   if (!bootArgs || typeof bootArgs.apiKey !== "string") {
     return errorResponse("缺 bootArgs.apiKey、起新会话必传");
   }
-  if (!isValidModel(bootArgs.model)) {
+  if (!isValidModel(effectiveModel)) {
     return errorResponse("bootArgs.model 非法");
   }
 
@@ -1628,7 +1644,7 @@ const runChatReplyInject = async (
         const sessionPromise = runChatSession({
           task: runningTask,
           apiKey: bootArgs.apiKey,
-          model: bootArgs.model,
+          model: effectiveModel!,
           firstMessage: {
             text: head.agentText,
             imagePaths: head.imageAbsPaths,
@@ -1753,7 +1769,7 @@ const runChatReplyInject = async (
     const sessionPromise = runChatSession({
       task: runningTask,
       apiKey: bootArgs.apiKey,
-      model: bootArgs.model,
+      model: effectiveModel!,
       firstMessage: {
         // 这里不垫 fallbackText：冷启动首条的 prompt 由 runner 的 buildOpeningStanceSection 拼——
         // 纯附件时它自带「(空文本、看下方附件)」并列出附件清单，agent 不会收到空消息

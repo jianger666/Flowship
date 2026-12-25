@@ -6,7 +6,7 @@
  */
 
 export interface MrNoticeInput {
-  actionId: string;
+  actionId?: string;
   /** 「创建」/「推送（v2）」——拼进「MR 已{动作}」 */
   mrVerb: string;
   targetBranch: string;
@@ -18,7 +18,7 @@ export interface MrNoticeInput {
 
 export interface MrNoticeEvent {
   kind: "info";
-  actionId: string;
+  actionId?: string;
   text: string;
   meta: Record<string, unknown>;
 }
@@ -32,7 +32,7 @@ export const buildMrNoticeEvent = (input: MrNoticeInput): MrNoticeEvent => {
   const { actionId, mrVerb, targetBranch, url, hasConflicts, meta } = input;
   return {
     kind: "info",
-    actionId,
+    ...(actionId ? { actionId } : {}),
     text: hasConflicts
       ? `MR 已${mrVerb}、但跟 ${targetBranch} 有冲突、需用户手动解决后才能合：${url}`
       : `MR 已${mrVerb}：${url}`,

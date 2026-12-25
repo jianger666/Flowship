@@ -238,6 +238,91 @@ export const validateSubmitMr = async (
 };
 
 /**
+ * 任务未推进 / 无进行中 action（startOneShotQuestion）专用的 submit_mr 授权校验：
+ * 不要求 running action_id，但保留任务模式终态拦截（merged / abandoned）、仓范围、只读/非 git 仓、
+ * wk 主流程与 task.gitBranches 源分支白名单、远端 project_path 一致性硬校验（fail-closed）。
+ */
+export const validateOneShotTaskSubmitMr = async (
+  task: Task,
+  a: Extract<ChatTaskAction, { kind: "submit_mr" }>,
+): Promise<{ ok: true } | { ok: false; error: string }> => {
+  if (task.repoStatus === "merged" || task.repoStatus === "abandoned") {
+    return {
+      ok: false,
+      error: `任务已${task.repoStatus === "merged" ? "合入" : "放弃"}，不允许提交 MR`,
+    };
+  }
+  if (!task.repoPaths.includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `repo_path ${a.repoPath} 不属于本任务（合法仓：${task.repoPaths.join(", ") || "无"}）`,
+    };
+  }
+  if ((task.readonlyRepoPaths ?? []).includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `仓库 ${a.repoPath} 为只读仓、不允许提 MR`,
+    };
+  }
+  if ((task.nonGitRepoPaths ?? []).includes(a.repoPath)) {
+    return {
+      ok: false,
+      error: `目录 ${a.repoPath} 为非 git 目录、不支持提 MR`,
+    };
+  }
+  if (!a.targetBranch.trim()) {
+    return { ok: false, error: "target_branch 不能为空" };
+  }
+  const wkFlow = taskUsesWkPrimaryFlow(task);
+  const known = task.gitBranches?.find((b) => b.repoPath === a.repoPath)?.name;
+  if (wkFlow) {
+    const validWkSource = await validateWkSubmitSourceBranch(
+      task,
+      a.repoPath,
+      a.sourceBranch,
+    );
+    if (!validWkSource.ok) return validWkSource;
+  } else if (known) {
+    if (a.sourceBranch !== known && a.sourceBranch !== `${known}__conflict`) {
+      return {
+        ok: false,
+        error: `source_branch 必须是「${known}」或「${known}__conflict」、收到「${a.sourceBranch}」`,
+      };
+    }
+  } else if (!a.sourceBranch.trim()) {
+    return {
+      ok: false,
+      error: `source_branch 非法（不能为空）：「${a.sourceBranch}」`,
+    };
+  } else if (isProtectedSourceBranch(a.sourceBranch)) {
+    return {
+      ok: false,
+      error: `source_branch 不能是保护分支「${a.sourceBranch}」（禁止 master/main/develop/release/* /test/dev 等）`,
+    };
+  }
+  if (a.sourceBranch === a.targetBranch) {
+    return {
+      ok: false,
+      error: `source_branch 不能与 target_branch 相同：「${a.sourceBranch}」`,
+    };
+  }
+  const derived = await deriveProjectPathFromRepo(a.repoPath);
+  if (!derived) {
+    return {
+      ok: false,
+      error: `读不到该仓 remote、无法核对 project_path、拒绝（${a.repoPath}）`,
+    };
+  }
+  if (a.projectPath !== derived) {
+    return {
+      ok: false,
+      error: `project_path「${a.projectPath}」跟该仓真实 remote 反解「${derived}」不一致、拒绝（防越权提到其它 GitLab project）`,
+    };
+  }
+  return { ok: true };
+};
+
+/**
  * A8: Chat 模式专用的 submit_mr 授权校验（不要求 running action_id，但保留全部仓范围、只读仓、
  * 源分支非保护分支、远端 project_path 一致性硬校验，fail-closed）。
  */

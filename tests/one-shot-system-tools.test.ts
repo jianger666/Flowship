@@ -77,13 +77,25 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
-/** 依赖 action 容器的系统工具：一次性 agent 不该有（`ask_user` 已改为挂——一次性 agent 自己注册 awaiting notifier） */
+/** 依赖 action 容器的系统工具：一次性 agent 不该有（其余不依赖 action 的工具全量开放，包括 submit_mr / create_custom_action / share_to_group / expect_group_reply / search_memory 等） */
 const ACTION_BOUND = [
   "submit_work",
-  "submit_mr",
   "set_feishu_testers",
-  "create_custom_action",
   "notify_group_testers",
+];
+
+const EXPECTED_ONE_SHOT_TOOLS = [
+  "advance_next",
+  "ask_user",
+  "create_custom_action",
+  "expect_group_reply",
+  "preview",
+  "schedule",
+  "search_memory",
+  "set_owner_note",
+  "share_to_group",
+  "submit_mr",
+  "wait",
 ];
 
 interface SdkToolResult {
@@ -93,25 +105,20 @@ interface SdkToolResult {
 const textOf = (r: SdkToolResult): string => r.content.map((c) => c.text ?? "").join("");
 
 describe("清单与收窄（纯函数）", () => {
-  it("一次性 agent 的系统工具是 ask_user / schedule / wait / advance_next / preview / set_owner_note，且都真实存在于 flowShipTools", () => {
-    expect([...ONE_SHOT_SYSTEM_TOOL_NAMES].sort()).toEqual(["advance_next", "ask_user", "preview", "schedule", "set_owner_note", "wait"]);
+  it("一次性 agent 的系统工具含全部不依赖 action 容器的 11 个工具，且都真实存在于 flowShipTools", () => {
+    expect([...ONE_SHOT_SYSTEM_TOOL_NAMES].sort()).toEqual(EXPECTED_ONE_SHOT_TOOLS);
     const all = flowShipTools.map((t) => t.name);
     for (const n of ONE_SHOT_SYSTEM_TOOL_NAMES) expect(all, n).toContain(n);
     for (const n of ACTION_BOUND) expect(ONE_SHOT_SYSTEM_TOOL_NAMES, n).not.toContain(n);
   });
 
-  it("定时到点那一轮的清单（R19-01）：只有 schedule / wait，没有 ask_user / advance_next / preview / set_owner_note（无人在场、不起长驻进程、没有所有者说话就写不了授权）；按 scheduled 选清单", () => {
+  it("定时到点那一轮的清单（R19-01）：只有 schedule / wait，没有交互或写操作工具（无人在场、不起长驻进程）；按 scheduled 选清单", () => {
     expect([...ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES].sort()).toEqual(["schedule", "wait"]);
     const all = flowShipTools.map((t) => t.name);
     for (const n of ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES) expect(all, n).toContain(n);
     for (const n of ACTION_BOUND) expect(ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES, n).not.toContain(n);
     expect(ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES).not.toContain("ask_user");
-    // 它就是用户在场清单去掉 ask_user / advance_next / preview / set_owner_note，不会漏掉别的
-    expect([...ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES]).toEqual(
-      ONE_SHOT_SYSTEM_TOOL_NAMES.filter(
-        (n) => n !== "ask_user" && n !== "advance_next" && n !== "preview" && n !== "set_owner_note",
-      ),
-    );
+    expect(ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES).not.toContain("submit_mr");
     expect(oneShotSystemToolNames(false)).toBe(ONE_SHOT_SYSTEM_TOOL_NAMES);
     expect(oneShotSystemToolNames(true)).toBe(ONE_SHOT_SCHEDULED_SYSTEM_TOOL_NAMES);
   });
@@ -149,7 +156,7 @@ describe("清单与收窄（纯函数）", () => {
     expect(pickSystemTools().map((t) => t.name)).toEqual(flowShipTools.map((t) => t.name));
 
     const picked = pickSystemTools(ONE_SHOT_SYSTEM_TOOL_NAMES).map((t) => t.name);
-    expect(picked.sort()).toEqual(["advance_next", "ask_user", "preview", "schedule", "set_owner_note", "wait"]);
+    expect(picked.sort()).toEqual(EXPECTED_ONE_SHOT_TOOLS);
     // 原顺序：flowShipTools 里 wait 在 schedule 前面
     const order = flowShipTools.map((t) => t.name).filter((n) => n === "wait" || n === "schedule");
     expect(pickSystemTools(["schedule", "wait"]).map((t) => t.name)).toEqual(order);
@@ -160,14 +167,14 @@ describe("清单与收窄（纯函数）", () => {
 });
 
 describe("两条后端都按 systemToolNames 收窄", () => {
-  it("Cursor：不传 = 全部系统工具；传一次性清单 = 只有 ask_user / schedule / wait / advance_next / preview / set_owner_note", () => {
+  it("Cursor：不传 = 全部系统工具；传一次性清单 = 全部 11 个不依赖 action 的系统工具", () => {
     const full = Object.keys(buildSdkCustomTools("tok", { taskId: "tA" }));
     for (const n of ["ask_user", "schedule", "wait", ...ACTION_BOUND]) expect(full, n).toContain(n);
 
     const narrow = Object.keys(
       buildSdkCustomTools("tok", { taskId: "tA", systemToolNames: ONE_SHOT_SYSTEM_TOOL_NAMES }),
     );
-    expect(narrow.sort()).toEqual(["advance_next", "ask_user", "preview", "schedule", "set_owner_note", "wait"]);
+    expect(narrow.sort()).toEqual(EXPECTED_ONE_SHOT_TOOLS);
   });
 
   it("pi：不传 = 全部系统工具；传一次性清单 = 只有 ask_user / schedule / wait / advance_next / preview / set_owner_note，编码工具照常在", () => {

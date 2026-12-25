@@ -672,7 +672,7 @@ export const CompanyEnvSection = ({
           <div className="min-w-0">
             <div className="text-sm">环境配置</div>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              排查类 action 使用；导出可发给同事一键导入
+              对话与任务中均可使用；导出可发给同事一键导入
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap justify-end gap-1.5">

@@ -539,11 +539,21 @@ export const setChatTaskActionHandler = (
 export const unsetChatTaskActionHandlerIf = (
   taskId: string,
   expected: ChatTaskActionHandler,
+  /**
+   * 给了就只在该 token 仍是自己时摘 expectedCallerTokens（一次性 agent 专用：
+   * 期间被正式会话接管时槽里是别人的 token，不能一并删掉）；不给保持旧语义（notifier 也清才摘 token）。
+   */
+  expectedCallerToken?: string,
 ): void => {
-  if (taskActionHandlers.get(taskId) === expected) {
-    taskActionHandlers.delete(taskId);
-    if (!awaitingNotifiers.has(taskId)) expectedCallerTokens.delete(taskId);
+  if (taskActionHandlers.get(taskId) !== expected) return;
+  taskActionHandlers.delete(taskId);
+  if (expectedCallerToken !== undefined) {
+    if (expectedCallerTokens.get(taskId) === expectedCallerToken) {
+      expectedCallerTokens.delete(taskId);
+    }
+    return;
   }
+  if (!awaitingNotifiers.has(taskId)) expectedCallerTokens.delete(taskId);
 };
 
 /** 同 unsetChatTaskActionHandlerIf、对 awaitingNotifier 做 conditional unset */
@@ -757,6 +767,8 @@ export type AgentMessage = {
   midRun?: boolean;
   /** A5：本轮已开启「答完保持连接」时置 true，避免脚注再追加矛盾的「自然结束本轮回复」 */
   keepAliveActive?: boolean;
+  /** 任务未推进 / 无进行中 action 时置 true：移除对提 MR / 改动大小的人工限制 */
+  unrestricted?: boolean;
   // user_message：这条是需求群里**非属主**发来的、**且提示词开关开着**——脚注换成「只答疑」约束段
   //（见 group-non-owner-prompt）。取代而不是追加默认脚注：默认脚注里「修改要求才动手改」与约束互相打架，
   // 且约束必须是整条消息的最后一段。开关关 / 属主消息都不传。
@@ -922,7 +934,9 @@ export const buildAgentMessage = (msg: AgentMessage): string => {
     } else {
       const endClause = msg.keepAliveActive ? "处理完按本轮保活指令挂住。" : "处理完自然结束本轮回复。";
       lines.push(
-        `（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（明确的小改动直接改并说明改了什么，其余先向用户复述确认）。不要调 submit_work / submit_mr 推进任务链——用户点名要跑某个 action 或你判断大改动需要正式走一步时用 advance_next 登记（对外动作须用户明说）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${endClause}）`,
+        msg.unrestricted
+          ? `（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改 / 开发 / 排查 / 造数 / 提 MR 等要求**就直接动手完成（模糊且影响范围较大时先向用户确认）。当前无进行中的 action、无需调 submit_work 交卷；用户点名要跑某个 action 或需要走正式流程时用 advance_next 登记（对外动作须用户明说）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${endClause}）`
+          : `（这是任务过程中用户的插话、不是推进指令。先判断性质：**纯疑问**就直接回答、别把问题当成改动指令；**修改要求**才动手改（明确的小改动直接改并说明改了什么，其余先向用户复述确认）。不要调 submit_work / submit_mr 推进任务链——用户点名要跑某个 action 或你判断大改动需要正式走一步时用 advance_next 登记（对外动作须用户明说）。不要输出「这是纯疑问 / 我将…」之类的分类旁白、直接给内容。${endClause}）`,
       );
       if (msg.groupBotEtiquette) {
         lines.push(

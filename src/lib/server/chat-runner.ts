@@ -245,6 +245,8 @@ import {
 } from "@/lib/agent-provider";
 import { isPendingAntigravityAgentId } from "@/lib/agent-provider";
 import { isAntigravityProvider, isCursorProvider } from "@/lib/types";
+import { withoutHiddenModelSelection } from "@/lib/model-params";
+import { modelEquals } from "./route-helpers";
 import {
   beginChatQueueInFlight,
   dequeueChatMessage,
@@ -4814,13 +4816,24 @@ export const sendChatMessage = async (
       agentId: rec.agent.agentId,
       runKind: "chat-followup",
       promptBytes: Buffer.byteLength(prompt, "utf-8"),
-      model: rec.model,
+      model: task.model?.id?.trim() ? task.model : rec.model,
     });
+    // 排队排空 / ask 回复场景：若期间用户在服务端切了模型（含 fast / thinking 参数），
+    // Cursor SDK 原生支持 send(prompt, { model }) 立即生效；非 Cursor 在调用方（deliverChatAskReply / chat-inject）走重建。
+    const targetModel = task.model?.id?.trim() ? task.model : undefined;
+    const sendModelOverride =
+      targetModel &&
+      rec.model &&
+      !modelEquals(rec.model, targetModel) &&
+      isCursorProvider(rec.providerId)
+        ? withoutHiddenModelSelection(targetModel)
+        : undefined;
     // 外来内容：标记紧贴 agent.send 登记——agent 一拿到内容就可能调工具，必须先就位；
     // 与下面 agent.send 之间不得有 await（登记之后再让出一次事件循环，上一轮 run 的收尾就可能把它按名清掉）
     if (opts?.foreignContentTurn === true) foreignToken = beginForeignContentMidRun(task.id);
     run = await withSdkDeadline(
       rec.agent.send(prompt, {
+        ...(sendModelOverride ? { model: sendModelOverride } : {}),
         onDelta: composeOnDelta(
           perfTracker.onDelta,
           // follow-up shell delta 绑 rec.instanceId
@@ -4838,6 +4851,9 @@ export const sendChatMessage = async (
       SDK_SEND_TIMEOUT_MS,
       "agent.send",
     );
+    if (sendModelOverride && targetModel) {
+      rec.model = targetModel;
+    }
     // A4 / A5: 仅在 send 真正成功后才提交已投递标记，失败重试绝不吞掉提醒或保活指令
     if (!omitMediaReminder && shouldAppendMediaReminder(text)) {
       rec.sentMediaReminder = true;
@@ -4975,25 +4991,39 @@ export const deliverChatAskReply = async (
   const foreign = opts?.foreignContentTurn === true;
   /** 每次 sendChatMessage 都带上：登记点在它里面（agent.send 前一刻），没送达它自己回滚 */
   const foreignSendOpts = foreign ? { foreignContentTurn: true } : undefined;
-  // 1) 存活会话直接 send
-  if (hasChatSession(task.id)) {
-    const sent = await sendChatMessage(task, replyText, imagePaths, undefined, foreignSendOpts);
-    if (sent === "sent") return true;
-    // send pending 期间被 stop / 实例被替换 → 终态，
-    // 不得落到下面 resume / 新会话把答案在「已停止」之后重放
-    if (sent === "cancelled" || sent === "owner_invalid") return false;
-    // busy（run 在跑）→ 终止而非降级，防答案绕过在跑的 run 干扰会话；
-    // 用户可等本轮结束后重发（ask 卡片仍在）
-    if (sent === "busy") return false;
-    // send_failed（已 close 会话）/ no_session → 落到下面 resume / 新会话
-  }
-
   const rawKey = bootArgs?.apiKey;
   const apiKey = typeof rawKey === "string" ? rawKey : undefined;
   const model =
-    bootArgs?.model && typeof bootArgs.model.id === "string"
-      ? bootArgs.model
-      : undefined;
+    task.modelPinned && task.model?.id?.trim()
+      ? task.model
+      : bootArgs?.model && typeof bootArgs.model.id === "string"
+        ? bootArgs.model
+        : undefined;
+
+  // 1) 存活会话直接 send（非 Cursor 提供方若期间换了模型且有重建凭据，先关旧会话再走新会话）
+  if (hasChatSession(task.id)) {
+    const liveRec = runningChats.get(task.id);
+    const nonCursorModelChanged =
+      !!liveRec?.model &&
+      !!model?.id?.trim() &&
+      !modelEquals(liveRec.model, model) &&
+      !isCursorProvider(liveRec.providerId);
+    if (nonCursorModelChanged && apiKey !== undefined) {
+      // cancelChatRun 为同步函数：若旧 run 仍在跑则无法同步移除会话，直接返 false 让用户等本轮结束后重发
+      if (liveRec.runActive) return false;
+      cancelChatRun(task.id, { reason: "restart" });
+    } else {
+      const sent = await sendChatMessage(task, replyText, imagePaths, undefined, foreignSendOpts);
+      if (sent === "sent") return true;
+      // send pending 期间被 stop / 实例被替换 → 终态，
+      // 不得落到下面 resume / 新会话把答案在「已停止」之后重放
+      if (sent === "cancelled" || sent === "owner_invalid") return false;
+      // busy（run 在跑）→ 终止而非降级，防答案绕过在跑的 run 干扰会话；
+      // 用户可等本轮结束后重发（ask 卡片仍在）
+      if (sent === "busy") return false;
+      // send_failed（已 close 会话）/ no_session → 落到下面 resume / 新会话
+    }
+  }
 
   // 2) 服务重启 / 空闲回收后：Agent.resume 接回再 send
   // 本路径是 ask 答案的 owner——claimRun + ownerInstanceId，先发答案再 flush 队列

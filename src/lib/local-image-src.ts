@@ -55,6 +55,205 @@ export const wrapLocalMarkdownImageDestinations = (md: string): string => {
   );
 };
 
+const FENCE_OPEN_RE = /( {0,3})(`{3,}|~{3,})/y;
+
+// 匹配末尾的 Markdown 链接 title（如 ` "说明"` 或 ` '说明'`）；双分支互斥避免 ReDoS
+const TRAILING_LINK_TITLE_RE =
+  /^([\s\S]+?)(\s+(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'))$/;
+
+const maybeWrapLocalLinkDest = (dest: string): string => {
+  const trimmed = dest.trim();
+  if (!trimmed) return dest;
+  if (trimmed.startsWith("<") && trimmed.endsWith(">")) return dest;
+  if (!/\s/.test(trimmed)) return dest;
+  // 分离可选的末尾 Markdown title（支持路径本身含空格且带 title 的场景，如 `/a b/c.md "说明"`）
+  let pathPart = trimmed;
+  let titlePart = "";
+  const titleMatch = TRAILING_LINK_TITLE_RE.exec(trimmed);
+  if (titleMatch) {
+    pathPart = titleMatch[1]!.trimEnd();
+    titlePart = titleMatch[2]!;
+  }
+  // 路径本身不含空格（如 `[关于](/about "关于我们")`）或已被 `<>` 包裹 → 无需改写
+  if (!pathPart || !/\s/.test(pathPart)) return dest;
+  if (pathPart.startsWith("<") && pathPart.endsWith(">")) return dest;
+  // CommonMark `<...>` destination 内禁止裸 `<` 或 `>`；含未剥离引号时跳过避免破坏含异常 title 的链接
+  if (/[<>"]/.test(pathPart) || /\s'/.test(pathPart)) return dest;
+  const isFileUrl = /^file:\/\//i.test(pathPart);
+  const stripped = isFileUrl ? pathPart.slice("file://".length) : pathPart;
+  if (!isLocalAbsolutePath(stripped)) return dest;
+  if (isUncLikePath(pathPart) || isUncLikePath(stripped)) return dest;
+  // 非 file:// 的单斜杠路径额外要求末段带扩展名，避免误改站内路由
+  if (!isFileUrl) {
+    const withoutQuery = stripped.split(/[?#]/)[0] ?? stripped;
+    const lastSeg = withoutQuery.replace(/\\/g, "/").split("/").pop() ?? "";
+    if (!lastSeg.includes(".")) return dest;
+  }
+  return `<${pathPart}>${titlePart}`;
+};
+
+/** 从 start 起找与 tickLen 等长的闭合反引号串（跳过更长/更短的反引号串），找不到返回 -1 */
+const findClosingBackticks = (
+  s: string,
+  start: number,
+  tickLen: number,
+): number => {
+  let pos = start;
+  while (pos < s.length) {
+    const idx = s.indexOf("`", pos);
+    if (idx < 0) return -1;
+    let end = idx;
+    while (end < s.length && s[end] === "`") end++;
+    if (end - idx === tickLen) return end;
+    pos = end;
+  }
+  return -1;
+};
+
+/**
+ * 把「非代码」片段里的带空格本地文件链接 destination 包进 `<>`（CommonMark 允许空格）。
+ *
+ * 背景（#004）：Antigravity 常输出 `[useInit.ts](file:///Users/.../Application Support/.../useInit.ts#L427-L429)`，
+ * 以及带行内代码 label 的 `` [`useInit.ts`](file:///Users/.../Application Support/...) ``。
+ * 裸空格会让 remark-parse 直接按纯文本渲染，根本到不了 `rehypeRewriteLocalFileLinks`。
+ * 跳过围栏代码块（``` / ~~~，兼容 CRLF）与行内代码（按等长反引号匹配），避免改坏代码示例。
+ */
+export const wrapLocalMarkdownLinkDestinations = (md: string): string => {
+  if (!md.includes("](")) return md;
+  if (md.length > MAX_REWRITE_LENGTH) return md;
+  const out: string[] = [];
+  // 记录尚未闭合的 `[` 是否属于图片 `![`（排除图片语法，交由 wrapLocalMarkdownImageDestinations）
+  const bracketIsImage: boolean[] = [];
+  let i = 0;
+  let lineStart = true;
+
+  while (i < md.length) {
+    // 围栏代码块（行首 0-3 个空格 + 至少 3 个反引号或波浪号），sticky 正则避免 O(N^2) slice
+    if (lineStart) {
+      FENCE_OPEN_RE.lastIndex = i;
+      const fenceMatch = FENCE_OPEN_RE.exec(md);
+      if (fenceMatch) {
+        const fenceChar = fenceMatch[2]![0]!;
+        const fenceLen = fenceMatch[2]!.length;
+        const openNl = md.indexOf("\n", i);
+        let j = openNl >= 0 ? openNl + 1 : md.length;
+        const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*\\r?$`);
+        while (j < md.length) {
+          const nl = md.indexOf("\n", j);
+          const lineEnd = nl >= 0 ? nl : md.length;
+          if (closeRe.test(md.slice(j, lineEnd))) {
+            j = nl >= 0 ? nl + 1 : md.length;
+            break;
+          }
+          j = nl >= 0 ? nl + 1 : md.length;
+        }
+        out.push(md.slice(i, j));
+        bracketIsImage.length = 0;
+        i = j;
+        lineStart = true;
+        continue;
+      }
+    }
+
+    const ch = md[i]!;
+    // 转义字符原样保留（跳过下一字符）
+    if (ch === "\\" && i + 1 < md.length) {
+      const next = md[i + 1]!;
+      out.push(md.slice(i, i + 2));
+      i += 2;
+      lineStart = next === "\n";
+      continue;
+    }
+    // 行内代码：按等长反引号匹配，原样保留；不断开外层的 `[label](dest)`
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < md.length && md[tickEnd] === "`") tickEnd++;
+      const closeEnd = findClosingBackticks(md, tickEnd, tickEnd - i);
+      if (closeEnd >= 0) {
+        out.push(md.slice(i, closeEnd));
+        i = closeEnd;
+        lineStart = false;
+        continue;
+      }
+      out.push(md.slice(i, tickEnd));
+      i = tickEnd;
+      lineStart = false;
+      continue;
+    }
+
+    if (ch === "[") {
+      bracketIsImage.push(i > 0 && md[i - 1] === "!" && !(i > 1 && md[i - 2] === "\\"));
+      out.push(ch);
+      i++;
+      lineStart = false;
+      continue;
+    }
+
+    if (ch === "]" && md[i + 1] === "(") {
+      const isImage = bracketIsImage.pop() ?? false;
+      const destStart = i + 2;
+      if (!isImage) {
+        const limit = Math.min(md.length, destStart + 2048);
+        let k = destStart;
+        let parenDepth = 0;
+        let inQuote: '"' | "'" | null = null;
+        while (k < limit && md[k] !== "\n") {
+          const c = md[k]!;
+          if (c === "\\" && k + 1 < limit) {
+            k += 2;
+            continue;
+          }
+          if (inQuote !== null) {
+            if (c === inQuote) inQuote = null;
+            k++;
+            continue;
+          }
+          if (
+            (c === '"' || c === "'") &&
+            k > destStart &&
+            (md[k - 1] === " " || md[k - 1] === "\t")
+          ) {
+            inQuote = c;
+            k++;
+            continue;
+          }
+          if (c === "(") {
+            parenDepth += 1;
+          } else if (c === ")") {
+            if (parenDepth === 0) break;
+            parenDepth -= 1;
+          }
+          k++;
+        }
+        if (k < md.length && md[k] === ")" && parenDepth === 0 && inQuote === null) {
+          const rawDest = md.slice(destStart, k);
+          const wrapped = maybeWrapLocalLinkDest(rawDest);
+          if (wrapped !== rawDest) {
+            out.push("](", wrapped, ")");
+            i = k + 1;
+            lineStart = false;
+            continue;
+          }
+        }
+      }
+      out.push("](");
+      i = destStart;
+      lineStart = false;
+      continue;
+    }
+
+    if (ch === "]") {
+      bracketIsImage.pop();
+    }
+
+    out.push(ch);
+    lineStart = ch === "\n";
+    i++;
+  }
+
+  return out.join("");
+};
+
 /** URL 路径段是不是 `.` / `..`（含 `%2e` 写法）——浏览器解析 URL 时会把它们折叠掉 */
 const isDotSegment = (seg: string): boolean => /^(\.|%2e){1,2}$/i.test(seg);
 

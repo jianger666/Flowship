@@ -18,7 +18,7 @@ import { registerNonOwnerRunProbe } from "./non-owner-turn-guard";
 import { invalidateCallerToken } from "./chat-pending";
 import { describeStorageDegraded } from "@/lib/storage-degraded";
 import type { BackgroundSubagentJobView } from "@/lib/background-subagents";
-import type { Task, TaskEvent, ActionRecord } from "@/lib/types";
+import type { Task, TaskEvent, ActionRecord, ModelSelection } from "@/lib/types";
 import type { TaskFieldsSnapshot } from "./task-prompts";
 // 仅 type-only——action-side-effects 不反向依赖本模块，无运行时环
 import type { ClaimHandle } from "./action-side-effects";
@@ -157,7 +157,7 @@ export interface AgentSessionRecord {
   // Agent 实例（Awaited<ReturnType<typeof Agent.create>>、这里用结构化最小面收窄）
   agent: {
     agentId: string;
-    send: (text: string) => Promise<unknown>;
+    send: (text: string, options?: { model?: ModelSelection; [k: string]: unknown }) => Promise<unknown>;
     close: () => void;
   };
   agentId: string;
@@ -179,11 +179,14 @@ export interface AgentSessionRecord {
    */
   providerId?: string;
   /**
-   * 本会话创建时用的模型 id（v1.10.7）。推进续用时用它判「本轮选的模型跟会话是否一致」——
-   * 模型是起会话时定下的、续用发送换不了模型，不一致时必须 fresh，否则用户换的模型会被静默吞掉。
-   * 缺省（resume 上来的会话 / 老数据）= 不知道，不据此强制 fresh。
+   * 本会话当前生效的模型 id（与 `model.id` 对齐，保留兼容）。
    */
   modelId?: string;
+  /**
+   * 本会话当前生效的完整模型选择（含 fast / thinking 等参数）。
+   * 推进续用与热会话发送据此通过 modelEquals 判断是否切换了模型或参数。
+   */
+  model?: ModelSelection;
 }
 
 // V0.8.18：一个 action 正在后台跑的后置 check 句柄（见 task-runner 的 runActionPostCheck）

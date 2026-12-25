@@ -437,6 +437,7 @@ export const PATCH = async (req: Request, { params }: Ctx) => {
       const task = await setTaskModel(id, m, expectedProvider);
       if (!task)
         return NextResponse.json({ error: "not_found" }, { status: 404 });
+      publishTaskStreamEvent(id, { kind: "task", task });
       return NextResponse.json({ task });
     }
 

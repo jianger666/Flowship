@@ -8,7 +8,7 @@
 
 import type { ActionRecord, ModelSelection, Task } from "@/lib/types";
 
-type SessionModelTask = Pick<Task, "model" | "actions" | "provider">;
+type SessionModelTask = Pick<Task, "model" | "modelPinned" | "actions" | "provider">;
 
 /** 模型 + 参数指纹（params 按 id 排序，顺序差不当成换了模型） */
 export const modelSelectionKey = (
@@ -106,6 +106,10 @@ export const actionProviderMatches = (
 export const resolveSessionModel = (
   task: SessionModelTask,
 ): ModelSelection | undefined => {
+  // 用户通过 setTaskModel 显式切过的模型优先于历史 action.agentModel（防飞书群 / 唤醒退回旧模型）
+  if (task.modelPinned && task.model?.id?.trim()) {
+    return task.model;
+  }
   const provider = task.provider?.trim() || null;
   if (provider && task.actions?.length) {
     // 同家过滤后复用 latestActionAgentModel，别手写第二遍“取最大 n”（改排序规则只改一处）
@@ -153,13 +157,14 @@ export interface ResumeModelPlan {
 export const planResumeModel = (input: {
   forceModel?: ModelSelection;
   action: Pick<ActionRecord, "agentModel" | "agentProvider">;
-  task: Pick<Task, "model" | "provider">;
+  task: Pick<Task, "model" | "modelPinned" | "provider">;
   fallbackModel: ModelSelection;
 }): ResumeModelPlan => {
   const { forceModel, action, task, fallbackModel } = input;
   const provider = task.provider?.trim() || undefined;
   const model =
     usableModel(forceModel) ??
+    (task.modelPinned ? usableModel(task.model) : undefined) ??
     (actionProviderMatches(action, provider)
       ? usableModel(action.agentModel)
       : undefined) ??

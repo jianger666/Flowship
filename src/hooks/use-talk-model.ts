@@ -33,6 +33,7 @@ import {
   loadTalkOverride,
   saveTalkOverride,
 } from "@/lib/talk-model-override";
+import { setTaskModel } from "@/lib/task-store";
 import type { ModelSelection, Task } from "@/lib/types";
 
 export interface UseTalkModelOptions {
@@ -80,15 +81,28 @@ export const useTalkModel = ({
   // 切完把本地覆盖也清掉（只清 storage 不够，state 里还留着旧家的 id）。
   const onTaskUpdateRef = useRef(onTaskUpdate);
   onTaskUpdateRef.current = onTaskUpdate;
-  const { switchProvider, saving: savingProvider } = useProviderSwitch({
+  const modelSaveSeqRef = useRef(0);
+  const inFlightModelSavesRef = useRef(0);
+  const { switchProvider: rawSwitchProvider, saving: savingProvider } = useProviderSwitch({
     taskId,
     sessionAgentId: task?.sessionAgentId,
     onSwitched: (latest) => {
+      modelSaveSeqRef.current += 1;
       setOverrideModel(null);
       onTaskUpdateRef.current(latest);
     },
   });
+  const switchProvider = useCallback(
+    (nextId: string): Promise<unknown> => {
+      // 发起切提供方前即作废在途 setTaskModel 回调，避免旧提供方迟到响应盖回前端状态
+      modelSaveSeqRef.current += 1;
+      return rawSwitchProvider(nextId);
+    },
+    [rawSwitchProvider],
+  );
   const providerId = task ? resolveTaskProviderForPicker(task, getSettings()) : "";
+  const providerIdRef = useRef(providerId);
+  providerIdRef.current = providerId;
   const providerLocked = task ? isProviderSwitchLocked(task) : false;
 
   const savingProviderRef = useRef(savingProvider);
@@ -100,14 +114,46 @@ export const useTalkModel = ({
       // 切家中模型列表还是旧家的：挡掉快捷键等非点击入口（下拉 disabled 挡点击），防旧家 id 粘到新家上下条 400
       if (savingProviderRef.current) return;
       const session = resolveSessionModel(t) ?? EMPTY_MODEL;
-      // 选回跟会话一致 = 回到干净态（下次走会话复用）；否则记住覆盖
-      if (!next.id.trim() || modelSelectionKey(next) === modelSelectionKey(session)) {
+      if (!next.id.trim()) {
+        modelSaveSeqRef.current += 1;
+        setOverrideModel(null);
+        saveTalkOverride(t.id, null);
+        return;
+      }
+      const matchesSession = modelSelectionKey(next) === modelSelectionKey(session);
+      // 选回跟会话一致 = 清本地覆盖；否则先乐观更新本地覆盖（确保同步发送立刻生效），同时持久化到服务端 meta.json
+      if (matchesSession) {
         setOverrideModel(null);
         saveTalkOverride(t.id, null);
       } else {
         setOverrideModel(next);
         saveTalkOverride(t.id, next);
       }
+      // 只要服务端 meta.model 与目标不一致（或此前有在途保存），就 PATCH 落盘并置 modelPinned=true，
+      // 确保飞书群 @机器人、冷恢复、多标签页与下一轮热会话都能立即看到新模型。
+      const serverMatches =
+        modelSelectionKey(t.model) === modelSelectionKey(next) && matchesSession;
+      if (serverMatches && inFlightModelSavesRef.current === 0) return;
+      const seq = ++modelSaveSeqRef.current;
+      const targetTaskId = t.id;
+      const expectedProvider = providerIdRef.current || undefined;
+      inFlightModelSavesRef.current += 1;
+      void setTaskModel(targetTaskId, next, expectedProvider)
+        .then((updated) => {
+          if (modelSaveSeqRef.current !== seq) return;
+          if (taskRef.current?.id !== targetTaskId) return;
+          if (updated) {
+            setOverrideModel(null);
+            saveTalkOverride(targetTaskId, null);
+            onTaskUpdateRef.current(updated);
+          }
+        })
+        .catch(() => {
+          // 落盘失败时保留本地 overrideModel 兜底（下条发 forceModel 仍生效）
+        })
+        .finally(() => {
+          inFlightModelSavesRef.current = Math.max(0, inFlightModelSavesRef.current - 1);
+        });
     },
     [],
   );
@@ -120,10 +166,9 @@ export const useTalkModel = ({
   const actions = task?.actions;
   const currentActionId = task?.currentActionId;
   const taskProvider = task?.provider;
-  const sessionAgentId = task?.sessionAgentId;
   const actionSig = useMemo(
     () =>
-      `${taskProvider ?? ""}|${sessionAgentId ?? ""}|${currentActionId ?? ""}|${[
+      `${taskProvider ?? ""}|${currentActionId ?? ""}|${[
         ...(actions ?? []),
       ]
         .sort(
@@ -135,21 +180,23 @@ export const useTalkModel = ({
             `${a.id}:${a.n}:${modelSelectionKey(a.agentModel)}:${a.agentProvider ?? ""}`,
         )
         .join(",")}`,
-    [actions, currentActionId, taskProvider, sessionAgentId],
+    [actions, currentActionId, taskProvider],
   );
   const actionSigRef = useRef(actionSig);
   const seenTaskIdRef = useRef(taskId);
   useEffect(() => {
     if (!taskId) return;
-    // 切任务：换载对应任务的覆盖
+    // 切任务：作废上一任务在途保存并换载对应任务的覆盖
     if (seenTaskIdRef.current !== taskId) {
       seenTaskIdRef.current = taskId;
+      modelSaveSeqRef.current += 1;
       actionSigRef.current = actionSig;
       setOverrideModel(loadTalkOverride(taskId));
       return;
     }
-    // 同一任务里签名变了 = 推进换了 action / 唤醒改了模型 / 切了提供方，跟上新会话
+    // 同一任务里签名变了 = 推进换了 action / 唤醒改了模型 / 切了提供方，作废在途保存并跟上新会话
     if (actionSigRef.current !== actionSig) {
+      modelSaveSeqRef.current += 1;
       actionSigRef.current = actionSig;
       setOverrideModel(null);
       clearTalkOverride(taskId);

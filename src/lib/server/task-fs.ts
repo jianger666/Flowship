@@ -3105,6 +3105,7 @@ export const setTaskModel = async (
       }
     }
     meta.model = model;
+    meta.modelPinned = true;
     meta.updatedAt = Date.now();
     await writeMeta(meta);
     return await hydrateTask(meta);
@@ -3180,8 +3181,10 @@ export const setTaskProvider = async (
       invokeCloseTaskSession(id, undefined);
       // 模型跟新提供方走：没配默认就清空，不能留上一家的 id
       meta.model = nextModel;
+      meta.modelPinned = undefined;
     } else if (nextModel) {
       meta.model = nextModel;
+      meta.modelPinned = undefined;
     }
     meta.updatedAt = Date.now();
     await writeMeta(meta);
@@ -3289,6 +3292,10 @@ export const appendAction = async (
     meta.actions = [...meta.actions, action];
     meta.currentActionId = id;
     meta.runStatus = "running";
+    if (input.agentModel?.id?.trim()) {
+      meta.model = input.agentModel;
+      meta.modelPinned = undefined;
+    }
     meta.updatedAt = now;
 
     // ③ prepare：脏值只在 tmp——meta.json 未动
@@ -3372,6 +3379,10 @@ export const patchAction = async (
       next,
       ...meta.actions.slice(idx + 1),
     ];
+    if (patch.agentModel?.id?.trim()) {
+      meta.model = patch.agentModel;
+      meta.modelPinned = undefined;
+    }
     meta.updatedAt = now;
     await writeMeta(meta);
     return await hydrateTask(meta);
@@ -3592,6 +3603,10 @@ export const patchActionIfOwner = async (
       next,
       ...meta.actions.slice(idx + 1),
     ];
+    if (patch.agentModel?.id?.trim()) {
+      meta.model = patch.agentModel;
+      meta.modelPinned = undefined;
+    }
     meta.updatedAt = now;
 
     // ③ prepare：脏值只在 tmp

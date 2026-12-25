@@ -271,6 +271,8 @@ export interface TaskMetaV06 {
   /** token 用量汇总（每轮 turn-ended 落一次账、详见 types.ts TokenUsageRollup） */
   tokenUsage?: TokenUsageRollup;
   model?: ModelSelection;
+  /** 用户显式切过模型（优先于历史 action.agentModel；新 action / 写回 agentModel / 切提供方时清除） */
+  modelPinned?: boolean;
   /** 本窗口绑定的 agent 提供方（cursor 或 customProviders.id） */
   provider?: string;
   uiLayout?: { artifactPanelSize?: number };
@@ -2104,6 +2106,7 @@ export const assembleTask = (
   updatedAt: meta.updatedAt,
   tokenUsage: meta.tokenUsage,
   model: meta.model,
+  ...(meta.modelPinned ? { modelPinned: true } : {}),
   provider: meta.provider,
   uiLayout: meta.uiLayout,
   lastRewind: meta.lastRewind,

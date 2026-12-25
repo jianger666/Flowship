@@ -261,6 +261,11 @@ export interface Task {
   sessionInputTokens?: number;
   model?: ModelSelection;
   /**
+   * 用户在任务/对话中显式切过模型（setTaskModel 置 true；新 action 追加、写回 agentModel 或切提供方时清除）。
+   * 为 true 时 resolveSessionModel / planResumeModel 优先认 task.model，不被历史 action.agentModel 盖回旧模型。
+   */
+  modelPinned?: boolean;
+  /**
    * 本窗口绑定的 agent 提供方（`cursor` 或 customProviders.id）。
    * 新建时从 settings.provider 拷一份；之后只跟本窗口走，设置页改默认不影响已有窗口。
    * 老任务没这个字段：有 pi-sessions 锚点 → 迁后的那条自定义，否则 cursor。

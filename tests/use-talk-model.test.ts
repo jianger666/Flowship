@@ -26,6 +26,9 @@ const h = vi.hoisted(() => ({
   providerId: "cursor",
   locked: false,
   hasCreds: true,
+  setTaskModel: vi.fn<
+    (id: string, model: ModelSelection, expectedProvider?: string) => Promise<Task | null>
+  >(async () => null),
 }));
 
 vi.mock("@/hooks/use-models", () => ({
@@ -38,6 +41,10 @@ vi.mock("@/hooks/use-provider-switch", () => ({
   },
 }));
 vi.mock("@/lib/local-store", () => ({ getSettings: () => ({}) }));
+vi.mock("@/lib/task-store", () => ({
+  setTaskModel: (id: string, model: ModelSelection, expectedProvider?: string) =>
+    h.setTaskModel(id, model, expectedProvider),
+}));
 vi.mock("@/lib/agent-provider", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/agent-provider")>()),
   resolveTaskProviderForPicker: () => h.providerId,
@@ -102,6 +109,8 @@ beforeEach(() => {
   h.providerId = "cursor";
   h.locked = false;
   h.hasCreds = true;
+  h.setTaskModel.mockReset();
+  h.setTaskModel.mockResolvedValue(null);
 });
 
 describe("useTalkModel：展示模型与 forceModel", () => {
@@ -159,6 +168,100 @@ describe("useTalkModel：什么时候清覆盖", () => {
     t.api.changeModel(OTHER);
     t.render();
     const next = t.rerender(taskOf("t1", { events: [{ id: "e1", ts: 1, kind: "user_reply", text: "?" }] as never }));
+    expect(next.pickedModel).toEqual(OTHER);
+    expect(loadTalkOverride("t1")).toEqual(OTHER);
+  });
+
+  it("手动切模型会持久化到服务端（setTaskModel + expectedProvider），落盘后清本地覆盖并回调 onTaskUpdate", async () => {
+    const updated = taskOf("t1", { model: OTHER, modelPinned: true });
+    h.setTaskModel.mockResolvedValueOnce(updated);
+    const t = setup(taskOf("t1"));
+    t.api.changeModel(OTHER);
+    expect(h.setTaskModel).toHaveBeenCalledWith("t1", OTHER, "cursor");
+    await Promise.resolve();
+    expect(t.onTaskUpdate).toHaveBeenCalledWith(updated);
+    expect(store.has(talkOverrideKey("t1"))).toBe(false);
+  });
+
+  it("setTaskModel 在途时触发 switchProvider：旧提供方的迟到响应被作废，不会盖回前端状态", async () => {
+    let resolveSave!: (v: Task | null) => void;
+    h.setTaskModel.mockImplementationOnce(
+      () => new Promise<Task | null>((r) => { resolveSave = r; }),
+    );
+    const t = setup(taskOf("t1"));
+    t.api.changeModel(OTHER);
+    expect(h.setTaskModel).toHaveBeenCalledWith("t1", OTHER, "cursor");
+
+    // 飞行期间发起切提供方
+    void t.api.switchProvider("gemini");
+    const switched = taskOf("t1", { provider: "gemini", model: { id: "gemini-pro" } });
+    h.switchOpts!.onSwitched(switched);
+    expect(t.onTaskUpdate).toHaveBeenCalledTimes(1);
+    expect(t.onTaskUpdate).toHaveBeenLastCalledWith(switched);
+
+    // 旧 setTaskModel 迟到返回 → 必须被丢弃，不再调用 onTaskUpdate
+    resolveSave(taskOf("t1", { provider: "cursor", model: OTHER, modelPinned: true }));
+    await Promise.resolve();
+    expect(t.onTaskUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("setTaskModel 在途时 actionSig 变化（推进新 action）：旧响应被作废，不会盖回前端状态", async () => {
+    let resolveSave!: (v: Task | null) => void;
+    h.setTaskModel.mockImplementationOnce(
+      () => new Promise<Task | null>((r) => { resolveSave = r; }),
+    );
+    const t = setup(taskOf("t1"));
+    t.api.changeModel(OTHER);
+
+    // 飞行期间推进到新 action
+    t.rerender(
+      taskOf("t1", {
+        actions: [
+          { id: "a1", n: 1, status: "done" },
+          { id: "a2", n: 2, status: "running" },
+        ] as never,
+        currentActionId: "a2",
+      }),
+    );
+
+    // 旧 setTaskModel 迟到返回 → 必须被丢弃
+    resolveSave(taskOf("t1", { model: OTHER, modelPinned: true }));
+    await Promise.resolve();
+    expect(t.onTaskUpdate).not.toHaveBeenCalled();
+  });
+
+  it("保存完成后再次点选已与服务端同步的模型不发冗余 PATCH；在途期间切回才发覆盖 PATCH", async () => {
+    let resolveFirst!: (v: Task | null) => void;
+    h.setTaskModel.mockImplementationOnce(
+      () => new Promise<Task | null>((r) => { resolveFirst = r; }),
+    );
+    const t = setup(taskOf("t1"));
+    // 1) 切到 OTHER（在途）
+    t.api.changeModel(OTHER);
+    expect(h.setTaskModel).toHaveBeenCalledTimes(1);
+
+    // 2) 在途期间切回 SESSION：必须发覆盖 PATCH（inFlightModelSavesRef > 0）
+    const syncedBack = taskOf("t1", { model: SESSION, modelPinned: true });
+    h.setTaskModel.mockResolvedValueOnce(syncedBack);
+    t.render().changeModel(SESSION);
+    expect(h.setTaskModel).toHaveBeenCalledTimes(2);
+
+    // 等待两次请求全部完成（含 finally 递减计数）
+    resolveFirst(taskOf("t1", { model: OTHER, modelPinned: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 3) 已同步后再次点选 SESSION：不应触发冗余 PATCH
+    t.rerender(syncedBack).changeModel(SESSION);
+    expect(h.setTaskModel).toHaveBeenCalledTimes(2);
+  });
+
+  it("sessionAgentId 变化（如空闲回收/懒恢复）不会误清本地模型覆盖", () => {
+    const t = setup(taskOf("t1", { sessionAgentId: "agent-1" }));
+    t.api.changeModel(OTHER);
+    t.render();
+    const next = t.rerender(taskOf("t1", { sessionAgentId: undefined }));
     expect(next.pickedModel).toEqual(OTHER);
     expect(loadTalkOverride("t1")).toEqual(OTHER);
   });

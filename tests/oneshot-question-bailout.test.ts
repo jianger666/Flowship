@@ -256,7 +256,7 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     await fs.rm(TMP_ROOT, { recursive: true, force: true }).catch(() => {});
   });
 
-  it("没有活会话 → 起 agent、prompt 是「疑问就答、要改就改」、答完 runStatus 归位", async () => {
+  it("没有活会话 → 起 agent、无人工限制、带全量非 action 工具与 MCP、答完 runStatus 归位", async () => {
     const id = alloc();
     await seedAckedTask(id);
     const oneshot = makeFakeAgent("agent_oneshot_owner");
@@ -267,30 +267,40 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
 
     const prompt = oneshot.send.mock.calls[0]?.[0] as string;
     expect(prompt).toContain("修改要求就直接动手");
-    expect(prompt).toContain("是小改动要求 → 直接改");
+    expect(prompt).not.toContain("是小改动要求 → 直接改");
+    expect(prompt).not.toContain("不要提交 commit / 提 MR");
     expect(prompt).not.toContain("只读答疑");
     expect(prompt).not.toContain("禁止新建 / 修改 / 删除任何文件");
 
-    // 一次性 agent 不挂用户 MCP；系统工具挂不依赖 action 容器的：
-    // 答题卡提问（ask_user）挂上了（纯答疑也能弹提问卡）；交卷、提 MR、推进这类要靠 action 容器的工具不该出现
+    // 任务未推进时同样注入用户 MCP（与正式会话 / Chat 对齐）及全部不依赖 action 容器的系统工具
     const createArg = mockCreate.mock.calls[0]?.[0] as {
-      mcpServers?: unknown;
+      mcpServers?: Record<string, unknown>;
       callerToken?: string;
       local?: { settingSources?: unknown[]; customTools?: Record<string, unknown> };
     };
-    expect(createArg.mcpServers).toBeUndefined();
+    expect(createArg.mcpServers).toEqual(expect.any(Object));
     // callerToken 是 facade 的额外字段、传给 SDK 前就剥掉了，所以这里读不到——工具有没有挂看 customTools
     expect(createArg.callerToken).toBeUndefined();
     expect(createArg.local?.settingSources).toEqual([]);
     const toolNames = Object.keys(createArg.local?.customTools ?? {});
-    expect(toolNames).toContain("schedule");
-    expect(toolNames).toContain("wait");
-    expect(toolNames).toContain("ask_user");
+    for (const expected of [
+      "ask_user",
+      "submit_mr",
+      "create_custom_action",
+      "share_to_group",
+      "expect_group_reply",
+      "schedule",
+      "wait",
+      "advance_next",
+      "preview",
+      "set_owner_note",
+      "search_memory",
+    ]) {
+      expect(toolNames, `一次性 agent 应带 ${expected}`).toContain(expected);
+    }
     for (const forbidden of [
       "submit_work",
-      "submit_mr",
       "set_feishu_testers",
-      "create_custom_action",
       "notify_group_testers",
     ]) {
       expect(toolNames, `一次性 agent 不该有 ${forbidden}`).not.toContain(forbidden);
@@ -298,6 +308,7 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     // 纯答疑也能用答题卡提问：提示词里写明 ask_user 怎么用（不推进也能问用户）
     expect(prompt).toContain("`ask_user`");
     expect(prompt).toContain("弹答题卡");
+    expect(prompt).toContain("`submit_mr`");
     // 聊天里的 AI 和正式会话里的 AI 一样握有推进的主导权：带 advance_next，提示词里写明怎么用
     expect(toolNames).toContain("advance_next");
     expect(prompt).toContain("主导权在你");
@@ -310,6 +321,70 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     expect((await readMetaV06(id))?.runStatus).toBe("awaiting_user");
     expect(lastDone()?.ok).toBe(true);
     expect(runningTasks.has(id)).toBe(false);
+  });
+
+  it("任务从未推进（actions=[]）时也能拿到公司环境配置与用户 MCP、无任何人工限制", async () => {
+    const id = alloc();
+    await writeMeta({
+      id,
+      title: "未推进直接排查",
+      mode: "task",
+      repoStatus: "developing",
+      runStatus: "idle",
+      currentActionId: null,
+      actions: [],
+      mrs: [],
+      repoPaths: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as unknown as TaskMetaV06);
+    const configPath = path.join(process.env.FLOWSHIP_DATA_DIR!, "config.json");
+    await fs.mkdir(path.dirname(configPath), { recursive: true });
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        companyEnv: {
+          pg: [
+            {
+              name: "测试 PG",
+              host: "10.0.0.12",
+              port: 5432,
+              database: "demo_db",
+              username: "demo_user",
+              password: "secret",
+            },
+          ],
+        },
+        mcpServers: {
+          "demo-mcp": { command: "node", args: ["server.js"] },
+        },
+      }),
+      "utf8",
+    );
+
+    const oneshot = makeFakeAgent("agent_never_advanced_env");
+    mockCreate.mockResolvedValue(oneshot);
+
+    try {
+      await startLikeRoute(id, "帮我查下库里的测试数据");
+      await waitUntil(() => !isTaskStarting(id));
+
+      const prompt = oneshot.send.mock.calls[0]?.[0] as string;
+      expect(prompt).toContain("PostgreSQL");
+      expect(prompt).toContain("pg-exec.mjs");
+      expect(prompt).toContain("company-env.json");
+      expect(prompt).not.toContain("不要提交 commit / 提 MR");
+      expect(prompt).not.toContain("不要调 submit_work / submit_mr");
+
+      const createArg = mockCreate.mock.calls[0]?.[0] as {
+        mcpServers?: Record<string, unknown>;
+      };
+      expect(createArg.mcpServers).toHaveProperty("demo-mcp");
+      expect(lastDone()?.ok).toBe(true);
+    } finally {
+      await fs.rm(configPath, { force: true }).catch(() => {});
+      await fs.rm(path.join(process.env.FLOWSHIP_DATA_DIR!, "company-env.json"), { force: true }).catch(() => {});
+    }
   });
 
   // ─────────────────────────────────────────────────────────────
@@ -843,5 +918,67 @@ describe("属主一次性答疑 agent（startOneShotQuestion）", () => {
     expect(mockCreate).not.toHaveBeenCalled();
     expect((await readMetaV06(id))?.runStatus).toBe("running");
     expect(lastDone()).toBeUndefined();
+  });
+
+  it("submit_mr：终态任务（merged / abandoned）与不在 gitBranches 白名单内的源分支均被拦截", async () => {
+    const id = alloc();
+    const repoPath = "/tmp/fake-repo-oneshot-mr";
+    await writeMeta({
+      id,
+      title: "MR 校验回归",
+      mode: "task",
+      repoStatus: "developing",
+      runStatus: "idle",
+      currentActionId: null,
+      actions: [],
+      mrs: [],
+      repoPaths: [repoPath],
+      gitBranches: [{ repoPath, name: "feat/demo-123" }],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as unknown as TaskMetaV06);
+
+    const oneshot = makeFakeAgent("agent_mr_guard");
+    let wrongBranchRes = "";
+    let mergedRes = "";
+    let abandonedRes = "";
+    mockCreate.mockResolvedValue(oneshot);
+    oneshot.send.mockImplementation(async () => {
+      const tools = (mockCreate.mock.calls[0]?.[0] as CreateArg).local.customTools;
+      const baseArgs = {
+        task_id: id,
+        repo_path: repoPath,
+        project_path: "group/demo",
+        source_branch: "feat/other-branch",
+        target_branch: "master",
+        title: "test mr",
+        description: "desc",
+      };
+      // 1) gitBranches 白名单拦截：source_branch 不是 feat/demo-123
+      wrongBranchRes = await toolText(tools.submit_mr!, baseArgs);
+
+      // 2) 盘上变为 merged 终态 → 拦截
+      const cur = (await readMetaV06(id))!;
+      await writeMeta({ ...cur, repoStatus: "merged" });
+      mergedRes = await toolText(tools.submit_mr!, {
+        ...baseArgs,
+        source_branch: "feat/demo-123",
+      });
+
+      // 3) 盘上变为 abandoned 终态 → 拦截
+      await writeMeta({ ...cur, repoStatus: "abandoned" });
+      abandonedRes = await toolText(tools.submit_mr!, {
+        ...baseArgs,
+        source_branch: "feat/demo-123",
+      });
+      return emptyRun(oneshot);
+    });
+
+    await startLikeRoute(id, "帮我提个 MR");
+    await waitUntil(() => !isTaskStarting(id));
+
+    expect(wrongBranchRes).toContain("feat/demo-123");
+    expect(mergedRes).toContain("已合入");
+    expect(abandonedRes).toContain("已放弃");
   });
 });

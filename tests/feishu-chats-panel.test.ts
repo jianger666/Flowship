@@ -412,6 +412,32 @@ describe("换模型", () => {
       params: [{ id: "thinking", value: "high" }],
     });
   });
+
+  it("跨模型切换时只保留 thinking 档，不把旧模型的 fast:true 带到新模型", async () => {
+    const setTaskModel = vi.fn(async () => ({ id: "t1" }));
+    __setChatsPanelDepsForTest({
+      getTask: async () =>
+        ({
+          id: "t1",
+          mode: "chat",
+          runStatus: "idle",
+          title: "登录优化",
+          model: {
+            id: "m-a",
+            params: [
+              { id: "thinking", value: "high" },
+              { id: "fast", value: "true" },
+            ],
+          },
+        }) as never,
+      setTaskModel: setTaskModel as never,
+    });
+    expect(await setPanelChatModel("t1", "m-b")).toEqual({ ok: true, title: "登录优化" });
+    expect(setTaskModel).toHaveBeenCalledWith("t1", {
+      id: "m-b",
+      params: [{ id: "thinking", value: "high" }],
+    });
+  });
 });
 
 describe("回调与搜索消费", () => {

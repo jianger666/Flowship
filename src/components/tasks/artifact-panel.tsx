@@ -85,7 +85,10 @@ import {
   useSelectionFloat,
 } from "@/components/ui/selection-float";
 import { useShareToGroup } from "@/hooks/use-share-to-group";
-import { wrapLocalMarkdownImageDestinations } from "@/lib/local-image-src";
+import {
+  wrapLocalMarkdownImageDestinations,
+  wrapLocalMarkdownLinkDestinations,
+} from "@/lib/local-image-src";
 import { extractMrUrlsFromText } from "@/lib/mr-inbox";
 import {
   SHARE_TO_GROUP_CONTENT_MAX,
@@ -1177,8 +1180,10 @@ const ArtifactPanelImpl = ({
                       components={markdownComponents}
                       controls={STREAMDOWN_CONTROLS}
                     >
-                      {wrapLocalMarkdownImageDestinations(
-                        currentArtifact.content,
+                      {wrapLocalMarkdownLinkDestinations(
+                        wrapLocalMarkdownImageDestinations(
+                          currentArtifact.content,
+                        ),
                       )}
                     </Streamdown>
                   </div>

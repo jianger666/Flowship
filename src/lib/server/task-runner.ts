@@ -43,6 +43,8 @@ import {
   getSubagentParentModel,
 } from "./subagent-parent-model";
 import type { McpServerConfig, ModelSelection } from "@cursor/sdk";
+import { withoutHiddenModelSelection } from "@/lib/model-params";
+import { modelEquals } from "./route-helpers";
 
 import { dataRoot, stripBom } from "./data-root";
 
@@ -57,6 +59,7 @@ import {
   refreshRepoBranches,
   clearTaskSessionAgentIdIf,
   setFeishuTesterUserKeys,
+  upsertChatMR,
   upsertGitBranch,
   upsertMRWithActionSideEffect,
   setTaskRunStatus,
@@ -110,7 +113,12 @@ import {
   type OneShotMemory,
 } from "./oneshot-session-memory";
 import { createMR, getMRMergeStatus, closeOpenMR } from "./gitlab-client";
-import { shouldUpdateExistingMrOnReuse, validateSubmitMr } from "./submit-mr-guard";
+import {
+  deriveHostFromRepo,
+  shouldUpdateExistingMrOnReuse,
+  validateOneShotTaskSubmitMr,
+  validateSubmitMr,
+} from "./submit-mr-guard";
 import { cleanupFeHooksJson } from "./cleanup-fe-hooks";
 import { shouldDisposeAfterAction } from "./mem-governance";
 import { assertNoUpdatePendingRestart } from "./update-pending";
@@ -149,8 +157,9 @@ import {
 } from "./sdk-deadline";
 import { CANCEL_WAIT_GRACE_MS, createCancelEscape } from "./run-wait";
 import type { SteerableRun } from "./steer-race";
-import { loadSkillsForTask, type SkillEntry } from "./skills-loader";
+import { loadSkillsForTask, renderSkillsForPrompt, type SkillEntry } from "./skills-loader";
 import {
+  readAppRulesForPrompt,
   resolveTaskMcpServers,
 } from "./cursor-config";
 import { resolveEffectiveGitHost } from "./gitlab-host";
@@ -247,6 +256,7 @@ import { clearCorrelatedEntries } from "./feishu-bridge/group-outbound-registry"
 import { clearGroupQuestionQueue } from "./feishu-bridge/group-shared";
 import { clearTalkQueue } from "./task-talk-queue";
 import {
+  CURSOR_ACCOUNT_RULES_NOTE,
   annotateSkillsWithActions,
   buildGitlabAccessDirective,
   buildLarkCliAuthMissingRule,
@@ -292,12 +302,16 @@ export interface OneShotMemoryHandoff {
 }
 import {
   BROWSER_SAFETY_SECTION,
+  buildCompanyEnvSafetyFallback,
+  buildGitlabSafetyFallback,
   normalizeGitlabAccessState,
   shortStableHash,
   type BackendContextKind,
 } from "./prompts/context-blocks";
 import { formatRepoSectionForPrompt } from "@/lib/path-utils";
 import { isBrowserBridgeAvailable } from "./browser/bridge";
+import { browserPromptSection } from "./browser/prompt";
+import { mediaDisplayPromptSection } from "./media-display-prompt";
 import {
   contextDocsSignature,
   formatDeliveredContextDocsSig,
@@ -1238,16 +1252,21 @@ const advanceTaskCore = async (
     }
   }
 
-  // 续用要求「本轮选的模型 == 会话实际在用的模型」：模型是起会话时定下的，续用发送不带 model
-  //（Cursor 的 send 换不了模型）——不一致时不 fresh 的话，用户在推进弹窗里换的模型会被静默吞掉。
-  // 只认阳性信号：会话没记 modelId（resume 上来 / 老数据）不猜。
+  // 续用要求「本轮选的模型与参数（含 fast / thinking）== 会话实际在用的模型」：
+  // 只要模型 id 或参数变了就强制 fresh，确保下一次推进立即生效，不会沿用旧模型或旧参数。
   {
     const memSession = agentSessions.get(task.id);
+    const wantedModel = model ?? resolveSessionModel(task);
+    const sessionModel = memSession?.model;
     const sessionModelId = memSession?.modelId;
-    const wantedModelId = model?.id ?? resolveSessionModel(task)?.id;
-    if (sessionModelId && wantedModelId && sessionModelId !== wantedModelId) {
+    const modelMismatch = wantedModel?.id?.trim()
+      ? sessionModel
+        ? !modelEquals(sessionModel, wantedModel)
+        : Boolean(sessionModelId && sessionModelId !== wantedModel.id)
+      : false;
+    if (modelMismatch && wantedModel) {
       console.warn(
-        `[task-runner] task=${task.id} 模型已切（${sessionModelId}→${wantedModelId}）、复用强制 fresh`,
+        `[task-runner] task=${task.id} 模型或参数已切（${sessionModelId ?? sessionModel?.id ?? "?"}→${wantedModel.id}）、复用强制 fresh`,
       );
       effectiveForceNewAgent = true;
     }
@@ -3133,8 +3152,8 @@ const internalStartAgent = async (input: StartAgentInput): Promise<void> => {
               startSnapshot: captureTaskFieldsSnapshot(task),
               repoPaths: [...task.repoPaths],
               providerId: createdProviderId,
-              // 续用防线：本轮选的模型跟这里不一致时推进强制 fresh（续用发送换不了模型）
-              ...(model?.id ? { modelId: model.id } : {}),
+              // 续用防线：记录完整 ModelSelection（含 fast / thinking 参数），供推进与热会话发送比对
+              ...(model?.id ? { model, modelId: model.id } : {}),
             };
             if (
               !installSessionIfCurrent(
@@ -5517,6 +5536,7 @@ export const resumeTaskSession = async (
       startSnapshot: captureTaskFieldsSnapshot(task),
       repoPaths: [...task.repoPaths],
       providerId,
+      ...(model?.id ? { model, modelId: model.id } : {}),
     };
 
     // install 前插桩；lease = handle current + 非终态（lifecycle）
@@ -5908,6 +5928,8 @@ export const startOneShotQuestion = (
     let oneshotCallerToken: string | undefined;
     // 本 one-shot 登记的 awaiting notifier（受理段里分配，finally 条件摘除）
     let oneshotNotifier: AwaitingNotifier | undefined;
+    // 本 one-shot 登记的 action handler（submit_mr 等不依赖 action 的系统工具，finally 条件摘除）
+    let oneshotActionHandler: ChatTaskActionHandler | undefined;
     // 「别人的内容在驱动」时登记的标记 token（foreignContent；finally 按 token 摘，不误清后继）
     let oneshotForeignToken: string | undefined;
     // 来自 task-question-inject 的记忆接力状态：保证只在真实 agent 创建后 reserve/preMark/settle，失败/早退时统一收尾
@@ -6061,6 +6083,31 @@ export const startOneShotQuestion = (
           await syncCompanyEnvFileFromSettings();
           // 解析提供方放在登记 token 之前：它抛错时还没有任何需要收的东西
           const oneshotProviderId = await resolveProviderIdForCreate(task);
+          // 与正式会话 / Chat 对齐：任务未推进时同样注入用户 MCP 与 GitLab 凭据（fail-open）
+          const { mergedMcp, droppedMcp } = await buildMergedMcpForTask(task).catch(() => ({
+            mergedMcp: {} as Record<string, McpServerConfig>,
+            cursorMcpNames: [] as string[],
+            droppedMcp: [] as Awaited<ReturnType<typeof filterHealthyMcp>>["dropped"],
+            mcpStats: undefined,
+          }));
+          if (droppedMcp.length > 0) {
+            await writeOwnedEventAndPublish(
+              task.id,
+              () => isTaskOpCurrent(oneshotOpHandle),
+              {
+                kind: "info",
+                meta: { subkind: "boot" },
+                text: `⚠️ 已跳过 ${droppedMcp.length} 个不可用的 MCP：${droppedMcp
+                  .map((d) => `${d.name}（${d.detail?.split("\n")[0] ?? MCP_HEALTH_LABEL[d.status]}）`)
+                  .join("、")}——相关能力本次不可用、去设置页检查 / 授权`,
+              },
+            );
+          }
+          await syncSessionGitTokenEnv({}).catch(() => {});
+          const effectiveGitHost =
+            (await resolveEffectiveGitHost(task.repoPaths, task.scriptRepoPaths).catch(() => null)) ?? undefined;
+          if (effectiveGitHost) pinTrustedGitHostIfAbsent(effectiveGitHost, "session");
+          const sessionGitToken = await resolveSessionGitToken({}).catch(() => undefined);
           // 登记本 one-shot 的 callerToken + awaiting notifier：本段在 per-task 串行链里，上面已验过没有正式 run / 活会话占位，
           // 正式启动也要进同一条链，所以槽是空的、不会和它互相覆盖。失败路径统一由外层 finally 摘（只摘自己的）
           oneshotCallerToken = String(allocTaskRunInstanceId());
@@ -6109,21 +6156,159 @@ export const startOneShotQuestion = (
           oneshotNotifier = oneShotAskNotifier;
           // 同时写 notifier + expectedCallerTokens（setOneShotCallerToken 只写 token，已不够 ask_user 用）
           setChatAwaitingNotifier(task.id, oneShotAskNotifier, oneshotCallerToken);
+          if (!scheduled) {
+            // 任务未推进时同样支持 submit_mr（与 Chat 模式同口径安全校验）
+            const oneShotActionHandler: ChatTaskActionHandler = async (action, ctx) => {
+              if (action.kind !== "submit_mr") {
+                return { ok: false, error: `当前无进行中的 action，不支持该操作：${action.kind}` };
+              }
+              if (
+                !ctx.callerStillValid() ||
+                !isTaskOpCurrent(oneshotOpHandle) ||
+                getChatLifecycle(task.id) !== null
+              ) {
+                return { ok: false, error: "会话已过期或被替换，拒绝提交 MR" };
+              }
+              if (isGroupNonOwnerTurnActive(task.id)) {
+                return { ok: false, error: "群里非属主触发的轮次禁止提交 MR" };
+              }
+              const fresh = await getTaskMeta(task.id);
+              if (!fresh) return { ok: false, error: "任务已不存在" };
+              const mr = {
+                ...action,
+                repoPath: resolveOriginalRepoPath(fresh, action.repoPath),
+              };
+              const check = await validateOneShotTaskSubmitMr(fresh, mr);
+              if (!check.ok) return { ok: false, error: check.error };
+              const gitToken = await resolveSessionGitToken({});
+              if (!gitToken) {
+                return { ok: false, error: "未配置 GitLab Personal Access Token，请先在设置页配置" };
+              }
+              const rawHost = await deriveHostFromRepo(mr.repoPath);
+              let gitHost: string;
+              try {
+                gitHost = assertTrustedGitHost(rawHost);
+              } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) };
+              }
+              const claimKey = `oneshot-mr:${mr.repoPath}:${mr.targetBranch}`;
+              const mrClaim = tryClaimSideEffect(task.id, claimKey, "mr");
+              if (!mrClaim) {
+                return { ok: false, error: "同一仓库与目标分支正在提交 MR，请稍后重试" };
+              }
+              try {
+                if (!ctx.callerStillValid() || isGroupNonOwnerTurnActive(task.id)) {
+                  return { ok: false, error: "会话已失效或无权限，已中止提交 MR" };
+                }
+                const isConflictBranch = mr.sourceBranch.endsWith("__conflict");
+                const result = await createMR({
+                  config: { host: gitHost, token: gitToken },
+                  projectPath: mr.projectPath,
+                  sourceBranch: mr.sourceBranch,
+                  targetBranch: mr.targetBranch,
+                  title: mr.title,
+                  description: mr.description,
+                  removeSourceBranch: isConflictBranch
+                    ? true
+                    : Boolean(fresh.removeSourceBranchOnMerge),
+                  updateExistingOnReuse: shouldUpdateExistingMrOnReuse(fresh, mr),
+                });
+                if (!result.ok) return { ok: false, error: result.error };
+                const mergeRaw = await getMRMergeStatus({
+                  config: { host: gitHost, token: gitToken },
+                  projectPath: mr.projectPath,
+                  iid: result.iid,
+                }).catch(() => null);
+                const mergeCheck =
+                  mergeRaw && mergeRaw.ok
+                    ? {
+                        hasConflicts: mergeRaw.hasConflicts,
+                        mergeStatus: mergeRaw.detailedStatus,
+                        undetermined: mergeRaw.undetermined,
+                      }
+                    : { hasConflicts: false, mergeStatus: "unknown", undetermined: true };
+                const mrLease = (): boolean =>
+                  ctx.callerStillValid() &&
+                  isTaskOpCurrent(oneshotOpHandle) &&
+                  getChatLifecycle(task.id) === null;
+                const saved = await upsertChatMR(
+                  task.id,
+                  {
+                    repoPath: mr.repoPath,
+                    targetBranch: mr.targetBranch,
+                    url: result.url,
+                    title: mr.title,
+                    branch: mr.sourceBranch,
+                    status: "open",
+                    lastCommitHash: mr.lastCommitHash,
+                    hasConflicts: mergeCheck.hasConflicts,
+                    mergeStatus: mergeCheck.mergeStatus,
+                  },
+                  mrLease,
+                );
+                if (saved) publish(task.id, { kind: "task", task: saved.task });
+                const mrVersion = saved?.mr.version ?? 1;
+                const mrVerb = mrVersion > 1 ? `推送（v${mrVersion}）` : "创建";
+                await writeOwnedEventAndPublish(
+                  task.id,
+                  mrLease,
+                  buildMrNoticeEvent({
+                    mrVerb,
+                    targetBranch: mr.targetBranch,
+                    url: result.url,
+                    hasConflicts: mergeCheck.hasConflicts,
+                    meta: {
+                      repoPath: mr.repoPath,
+                      projectPath: mr.projectPath,
+                      mrUrl: result.url,
+                      mrIid: result.iid,
+                      mrVersion,
+                      mergeStatus: mergeCheck.mergeStatus,
+                    },
+                  }),
+                );
+                return {
+                  ok: true,
+                  data: {
+                    mr_url: result.url,
+                    mr_iid: result.iid,
+                    mr_version: mrVersion,
+                    has_conflicts: mergeCheck.hasConflicts,
+                    merge_status: mergeCheck.mergeStatus,
+                    ...(saved
+                      ? {}
+                      : {
+                          persisted: false,
+                          warning: "MR 已创建，但会话已失效、未能写入本任务记录",
+                        }),
+                    ...(mergeCheck.undetermined ? { merge_undetermined: true } : {}),
+                    ...(result.updated !== undefined ? { mr_updated: result.updated } : {}),
+                    ...(result.updateError ? { mr_update_error: result.updateError } : {}),
+                  },
+                };
+              } finally {
+                releaseSideEffect(mrClaim);
+              }
+            };
+            oneshotActionHandler = oneShotActionHandler;
+            setChatTaskActionHandler(task.id, oneShotActionHandler, oneshotCallerToken);
+          }
           // 标记在 agent 起跑（send）之前登记；整轮 run 都在 consume 里 await，外层 finally 才摘
           if (foreignContent) oneshotForeignToken = beginNonOwnerTurn(task.id, Date.now(), "desktop");
-          // create / resume 共用同一份入参（resume 接回的也是这套工具面：提问 / 定时 / 等待 / 推进 / 预览 / 所有者备注 + 浏览器 + 子代理；
-          // 定时到点那一轮没有「提问 / 推进 / 预览 / 所有者备注」——清单每轮按 scheduled 现算，resume 也按本轮入参重建工具）
+          // create / resume 共用同一份入参（resume 接回的也是这套工具面：所有不依赖 action 的系统工具 + 用户 MCP + 浏览器 + 子代理；
+          // 定时到点那一轮只留 schedule / wait——清单每轮按 scheduled 现算，resume 也按本轮入参重建工具）
           const agentInput = {
             apiKey: creds.apiKey,
             model: creds.model,
             // 与入口同口径：悬空提供方直接抛（受理段排队期间设置被改也不会静默落回 Cursor）
             providerId: oneshotProviderId,
-            // 系统工具只挂不依赖 action 的（提问 / 定时 / 等待 / 推进 / 预览 / 所有者备注），交卷 / 提 MR 这类不挂——见 one-shot-tools.ts
+            // 系统工具挂全部不依赖 action 容器的工具（仅省略 submit_work / set_feishu_testers / notify_group_testers）——见 one-shot-tools.ts
             callerToken: oneshotCallerToken,
             systemToolNames: oneShotSystemToolNames(scheduled === true),
             taskId: task.id,
             // settingSources:[] 同正式会话——不加载 .cursor/、全部 fe 自管注入
             local: { cwd: effectiveCwd, settingSources: [] },
+            mcpServers: mergedMcp,
           };
           const openFreshAgent = (): Promise<AgentInstance> =>
             withSdkDeadline(
@@ -6204,8 +6389,19 @@ export const startOneShotQuestion = (
           );
           const readonlyDirLine = renderReadonlyRepoDirective(task);
           const scriptDirLine = renderScriptRepoDirective(task);
+          // 与正式会话 / Chat 对齐：并行加载环境配置、Skills、用户规则、用户身份（均 fail-open）
+          const [companyEnvBriefSection, skills, appRules, userIdentityLine] = await Promise.all([
+            import("./company-env-fs").then((m) => m.loadCompanyEnvBriefSection()).catch(() => ""),
+            loadSkillsForTask(task.repoPaths ?? [])
+              .catch(() => [] as SkillEntry[])
+              .then(annotateSkillsWithActions)
+              .catch(() => [] as SkillEntry[]),
+            readAppRulesForPrompt().catch(() => ""),
+            resolveUserIdentityForPrompt().catch(() => ""),
+          ]);
           const backgroundLines = [
             "# 任务背景（按需 read / grep、先查再答）",
+            ...(userIdentityLine.trim() ? [`- ${userIdentityLine.trim()}`] : []),
             `- 任务 ID（调 ask_user / set_owner_note 等 Flowship 工具要传的 task_id）：${task.id}`,
             `- 任务事件日志（完整历史）：${getEventsLogPath(task.id)}`,
             `- 产出文档目录（方案 / 实现 / 复核等 artifact）：${getActionsDir(task.id)}`,
@@ -6217,10 +6413,34 @@ export const startOneShotQuestion = (
             ...(readonlyDirLine ? [`- ${readonlyDirLine}`] : []),
             ...(scriptDirLine ? [`- ${scriptDirLine}`] : []),
           ];
+          const appRulesBlock = [appRules.trim(), oneshotBackendKind === "cursor" ? CURSOR_ACCOUNT_RULES_NOTE : ""]
+            .filter(Boolean)
+            .join("\n\n");
+          const skillsBlock = renderSkillsForPrompt(skills).trim();
+          const gitTrust = sessionGitToken ? resolveGitHostForPrompt(effectiveGitHost) : null;
+          const gitlabState = gitTrust ? normalizeGitlabAccessState(gitTrust) : null;
+          const gitlabAccessSection = gitTrust
+            ? buildGitlabAccessDirective(gitTrust.host, dataRoot(), {
+                status: gitTrust.status,
+                untrustedOriginHost: gitTrust.untrustedOriginHost,
+              }).trim()
+            : "";
+          const gitlabFallback = gitlabAccessSection && gitlabState
+            ? buildGitlabSafetyFallback(gitlabState, { dropped: true })
+            : "";
+          const gitlabCompressed = gitlabAccessSection && gitlabState
+            ? buildGitlabSafetyFallback(gitlabState)
+            : "";
+          const larkCliAuthSection = buildLarkCliAuthMissingRule().trim();
+          const companyEnvFallback = companyEnvBriefSection.trim()
+            ? buildCompanyEnvSafetyFallback({
+                companyEnvSection: companyEnvBriefSection,
+                sshExecPath: path.join(process.cwd(), "scripts", "ssh-exec.mjs"),
+                pgExecPath: path.join(process.cwd(), "scripts", "pg-exec.mjs"),
+              })
+            : "";
           const hasBrowserTools = isBrowserBridgeAvailable();
-          const capabilitySafetyLines = [
-            ...(hasBrowserTools ? [BROWSER_SAFETY_SECTION] : []),
-          ];
+          const browserBlock = hasBrowserTools ? browserPromptSection().trim() : "";
           const oneshotDocsSection = renderContextDocsSection(task);
           const currentDocsSig = contextDocsSignature(task.contextDocs);
           let boundChatId: string | null = null;
@@ -6255,21 +6475,22 @@ export const startOneShotQuestion = (
             attachmentPaths,
             scheduled,
             keepAliveActive: keepAliveOnFlag,
+            unrestricted: !scheduled,
           });
           const sectionTitle = scheduled ? "# 定时触发的消息" : "# 用户的话";
           const customActionRosterLine = scheduled ? "" : await renderCustomActionRosterLine();
           const currentRosterSig = shortStableHash(customActionRosterLine);
-          // A5 / A9: 统一、无矛盾的独立答疑边界；keepAlive 开启时不再写「自然结束回复」
+          // A5 / A9: 统一、无矛盾且无人工限制的边界；keepAlive 开启时不再写「自然结束回复」
           const endRule = keepAliveOnFlag
-            ? "- 不要提交 commit / 提 MR；回答后按本轮「答完保持连接」指令挂住。"
-            : "- 不要提交 commit / 提 MR；处理完自然结束回复。";
+            ? "- 回答后按本轮「答完保持连接」指令挂住。"
+            : "- 处理完自然结束回复。";
           const boundaryLines: readonly string[] = scheduled
             ? SCHEDULE_ONE_SHOT_BOUNDARY_LINES
             : [
-                "- 是疑问 → 直接回答；是小改动要求 → 直接改（纯疑问 / 否定 / 致谢只读不改；修改要求就直接动手，模糊且影响范围才用 `ask_user` 问清楚）。",
-                "- **用户点名要跑某个 action（「上线审查一下」 / 提测 / 联调等）或要做大改动** → 主导权在你：你判断该正式走一步了，就调 `advance_next` 登记（`instruction` 写全要点，自定义 `custom_action_id` 填 label 或 skill 名即可），用户随时也能自己点「推进」。提测（ship）/ 联调推送（dev）/ 往群里发消息这类对外动作，用户明说才登记，否则先问。",
+                "- 是疑问 → 直接回答；是修改 / 开发 / 排查 / 造数 / 提交代码 / 提 MR 等任意要求 → 直接动手完成（纯疑问 / 否定 / 致谢只读不改；修改要求就直接动手，模糊且影响范围较大时用 `ask_user` 问清楚）。",
+                "- **用户点名要跑某个 action（「上线审查一下」 / 提测 / 联调等）或需要走正式流程** → 主导权在你：你判断该正式走一步了，就调 `advance_next` 登记（`instruction` 写全要点，自定义 `custom_action_id` 填 label 或 skill 名即可），用户随时也能自己点「推进」。提测（ship）/ 联调推送（dev）/ 往群里发消息这类对外动作，用户明说才登记，否则先问。",
                 ...(customActionRosterLine ? [customActionRosterLine] : []),
-                "- 本任务无进行中 action：交卷（submit_work）/ 提 MR（submit_mr）这类工具这里没有。可用 `ask_user`（弹答题卡）、`schedule`、`wait`、`advance_next`、项目预览（preview，禁 shell 自启 dev server）、`set_owner_note`（参数以 schema 为准）。",
+                "- 本任务当前无进行中 action（不需要调 `submit_work` 交卷）。可直接使用 `ask_user`（弹答题卡）、`submit_mr`（提 MR）、`create_custom_action`、`share_to_group`、`expect_group_reply`、`schedule`、`wait`、`advance_next`、项目预览（preview，禁 shell 自启 dev server）、`set_owner_note`、`search_memory` 及已配置的 MCP、环境配置、浏览器与子代理工具（参数以 schema 为准）。",
                 endRule,
               ];
           const introLine = scheduled
@@ -6280,19 +6501,44 @@ export const startOneShotQuestion = (
             tier: PromptSection["tier"],
             content: string,
             droppedPlaceholder?: string,
+            compressedContent?: string,
           ): PromptSection => ({
             name,
             tier,
             content,
             bytes: promptBytesOf(content),
+            ...(compressedContent
+              ? { compressedContent, compressedBytes: promptBytesOf(compressedContent) }
+              : {}),
             ...(droppedPlaceholder ? { droppedPlaceholder } : {}),
           });
           const fullSections: PromptSection[] = [
             mkSec("intro", 0, introLine),
             mkSec("background", 0, backgroundLines.join("\n")),
             ...(oneshotProjectRules ? [mkSec("projectRules", 0, oneshotProjectRules)] : []),
-            ...(capabilitySafetyLines.length > 0
-              ? [mkSec("capabilitySafety", 1, capabilitySafetyLines.join("\n\n"))]
+            ...(appRulesBlock ? [mkSec("appRules", 1, `## 用户规则（必遵守）\n${appRulesBlock}`)] : []),
+            ...(skillsBlock
+              ? [mkSec("skills", 2, skillsBlock, "（Skills 索引因 prompt 预算裁剪，按需查 skills 目录）")]
+              : []),
+            ...(gitlabAccessSection
+              ? [mkSec("gitlabAccess", 2, gitlabAccessSection, gitlabFallback, gitlabCompressed)]
+              : []),
+            ...(larkCliAuthSection
+              ? [
+                  mkSec(
+                    "larkCliAuth",
+                    2,
+                    larkCliAuthSection,
+                    "（lark-cli 鉴权说明因 prompt 预算裁剪，遇未登录/缺权限按 lark-shared skill 处理）",
+                  ),
+                ]
+              : []),
+            ...(companyEnvBriefSection.trim()
+              ? [mkSec("companyEnvBrief", 2, companyEnvBriefSection.trim(), companyEnvFallback, companyEnvFallback)]
+              : []),
+            mkSec("mediaDisplay", 0, mediaDisplayPromptSection()),
+            ...(browserBlock
+              ? [mkSec("browserPrompt", 1, browserBlock, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
               : []),
             ...(oneshotDocsSection
               ? [mkSec("contextDocs", 3, oneshotDocsSection, "（上下文文档因 prompt 预算精简，按 task 元信息读取）")]
@@ -6352,7 +6598,9 @@ export const startOneShotQuestion = (
                   ),
                 ]
               : []),
-            ...(capsChanged ? [mkSec("followCaps", 1, capabilitySafetyLines.join("\n\n"))] : []),
+            ...(capsChanged
+              ? [mkSec("followCaps", 1, browserBlock || BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
+              : []),
             mkSec("followQuestion", 0, `${sectionTitle}\n${askedText}`),
             ...(scheduled || modeChanged
               ? [mkSec("followBoundary", 0, ["# 边界（以本轮为准，覆盖先前轮次边界）", ...boundaryLines].join("\n"))]
@@ -6636,8 +6884,9 @@ export const startOneShotQuestion = (
       } catch {
         /* noop */
       }
-      // 摘掉自己登记的 awaiting notifier + callerToken（只摘自己的：期间被正式会话换了 / 被 stop 摘了都不动）
+      // 摘掉自己登记的 awaiting notifier + action handler + callerToken（只摘自己的：期间被正式会话换了 / 被 stop 摘了都不动）
       if (oneshotNotifier) unsetChatAwaitingNotifierIf(task.id, oneshotNotifier, oneshotCallerToken);
+      if (oneshotActionHandler) unsetChatTaskActionHandlerIf(task.id, oneshotActionHandler, oneshotCallerToken);
       if (oneshotCallerToken) clearOneShotCallerTokenIf(task.id, oneshotCallerToken);
       endNonOwnerTurn(task.id, oneshotForeignToken);
       endTaskStarting(task.id);
@@ -6817,17 +7066,18 @@ const sendToTaskSessionBody = async (
     // task 保命轮换：双条件（水位 + 堆过半）到了关旧链、走 no_session 分流
     // （唤醒新 agent 原地续同一 action / one-shot），artifact 照常接力。
     // 2026-09-24 加速度水位（同上，只认 sessionInputTokens）。
+    let freshMeta: Task | null = null;
     try {
-      const fresh = await getTaskMeta(task.id);
+      freshMeta = await getTaskMeta(task.id);
       if (
-        fresh &&
-        (shouldRotateSession(rotationUsageOf(fresh)) ||
-          isPerfRotationDue(rotationUsageOf(fresh)))
+        freshMeta &&
+        (shouldRotateSession(rotationUsageOf(freshMeta)) ||
+          isPerfRotationDue(rotationUsageOf(freshMeta)))
       ) {
         log.info(`task=${task.id} 会话累计 input 超水位、追问转新会话`);
         // 轮换频率取证（速度水位校准用）：记 rotation.log，终端 console 照打。
         appendTimingLog("rotation.log", [
-          `${new Date().toISOString()} [rotation] task=${task.id} via=question-boundary mem=${shouldRotateSession(rotationUsageOf(fresh))} perf=${isPerfRotationDue(rotationUsageOf(fresh))} heap=${heapPressure().ratio.toFixed(2)} sessionInputTokens=${rotationUsageOf(fresh).sessionInputTokens ?? -1}`,
+          `${new Date().toISOString()} [rotation] task=${task.id} via=question-boundary mem=${shouldRotateSession(rotationUsageOf(freshMeta))} perf=${isPerfRotationDue(rotationUsageOf(freshMeta))} heap=${heapPressure().ratio.toFixed(2)} sessionInputTokens=${rotationUsageOf(freshMeta).sessionInputTokens ?? -1}`,
         ]);
         const old = agentSessions.get(task.id);
         if (old) {
@@ -6908,6 +7158,33 @@ const sendToTaskSessionBody = async (
       const s = agentSessions.get(task.id);
       return !!s && s.instanceId === mySessionInstanceId;
     };
+    // 模型切换即时生效：比对会话当前生效模型与最新目标模型（含 fast / thinking 参数）。
+    // Cursor SDK 原生支持 send(prompt, { model }) 热切换；非 Cursor 提供方不支持 send 换模型，
+    // 必须关掉旧会话返回 no_session，让调用方用新模型重建。
+    const wantedModel = resolveSessionModel(freshMeta ?? task) ?? opts.creds?.model;
+    const modelChanged = Boolean(
+      wantedModel?.id?.trim() &&
+        (session.model
+          ? !modelEquals(session.model, wantedModel)
+          : Boolean(session.modelId && session.modelId !== wantedModel.id)),
+    );
+    let sendModelOverride: ModelSelection | undefined;
+    if (modelChanged && wantedModel) {
+      if (isCursorProvider(session.providerId)) {
+        sendModelOverride = withoutHiddenModelSelection(wantedModel);
+      } else {
+        log.info(
+          `task=${task.id} 非 Cursor 热会话模型已切（${session.modelId ?? session.model?.id ?? "?"}→${wantedModel.id}）、关旧会话转新会话`,
+        );
+        closeTaskSession(task.id, session.agentId, {
+          expectedSessionInstanceId: mySessionInstanceId,
+        });
+        await setTaskSessionAgentId(task.id, undefined).catch(() => {
+          /* noop */
+        });
+        return "no_session";
+      }
+    }
     /** 失效让位——cancel 刚受理的 run、只关自己 session、return stale */
     const yieldStale = async (run?: SessionRun): Promise<"stale"> => {
       if (run) {
@@ -6940,6 +7217,7 @@ const sendToTaskSessionBody = async (
       run = await markTimed("agentSend", () =>
         withSdkDeadline(
           agent.send(sendText, {
+            ...(sendModelOverride ? { model: sendModelOverride } : {}),
             onDelta: composeOnDelta(
               perfTracker.onDelta,
               // 续接 / 问一问 send 绑入场 opHandle
@@ -6956,6 +7234,10 @@ const sendToTaskSessionBody = async (
           "agent.send",
         ),
       );
+      if (sendModelOverride && wantedModel) {
+        session.model = wantedModel;
+        session.modelId = wantedModel.id;
+      }
       perfTracker.attachRun(run);
     } catch (err) {
       // 续接 / 问一问 send 期间点停止会先 close 会话 → send 抛错；

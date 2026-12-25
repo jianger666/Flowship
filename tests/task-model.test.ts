@@ -34,9 +34,10 @@ const act = (
   }) as ActionRecord;
 
 const task = (
-  partial: Partial<Pick<Task, "model" | "actions" | "provider">>,
-): Pick<Task, "model" | "actions" | "provider"> => ({
+  partial: Partial<Pick<Task, "model" | "modelPinned" | "actions" | "provider">>,
+): Pick<Task, "model" | "modelPinned" | "actions" | "provider"> => ({
   model: partial.model,
+  modelPinned: partial.modelPinned,
   actions: partial.actions ?? [],
   provider: partial.provider,
 });
@@ -99,6 +100,18 @@ describe("resolveSessionModel", () => {
         task({
           model: model("composer-2.5"),
           actions: [act(1, model("grok-4.6"))],
+        }),
+      )?.id,
+    ).toBe("grok-4.6");
+  });
+
+  it("回归：用户显式切模型（modelPinned=true）优先于历史 action.agentModel，不再回弹到旧模型", () => {
+    expect(
+      resolveSessionModel(
+        task({
+          model: model("grok-4.6"),
+          modelPinned: true,
+          actions: [act(1, model("claude-sonnet-5-5"))],
         }),
       )?.id,
     ).toBe("grok-4.6");
@@ -360,5 +373,18 @@ describe("planResumeModel", () => {
       fallbackModel: gemini,
     });
     expect(plan.writeBack).toBeNull();
+  });
+
+  it("回归：task.modelPinned=true 时冷恢复优先使用新切的模型并写回 action", () => {
+    const plan = planResumeModel({
+      action: { agentModel: sonnet, agentProvider: NEW_HOME },
+      task: { provider: NEW_HOME, model: model("grok-4.6"), modelPinned: true },
+      fallbackModel: sonnet,
+    });
+    expect(plan.model).toEqual(model("grok-4.6"));
+    expect(plan.writeBack).toEqual({
+      agentModel: model("grok-4.6"),
+      agentProvider: NEW_HOME,
+    });
   });
 });

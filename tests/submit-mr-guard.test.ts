@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   parseProjectPathFromRemoteUrl,
+  validateOneShotTaskSubmitMr,
   validateSubmitMr,
 } from "@/lib/server/submit-mr-guard";
 import type { Task } from "@/lib/types";
@@ -405,5 +406,57 @@ describe("parseProjectPathFromRemoteUrl", () => {
 
   it("空 / 解析不出 → null", () => {
     expect(parseProjectPathFromRemoteUrl("")).toBe(null);
+  });
+});
+
+describe("validateOneShotTaskSubmitMr", () => {
+  it("终态任务（merged / abandoned）拒绝提 MR", async () => {
+    for (const status of ["merged", "abandoned"] as const) {
+      const r = await validateOneShotTaskSubmitMr(
+        baseTask({ repoStatus: status, actions: [], currentActionId: undefined }),
+        { ...baseMr(), actionId: "" },
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toContain("不允许提交 MR");
+    }
+  });
+
+  it("已有 known 分支时，targetBranch === known 同分支 MR 也在本地预检拦截", async () => {
+    const r = await validateOneShotTaskSubmitMr(
+      baseTask({ actions: [], currentActionId: undefined }),
+      {
+        ...baseMr(),
+        actionId: "",
+        sourceBranch: "feature/me/123-x",
+        targetBranch: "feature/me/123-x",
+      },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("不能与 target_branch 相同");
+  });
+
+  it("已有 known 分支时，合法 feature 与 __conflict 源分支放行、其它分支拒绝", async () => {
+    const task = baseTask({ actions: [], currentActionId: undefined });
+    expect(
+      (await validateOneShotTaskSubmitMr(task, { ...baseMr(), actionId: "" })).ok,
+    ).toBe(true);
+    expect(
+      (
+        await validateOneShotTaskSubmitMr(task, {
+          ...baseMr(),
+          actionId: "",
+          sourceBranch: "feature/me/123-x__conflict",
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await validateOneShotTaskSubmitMr(task, {
+          ...baseMr(),
+          actionId: "",
+          sourceBranch: "other-branch",
+        })
+      ).ok,
+    ).toBe(false);
   });
 });

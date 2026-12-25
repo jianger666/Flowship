@@ -59,10 +59,14 @@ const renderParamValue = (
 const thinkingParamOf = (m: ModelOption | undefined): ModelParameter | undefined =>
   visibleModelParameters(m?.parameters)?.find((p) => isThinkingParamId(p.id));
 
-// 自定义：切模型落到 Default（不传思考覆盖）。Cursor：走 SDK 自己的 isDefault variant。
+const isFastParamId = (id: string): boolean => id.trim().toLowerCase() === "fast";
+
+// 自定义：切模型落到 Default（不传思考覆盖）。Cursor：走 SDK 自己的 isDefault variant，
+// 但若用户此前显式开关过 fast 且新模型也支持该档位，保留用户的 fast 偏好（防切模型悄悄把 fast 切回开）。
 const defaultParamsFor = (
   m: ModelOption | undefined,
   cursorNative: boolean,
+  prevParams?: ModelSelection["params"],
 ): ModelSelection["params"] => {
   if (!cursorNative) {
     const thinking = thinkingParamOf(m);
@@ -72,9 +76,26 @@ const defaultParamsFor = (
       ]);
     }
   }
-  if (!m?.variants || m.variants.length === 0) return undefined;
-  const def = m.variants.find((v) => v.isDefault) ?? m.variants[0];
-  return withoutHiddenModelParams(def.params.length > 0 ? def.params : undefined);
+  const def = m?.variants?.find((v) => v.isDefault) ?? m?.variants?.[0];
+  const base = def && def.params.length > 0 ? [...def.params] : [];
+  if (cursorNative && m) {
+    const prevFast = prevParams?.find((p) => isFastParamId(p.id));
+    const targetFastParam = visibleModelParameters(m.parameters)?.find((p) =>
+      isFastParamId(p.id),
+    );
+    if (
+      prevFast &&
+      targetFastParam?.values.some((v) => v.value === prevFast.value)
+    ) {
+      const idx = base.findIndex((p) => isFastParamId(p.id));
+      if (idx >= 0) {
+        base[idx] = { id: targetFastParam.id, value: prevFast.value };
+      } else {
+        base.push({ id: targetFastParam.id, value: prevFast.value });
+      }
+    }
+  }
+  return withoutHiddenModelParams(base.length > 0 ? base : undefined);
 };
 
 const modelName = (m: ModelOption): string =>
@@ -114,8 +135,19 @@ export const ModelQuickPicks = ({
             selected={selection.id === id}
             disabled={disabled}
             onClick={() => {
-              if (m) onChange({ id: m.id, params: defaultParamsFor(m, isCursorProvider(providerId)) });
-              else onChange({ id, params: undefined });
+              if (selection.id === id) return;
+              if (m) {
+                onChange({
+                  id: m.id,
+                  params: defaultParamsFor(
+                    m,
+                    isCursorProvider(providerId),
+                    selection.params,
+                  ),
+                });
+              } else {
+                onChange({ id, params: undefined });
+              }
             }}
             className="text-xs"
           >
@@ -217,7 +249,12 @@ export const ModelSelect = ({
   };
 
   const handlePickModel = (m: ModelOption) => {
-    onChange({ id: m.id, params: defaultParamsFor(m, cursorNative) });
+    // 重复点当前已选模型不重置 params（防误点把手动关掉的 fast 或思考档打回默认）
+    if (m.id === selection.id) return;
+    onChange({
+      id: m.id,
+      params: defaultParamsFor(m, cursorNative, selection.params),
+    });
   };
 
   const handlePickParam = (paramId: string, value: string) => {
