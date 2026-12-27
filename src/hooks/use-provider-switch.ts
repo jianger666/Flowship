@@ -56,7 +56,7 @@ export const useProviderSwitch = ({
         const ok = await confirm({
           title: "切换提供方？",
           description:
-            "会丢掉当前会话的精细上下文（tool 调用历史），只保留界面消息、磁盘文件和 worktree，新提供方重新开始。",
+            "切换后，下一条消息可能附带本窗口最近的问答片段；工具调用过程不会原样接续，界面消息、磁盘文件和 worktree 会保留。",
           confirmLabel: "确认切换",
           cancelLabel: "再想想",
         });

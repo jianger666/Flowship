@@ -103,6 +103,7 @@ export const PreviewControl = ({
   onRefresh,
 }: Props) => {
   const [logOpen, setLogOpen] = useState(false);
+  const [switchOpen, setSwitchOpen] = useState(false);
   const phase = derivePreviewPhase(slot, now);
   const alive = isPreviewAlive(phase);
   const url = slot?.url ?? null;
@@ -144,32 +145,96 @@ export const PreviewControl = ({
   };
 
   // ① 未启动：一个带字的启动钮（比单个 ▶ 图标好认）
+  // 07e：同仓被其他任务占用时，按钮改「切换预览」，点开先确认是否停止对方预览，避免静默挤掉他人页面
   if (phase === "idle") {
     const occupied = previewOccupiedHint(occupiedBy);
+    const isOccupied = !!occupiedBy;
+    const occupiedUrl = occupiedBy?.url ?? null;
     return (
-      <Tooltip
-        content={
-          <div className="space-y-0.5">
-            <div className="font-mono">$ {command}</div>
-            {occupied && <div className="text-muted-foreground">{occupied}</div>}
-          </div>
-        }
-      >
-        {/* span 包一层：disabled 的按钮不触发 hover，tooltip 会丢 */}
-        <span className="inline-flex">
-          <Button
-            variant="ghost"
-            size="sm"
-            className={cn(PILL_BTN, "text-muted-foreground hover:text-foreground")}
-            aria-label={iconLabel(`启动预览:${command}`, repoName)}
-            disabled={pending}
-            onClick={onStart}
-          >
-            {pending ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-            预览
-          </Button>
-        </span>
-      </Tooltip>
+      <>
+        <Tooltip
+          content={
+            <div className="space-y-0.5">
+              <div className="font-mono">$ {command}</div>
+              {occupied && <div className="text-muted-foreground">{occupied}</div>}
+            </div>
+          }
+        >
+          {/* span 包一层：disabled 的按钮不触发 hover，tooltip 会丢 */}
+          <span className="inline-flex">
+            <Button
+              variant="ghost"
+              size="sm"
+              className={cn(
+                PILL_BTN,
+                isOccupied
+                  ? "text-warning hover:text-warning"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              aria-label={iconLabel(`${isOccupied ? "切换预览" : "启动预览"}:${command}`, repoName)}
+              disabled={pending}
+              onClick={() => {
+                if (isOccupied) setSwitchOpen(true);
+                else onStart();
+              }}
+            >
+              {pending ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+              {isOccupied ? "切换预览" : "预览"}
+            </Button>
+          </span>
+        </Tooltip>
+        {isOccupied && (
+          <Dialog open={switchOpen} onOpenChange={setSwitchOpen}>
+            <DialogContent className="sm:max-w-md">
+              <DialogHeader>
+                <DialogTitle>切换 {repoName} 预览？</DialogTitle>
+                <DialogDescription>
+                  {occupied ?? "同仓库的预览位正被其他任务占用，启动当前任务预览会停止对方服务。"}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-1 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                <div>占用任务：{occupiedBy.taskTitle || occupiedBy.taskId}</div>
+                {occupiedUrl && <div className="font-mono">当前地址：{occupiedUrl}</div>}
+                <div className="font-mono">将启动：$ {command}</div>
+              </div>
+              <DialogFooter className="gap-2">
+                {occupiedUrl && browserAvailable && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSwitchOpen(false);
+                      onOpenInBrowserPanel(occupiedUrl);
+                    }}
+                  >
+                    去现有预览
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSwitchOpen(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={pending}
+                  onClick={() => {
+                    setSwitchOpen(false);
+                    onStart();
+                  }}
+                >
+                  停止对方并启动
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )}
+      </>
     );
   }
 

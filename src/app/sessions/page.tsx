@@ -191,6 +191,33 @@ const SessionsPage = () => {
   const [pollGaveUp, setPollGaveUp] = useState<"timeout" | "errors" | null>(null);
   // 「清理缓存」进行中（先拉概览再确认再清理，整段防双击）
   const [releasingCaches, setReleasingCaches] = useState(false);
+  // #13e 最近一次批量/缓存清理结果报告（持久化到 localStorage，刷新后仍可核对）
+  const [lastCleanupReport, setLastCleanupReport] = useState<{
+    at: number;
+    summary: string;
+  } | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const raw = localStorage.getItem("flowship:sessions-last-cleanup");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { at?: number; summary?: string };
+      if (typeof parsed.at === "number" && typeof parsed.summary === "string") {
+        return { at: parsed.at, summary: parsed.summary };
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  });
+  const recordCleanupReport = useCallback((summary: string) => {
+    const report = { at: Date.now(), summary };
+    setLastCleanupReport(report);
+    try {
+      localStorage.setItem("flowship:sessions-last-cleanup", JSON.stringify(report));
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   // refresh：用户点「重新统计」才整表重量；平时（进页面 / 删完刷新 / 后台量尺轮询）一律读服务端缓存、不碰磁盘。
   // silent：轮询用，不转圈、失败也不弹 toast。
@@ -511,27 +538,9 @@ const SessionsPage = () => {
     });
   };
 
-  // 打开：归档的打开即恢复，恢复后侧栏可见
+  // 03b：打开已归档会话默认只读查看（不再静默取消归档及自动恢复定时），需要恢复时走显式按钮
   const handleOpen = async (task: TaskSummary) => {
     if (busyIds.has(task.id)) return;
-    if (task.archived) {
-      markBusy(task.id, true);
-      // 恢复方向同样标记： success upsert 之后、轮询仍可能拿回旧快照（archived:true）盖掉
-      markArchiving(task.id, false);
-      try {
-        const { task: updated, report } = await setTaskArchivedWithReport(task.id, false);
-        upsertTask(updated);
-        if (task.pinned) restorePinnedOrder(task.id);
-        toast.success(buildRestoreToast(task.title, report));
-      } catch (err) {
-        toast.error(`恢复失败：${(err as Error).message}`);
-        markBusy(task.id, false);
-        unmarkArchiving(task.id);
-        return;
-      }
-      markBusy(task.id, false);
-      unmarkArchiving(task.id);
-    }
     router.push(`/tasks/${task.id}`);
   };
 
@@ -541,12 +550,22 @@ const SessionsPage = () => {
     // 仅用于「归档前」的确认文案预告（还没请求，只能预测）；归档后的 toast 一律以服务端回报 report 为准（review D2b-06）。
     // 口径与服务端 archiveTaskWithReport 一致：isWorktreeTaskLike（task-worktrees.ts isWorktreeTask 的前端同口径）
     const willCleanup = next && isWorktreeTaskLike(task);
-    if (next && task.runStatus === "running") {
+    const hasSchedule = next && Boolean(task.hasLiveSchedule);
+    if (next && (task.runStatus === "running" || hasSchedule)) {
+      const parts: string[] = [];
+      if (task.runStatus === "running") {
+        parts.push(
+          willCleanup
+            ? "归档会停止 agent 并清理隔离工作区（分支保留，取消归档后下次推进会自动重建）"
+            : "归档后任务仍在后台跑",
+        );
+      }
+      if (hasSchedule) {
+        parts.push("该会话带有生效中的定时计划，归档会同时取消这些定时");
+      }
       const ok = await confirm({
-        title: "当前任务还在执行",
-        description: willCleanup
-          ? "归档会停止 agent 并清理隔离工作区（分支保留，取消归档后下次推进会自动重建），是否继续归档？"
-          : "归档后任务仍在后台跑，是否继续归档？",
+        title: task.runStatus === "running" ? "当前任务还在执行" : "确认归档并取消定时？",
+        description: `${parts.join("；")}，是否继续归档？`,
         confirmLabel: "归档",
       });
       if (!ok) return;
@@ -707,6 +726,13 @@ const SessionsPage = () => {
     setDeleting(null);
     // 部分失败时列表对不上：deleteTaskById 乐观先移除、失败不回加，只靠 refresh 捞回来
     //（结尾的 scan 只扫存储不拉任务）。单删失败调 refresh，批量同样要调。
+    const cleanedCount = Math.max(0, jobs.length - failed - kept);
+    recordCleanupReport(
+      `批量清理：已删除 ${cleanedCount} 项` +
+        (kept > 0 ? `，保留 ${kept} 项（含未提交改动）` : "") +
+        (failed > 0 ? `，失败 ${failed} 项` : "") +
+        `（${pickedBytesText}）`,
+    );
     if (failed > 0) {
       toast.error(`${failed} 个删除失败、其余已删`);
       void refresh();
@@ -843,7 +869,7 @@ const SessionsPage = () => {
         </Button>
         <h1 className="text-lg font-semibold">会话管理</h1>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          侧栏只显示未归档、对话组默认 4 条，这里不折叠。归档点开即恢复。
+          侧栏只显示未归档、对话组默认 4 条，这里不折叠。点击已归档会话默认只读查看，不会自动恢复定时。
         </p>
         <div className="mt-4 flex items-center gap-1 border-b pb-2">
           {FILTERS.map((f) => {
@@ -867,6 +893,28 @@ const SessionsPage = () => {
           })}
         </div>
       </div>
+
+      {lastCleanupReport && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2 text-xs">
+          <span className="text-foreground">
+            最近一次清理（{formatRelative(lastCleanupReport.at)}）：{lastCleanupReport.summary}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setLastCleanupReport(null);
+              try {
+                localStorage.removeItem("flowship:sessions-last-cleanup");
+              } catch {
+                /* ignore */
+              }
+            }}
+            className="text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            关闭
+          </button>
+        </div>
+      )}
 
       <Card className="gap-0 overflow-hidden p-0">
         <div className="flex flex-col gap-3 border-b px-4 py-3 sm:flex-row sm:items-center">

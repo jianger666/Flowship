@@ -255,8 +255,8 @@ describe("文档页内查找", () => {
     expect(ui).toMatch(/e\.key === "Escape"\) \{[^}]*e\.stopPropagation\(\);[^}]*onClose\(\);/s);
   });
 
-  it("globals.css 里有两档高亮样式", () => {
-    const css = read("src/app/globals.css");
+  it("search-highlight-css.ts 里有两档高亮样式（避免进 globals.css 触发 Turbopack 500）", () => {
+    const css = read("src/lib/search-highlight-css.ts");
     expect(css).toContain("::highlight(preview-find)");
     expect(css).toContain("::highlight(preview-find-active)");
   });

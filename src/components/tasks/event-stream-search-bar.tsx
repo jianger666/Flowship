@@ -28,6 +28,9 @@ interface Props {
   onClose: () => void;
   onPrev: () => void;
   onNext: () => void;
+  /** 搜索范围（全部消息 / 仅 AI 回复，#13a） */
+  scope?: "all" | "assistant";
+  onScopeChange?: (scope: "all" | "assistant") => void;
   /** 受控聚焦：父组件 activate 后调用 */
   inputRef?: React.RefObject<HTMLInputElement | null>;
   /** log 形态左侧标题 */
@@ -89,6 +92,8 @@ export const EventStreamSearchBar = ({
   onClose,
   onPrev,
   onNext,
+  scope,
+  onScopeChange,
   inputRef: inputRefProp,
   leading,
   placeholder = "搜索事件流…",
@@ -181,6 +186,27 @@ export const EventStreamSearchBar = ({
         ariaLabel={ariaLabel}
         className={cn("h-7 min-w-0 flex-1 text-sm", inputClassName)}
       />
+      {scope && onScopeChange && (
+        <Tooltip
+          content={
+            scope === "all"
+              ? "当前搜索全部对话（含我发送的），点击切到仅 AI 回复"
+              : "当前仅搜索 AI 回复，点击切到全部对话"
+          }
+          side="bottom"
+          delay={200}
+        >
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 shrink-0 px-1.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
+            onClick={() => onScopeChange(scope === "all" ? "assistant" : "all")}
+          >
+            {scope === "all" ? "全部" : "仅 AI"}
+          </Button>
+        </Tooltip>
+      )}
       {counter && (
         <span className="shrink-0 tabular-nums text-[11px]">{counter}</span>
       )}

@@ -25,6 +25,12 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** action 标题（如「方案 (Plan)」）——进确认文案 */
   title: string;
+  /** 目标群名称（09a：发送前明确展示目标群，缺省回退「需求群」） */
+  groupName?: string;
+  /** 目标群短 ID（同名群区分） */
+  chatId?: string;
+  /** 本任务关联 MR 链接数 */
+  mrCount?: number;
   /** 请求飞行中：确认键 spinner + disabled */
   sharing: boolean;
   onConfirm: () => void;
@@ -34,39 +40,47 @@ export const ShareToGroupDialog = ({
   open,
   onOpenChange,
   title,
+  groupName,
+  chatId,
+  mrCount,
   sharing,
   onConfirm,
-}: Props) => (
-  <Dialog
-    open={open}
-    onOpenChange={(next) => {
-      // 飞行中不允许关，防丢「已点分享还在路上」的体感
-      if (sharing) return;
-      onOpenChange(next);
-    }}
-    disablePointerDismissal
-  >
-    <DialogContent className="sm:max-w-md">
-      <DialogHeader>
-        <DialogTitle>分享到需求群</DialogTitle>
-        <DialogDescription>
-          把「{title}」的完整产物发到需求群？
-        </DialogDescription>
-      </DialogHeader>
-      <DialogFooter className="gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          disabled={sharing}
-          onClick={() => onOpenChange(false)}
-        >
-          取消
-        </Button>
-        <Button type="button" disabled={sharing} onClick={onConfirm}>
-          {sharing && <Loader2 className="size-4 animate-spin" />}
-          分享
-        </Button>
-      </DialogFooter>
-    </DialogContent>
-  </Dialog>
-);
+}: Props) => {
+  const targetLabel = groupName?.trim()
+    ? `「${groupName.trim()}」${chatId ? `（${chatId.slice(-6)}）` : ""}`
+    : "需求群";
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        // 飞行中不允许关，防丢「已点分享还在路上」的体感
+        if (sharing) return;
+        onOpenChange(next);
+      }}
+      disablePointerDismissal
+    >
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>分享到{groupName?.trim() ? ` ${groupName.trim()}` : "需求群"}</DialogTitle>
+          <DialogDescription>
+            将把「{title}」的完整产物（卡片 + Markdown 文件{mrCount && mrCount > 0 ? `，含 ${mrCount} 个 MR 链接` : ""}）发送到{targetLabel}。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter className="gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={sharing}
+            onClick={() => onOpenChange(false)}
+          >
+            取消
+          </Button>
+          <Button type="button" disabled={sharing} onClick={onConfirm}>
+            {sharing && <Loader2 className="size-4 animate-spin" />}
+            发送到{groupName?.trim() ? "该群" : "需求群"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+};

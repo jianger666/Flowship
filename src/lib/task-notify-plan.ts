@@ -168,6 +168,39 @@ export const applyNotifyThrottle = (
   return out;
 };
 
+/** 按任务静音系统通知的 localStorage 键（#15d） */
+export const MUTED_NOTIFY_STORAGE_KEY = "flowship:muted-notify-tasks";
+export const MUTED_NOTIFY_EVENT = "flowship:muted-notify-changed";
+
+export const loadMutedNotifyTasks = (): Set<string> => {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(MUTED_NOTIFY_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+};
+
+export const toggleMutedNotifyTask = (taskId: string): Set<string> => {
+  const next = loadMutedNotifyTasks();
+  if (next.has(taskId)) next.delete(taskId);
+  else next.add(taskId);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(MUTED_NOTIFY_STORAGE_KEY, JSON.stringify([...next]));
+    } catch {
+      /* ignore */
+    }
+    window.dispatchEvent(new Event(MUTED_NOTIFY_EVENT));
+  }
+  return next;
+};
+
 /**
  * 对比上一轮各任务 runStatus 快照与当前列表，产出本轮该发的通知。
  * 只做「转变沿」检测：没有基线（prev=null）/ 新任务首见 / 状态没变都不通知（陈旧状态不补发）。
@@ -176,17 +209,20 @@ export const planTaskNotifications = <T extends PlanTask>(input: {
   prev: ReadonlyMap<string, RunStatus> | null;
   /** 上一轮各任务 hasPendingAsk 快照；缺省 = 不检测「AI 在等你回答」转变沿 */
   prevAsk?: ReadonlyMap<string, boolean> | null;
+  /** 已手动静音的任务 ID 集合（#15d）；缺省 = 无静音 */
+  mutedTaskIds?: ReadonlySet<string> | null;
   tasks: readonly T[];
   hasFocus: boolean;
   activeTaskId: string | null;
   /** awaiting_user 转变的正文（按 mode / 最近 action 状态给一句话，由调用方持有文案表） */
   describeBody: (task: T) => string;
 }): TaskNotifyItem[] => {
-  const { prev, prevAsk, tasks, hasFocus, activeTaskId, describeBody } = input;
+  const { prev, prevAsk, mutedTaskIds, tasks, hasFocus, activeTaskId, describeBody } = input;
   if (!prev) return [];
 
   const due: TaskNotifyItem[] = [];
   for (const task of tasks) {
+    if (mutedTaskIds?.has(task.id)) continue;
     const was = prev.get(task.id);
     if (was === undefined) continue; // 新任务首见、只记录基线
     let item: TaskNotifyItem | null = null;

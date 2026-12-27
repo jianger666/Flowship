@@ -57,7 +57,7 @@ import { useBrowserAvailable } from "@/components/browser/use-browser-session";
 import { MrInboxTaskBanner } from "@/components/mr-inbox/mr-inbox-task-banner";
 import { ActionWorkbenchHeader } from "@/components/tasks/action-workbench-header";
 import { AdvanceDialog } from "@/components/tasks/advance-dialog";
-import { ArtifactPanel } from "@/components/tasks/artifact-panel";
+import { ArtifactPanel, type VerificationRunSummary } from "@/components/tasks/artifact-panel";
 import { ChatView } from "@/components/tasks/chat-view";
 import { ContextDocsPanel } from "@/components/tasks/context-docs-panel";
 import { EditTaskDialog } from "@/components/tasks/edit-task-dialog";
@@ -614,6 +614,81 @@ const TaskDetailPage = () => {
       ? getUniqueRepoDirNames(paths)
       : getRepoShortNames(paths, selectedActionCwd ?? getEffectiveCwd(paths));
   }, [repoPathsKey, isolateWorktree, selectedActionCwd]);
+
+  // #07d：从当前选中 action 的真实工具调用里提取验证命令摘要（按 callId 配对 tool_call/tool_result，严格隔离 actionId，防误判）
+  const verificationRunsRaw = useMemo<VerificationRunSummary[]>(() => {
+    if (!selectedAction || !taskEvents) return [];
+    const found: VerificationRunSummary[] = [];
+    const indexByLabel = new Map<string, number>();
+    const labelsByCallId = new Map<string, string[]>();
+    const patterns: Array<{ re: RegExp; label: string }> = [
+      { re: /\b(typecheck|tsc)\b/i, label: "typecheck" },
+      { re: /\b(lint|eslint)\b/i, label: "lint" },
+      { re: /\b(vitest|jest|pytest|pnpm\s+test|npm\s+test)\b/i, label: "test" },
+      { re: /\b(pnpm\s+build|next\s+build|npm\s+run\s+build)\b/i, label: "build" },
+    ];
+    const upsert = (label: string, status: VerificationRunSummary["status"]) => {
+      const existingIdx = indexByLabel.get(label);
+      if (existingIdx === undefined) {
+        indexByLabel.set(label, found.length);
+        found.push({ label, status });
+      } else if (status !== "ran") {
+        found[existingIdx] = { label, status };
+      }
+    };
+    const classifyResult = (ev: (typeof taskEvents)[number]): VerificationRunSummary["status"] => {
+      const meta = ev.meta ?? {};
+      if (typeof meta.exitCode === "number") {
+        return meta.exitCode === 0 ? "pass" : "fail";
+      }
+      if (meta.status === "error" || meta.isError === true) return "fail";
+      const rawOutput =
+        typeof meta.output === "string"
+          ? `${ev.text ?? ""}\n${meta.output}`
+          : (ev.text ?? "");
+      // 剔除「0 errors / 0 failed / 0 failures」再判失败，避免 eslint 通过输出或含 error 的单测文件名误报失败
+      const normalized = rawOutput.replace(/\b0\s+(errors?|failed|failures?)\b/gi, "");
+      const hasFail =
+        /exit code [1-9]\d*|ERR_|\bFAIL\b|\b[1-9]\d*\s+(errors?|failed|failures?)\b|error\s+TS\d+|Command failed/i.test(
+          normalized,
+        );
+      if (hasFail) return "fail";
+      const hasPass =
+        meta.status === "success" ||
+        /\b0\s+errors?\b|\bpassed\b|succeeded|✓/i.test(rawOutput);
+      return hasPass ? "pass" : "ran";
+    };
+
+    for (const ev of taskEvents) {
+      // 严格只看当前选中 action 的事件，绝不把其他 action 或无 actionId 的事件混进来
+      if (ev.actionId !== selectedAction.id) continue;
+      if (ev.kind !== "tool_call" && ev.kind !== "tool_result") continue;
+      const callId = typeof ev.meta?.callId === "string" ? ev.meta.callId : "";
+      const text = ev.text ?? "";
+      if (ev.kind === "tool_call") {
+        const matched = patterns.filter((p) => p.re.test(text)).map((p) => p.label);
+        if (matched.length === 0) continue;
+        if (callId) labelsByCallId.set(callId, matched);
+        for (const label of matched) upsert(label, "ran");
+      } else {
+        const paired = callId ? labelsByCallId.get(callId) : undefined;
+        const labels =
+          paired && paired.length > 0
+            ? paired
+            : patterns.filter((p) => p.re.test(text)).map((p) => p.label);
+        if (labels.length === 0) continue;
+        const status = classifyResult(ev);
+        for (const label of labels) upsert(label, status);
+      }
+    }
+    return found;
+  }, [selectedAction, taskEvents]);
+  const verificationKey = verificationRunsRaw.map((r) => `${r.label}:${r.status}`).join("|");
+  const verificationRuns = useMemo(
+    () => verificationRunsRaw,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [verificationKey],
+  );
 
   // ack 按钮可用态：current action 处于 awaiting_ack 且 runStatus = awaiting_user
   // （hooks 必须在早返回前、所以在这里 useMemo 算、下方渲染区直接用）
@@ -1472,6 +1547,26 @@ const TaskDetailPage = () => {
                 推进
               </Button>
             )}
+            {!canAdvance && awaitingAskAnswer && (
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => {
+                  if (eventStreamPanelRef.current?.isCollapsed()) {
+                    eventStreamPanelRef.current.expand();
+                    rememberSplit(null);
+                  }
+                  window.dispatchEvent(
+                    new CustomEvent("flowship:jump-pending-ask", {
+                      detail: { taskId: task.id },
+                    }),
+                  );
+                }}
+              >
+                <Sparkles />
+                去回答问题
+              </Button>
+            )}
             {/* 显隐只认 isStopButtonVisible（runStatus 单一口径，安全契约：点下去走 stopTaskAgent 核弹路径），
                 这里不并 runActive / awaitingAskAnswer。 */}
             {isStopButtonVisible(task) && !canAck && (
@@ -1675,6 +1770,9 @@ const TaskDetailPage = () => {
                     repoShortNames={artifactRepoShortNames}
                     onArtifactRefClick={handleArtifactRefClick}
                     canShareToGroup
+                    groupName={task.feishuGroupChatName}
+                    chatId={task.feishuGroupChatId}
+                    verificationRuns={verificationRuns}
                   />
                 ) : (
                   <div className="flex h-full items-center justify-center text-sm text-muted-foreground">

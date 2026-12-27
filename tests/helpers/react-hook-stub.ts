@@ -178,6 +178,7 @@ export const createHookHarness = (options: HookHarnessOptions = {}): HookHarness
     // 客户端语义：每次 render 读一次 getSnapshot（不订阅——桩里没有「外部变化触发重渲」）。
     // 要看服务端 / 水合首帧（getServerSnapshot）请用 renderToStaticMarkup，它走的就是服务端快照
     useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
+    useContext: (ctx: { _currentValue?: unknown }) => ctx._currentValue,
     useId: () => "hook-stub-id",
     useEffect: effectHook,
     useLayoutEffect: effectHook,

@@ -26,15 +26,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import {
+  Bell,
+  Brain,
+  CalendarRange,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Loader2,
   Plus,
   RefreshCw,
+  Search,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AttentionDrawer, useAttentionSummary } from "@/components/attention-drawer";
 import { CorruptTasksNotice } from "@/components/corrupt-tasks-notice";
 import { TaskListItem } from "@/components/tasks/task-list-item";
 import { Button } from "@/components/ui/button";
@@ -191,6 +196,10 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
   const archivingIdsRef = useRef<Set<string>>(new Set());
   // 已点「展开其余」的组（默认每组只展 4 条）；置顶组不限、不进这里
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  // 跨模式「待我处理」抽屉（#03a + #16c）
+  const [attentionOpen, setAttentionOpen] = useState(false);
+  const attentionSummary = useAttentionSummary();
+  const { counts: attentionCounts } = attentionSummary;
 
   // 挂载时读 view-memory（SSR 安全：仅客户端）
   useEffect(() => {
@@ -413,6 +422,29 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
     }
   };
 
+  // 同名标题消歧（#02c）：当前模式下有 2 条及以上完全同名的条目时，附极轻量 MM-DD 提示
+  const duplicateTitles = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of tasks) {
+      if (t.archived) continue;
+      if ((mode === "chat") !== (t.mode === "chat")) continue;
+      const key = t.title.trim();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [k, c] of counts) if (c >= 2) dups.add(k);
+    return dups;
+  }, [tasks, mode]);
+
+  const duplicateHintOf = (t: TaskSummary): string | undefined => {
+    if (!duplicateTitles.has(t.title.trim())) return undefined;
+    const d = new Date(t.updatedAt || t.createdAt);
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${mm}-${dd} · ${t.id.slice(-4)}`;
+  };
+
   const renderItem = (t: TaskSummary) => (
     <TaskListItem
       key={t.id}
@@ -424,6 +456,7 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
       onRename={mode === "chat" ? handleRename : undefined}
       onToggleMemory={mode === "chat" ? handleToggleMemory : undefined}
       archiveDisabled={archivingIds.has(t.id)}
+      duplicateHint={duplicateHintOf(t)}
     />
   );
 
@@ -692,27 +725,115 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
     >
       {/* 固定内容宽度、收起时被外层裁掉、不挤压换行 */}
       <div className="flex h-full flex-col" style={{ width }}>
-        {/* 顶部（v1.0 按模式变）：对话模式 =「新建对话」主按钮；
-            工作台模式 = 小标题（任务只从看板点工作项进、没有新建入口） */}
+        {/* 顶部（v1.0 按模式变）：对话模式 =「新建对话」+「新建无记忆对话」（#10c）；
+            工作台模式 = 活跃任务小标题 + 排期入口（#15a）+ 手动建任务（#04c） */}
         <div className="flex items-center gap-1 p-2 pb-1">
           {mode === "chat" ? (
-            <Button
-              className="flex-1"
-              onClick={() => void createChat()}
-              disabled={creatingChat}
-            >
-              {creatingChat ? (
-                <Loader2 className="animate-spin" />
-              ) : (
-                <Plus />
-              )}
-              新建对话
-            </Button>
+            <>
+              <Button
+                className="flex-1"
+                onClick={() => void createChat()}
+                disabled={creatingChat}
+              >
+                {creatingChat ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Plus />
+                )}
+                新建对话
+              </Button>
+              <Tooltip
+                content="新建无记忆对话：本窗口不读写长期记忆（不影响全局记忆开关）"
+                side="right"
+              >
+                <span className="inline-flex">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="shrink-0"
+                    aria-label="新建无记忆对话"
+                    disabled={creatingChat}
+                    onClick={() => void createChat({ disableMemory: true })}
+                  >
+                    <Brain className="size-4 text-muted-foreground" />
+                  </Button>
+                </span>
+              </Tooltip>
+            </>
           ) : (
-            <div className="flex h-9 flex-1 items-center px-3 text-xs font-medium text-muted-foreground">
-              进行中的任务
+            <div className="flex h-9 flex-1 items-center justify-between gap-1 pl-3 pr-1">
+              <span className="text-xs font-medium text-muted-foreground">
+                进行中的任务
+              </span>
+              <div className="flex items-center gap-0.5">
+                <Tooltip content="回到我的排期看板" side="bottom">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-7 text-muted-foreground hover:text-foreground"
+                    aria-label="我的排期"
+                    onClick={() => router.push("/")}
+                  >
+                    <CalendarRange className="size-3.5" />
+                  </Button>
+                </Tooltip>
+                <Tooltip content="手动建任务（需求 / 日常）" side="right">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-7 text-muted-foreground hover:text-foreground"
+                    aria-label="手动建任务"
+                    onClick={() => router.push("/workitems/new")}
+                  >
+                    <Plus className="size-4" />
+                  </Button>
+                </Tooltip>
+              </div>
             </div>
           )}
+        </div>
+
+        {/* 跨模式「待我处理」（#03a + #16c）与「查找 ⌘K」（#02b）常驻入口 */}
+        <div className="flex items-center gap-1.5 px-2 pb-1.5">
+          <button
+            type="button"
+            onClick={() => setAttentionOpen(true)}
+            className={cn(
+              "flex min-w-0 flex-1 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+              attentionCounts.total > 0
+                ? "border-warning/40 bg-warning/10 text-foreground hover:bg-warning/15"
+                : "border-border/50 bg-background/60 text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Bell className="size-3.5 shrink-0" />
+              <span className="truncate">待我处理</span>
+            </span>
+            <span
+              className={cn(
+                "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums",
+                attentionCounts.total > 0
+                  ? "bg-warning/20 text-warning"
+                  : "text-muted-foreground",
+              )}
+            >
+              {attentionCounts.total}
+            </span>
+          </button>
+          <Tooltip content="全文搜索与快捷命令（⌘K）" side="right">
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new Event("flowship:open-search"))}
+              aria-label="查找"
+              className="flex shrink-0 items-center gap-1 rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+            >
+              <Search className="size-3.5" />
+              <span className="text-[10px] opacity-75">⌘K</span>
+            </button>
+          </Tooltip>
         </div>
 
         {/* 列表滚动区 */}
@@ -772,6 +893,11 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
             不随长列表滚走；没有损坏时不渲染（F3-02） */}
         <CorruptTasksNotice corrupt={corrupt} listTrusted={loaded && !loadError} />
       </div>
+      <AttentionDrawer
+        open={attentionOpen}
+        onOpenChange={setAttentionOpen}
+        summary={attentionSummary}
+      />
     </aside>
   );
 };

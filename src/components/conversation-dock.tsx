@@ -105,6 +105,30 @@ export const ConversationDock = ({
   });
 
   const slotCtx: DockSlotContext = { ...view, awaitingAsk };
+  const pendingAskBanner =
+    awaitingAsk && !hideComposer ? (
+      <div
+        role="note"
+        className="mb-1.5 flex items-center justify-between gap-2 rounded-md border border-brand/30 bg-brand/5 px-2.5 py-1 text-xs text-foreground"
+      >
+        <span className="min-w-0 truncate text-muted-foreground">
+          还有 1 组待答提问，直接发送将跳过整组
+        </span>
+        <button
+          type="button"
+          className="shrink-0 font-medium text-brand hover:underline"
+          onClick={() =>
+            window.dispatchEvent(
+              new CustomEvent("flowship:jump-pending-ask", {
+                detail: { taskId: task.id },
+              }),
+            )
+          }
+        >
+          回到问题
+        </button>
+      </div>
+    ) : null;
   const composer = (
     <ConversationComposer
       {...composerProps}
@@ -124,6 +148,7 @@ export const ConversationDock = ({
           {hideComposer ? queue : null}
           {/* 会话里已设的定时（AI 用 schedule 工具给自己设的「到点叫我」）：没有时整条收起；chat / task 同一条 */}
           <ScheduleChip taskId={task.id} events={task.events} />
+          {pendingAskBanner}
         </div>
         {hideComposer ? null : composer}
       </div>
@@ -135,6 +160,7 @@ export const ConversationDock = ({
       <ScheduleChip taskId={task.id} events={task.events} inset />
       {hideComposer ? null : (
         <div ref={rootRef} className="border-t px-3 py-2">
+          {pendingAskBanner}
           {composer}
         </div>
       )}

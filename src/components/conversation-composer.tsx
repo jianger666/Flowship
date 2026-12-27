@@ -344,21 +344,21 @@ export const ConversationComposer = ({
 
           {/* P1.6：Home（未绑仓）轻量提示（对标 Cursor 上下文条——无警示底色、一行融入 composer） */}
           {showUnbound && (
-            <div className="mx-2.5 mb-1 flex items-center gap-1.5 bg-muted/30 px-1 py-0.5">
+            <div className="mx-2.5 mb-1 flex items-center gap-1.5 rounded bg-muted/30 px-1.5 py-0.5">
               <Info
                 className="size-3 shrink-0 text-muted-foreground"
                 aria-hidden
               />
               <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                AI 将在 Home 目录运行
+                未绑仓库，AI 在 Home 目录运行（@ 引用文件需先绑定工作目录）
               </span>
               {session?.onBindWorkdir && (
                 <button
                   type="button"
-                  className="shrink-0 cursor-pointer text-xs text-primary hover:underline"
+                  className="shrink-0 cursor-pointer text-xs font-medium text-primary hover:underline"
                   onClick={session.onBindWorkdir}
                 >
-                  绑定
+                  绑定目录
                 </button>
               )}
             </div>
@@ -371,6 +371,28 @@ export const ConversationComposer = ({
           {topRow && (
             <div className="flex flex-wrap items-center gap-1.5 border-b border-border/50 px-3 pb-2.5 pt-0.5">
               {topRow}
+              {/* #05c 本次上下文摘要：一眼看清当前携带的图片/附件/页面元素数 */}
+              {(images.length > 0 || pathList.length > 0 || pickList.length > 0) && (
+                <Tooltip
+                  content={`本次将随消息发送：${[
+                    images.length > 0 ? `${images.length} 张图片` : "",
+                    pathList.length > 0 ? `${pathList.length} 个文件` : "",
+                    pickList.length > 0 ? `${pickList.length} 个页面元素` : "",
+                  ]
+                    .filter(Boolean)
+                    .join("、")}`}
+                >
+                  <span className="ml-auto shrink-0 rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                    上下文 {[
+                      images.length > 0 ? `图${images.length}` : "",
+                      pathList.length > 0 ? `文件${pathList.length}` : "",
+                      pickList.length > 0 ? `元素${pickList.length}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </Tooltip>
+              )}
             </div>
           )}
         </>

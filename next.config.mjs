@@ -154,6 +154,7 @@ const nextConfig = {
     "ssh2",
     "zod",
     "zod-to-json-schema",
+    "unzipper",
     // 仅 pi 系列需要 external：它们用 bundler-opaque 动态 import（./api/* ./providers/*）、
     // webpack 打包会 resolve 不到这些子路径；openai/anthropic/glob/typebox 都是普通 ESM、
     // webpack 能正常打包、external 反而当 CJS 处理会炸

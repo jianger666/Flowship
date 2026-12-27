@@ -115,6 +115,10 @@ export const useDialog = (): DialogContextValue => {
   return ctx;
 };
 
+/** 允许在测试或无 Provider 环境下静默降级为 null */
+export const useOptionalDialog = (): DialogContextValue | null =>
+  useContext(DialogContext);
+
 interface DialogProviderProps {
   children: ReactNode;
 }

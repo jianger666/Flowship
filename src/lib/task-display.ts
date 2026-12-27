@@ -288,7 +288,8 @@ export const pickChatLanding = <
 };
 
 /**
- * 找一条可复用的空草稿。有指定工作目录时优先同目录；没有同目录就复用最近那条空的。
+ * 找一条可复用的空草稿。有指定工作目录时优先同目录；支持排除已有本地输入/手动配置的会话，
+ * 以及 strictRepoMatch（避免跨仓改绑导致其他窗口串写）。
  */
 export const findUnusedDraftChat = <
   T extends {
@@ -303,11 +304,21 @@ export const findUnusedDraftChat = <
 >(
   tasks: readonly T[],
   repoPaths?: string[],
+  opts?: {
+    exclude?: (t: T) => boolean;
+    strictRepoMatch?: boolean;
+  },
 ): T | undefined => {
-  const unused = tasks.filter(isUnusedDraftChat);
+  const unused = tasks.filter(
+    (t) => isUnusedDraftChat(t) && !(opts?.exclude?.(t) ?? false),
+  );
   if (unused.length === 0) return undefined;
   const want = repoPaths ?? [];
   const matched = unused.filter((t) => sameRepoPaths(t.repoPaths, want));
+  if (opts?.strictRepoMatch) {
+    if (matched.length === 0) return undefined;
+    return [...matched].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  }
   const pool = matched.length > 0 ? matched : unused;
   return [...pool].sort((a, b) => b.updatedAt - a.updatedAt)[0];
 };

@@ -214,16 +214,17 @@ export const GroupQaRoundCard = memo(function GroupQaRoundCard({
       </button>
       {expanded && (
         <div className="space-y-2 px-4 pb-3 pl-4">
-          {(round.askerOpenId || mentioned.length > 0) && (
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-              {round.askerOpenId && (
-                <span className="tabular-nums">{round.askerOpenId}</span>
-              )}
-              {mentioned.length > 0 && (
-                <span>已 @ {mentioned.join("、")}</span>
-              )}
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[10px]">
+              上下文范围：当前任务文档与代码
+            </span>
+            {round.askerOpenId && (
+              <span className="tabular-nums">提问人 ID：{round.askerOpenId}</span>
+            )}
+            {mentioned.length > 0 && (
+              <span>已 @ {mentioned.join("、")}</span>
+            )}
+          </div>
           {needsOwner && (
             <div className="rounded-md border border-brand/40 bg-brand/[0.06] px-2.5 py-2 text-xs">
               <div className="mb-0.5 flex items-center gap-1 font-medium text-brand">

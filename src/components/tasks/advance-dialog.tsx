@@ -1035,10 +1035,15 @@ export const AdvanceDialog = ({
                 selected={selected}
               />
             </ChoiceButton>
-            {/* 不可选原因收进角标警告 icon 的 tooltip、hover 才看完整说明 */}
+            {/* 不可选原因收进角标警告 icon 的 tooltip、hover/focus 均可看完整说明 */}
             {disabledHint && (
               <Tooltip content={disabledHint}>
-                <span className="absolute right-1 top-1 inline-flex cursor-help items-center justify-center rounded-full bg-background/80 p-0.5 text-warning">
+                <span
+                  tabIndex={0}
+                  role="img"
+                  aria-label="查看不可选原因"
+                  className="absolute right-1 top-1 inline-flex cursor-help items-center justify-center rounded-full bg-background/80 p-0.5 text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
                   <AlertTriangle className="size-3.5" />
                 </span>
               </Tooltip>
@@ -1079,7 +1084,12 @@ export const AdvanceDialog = ({
           </ChoiceButton>
           {customDisabledHint && (
             <Tooltip content={customDisabledHint}>
-              <span className="absolute right-1 top-1 inline-flex cursor-help items-center justify-center rounded-full bg-background/80 p-0.5 text-warning">
+              <span
+                tabIndex={0}
+                role="img"
+                aria-label="查看不可选原因"
+                className="absolute right-1 top-1 inline-flex cursor-help items-center justify-center rounded-full bg-background/80 p-0.5 text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
                 <AlertTriangle className="size-3.5" />
               </span>
             </Tooltip>
@@ -1264,6 +1274,24 @@ export const AdvanceDialog = ({
   };
 
   const busy = submitting || switchingProvider;
+  const pendingAckAction = useMemo(
+    () =>
+      task.actions.find(
+        (a) => a.id === task.currentActionId && a.status === "awaiting_ack",
+      ) ?? null,
+    [task.actions, task.currentActionId],
+  );
+  const selectedActionLabel = useMemo(() => {
+    if (!actionType) return "";
+    if (actionType === "custom") {
+      return (
+        (selectedCustomActionId
+          ? customById.get(selectedCustomActionId)?.label
+          : undefined) ?? "自定义动作"
+      );
+    }
+    return ACTION_LABEL[actionType];
+  }, [actionType, selectedCustomActionId, customById]);
 
   return (
     // disablePointerDismissal：带草稿表单（指令 + 附件）、点外误关丢草稿；
@@ -1303,6 +1331,14 @@ export const AdvanceDialog = ({
         {/* 区块节奏：下一步 / 指令 / 模型区之间统一 16px（gap-4）；label 与控件 6px（gap-1.5）
             高度随内容自适应（防抖占位撑出大空档、用户实测点名去掉） */}
         <div className="flex flex-col gap-4">
+          {pendingAckAction && (
+            <div className="flex items-start gap-2 rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-foreground">
+              <Info className="mt-0.5 size-3.5 shrink-0 text-primary" />
+              <span>
+                当前 #{pendingAckAction.n} {ACTION_LABEL[pendingAckAction.type]} 等待确认，推进将默认认可该版本并开始下一步。
+              </span>
+            </div>
+          )}
           {/* action 类型选择：按固定四组渲染（组序 / 默认折叠在 /actions 页配；隐藏的不出现） */}
           <div className="grid gap-1.5">
             <Label>下一步</Label>
@@ -1392,6 +1428,16 @@ export const AdvanceDialog = ({
                 >
                   {customActionsLoading ? "重试中…" : "重试"}
                 </Button>
+              </div>
+            )}
+            {/* 当前所选动作不可用原因（键盘/触屏可见） */}
+            {disabledReason && (
+              <div
+                role="status"
+                className="flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
+                <span>{disabledReason}</span>
               </div>
             )}
             {/* 环境配置缺省提示：有内容才渲染 */}
@@ -1574,7 +1620,13 @@ export const AdvanceDialog = ({
           </Button>
           <Button onClick={handleSubmit} disabled={!canSubmit}>
             {submitting && <Loader2 className="animate-spin" />}
-            {submitting ? "推进中…" : "推进"}
+            {submitting
+              ? "推进中…"
+              : !actionType
+                ? "推进"
+                : pendingAckAction
+                  ? `确认 #${pendingAckAction.n} 并${selectedActionLabel}`
+                  : `开始${selectedActionLabel}`}
             <ArrowRight />
           </Button>
         </DialogFooter>

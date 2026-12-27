@@ -18,4 +18,12 @@ export const SEARCH_HIGHLIGHT_CSS = `
   background-color: color-mix(in oklch, var(--warning) 78%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--warning) 85%, black);
 }
+::highlight(preview-find) {
+  background-color: color-mix(in oklab, var(--warning) 35%, transparent);
+  color: inherit;
+}
+::highlight(preview-find-active) {
+  background-color: color-mix(in oklab, var(--warning) 70%, transparent);
+  color: inherit;
+}
 `.trim();

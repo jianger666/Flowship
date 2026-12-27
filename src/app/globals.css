@@ -232,16 +232,8 @@
   }
 }
 
-/* 文件预览的页内查找（CSS Custom Highlight API，见 components/preview/use-doc-find）：
- * 命中画在文字上、不改 DOM。当前命中比其它命中更实一档。 */
-::highlight(preview-find) {
-  background-color: color-mix(in oklab, var(--warning) 35%, transparent);
-  color: inherit;
-}
-::highlight(preview-find-active) {
-  background-color: color-mix(in oklab, var(--warning) 70%, transparent);
-  color: inherit;
-}
+/* 文件预览的页内查找 ::highlight(preview-find*) 已迁至 src/lib/search-highlight-css.ts
+ * 由 layout 统一注入，避免 Next 15 Turbopack / Lightning CSS 解析 ::highlight() 报 500。 */
 
 /* ---------- 全局滚动条（V0.7.13 建、2026-08 提可见性、2026-09-09 去轨道线） ----------
    用户实测：8px + 整条轨道底色像一条通顶通底的分割线（聊天区右侧最明显）。

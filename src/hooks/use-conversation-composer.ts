@@ -26,11 +26,14 @@ import {
 import { toast } from "sonner";
 
 import type { ConversationComposerProps } from "@/components/conversation-composer";
+import { useOptionalDialog } from "@/hooks/use-dialog";
 import { MAX_PATHS } from "@/hooks/use-path-attach";
 import { useRichInput, type UseRichInputReturn } from "@/hooks/use-rich-input";
 import { useSubmitShortcut } from "@/hooks/use-settings";
 import { useShellPlatform } from "@/hooks/use-shell-platform";
+import { hasAskCardDraft } from "@/lib/ask-draft";
 import { findPendingAskEvent } from "@/lib/ask-pending";
+import { pendingAskIdOf } from "@/lib/ask-reveal";
 import { createSubmitLatch, startLatchedSubmit } from "@/lib/composer-actions";
 import { createComposerApi, type ComposerApi } from "@/lib/composer-api";
 import { registerComposerInsert, registerComposerPick } from "@/lib/composer-insert-bridge";
@@ -139,6 +142,9 @@ export const useConversationComposer = (
   } = options;
   const taskId = task.id;
   const draftScope = COMPOSER_DRAFT_SCOPE[kind];
+  const dialog = useOptionalDialog();
+  const dialogRef = useRef(dialog);
+  dialogRef.current = dialog;
 
   // 输入态整套（草稿 + skill + 图 + 路径附件 + 页面元素卡片 + 聚焦句柄）走公共 hook；
   // 不传 disabled：发送飞行中编辑器 / 附件动作都保持可用（V5-01），只有发送键被 submitting 锁。
@@ -308,6 +314,29 @@ export const useConversationComposer = (
       run: async () => {
         const sendTaskId = taskIdRef.current;
         const sendDraftScope = draftScopeRef.current;
+        // 06e：答题卡有未提交草稿时，直接发送会跳过整组待答提问，先弹确认避免误丢已选答案
+        const activePendingAskId = awaitingAnswerRef.current ? pendingAskIdRef.current : null;
+        if (
+          activePendingAskId &&
+          hasAskCardDraft(sendTaskId, activePendingAskId) &&
+          dialogRef.current
+        ) {
+          const ok = await dialogRef.current.confirm({
+            title: "还有未提交的答题草稿，确认直接发送？",
+            description:
+              "直接发送消息会跳过当前整组待答提问，你在答题卡里已选或已填的内容不会被提交。",
+            confirmLabel: "跳过提问并发送",
+            cancelLabel: "回去答题",
+          });
+          if (
+            !ok ||
+            !isMountedRef.current ||
+            taskIdRef.current !== sendTaskId ||
+            draftScopeRef.current !== sendDraftScope
+          ) {
+            return;
+          }
+        }
         // 同步冻结「按下回车那一刻」的正文 / 页面元素 / skill 引用：
         // 若附件仍在异步读取，等待期间用户继续输入的新文字不应被并进本次发送，而应留在输入框里
         const textAtSubmit = richRef.current.value;
@@ -420,6 +449,10 @@ export const useConversationComposer = (
   const pendingAsk = useMemo(() => findPendingAskEvent(task.events), [task.events]);
   const awaitingAsk = !!pendingAsk;
   const awaitingAnswer = awaitingAsk && !isConversationHalted(task);
+  const pendingAskIdRef = useRef<string | null>(null);
+  pendingAskIdRef.current = pendingAsk ? (pendingAskIdOf(task.events) ?? null) : null;
+  const awaitingAnswerRef = useRef(false);
+  awaitingAnswerRef.current = awaitingAnswer;
 
   const view = deriveComposerView({
     isRunning,

@@ -18,7 +18,6 @@ import {
   type OpenBoardItemDeps,
 } from "@/lib/board-open";
 import type { Task } from "@/lib/types";
-import type { ArchiveReport } from "@/lib/worktree-report";
 
 const row = (
   id: string,
@@ -53,15 +52,15 @@ describe("planBoardOpen：点条目去哪", () => {
     ).toEqual({ kind: "enter", taskId: "t1" });
   });
 
-  it("任务在实时列表里、已归档 → 先恢复（带上标题 / 置顶，toast 与置顶序要用）", () => {
+  it("任务在实时列表里、已归档 → 只读进入详情页（不再静默恢复，由详情页归档提示条显式恢复，03b）", () => {
     const plan = planBoardOpen({
       task: { id: "t1" },
       liveTasks: [row("t0"), row("t1", { archived: true, title: "组班", pinned: true })],
       ...ok,
     });
     expect(plan).toEqual({
-      kind: "restore",
-      task: { id: "t1", title: "组班", pinned: true, archived: true },
+      kind: "enter",
+      taskId: "t1",
     });
   });
 
@@ -148,131 +147,13 @@ const archivedView = (over: { title?: string; pinned?: boolean } = {}) => ({
   loadError: null,
 });
 
-const deferred = <T>() => {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-};
 
-describe("openBoardItem：已归档先恢复再进", () => {
-  it("顺序：先标记「恢复中」→ PATCH archived:false → 回灌列表 → 提示 → 放闸 → 最后才跳转", async () => {
+describe("openBoardItem：已归档任务只读进入详情页（03b）", () => {
+  it("已归档任务直进详情页，不静默调用 setArchived（由详情页归档条显式恢复）", async () => {
     const { deps, log } = makeRig();
-    await openBoardItem(item(), archivedView(), deps);
-    expect(log).toEqual([
-      "mark t1 false",
-      "setArchived t1 false",
-      "upsert t1 archived=undefined",
-      "ok 已恢复「组班」",
-      "unmark t1",
-      "push /tasks/t1",
-    ]);
+    await openBoardItem(item(), archivedView({ pinned: true }), deps);
+    expect(log).toEqual(["push /tasks/t1"]);
     expect(deps.restoring.size).toBe(0);
-  });
-
-  it("置顶任务：置顶序接回（紧跟回灌之后、提示之前）；没置顶不动置顶序", async () => {
-    const pinned = makeRig();
-    await openBoardItem(item(), archivedView({ pinned: true }), pinned.deps);
-    expect(pinned.log.indexOf("pin t1")).toBe(pinned.log.indexOf("upsert t1 archived=undefined") + 1);
-    expect(pinned.log.indexOf("pin t1")).toBeLessThan(pinned.log.findIndex((l) => l.startsWith("ok ")));
-
-    const plain = makeRig();
-    await openBoardItem(item(), archivedView(), plain.deps);
-    expect(plain.log.some((l) => l.startsWith("pin "))).toBe(false);
-  });
-
-  it("服务端回报恢复了定时：提示里说出来（取服务端回报，不自己编）", async () => {
-    const report: ArchiveReport = { cancelledSchedules: 0, restoredSchedules: 2 };
-    const { deps, log } = makeRig({
-      setArchived: async (id) => ({ task: makeTask(id), report }),
-    });
-    await openBoardItem(item(), archivedView(), deps);
-    expect(log).toContain("ok 已恢复「组班」、2 个定时已恢复");
-  });
-
-  it("恢复失败：弹错、放闸、留在看板（不跳转、不回灌、不报成功），可以再点一次", async () => {
-    const { deps, log } = makeRig({
-      setArchived: async () => {
-        throw new Error("boom");
-      },
-    });
-    await openBoardItem(item(), archivedView(), deps);
-    expect(log).toEqual(["mark t1 false", "err 恢复失败：boom", "unmark t1"]);
-    expect(deps.restoring.size).toBe(0);
-
-    // 再点一次：闸已放，请求会重新发出
-    const second = makeRig({ restoring: deps.restoring });
-    await openBoardItem(item(), archivedView(), second.deps);
-    expect(second.log).toContain("push /tasks/t1");
-  });
-
-  it("恢复失败（非 Error 的拒因）也说得出原因", async () => {
-    const { deps, log } = makeRig({
-      setArchived: () => Promise.reject("nope"),
-    });
-    await openBoardItem(item(), archivedView(), deps);
-    expect(log).toContain("err 恢复失败：nope");
-    expect(log.some((l) => l.startsWith("push "))).toBe(false);
-  });
-
-  it("回灌 / 提示这类后续步骤抛错：同样当失败处理，闸必须放", async () => {
-    const { deps, log } = makeRig({
-      upsertTask: () => {
-        throw new Error("upsert 炸了");
-      },
-    });
-    await openBoardItem(item(), archivedView(), deps);
-    expect(log).toContain("err 恢复失败：upsert 炸了");
-    expect(log).toContain("unmark t1");
-    expect(log.some((l) => l.startsWith("push "))).toBe(false);
-    expect(deps.restoring.size).toBe(0);
-  });
-
-  it("请求在途时不跳转；连点同一条只发一次请求、只弹一次提示、只跳一次", async () => {
-    const d = deferred<{ task: Task }>();
-    const { deps, log } = makeRig({
-      setArchived: (id) => {
-        log.push(`setArchived ${id} false`);
-        return d.promise;
-      },
-    });
-    const first = openBoardItem(item(), archivedView(), deps);
-    const second = openBoardItem(item(), archivedView(), deps);
-    await second; // 第二下被闸拦住、立即结束
-    expect(log).toEqual(["mark t1 false", "setArchived t1 false"]);
-    expect(deps.restoring.has("t1")).toBe(true);
-
-    d.resolve({ task: makeTask("t1") });
-    await first;
-    expect(log.filter((l) => l.startsWith("setArchived"))).toHaveLength(1);
-    expect(log.filter((l) => l.startsWith("ok "))).toHaveLength(1);
-    expect(log.filter((l) => l.startsWith("push "))).toEqual(["push /tasks/t1"]);
-    expect(deps.restoring.size).toBe(0);
-  });
-
-  it("闸按任务 id 分：恢复 A 的途中点 B 不被拦", async () => {
-    const d = deferred<{ task: Task }>();
-    const { deps, log } = makeRig({
-      setArchived: (id) => {
-        log.push(`setArchived ${id} false`);
-        return id === "t1" ? d.promise : Promise.resolve({ task: makeTask(id) });
-      },
-    });
-    const view = {
-      tasks: [row("t1", { archived: true, title: "A" }), row("t2", { archived: true, title: "B" })],
-      loaded: true,
-      loadError: null,
-    };
-    const a = openBoardItem(item({ task: { id: "t1" } }), view, deps);
-    await openBoardItem(item({ id: "S2", task: { id: "t2" } }), view, deps);
-    expect(log).toContain("push /tasks/t2");
-    expect(log).not.toContain("push /tasks/t1");
-    d.resolve({ task: makeTask("t1") });
-    await a;
-    expect(log).toContain("push /tasks/t1");
   });
 });
 

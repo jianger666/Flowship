@@ -13,7 +13,7 @@
 
 import { Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, Bug } from "lucide-react";
+import { ArrowLeft, Bug, Copy, FileText } from "lucide-react";
 import { toast } from "sonner";
 
 import { TaskLaunchForm } from "@/components/tasks/task-launch-form";
@@ -37,9 +37,10 @@ const ManualLaunchInner = () => {
   const { setSeen } = useMrInbox();
   const { confirm } = useDialog();
 
-  // 收件箱「改bug」引流参数（无参 = 纯手动建任务、行为不变）
+  // 收件箱「改bug」引流参数 + 对话/浏览器「整理为任务」预填参数（#16a / #12b）
   const fixBug = sp.get("fixBug") === "1";
   const bugName = sp.get("name") ?? "";
+  const draftSnippet = (sp.get("draft") ?? "").trim();
   // query 里的链接会进 href / 落盘到任务：只放行 http(s)，拒绝 javascript: / data: 等
   const prefillUrl = safeHttpUrl(sp.get("url"));
   const bugUrl = safeHttpUrl(sp.get("bugUrl"));
@@ -124,8 +125,37 @@ const ManualLaunchInner = () => {
         </div>
       )}
 
+      {!isFixBugFlow && draftSnippet && (
+        <div className="rounded-md border border-border/70 bg-muted/25 px-4 py-3 text-xs">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+              <FileText className="size-3.5 text-muted-foreground" />
+              带入的上下文摘录（建完任务后可直接粘到推进指令）
+            </span>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                void navigator.clipboard
+                  .writeText(draftSnippet)
+                  .then(() => toast.success("已复制摘录"))
+                  .catch(() => toast.error("复制失败"));
+              }}
+              className="gap-1"
+            >
+              <Copy className="size-3" />
+              复制摘录
+            </Button>
+          </div>
+          <p className="line-clamp-4 whitespace-pre-wrap text-muted-foreground">
+            {draftSnippet}
+          </p>
+        </div>
+      )}
+
       <TaskLaunchForm
-        initialTitle={isFixBugFlow ? `改bug：${bugName}` : ""}
+        initialTitle={isFixBugFlow ? `改bug：${bugName}` : bugName}
         feishuStoryUrl={prefillUrl}
         onCreated={handleCreated}
       />

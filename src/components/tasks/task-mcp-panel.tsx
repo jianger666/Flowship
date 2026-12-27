@@ -66,6 +66,11 @@ export const TaskMcpPanel = ({ task, onTaskUpdate }: TaskMcpPanelProps) => {
   // 启用计数（用于按钮上的数字提示）
   const enabledCount = enabledServers.length;
 
+  // #05c 未配置任何 MCP server 时折叠空态，避免任务工具栏出现「MCP 0/0」噪声
+  if (!mcpLoading && availableServers.length === 0) {
+    return null;
+  }
+
   return (
     <>
       <Button

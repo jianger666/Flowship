@@ -180,6 +180,8 @@ interface TaskListItemProps {
   onRename?: (task: TaskSummary) => void;
   // 侧栏会话级无记忆开关（「此对话不用记忆」/「恢复此对话记忆」）
   onToggleMemory?: (task: TaskSummary) => void;
+  // 同名任务/对话较多时由侧栏注入消歧后缀（如日期 + 短 ID，#02c）
+  duplicateHint?: string;
 }
 
 export const TaskListItem = ({
@@ -191,6 +193,7 @@ export const TaskListItem = ({
   onPin,
   onRename,
   onToggleMemory,
+  duplicateHint,
 }: TaskListItemProps) => {
   const canToggleMemory =
     !!onToggleMemory && task.mode === "chat" && !task.feishuGroupChatId?.trim();
@@ -235,9 +238,14 @@ export const TaskListItem = ({
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           {/* 标题 truncate + hover tooltip 补全完整标题（侧栏窄、长标题看不全） */}
           <span className="flex min-w-0 items-center gap-1">
-            <Tooltip content={task.title}>
+            <Tooltip content={duplicateHint ? `${task.title}（${duplicateHint}）` : task.title}>
               <span className="min-w-0 truncate leading-tight">{task.title}</span>
             </Tooltip>
+            {duplicateHint && (
+              <span className="shrink-0 font-mono text-[10px] text-muted-foreground/75">
+                {duplicateHint}
+              </span>
+            )}
             {/* 无飞书链接 = 日常轻量态；中性色小徽标、与对话行「对话」徽标同量级 */}
             {task.mode !== "chat" && isLightweightDailyTask(task) && (
               <Badge variant="secondary" size="xs" className="font-normal">

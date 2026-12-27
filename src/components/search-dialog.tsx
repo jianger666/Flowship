@@ -19,12 +19,18 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Brain,
+  Clock,
+  FilePlus2,
+  FolderGit2,
+  History,
   Keyboard,
   LayoutDashboard,
   MessageSquare,
   Plus,
   Search,
   Settings,
+  Sparkles,
 } from "lucide-react";
 
 import { KeyboardShortcutsDialog } from "@/components/keyboard-shortcuts-dialog";
@@ -55,6 +61,7 @@ type SearchHit = {
   title: string;
   mode: TaskMode;
   snippet?: string;
+  eventId?: string;
   matchedIn: "title" | "content";
   ts: number;
 };
@@ -139,6 +146,9 @@ export const SearchDialog = ({
   const listRef = useRef<HTMLDivElement | null>(null);
   // 最新请求序号：丢弃过期响应
   const reqSeqRef = useRef(0);
+  // 打开前聚焦的 DOM：仅在「未导航退出（Esc / 点遮罩）」时恢复焦点（#13c）
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const closedByActionRef = useRef(false);
 
   // 新建对话：与侧栏同一 hook（插列表 + 跳详情）
   const { createChat } = useNewChat((task) => {
@@ -146,20 +156,30 @@ export const SearchDialog = ({
     router.push(`/tasks/${task.id}`);
   });
 
-  // Cmd/Ctrl+K 全局唤起（mounted 期间生效）
+  // Cmd/Ctrl+K 全局唤起 + 侧栏「查找 ⌘K」事件唤起（#02b）
   useEffect(() => {
     // 长按 repeat 帧只吞默认行为、不切换（否则按住时面板开关闪烁）
     const onKeyDown = createModHotkeyHandler(
       (e: globalThis.KeyboardEvent) => isModCombo(e, "k"),
       () => setOpen((v) => !v),
     );
+    const onOpenEvent = () => setOpen(true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("flowship:open-search", onOpenEvent);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("flowship:open-search", onOpenEvent);
+    };
   }, []);
 
-  // 打开时清空状态
+  // 打开时记录当前焦点并清空状态；未触发跳转直接关闭时恢复焦点
   useEffect(() => {
     if (open) {
+      closedByActionRef.current = false;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement) {
+        previousFocusRef.current = active;
+      }
       setQuery("");
       setDebouncedQuery("");
       setResults([]);
@@ -167,6 +187,16 @@ export const SearchDialog = ({
       setSearchError(null);
       setLoading(false);
       setActiveIndex(0);
+      return;
+    }
+    if (!closedByActionRef.current) {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && document.contains(prev)) {
+        requestAnimationFrame(() => prev.focus());
+      }
+    } else {
+      previousFocusRef.current = null;
     }
   }, [open]);
 
@@ -231,12 +261,37 @@ export const SearchDialog = ({
     return () => ac.abort();
   }, [debouncedQuery, open, retryNonce]);
 
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback((byAction = false) => {
+    closedByActionRef.current = byAction;
+    setOpen(false);
+  }, []);
 
   const goTo = useCallback(
-    (taskId: string) => {
-      close();
-      router.push(`/tasks/${taskId}`);
+    (hit: SearchHit) => {
+      close(true);
+      const basePath = `/tasks/${hit.taskId}`;
+      const isSameTask =
+        typeof window !== "undefined" && window.location.pathname === basePath;
+      if (isSameTask && hit.eventId) {
+        // 同会话内跳转不往 URL 塞 ?focusEvent=，避免刷新时再次跳回旧消息
+        window.dispatchEvent(
+          new CustomEvent("flowship:focus-event", {
+            detail: { taskId: hit.taskId, eventId: hit.eventId },
+          }),
+        );
+        return;
+      }
+      const target = hit.eventId
+        ? `${basePath}?focusEvent=${encodeURIComponent(hit.eventId)}`
+        : basePath;
+      router.push(target);
+      if (hit.eventId) {
+        window.dispatchEvent(
+          new CustomEvent("flowship:focus-event", {
+            detail: { taskId: hit.taskId, eventId: hit.eventId },
+          }),
+        );
+      }
     },
     [close, router],
   );
@@ -250,25 +305,25 @@ export const SearchDialog = ({
         label: "新建对话",
         icon: <Plus className="size-4" />,
         run: () => {
-          close();
+          close(true);
           void createChat();
         },
       },
       {
-        key: "__settings__",
-        label: "打开设置",
-        icon: <Settings className="size-4" />,
+        key: "__new_workitem__",
+        label: "手动建任务",
+        icon: <FilePlus2 className="size-4" />,
         run: () => {
-          close();
-          router.push("/settings");
+          close(true);
+          router.push("/workitems/new");
         },
       },
       {
         key: "__work_tab__",
-        label: "打开工作台",
+        label: "打开工作台 / 排期",
         icon: <LayoutDashboard className="size-4" />,
         run: () => {
-          close();
+          close(true);
           router.push("/");
         },
       },
@@ -277,8 +332,62 @@ export const SearchDialog = ({
         label: "打开对话列表",
         icon: <MessageSquare className="size-4" />,
         run: () => {
-          close();
+          close(true);
           router.push("/chats");
+        },
+      },
+      {
+        key: "__schedules__",
+        label: "定时计划",
+        icon: <Clock className="size-4" />,
+        run: () => {
+          close(true);
+          router.push("/schedules");
+        },
+      },
+      {
+        key: "__sessions__",
+        label: "会话与归档管理",
+        icon: <History className="size-4" />,
+        run: () => {
+          close(true);
+          router.push("/sessions");
+        },
+      },
+      {
+        key: "__capabilities__",
+        label: "能力中心（Action / Skill / MCP / Rules）",
+        icon: <Sparkles className="size-4" />,
+        run: () => {
+          close(true);
+          router.push("/actions");
+        },
+      },
+      {
+        key: "__repos_settings__",
+        label: "仓库配置",
+        icon: <FolderGit2 className="size-4" />,
+        run: () => {
+          close(true);
+          router.push("/settings?focus=repos");
+        },
+      },
+      {
+        key: "__memory_settings__",
+        label: "记忆设置",
+        icon: <Brain className="size-4" />,
+        run: () => {
+          close(true);
+          router.push("/settings?focus=prefs");
+        },
+      },
+      {
+        key: "__settings__",
+        label: "打开设置",
+        icon: <Settings className="size-4" />,
+        run: () => {
+          close(true);
+          router.push("/settings");
         },
       },
       {
@@ -286,7 +395,7 @@ export const SearchDialog = ({
         label: "键盘快捷键",
         icon: <Keyboard className="size-4" />,
         run: () => {
-          close();
+          close(true);
           setShortcutsOpen(true);
         },
       },
@@ -324,7 +433,7 @@ export const SearchDialog = ({
     const item = items[safeActiveIndex];
     if (!item) return;
     if (item.kind === "command") item.entry.run();
-    else goTo(item.hit.taskId);
+    else goTo(item.hit);
   };
 
   const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -431,7 +540,7 @@ export const SearchDialog = ({
                       key={item.hit.taskId}
                       type="button"
                       data-search-index={i}
-                      onClick={() => goTo(item.hit.taskId)}
+                      onClick={() => goTo(item.hit)}
                       onMouseEnter={() => setActiveIndex(i)}
                       onFocus={() => setActiveIndex(i)}
                       className={cn(

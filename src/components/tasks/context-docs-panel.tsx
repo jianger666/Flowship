@@ -34,6 +34,7 @@ import {
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { CheckboxRow } from "@/components/ui/checkbox-row";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
   Dialog,
@@ -46,6 +47,7 @@ import { ImageThumb } from "@/components/ui/image-preview";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useOptionalDialog } from "@/hooks/use-dialog";
 import { useImageAttach } from "@/hooks/use-image-attach";
 import {
   OWNER_NOTE_TITLE,
@@ -162,11 +164,14 @@ interface Props {
 }
 
 export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
+  const dialog = useOptionalDialog();
   // 主 Dialog 开关、默认关
   const [open, setOpen] = useState(false);
   // 添加表单字段
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
+  // 14c：所有者备注改为独立勾选，切回普通文档时保留用户原填标题而不覆盖清空
+  const [ownerNoteMode, setOwnerNoteMode] = useState(false);
   // 提交中态、防止双击
   const [submitting, setSubmitting] = useState(false);
   // 当前正在删的 docId、避免重复点击
@@ -193,26 +198,30 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
   const isLive =
     task.runStatus === "running" || task.runStatus === "awaiting_user";
 
-  // 标题填的是「所有者备注」：内容一律按文本存、总长有上限（owner-note.ts）。
+  // 勾选「作为所有者备注」或手动填「所有者备注」：内容一律按文本存、总长有上限（owner-note.ts）。
   // 超了当场提示并挡住提交——超出的部分 AI 看不到，服务端也会拒绝，不等它拒了才发现
-  const isOwnerNote = title.trim() === OWNER_NOTE_TITLE;
+  const effectiveTitle = ownerNoteMode ? OWNER_NOTE_TITLE : title.trim();
+  const isOwnerNote = ownerNoteMode || title.trim() === OWNER_NOTE_TITLE;
   const noteOverflow = isOwnerNote ? ownerNoteOverflow(docs, content) : null;
+  const hasUnsavedDraft =
+    title.trim().length > 0 || content.trim().length > 0 || attach.images.length > 0;
 
   // 提交条件：title + content 一对必须同填或同空、加上 images 至少 1 项
   const canSubmit = useMemo(() => {
     if (submitting) return false;
     if (noteOverflow) return false;
-    const hasTitle = title.trim().length > 0;
+    const hasTitle = effectiveTitle.length > 0;
     const hasContent = content.trim().length > 0;
     const hasMain = hasTitle && hasContent;
     const partialMain = hasTitle !== hasContent;
     if (partialMain) return false;
     return hasMain || attach.images.length > 0;
-  }, [submitting, noteOverflow, title, content, attach.images.length]);
+  }, [submitting, noteOverflow, effectiveTitle, content, attach.images.length]);
 
   const resetForm = () => {
     setTitle("");
     setContent("");
+    setOwnerNoteMode(false);
     attach.reset();
   };
 
@@ -221,7 +230,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
     setSubmitting(true);
     try {
       const result = await addContextDoc(task.id, {
-        title: title.trim() || undefined,
+        title: effectiveTitle || undefined,
         content: content.trim() || undefined,
         images: attach.toUploadPayload(),
       });
@@ -244,12 +253,22 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
     }
   };
 
-  const handleRemove = async (docId: string) => {
+  const handleRemove = async (doc: TaskContextDoc) => {
     if (removingId) return;
-    setRemovingId(docId);
+    if (dialog) {
+      const ok = await dialog.confirm({
+        title: `删除上下文「${doc.title}」？`,
+        description: "删除后无法恢复，后续推进时 AI 将不再看到这条资料。",
+        confirmLabel: "删除",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    setRemovingId(doc.id);
     try {
-      const updated = await removeContextDoc(task.id, docId);
+      const updated = await removeContextDoc(task.id, doc.id);
       onTaskUpdate(updated);
+      if (detailDocId === doc.id) setDetailDocId(null);
     } catch (err) {
       toast.error(
         `删除失败：${err instanceof Error ? err.message : String(err)}`,
@@ -259,11 +278,29 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
     }
   };
 
+  const handleDialogOpenChange = async (nextOpen: boolean) => {
+    if (!nextOpen && hasUnsavedDraft && dialog) {
+      const ok = await dialog.confirm({
+        title: "放弃未保存的上下文内容？",
+        description: "表单里还有未添加的标题、内容或附图，关闭后将清空。",
+        confirmLabel: "放弃并关闭",
+        cancelLabel: "继续编辑",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    setOpen(nextOpen);
+    if (!nextOpen) {
+      resetForm();
+      setDetailDocId(null);
+    }
+  };
+
   // 提交按钮文案：根据当前填了啥动态变（用户秒懂自己将要加几条）
   const submitLabel = (() => {
     if (submitting) return "提交中…";
     const imgCount = attach.images.length;
-    const hasMain = title.trim().length > 0 && content.trim().length > 0;
+    const hasMain = effectiveTitle.length > 0 && content.trim().length > 0;
     if (hasMain && imgCount > 0) return `添加（1 条 + ${imgCount} 图）`;
     if (hasMain) return "添加";
     if (imgCount > 0)
@@ -289,13 +326,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
 
       <Dialog
         open={open}
-        onOpenChange={(o) => {
-          setOpen(o);
-          if (!o) {
-            resetForm();
-            setDetailDocId(null);
-          }
-        }}
+        onOpenChange={(o) => void handleDialogOpenChange(o)}
       >
         <DialogContent className="sm:max-w-lg">
           {detailDoc ? (
@@ -380,10 +411,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => {
-                    void handleRemove(detailDoc.id);
-                    setDetailDocId(null);
-                  }}
+                  onClick={() => void handleRemove(detailDoc)}
                   className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                 >
                   <Trash2 />
@@ -396,7 +424,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
           <DialogHeader>
             <DialogTitle>任务上下文</DialogTitle>
             <DialogDescription>
-              agent 启动时会看到清单、按需读取（点条目看全文）
+              1000 字以内的文本会直接随清单提供，超长文本、链接、本地路径与图片由 AI 按需读取；任务运行中新增将在下次推进或修订时生效（点条目看全文）。
             </DialogDescription>
           </DialogHeader>
 
@@ -451,7 +479,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
                           type="button"
                           variant="ghost"
                           size="icon-xs"
-                          onClick={() => handleRemove(doc.id)}
+                          onClick={() => void handleRemove(doc)}
                           disabled={removingId === doc.id}
                           className="text-muted-foreground/60 shrink-0 hover:bg-destructive/10 hover:text-destructive"
                           aria-label="删除"
@@ -487,28 +515,20 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
               </Label>
               <Input
                 id="ctx-title"
-                value={title}
+                value={ownerNoteMode ? OWNER_NOTE_TITLE : title}
                 onChange={(e) => setTitle(e.target.value)}
+                disabled={ownerNoteMode}
                 placeholder="如：后端技术方案 / 设计稿 / 开发补充"
               />
-              {/* 所有者备注的手动入口：不必指望 AI 自己调 set_owner_note——所有者亲手写一条，群里非所有者提问时由代码贴给 AI */}
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              <CheckboxRow
+                checked={ownerNoteMode}
+                onCheckedChange={(checked) => setOwnerNoteMode(checked)}
+                className="text-xs text-muted-foreground"
+              >
                 <span>
-                  想让群里的人直接办某类事（如造测试数据），又不想整体关掉「限制群里非宿主成员」？
-                  标题填「{OWNER_NOTE_TITLE}」、内容写清授权范围，字面范围内的事 AI 会照办（只对群里的真人成员；用自定义模型时，写文件 / 跑命令 / 调 MCP 工具仍会被拒）。
+                  作为「{OWNER_NOTE_TITLE}」（群里非宿主成员在字面授权范围内可直接让 AI 办理，如造测试数据；切换不会清空已填标题）
                 </span>
-                {title.trim() !== OWNER_NOTE_TITLE ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-6 px-2 text-xs"
-                    onClick={() => setTitle(OWNER_NOTE_TITLE)}
-                  >
-                    标题填「{OWNER_NOTE_TITLE}」
-                  </Button>
-                ) : null}
-              </div>
+              </CheckboxRow>
             </div>
 
             <div className="grid gap-1.5">

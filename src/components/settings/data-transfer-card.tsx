@@ -92,6 +92,7 @@ export const DataTransferCard = () => {
   const { confirm } = useDialog();
   // 导入流程的服务端状态（进页拉一次；解压中轮询）
   const [status, setStatus] = useState<ImportStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   // 导出框是否打开
   const [exportOpen, setExportOpen] = useState(false);
   // 导出范围的元信息（体积 / 文件数，打开导出框时拉）
@@ -122,10 +123,21 @@ export const DataTransferCard = () => {
   const refreshStatus = useCallback(async () => {
     try {
       const res = await fetch("/api/system/data-import");
-      const data = (await res.json()) as { status?: ImportStatus; error?: string };
-      if (res.ok && data.status && mountedRef.current) setStatus(data.status);
-    } catch {
-      // 状态拉不到不打扰：这张卡的其它功能（导出）不受影响
+      const data = (await res.json().catch(() => ({}))) as {
+        status?: ImportStatus;
+        error?: string;
+      };
+      if (!mountedRef.current) return;
+      if (res.ok && data.status) {
+        setStatus(data.status);
+        setStatusError(null);
+      } else {
+        setStatusError(data.error ?? `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setStatusError(err instanceof Error ? err.message : String(err));
+      }
     }
   }, []);
 
@@ -305,13 +317,16 @@ export const DataTransferCard = () => {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>数据</CardTitle>
+        <CardTitle>数据迁移与备份</CardTitle>
+        <p className="text-xs text-muted-foreground">
+          用于本人在多台设备间迁移或备份数据；若要发给同事复用服务器/数据库配置，请到「连接 → 环境配置」导出；排查问题请用页面顶部「导出诊断包」。
+        </p>
       </CardHeader>
       <CardContent>
         <div className="divide-y">
           <SettingRow
-            label="导出数据"
-            hint="把选中内容打成一个 zip，存到下载目录"
+            label="导出数据包（仅限本人设备）"
+            hint="把选中内容打成一个 zip，存到下载目录；含设置与账号时包含个人凭据"
             control={
               <Button type="button" variant="outline" size="sm" onClick={() => void openExport()}>
                 <Download />
@@ -348,6 +363,26 @@ export const DataTransferCard = () => {
             if (f) void onImportFile(f);
           }}
         />
+
+        {statusError && (
+          <div
+            role="alert"
+            className="mt-4 flex items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-muted-foreground"
+          >
+            <span className="min-w-0 flex-1">
+              读取导入状态失败（{statusError}），当前无法确认是否有待生效的导入包。
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 shrink-0 px-2 text-xs"
+              onClick={() => void refreshStatus()}
+            >
+              重试
+            </Button>
+          </div>
+        )}
 
         {phase === "extracting" && (
           <div role="status" className="mt-4 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">

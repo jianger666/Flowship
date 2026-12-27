@@ -25,11 +25,16 @@ import {
   type Task,
   type TaskSummary,
 } from "@/lib/types";
-import { promoteSidebarChat } from "@/lib/view-memory";
+import {
+  hasUnsentComposerDraft,
+  promoteSidebarChat,
+} from "@/lib/view-memory";
 
 export type CreateChatOptions = {
   /** 预绑工作目录；不传或 [] = Home（不绑仓） */
   repoPaths?: string[];
+  /** 本次对话不用记忆（10c 快捷无记忆新建） */
+  disableMemory?: boolean;
 };
 
 export const useNewChat = (
@@ -44,7 +49,16 @@ export const useNewChat = (
     setCreating(true);
     try {
       const repoPaths = options?.repoPaths ?? [];
-      const unused = findUnusedDraftChat(tasks, repoPaths);
+      // 13b：只有编辑器/持久草稿/附件/元素卡片均为空、且未手选无记忆策略、且目录一致时才复用，
+      // 避免把正在输入的草稿会话复用或跨仓改绑
+      const unused = options?.disableMemory
+        ? undefined
+        : findUnusedDraftChat(tasks, repoPaths, {
+            strictRepoMatch: true,
+            exclude: (t) =>
+              hasUnsentComposerDraft("reply", t.id) ||
+              Boolean(t.memoryExcluded || t.memoryPrivate || t.memoryTemporary),
+          });
       if (unused) {
         if (
           options?.repoPaths &&
@@ -76,8 +90,28 @@ export const useNewChat = (
             ? s.disabledMcpServers
             : undefined,
       });
-      promoteSidebarChat(task.id);
-      onCreated(task);
+      let finalTask: Task = task;
+      if (options?.disableMemory) {
+        try {
+          const res = await fetch(
+            `/api/memory/windows/${encodeURIComponent(task.id)}`,
+            {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ memoryExcluded: true }),
+            },
+          );
+          if (res.ok) {
+            finalTask = { ...task, memoryExcluded: true };
+          } else {
+            toast.warning("已新建对话，但未能自动关闭本窗口记忆，请在对话菜单中关闭");
+          }
+        } catch {
+          toast.warning("已新建对话，但未能自动关闭本窗口记忆，请在对话菜单中关闭");
+        }
+      }
+      promoteSidebarChat(finalTask.id);
+      onCreated(finalTask);
     } catch (err) {
       toast.error(`新建对话失败：${(err as Error).message}`);
     } finally {

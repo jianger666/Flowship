@@ -89,6 +89,8 @@ interface BoardResp {
   projects?: Array<{ key: string; name: string; simpleName?: string }>;
   /** 区间过长、服务端只查了前面一部分时：实际覆盖到的结束时间（ms） */
   coveredTo?: number;
+  /** 本地记录的上次成功同步时间戳（ms，#04b 缓存新鲜度提示） */
+  syncedAt?: number;
 }
 
 /** 区间变化后等多久再发请求（连点「平移」只发最后一次；首拉不等待） */
@@ -226,7 +228,8 @@ export const FeishuBoard = () => {
       const r = await fetch(`/api/feishu/board?${qs.toString()}`, {
         signal: ctrl.signal,
       });
-      const data = (await r.json()) as BoardResp;
+      const raw = (await r.json()) as BoardResp;
+      const data: BoardResp = raw.status === "ok" ? { ...raw, syncedAt: Date.now() } : raw;
       // 只缓存 ok 响应——升级重启后 CLI 冷启动的瞬态失败若写进跨重启缓存、
       // 下次启动首屏直接渲降级态（用户实测「升级完授权像没检测到」的元凶之一）
       if (data.status === "ok") {
@@ -381,10 +384,19 @@ export const FeishuBoard = () => {
   return (
     // 甘特是时间线视图、直接铺满全宽（用户拍板「大屏直接铺满」）、只留 padding
     <div className="flex h-full w-full flex-col gap-3 px-6 py-5 xl:px-10">
-      <div className="flex shrink-0 items-center gap-2.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-2.5">
         <h1 className="text-lg font-semibold tracking-tight">我的排期</h1>
         {/* 当前默认空间名：只展示、不可点（切空间去设置页） */}
         <span className="text-xs text-muted-foreground">{meegleProject.name}</span>
+        {/* #04b 缓存新鲜度与同步态提示 */}
+        {(resp.syncedAt || refreshing) && (
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {resp.syncedAt
+              ? `上次同步 ${new Date(resp.syncedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`
+              : ""}
+            {refreshing ? (resp.syncedAt ? " · 正在更新…" : "正在同步…") : ""}
+          </span>
+        )}
         {resp.coveredTo !== undefined && resp.coveredTo < range.to ? (
           <span className="text-xs text-warning">
             区间太长，只显示到 {new Date(resp.coveredTo).getMonth() + 1}/

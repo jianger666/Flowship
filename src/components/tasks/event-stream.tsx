@@ -21,7 +21,6 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRe
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import {
   ArrowDown as ArrowDownIcon,
-  Loader2,
   Sparkles as SparklesIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -59,6 +58,7 @@ import {
   normalizeEventStreamSearchQuery,
   searchEventStreamRenderOccurrences,
   stabilizeOccurrenceSelection,
+  type EventStreamSearchScope,
 } from "@/lib/event-stream-search";
 import { stepOccurrenceIndex } from "@/lib/text-search-highlight";
 import {
@@ -137,7 +137,6 @@ import {
   BootStageRow,
   EarlierLoadingHeader,
   PendingRow,
-  type StreamListContext,
   useStagedBootDisplay,
 } from "./event-stream/stream-status-rows";
 import type { LiveThinking } from "@/lib/thinking-live";
@@ -884,6 +883,7 @@ const EventStreamImpl = ({
   // ---------- 事件流内联搜索 ----------
   const [searchActive, setSearchActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<EventStreamSearchScope>("all");
   const [searchHitIndex, setSearchHitIndex] = useState(-1);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastSearchQueryRef = useRef("");
@@ -927,9 +927,9 @@ const EventStreamImpl = ({
   const searchOccurrences = useMemo(
     () =>
       searchActive
-        ? searchEventStreamRenderOccurrences(items, searchQuery)
+        ? searchEventStreamRenderOccurrences(items, searchQuery, searchScope)
         : [],
-    [items, searchActive, searchQuery],
+    [items, searchActive, searchQuery, searchScope],
   );
 
   const isSearchFiltering =
@@ -1148,21 +1148,69 @@ const EventStreamImpl = ({
     [jumpToItem],
   );
 
-  // 全局记忆来源跳转：URL 带 ?focusEvent=<eventId> 时复用时间线翻页定位，并在定位触发后清理 URL 参数
-  const handledFocusEventRef = useRef<string | null>(null);
+  // 全局搜索 / 记忆来源跳转：等待事件窗口与分页元数据就绪后再触发翻页定位，并短暂高亮命中消息
+  const [pendingFocusEventId, setPendingFocusEventId] = useState<string | null>(null);
+  const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashFocusedEvent = useCallback((eventId: string) => {
+    setHighlightedEventId(eventId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedEventId((cur) => (cur === eventId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 2400);
+  }, []);
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    },
+    [],
+  );
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    setHighlightedEventId(null);
+    if (typeof window === "undefined") {
+      setPendingFocusEventId(null);
+      return;
+    }
     const url = new URL(window.location.href);
     const targetId = url.searchParams.get("focusEvent");
-    if (!targetId) return;
-    const key = `${task.id}:${targetId}`;
-    if (handledFocusEventRef.current === key) return;
-    handledFocusEventRef.current = key;
+    if (!targetId) {
+      setPendingFocusEventId(null);
+      return;
+    }
     url.searchParams.delete("focusEvent");
     const nextUrl = `${url.pathname}${url.search}${url.hash}`;
     window.history.replaceState(null, "", nextUrl);
-    void jumpToOutlineItemRef.current(targetId);
+    setPendingFocusEventId(targetId);
   }, [task.id]);
+  useEffect(() => {
+    const onFocusEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId?: string; eventId?: string }>).detail;
+      if (!detail?.eventId) return;
+      if (detail.taskId && detail.taskId !== task.id) return;
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("focusEvent")) {
+          url.searchParams.delete("focusEvent");
+          window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+        }
+      }
+      setPendingFocusEventId(detail.eventId);
+    };
+    window.addEventListener("flowship:focus-event", onFocusEvent);
+    return () => window.removeEventListener("flowship:focus-event", onFocusEvent);
+  }, [task.id]);
+  useEffect(() => {
+    if (!pendingFocusEventId) return;
+    if (task.events.length === 0) return;
+    // eventsTruncated 为 true 时等 hasMoreEarlier 同步完成再起跳，避免误判「消息已不存在」
+    if (task.eventsTruncated && !hasMoreEarlier && !pagedOnceRef.current) return;
+    const targetId = pendingFocusEventId;
+    setPendingFocusEventId(null);
+    void jumpToOutlineItemRef.current(targetId).then(() => {
+      flashFocusedEvent(targetId);
+    });
+  }, [pendingFocusEventId, task.events.length, task.eventsTruncated, hasMoreEarlier, flashFocusedEvent]);
 
   const goToSearchHit = useCallback(
     (index: number) => {
@@ -1806,6 +1854,16 @@ const EventStreamImpl = ({
     jumpToItem(idx, "center", "smooth");
   }, [pendingAskId, jumpToItem]);
 
+  useEffect(() => {
+    const onJump = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId?: string }>).detail;
+      if (detail?.taskId && detail.taskId !== task.id) return;
+      jumpToPendingAsk();
+    };
+    window.addEventListener("flowship:jump-pending-ask", onJump);
+    return () => window.removeEventListener("flowship:jump-pending-ask", onJump);
+  }, [task.id, jumpToPendingAsk]);
+
   // 最后一条用户消息：「↻ 重发」入口挂它；「重新生成」也复用它的原文 + 图/附件
   const lastUserReply = useMemo(() => findLastUserReply(task.events), [task.events]);
   const lastUserReplyId = lastUserReply?.id;
@@ -1902,6 +1960,8 @@ const EventStreamImpl = ({
         <EventStreamSearchBar
           active={searchActive}
           query={searchQuery}
+          scope={searchScope}
+          onScopeChange={setSearchScope}
           hitIndex={searchHitIndex}
           hitCount={searchOccurrences.length}
           onActivate={activateStreamSearch}
@@ -1910,8 +1970,8 @@ const EventStreamImpl = ({
           onPrev={goToPrevSearchHit}
           onNext={goToNextSearchHit}
           inputRef={searchInputRef}
-          placeholder="搜索 AI 回复…"
-          ariaLabel="搜索 AI 回复"
+          placeholder={searchScope === "all" ? "搜索对话…" : "搜索 AI 回复…"}
+          ariaLabel={searchScope === "all" ? "搜索对话" : "搜索 AI 回复"}
           // 搜索激活态 leading 让位（V13-04）：标题是 flex-1、Input 也是 flex-1，两者平分剩余宽度——
           // 307px 的事件流栏里 Input 只剩约 71px。搜索一激活标题就没有用处；关掉搜索后原样回来
           leading={
@@ -1944,6 +2004,8 @@ const EventStreamImpl = ({
           <EventStreamSearchBar
             active={searchActive}
             query={searchQuery}
+            scope={searchScope}
+            onScopeChange={setSearchScope}
             hitIndex={searchHitIndex}
             hitCount={searchOccurrences.length}
             onActivate={activateStreamSearch}
@@ -1952,8 +2014,8 @@ const EventStreamImpl = ({
             onPrev={goToPrevSearchHit}
             onNext={goToNextSearchHit}
             inputRef={searchInputRef}
-            placeholder="搜索 AI 回复…"
-            ariaLabel="搜索 AI 回复"
+            placeholder={searchScope === "all" ? "搜索对话…" : "搜索 AI 回复…"}
+            ariaLabel={searchScope === "all" ? "搜索对话" : "搜索 AI 回复"}
             className={cn(
               "absolute right-3 top-2 z-20 rounded-lg border border-border bg-background shadow-sm",
               searchActive
@@ -1976,7 +2038,7 @@ const EventStreamImpl = ({
           // 走淡入淡出 + 4px 位移，不再 display:none 一下出现 / 消失（那是原来「横幅突然蹦出来」的手感）
           className="pointer-events-none invisible absolute inset-x-0 top-0 z-10 -translate-y-1 opacity-0 transition-[opacity,translate,visibility] duration-150 ease-out motion-reduce:transition-none"
         >
-          <div className="mx-auto w-full max-w-3xl px-6">
+          <div className={cn("mx-auto w-full max-w-3xl px-6", centered && "pr-14")}>
             <Tooltip content="回到本轮开头">
               <button
                 type="button"
@@ -2029,10 +2091,23 @@ const EventStreamImpl = ({
           <div
             className={cn(
               "p-4 text-xs text-muted-foreground",
-              centered && "flex h-full items-center justify-center text-sm",
+              centered && "flex h-full flex-col items-center justify-center gap-2 text-center text-sm",
             )}
           >
-            {STREAM_EMPTY_HINT[kind]}
+            <div>{STREAM_EMPTY_HINT[kind]}</div>
+            {centered && kind === "chat" && (
+              <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-muted-foreground/80">
+                <span>
+                  <kbd className="rounded border border-border/70 bg-muted/50 px-1 py-0.5 font-mono text-[11px]">@</kbd>{" "}
+                  引用项目文件
+                </span>
+                <span>
+                  <kbd className="rounded border border-border/70 bg-muted/50 px-1 py-0.5 font-mono text-[11px]">/</kbd>{" "}
+                  调用技能
+                </span>
+                <span>支持粘贴或拖拽图片</span>
+              </div>
+            )}
           </div>
         ) : (
           <Virtuoso
@@ -2119,6 +2194,8 @@ const EventStreamImpl = ({
                   idx === items.length - 1 && rhythmPaddingBottom(layout),
                   // 绝对定位的分隔线以本容器的 padding 盒为基准
                   showGroupDivider && "relative",
+                  highlightedEventId === item.id &&
+                    "rounded-lg bg-primary/5 ring-2 ring-primary/40 transition-colors duration-300",
                 )}
               >
                 {/* 组间分隔线：两端渐隐（不是整宽实线——整宽线太像 AI 正文里的 markdown hr），

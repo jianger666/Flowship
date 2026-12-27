@@ -50,9 +50,9 @@ export const planBoardOpen = (s: {
   if (!cached) return { kind: "preview" };
   const live = s.liveTasks.find((t) => t.id === cached.id);
   if (live) {
-    return live.archived === true
-      ? { kind: "restore", task: live }
-      : { kind: "enter", taskId: live.id };
+    // 03b：已归档任务默认只读进入（由详情页顶部 ArchivedNotice 提供显式「恢复归档」），
+    // 避免用户只是看一眼旧排期就静默恢复历史定时计划
+    return { kind: "enter", taskId: live.id };
   }
   return shouldTrustCachedTaskLink({
     loaded: s.loaded,

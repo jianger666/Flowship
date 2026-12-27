@@ -653,13 +653,29 @@ export const ChatView = ({
         return;
       }
       const hasNonGitRepos = (latestTaskRef.current.nonGitRepoPaths?.length ?? 0) > 0;
+      const gitRepoNames = (latestTaskRef.current.repoPaths ?? []).filter(
+        (p) => !(latestTaskRef.current.nonGitRepoPaths ?? []).includes(p),
+      );
+      const taskEvents = latestTaskRef.current.events ?? [];
+      const targetIdx = taskEvents.findIndex((e) => e.id === eventId);
+      const removedEvents = targetIdx >= 0 ? Math.max(0, taskEvents.length - targetIdx - 1) : 0;
+      const impactParts: string[] = [];
+      if (removedEvents > 0) {
+        impactParts.push(`将移除该节点之后的 ${removedEvents} 条事件记录`);
+      }
+      if (gitRepoNames.length > 0) {
+        impactParts.push(`恢复 ${gitRepoNames.length} 个 Git 仓库工作区到该时刻`);
+      }
+      if (hasNonGitRepos) {
+        impactParts.push("已绑定的普通目录不参与文件回退、保持原样");
+      }
       const ok = await confirm({
         title: "回退到这里？",
         description:
-          "将恢复文件到该时刻并删除之后的对话。未提交的改动会被覆盖；原暂存区（staged/unstaged）区分无法恢复，回退后的内容可能全部处于已暂存状态" +
-          (hasNonGitRepos ? "；已绑定的普通目录不参与文件回退，保持原样" : ""),
+          `${impactParts.length > 0 ? `${impactParts.join("；")}。` : ""}` +
+          "未提交的改动会被覆盖；原暂存区（staged/unstaged）区分无法恢复，回退后的内容可能全部处于已暂存状态。",
         destructive: true,
-        confirmLabel: "回退",
+        confirmLabel: "确认回退",
       });
       if (!ok) return;
       // 确认框开着的这段时间别处（编辑回退）可能已经起了回退：锁没抢到就直接提示，不发第二个 POST

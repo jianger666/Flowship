@@ -22,11 +22,13 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
   BookMarked,
   Bot,
+  Bug,
   ChevronRight,
   Code,
   ExternalLink,
@@ -67,7 +69,7 @@ import { EmptyHint } from "@/components/ui/empty-hint";
 import { Input } from "@/components/ui/input";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useDialog } from "@/hooks/use-dialog";
-import { addPickToComposer } from "@/lib/composer-insert-bridge";
+import { addPickToComposer, insertIntoComposer } from "@/lib/composer-insert-bridge";
 import { MAX_PICKS } from "@/lib/pick-blocks";
 import { findBookmarkByUrl } from "@/lib/browser-bookmarks";
 import type { AddressSuggestion } from "@/lib/browser-history";
@@ -321,13 +323,27 @@ const TabStrip = memo(function TabStrip({ taskId, tabs }: { taskId: string; tabs
   );
 });
 
-/** 状态条：role="status"，所有文案来自 describeStatusBar（状态 → 文案的纯函数） */
+const extractDomainLabel = (url?: string): string | null => {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol === "http:" || u.protocol === "https:") return u.host;
+    if (u.protocol === "file:") return "本地文件";
+    return null;
+  } catch {
+    return null;
+  }
+};
+
+/** 状态条：role="status"，所有文案来自 describeStatusBar（状态 → 文案的纯函数；#12a 补域名与接管提示） */
 const StatusBar = memo(function StatusBar({
   taskId,
   model,
+  currentUrl,
 }: {
   taskId: string;
   model: StatusBarModel;
+  currentUrl?: string;
 }) {
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -366,7 +382,17 @@ const StatusBar = memo(function StatusBar({
               model.kind === "idle" && "text-muted-foreground",
             )}
           >
+            {extractDomainLabel(currentUrl) && (
+              <span className="mr-1.5 rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                {extractDomainLabel(currentUrl)}
+              </span>
+            )}
             {model.text}
+            {model.kind === "user" && (
+              <span className="ml-1.5 text-[11px] text-muted-foreground">
+                · AI 已暂停，处理完点右侧交还
+              </span>
+            )}
             {/* 文字层级靠语义 token、不叠透明度；这里已在 idle 的 muted 文字里，不再另外淡化 */}
             {model.kind === "idle" && model.pendingNote && (
               <span className="ml-2 text-muted-foreground">· {model.pendingNote}</span>
@@ -375,14 +401,16 @@ const StatusBar = memo(function StatusBar({
         </Tooltip>
 
         {model.kind === "ai" && (
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={() => window.__browser?.takeover(taskId)}
-          >
-            接管
-          </Button>
+          <Tooltip content="暂停 AI 操作，由你手动登录或处理验证码" side="top">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => window.__browser?.takeover(taskId)}
+            >
+              本次手动处理
+            </Button>
+          </Tooltip>
         )}
         {model.kind === "user" && (
           <>
@@ -542,7 +570,13 @@ const BrowserPanelInner = ({
   onToggleMaximize,
   coverTarget = "对话",
 }: BrowserPanelProps) => {
+  const router = useRouter();
   const { state } = useBrowserSession(taskId);
+  // #12b：内联缺陷草稿（不遮挡原生 WebContentsView，可填入对话或去建工作项）
+  const [lastPicked, setLastPicked] = useState<PickedElement | null>(null);
+  const [bugDraftOpen, setBugDraftOpen] = useState(false);
+  const [bugDraftTitle, setBugDraftTitle] = useState("");
+  const [bugDraftNote, setBugDraftNote] = useState("");
   const { confirm } = useDialog();
   // 地址栏记忆：只记「用户亲自敲的网址、且成功打开了」的访问（判定见 typed-visit.ts）；AI 导航 / 无痕标签 / 搜索词都不走这条
   const history = useHistory();
@@ -635,12 +669,15 @@ const BrowserPanelInner = ({
     if (exists) setStarted(false);
   }, [exists]);
 
-  // 拾取：onPicked → 输入框；Esc 取消；面板卸载时若还在拾取就取消（视图会被撤走，别让它卡在拾取态）
+  // 拾取：onPicked → 输入框；同时记住最近一次拾取元素供 #12b 生成缺陷草稿
   useEffect(() => {
     const bridge = window.__browser;
     if (!bridge) return;
     return bridge.onPicked((tid, picked) => {
-      if (tid === taskId) deliverPickedElement(taskId, picked);
+      if (tid === taskId) {
+        setLastPicked(picked);
+        deliverPickedElement(taskId, picked);
+      }
     });
   }, [taskId]);
   const picking = !!state?.picking;
@@ -923,6 +960,21 @@ const BrowserPanelInner = ({
           >
             <MousePointerClick />
           </IconButton>
+          <IconButton
+            label="基于当前页面记录缺陷草稿"
+            pressed={bugDraftOpen}
+            disabled={!exists}
+            onClick={() => {
+              if (!bugDraftOpen) {
+                const pageTitle = activeTab?.title?.trim() || extractDomainLabel(activeTab?.url) || "页面问题";
+                setBugDraftTitle(`页面问题：${pageTitle.slice(0, 32)}`);
+                setBugDraftNote(lastPicked ? composePickedText(lastPicked).slice(0, 400) : "");
+              }
+              setBugDraftOpen((v) => !v);
+            }}
+          >
+            <Bug />
+          </IconButton>
 
           <DropdownMenu>
             <Tooltip content="更多" side="top">
@@ -1060,7 +1112,7 @@ const BrowserPanelInner = ({
 
       {state && state.tabs.length > 0 && <TabStrip taskId={taskId} tabs={state.tabs} />}
 
-      <StatusBar taskId={taskId} model={statusModel} />
+      <StatusBar taskId={taskId} model={statusModel} currentUrl={activeTab?.url} />
 
       {/* 页面 JS 对话框（state.dialog，V5 生产）：状态条下方一条，缺省不画 */}
       <BrowserDialogBar taskId={taskId} dialog={state?.dialog} />
@@ -1069,6 +1121,90 @@ const BrowserPanelInner = ({
       <BrowserExtraBars taskId={taskId} state={state} />
 
       {findOpen && <BrowserFindBar taskId={taskId} focusToken={findToken} onClose={closeFind} />}
+
+      {/* #12b：内联缺陷草稿条（推下视口而不是弹层覆盖原生视图） */}
+      {bugDraftOpen && (
+        <div className="shrink-0 space-y-2 border-b bg-muted/25 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+              <Bug className="size-3.5 text-warning" />
+              缺陷草稿
+              {extractDomainLabel(activeTab?.url) && (
+                <span className="font-mono text-[10px] font-normal text-muted-foreground">
+                  {extractDomainLabel(activeTab?.url)}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              aria-label="关闭缺陷草稿"
+              onClick={() => setBugDraftOpen(false)}
+              className="cursor-pointer text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+          <Input
+            value={bugDraftTitle}
+            onChange={(e) => setBugDraftTitle(e.target.value)}
+            placeholder="缺陷标题"
+            className="h-7 text-xs md:text-xs"
+          />
+          <textarea
+            value={bugDraftNote}
+            onChange={(e) => setBugDraftNote(e.target.value)}
+            rows={2}
+            placeholder="补充现象、复现步骤或已拾取元素说明…"
+            className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+          <div className="flex items-center justify-end gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                const cleanUrl = activeTab?.url?.split("?")[0] ?? "";
+                const payload = [
+                  `【缺陷草稿】${bugDraftTitle.trim() || "未命名问题"}`,
+                  cleanUrl ? `页面：${cleanUrl}` : "",
+                  bugDraftNote.trim() ? `说明：\n${bugDraftNote.trim()}` : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n");
+                if (insertIntoComposer(taskId, payload)) {
+                  toast.success("缺陷草稿已填入输入框");
+                  setBugDraftOpen(false);
+                } else {
+                  toast.error("找不到当前任务输入框");
+                }
+              }}
+            >
+              填入对话
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              onClick={() => {
+                const cleanUrl = activeTab?.url?.split("?")[0] ?? "";
+                const draft = [
+                  cleanUrl ? `页面：${cleanUrl}` : "",
+                  bugDraftNote.trim(),
+                ]
+                  .filter(Boolean)
+                  .join("\n\n");
+                const q = new URLSearchParams({
+                  name: bugDraftTitle.trim() || "页面缺陷",
+                  ...(draft ? { draft: draft.slice(0, 600) } : {}),
+                });
+                setBugDraftOpen(false);
+                router.push(`/workitems/new?${q.toString()}`);
+              }}
+            >
+              去建工作项
+            </Button>
+          </div>
+        </div>
+      )}
 
       <BrowserViewport taskId={taskId} attachEnabled={attachEnabled} onAttached={handleAttached}>
         {!attachEnabled && (

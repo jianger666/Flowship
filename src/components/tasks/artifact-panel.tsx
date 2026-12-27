@@ -24,12 +24,21 @@
 import dynamic from "next/dynamic";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Circle,
   FileText,
   Gamepad2,
+  ListChecks,
   Loader2,
+  Plus,
+  Send,
   Share2,
+  ShieldCheck,
+  Trash2,
+  XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -72,7 +81,9 @@ import {
   STREAMDOWN_CONTROLS,
   STREAMDOWN_REHYPE_PLUGINS,
 } from "@/components/markdown-text";
+import { DeliveryReceiptBanner } from "@/components/tasks/delivery-receipt-banner";
 import { EventStreamSearchBar } from "@/components/tasks/event-stream-search-bar";
+import { insertIntoComposer } from "@/lib/composer-insert-bridge";
 import { ShareToGroupDialog } from "@/components/tasks/share-to-group-dialog";
 import { Button } from "@/components/ui/button";
 import { ChoiceButton } from "@/components/ui/choice-button";
@@ -301,6 +312,43 @@ const buildMarkdownComponents = (
   },
 }) as unknown as Components);
 
+export interface VerificationRunSummary {
+  label: string;
+  status: "pass" | "fail" | "ran";
+}
+
+interface AcceptanceItem {
+  id: string;
+  text: string;
+  actionLabel: string;
+  done: boolean;
+  evidence: "人工确认" | "工具实跑";
+}
+
+const acceptanceStorageKey = (taskId: string) =>
+  `flowship:acceptance-checklist:${taskId}`;
+
+const loadAcceptanceItems = (taskId: string): AcceptanceItem[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(acceptanceStorageKey(taskId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as AcceptanceItem[]) : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveAcceptanceItems = (taskId: string, items: AcceptanceItem[]) => {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(acceptanceStorageKey(taskId), JSON.stringify(items));
+  } catch {
+    /* ignore */
+  }
+};
+
 interface Props {
   action: ActionRecord;
   taskId: string;
@@ -313,6 +361,11 @@ interface Props {
    * 不依赖工作项），所以详情页现在恒传 true；保留为 prop 只是让别处复用产物面板时能关掉。缺省 false。
    */
   canShareToGroup?: boolean;
+  /** 已绑定的飞书需求群名 / chatId（用于分享确认弹窗明确展示目标群） */
+  groupName?: string;
+  chatId?: string;
+  /** #07d：由任务事件流提取的本轮真实命令验证记录（只读、稳定引用） */
+  verificationRuns?: VerificationRunSummary[];
 }
 
 const revisionOptionLabel = (
@@ -333,6 +386,9 @@ const ArtifactPanelImpl = ({
   repoShortNames,
   onArtifactRefClick,
   canShareToGroup = false,
+  groupName,
+  chatId,
+  verificationRuns,
 }: Props) => {
   const actionTitle = formatActionTitle(action.type);
   const pathLinker = useLocalFilePathLinker(baseDir);
@@ -348,6 +404,43 @@ const ArtifactPanelImpl = ({
   const [shareOpen, setShareOpen] = useState(false); // 分享确认 dialog 开关
   const [sharing, setSharing] = useState(false); // 整份产物分享飞行中、防双击
   const [sharingSelection, setSharingSelection] = useState(false); // 选中段分享飞行中
+  // #16b：轻量验收清单（按任务持久化，空时不占视觉）
+  const [acceptanceItems, setAcceptanceItems] = useState<AcceptanceItem[]>(() =>
+    loadAcceptanceItems(taskId),
+  );
+  const [acceptanceOpen, setAcceptanceOpen] = useState(false);
+  const [newAcceptanceText, setNewAcceptanceText] = useState("");
+  useEffect(() => {
+    setAcceptanceItems(loadAcceptanceItems(taskId));
+  }, [taskId]);
+  const updateAcceptance = useCallback(
+    (updater: (prev: AcceptanceItem[]) => AcceptanceItem[]) => {
+      setAcceptanceItems((prev) => {
+        const next = updater(prev);
+        saveAcceptanceItems(taskId, next);
+        return next;
+      });
+    },
+    [taskId],
+  );
+  const addAcceptanceItem = useCallback(
+    (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+      updateAcceptance((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          text,
+          actionLabel: `#${action.n} ${ACTION_LABEL_SHORT[action.type] ?? action.type}`,
+          done: false,
+          evidence: "人工确认",
+        },
+      ]);
+      setNewAcceptanceText("");
+    },
+    [action.n, action.type, updateAcceptance],
+  );
 
   // 产物栏内联搜索
   const [searchActive, setSearchActive] = useState(false);
@@ -387,10 +480,39 @@ const ArtifactPanelImpl = ({
   }, [action.id, closeArtifactSearch]);
 
   const [revisionOn, setRevisionOn] = useState(false); // 修订开关：开则正文变内联修订视图
-  // 产物 / 游戏视图：推进中无产物时自动进游戏，也可随时手动切换摸鱼
-  const [panelView, setPanelView] = useState<"artifact" | "game">(() =>
-    action.status === "running" ? "game" : "artifact",
+  // 运行中默认视图偏好（#06c）：支持「进度 / 休息一下」切换；减少动态效果下默认进度
+  const pickDefaultRunningView = useCallback((): "progress" | "game" => {
+    if (typeof window === "undefined") return "progress";
+    try {
+      const saved = window.localStorage.getItem("flowship:running-panel-view");
+      if (saved === "progress" || saved === "game") return saved;
+    } catch {
+      /* ignore */
+    }
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      return "progress";
+    }
+    return "game";
+  }, []);
+  const [panelView, setPanelView] = useState<"artifact" | "progress" | "game">(() =>
+    action.status === "running" ? pickDefaultRunningView() : "artifact",
   );
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (panelView !== "progress" || action.status !== "running") return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [panelView, action.status]);
+  const switchPanelView = useCallback((next: "artifact" | "progress" | "game") => {
+    setPanelView(next);
+    if (next === "progress" || next === "game") {
+      try {
+        window.localStorage.setItem("flowship:running-panel-view", next);
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
   // 本 action 是否已做过「自动进游戏」——用户手动切回产物后不再强拉回游戏
   const autoGameAppliedRef = useRef(false);
   // 本 action 是否已提示过「产物已生成」——从无到有只 toast 一次
@@ -471,19 +593,19 @@ const ArtifactPanelImpl = ({
     autoGameAppliedRef.current = false;
     artifactToastShownRef.current = false;
     prevHadArtifactRef.current = null;
-    const defaultGame = actionStatusRef.current === "running";
-    setPanelView(defaultGame ? "game" : "artifact");
-    if (defaultGame) autoGameAppliedRef.current = true;
-  }, [taskId, action.id]);
+    const defaultRunning = actionStatusRef.current === "running";
+    setPanelView(defaultRunning ? pickDefaultRunningView() : "artifact");
+    if (defaultRunning) autoGameAppliedRef.current = true;
+  }, [taskId, action.id, pickDefaultRunningView]);
 
-  // 同 action 内：推进刚变为 running 且还没有产物 → 自动切到游戏（只自动一次）
+  // 同 action 内：推进刚变为 running 且还没有产物 → 自动切到运行视图（只自动一次）
   useEffect(() => {
     if (autoGameAppliedRef.current) return;
     if (action.status === "running" && !currentArtifact) {
-      setPanelView("game");
+      setPanelView(pickDefaultRunningView());
       autoGameAppliedRef.current = true;
     }
-  }, [action.status, currentArtifact]);
+  }, [action.status, currentArtifact, pickDefaultRunningView]);
 
   // 产物从无到有、且用户还停在游戏视图 → 自动切回策略（2026-07-15 用户拍板）：
   // - 没在局中（Game over / 没开跑）→ 直接自动切回产物
@@ -498,7 +620,7 @@ const ArtifactPanelImpl = ({
     if (
       !hasArtifact ||
       prev === true ||
-      panelView !== "game" ||
+      (panelView !== "game" && panelView !== "progress") ||
       artifactToastShownRef.current
     ) {
       return;
@@ -841,6 +963,9 @@ const ArtifactPanelImpl = ({
   const totalRevisions = revisions.length;
   const canRevise = totalRevisions > 0;
   const showGame = panelView === "game";
+  const showProgress = panelView === "progress";
+  const elapsedSec = Math.max(0, Math.floor((nowTick - (action.startedAt ?? nowTick)) / 1000));
+  const elapsedLabel = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)} 分 ${elapsedSec % 60} 秒` : `${elapsedSec} 秒`;
 
   // 选中段分享：直接发、不再弹确认（选区本身就是用户的明确意图）。
   // kind=message：短内容进卡片正文，不像整份产物那样另发 md 文件。
@@ -889,29 +1014,40 @@ const ArtifactPanelImpl = ({
       onPointerDown={() => setActivePaneSearchScope("artifact")}
     >
       {/* toolbar：左视图切换 / 右修订 + 搜索（跟修订同栏、切换别抢戏） */}
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b px-4 text-xs">
+      <div className="flex h-10 shrink-0 items-center gap-2 overflow-x-auto border-b px-4 text-xs">
         {/* 左组：视图切换 tabs + 当前产物文件名（跟在后面、左对齐、截断） */}
         <div className="flex min-w-0 flex-1 items-center gap-0.5">
           <Tooltip content="查看产物">
             <ChoiceButton
               shape="tab"
               selected={panelView === "artifact"}
-              onClick={() => setPanelView("artifact")}
-              className="inline-flex items-center gap-1"
+              onClick={() => switchPanelView("artifact")}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
             >
               <FileText className="size-3.5" />
               产物
             </ChoiceButton>
           </Tooltip>
-          <Tooltip content="恐龙快跑">
+          <Tooltip content="查看本轮执行进度">
+            <ChoiceButton
+              shape="tab"
+              selected={panelView === "progress"}
+              onClick={() => switchPanelView("progress")}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
+            >
+              <Activity className="size-3.5" />
+              进度
+            </ChoiceButton>
+          </Tooltip>
+          <Tooltip content="恐龙快跑（休息一下）">
             <ChoiceButton
               shape="tab"
               selected={panelView === "game"}
-              onClick={() => setPanelView("game")}
-              className="inline-flex items-center gap-1"
+              onClick={() => switchPanelView("game")}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
             >
               <Gamepad2 className="size-3.5" />
-              等待
+              休息一下
             </ChoiceButton>
           </Tooltip>
           {currentArtifact && !searchActive && (
@@ -929,7 +1065,7 @@ const ArtifactPanelImpl = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {!showGame && !revisionOn && currentArtifact && (
+          {!showGame && !showProgress && !revisionOn && currentArtifact && (
             <EventStreamSearchBar
               active={searchActive}
               query={searchQuery}
@@ -946,6 +1082,26 @@ const ArtifactPanelImpl = ({
               className="mr-1"
             />
           )}
+          {!showGame && !showProgress && currentArtifact && (
+            <Tooltip content="管理本任务验收清单">
+              <span className="inline-flex">
+                <ChoiceButton
+                  shape="tab"
+                  selected={acceptanceOpen}
+                  onClick={() => setAcceptanceOpen((v) => !v)}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
+                >
+                  <ListChecks className="size-3.5" />
+                  验收
+                  {acceptanceItems.length > 0 && (
+                    <span className="tabular-nums text-[10px] text-muted-foreground">
+                      {acceptanceItems.filter((i) => i.done).length}/{acceptanceItems.length}
+                    </span>
+                  )}
+                </ChoiceButton>
+              </span>
+            </Tooltip>
+          )}
           {/* 有飞书链接 + 有产物正文才显示；日常轻量任务隐藏。
               「需求群」建/进群入口在 task 顶栏 WorkspaceActions，不挂产物栏 */}
           {canShareToGroup && currentArtifact && (
@@ -956,7 +1112,7 @@ const ArtifactPanelImpl = ({
                   selected={false}
                   disabled={sharing}
                   onClick={() => setShareOpen(true)}
-                  className="inline-flex items-center gap-1"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
                 >
                   {sharing ? (
                     <Loader2 className="size-3.5 animate-spin" />
@@ -985,7 +1141,7 @@ const ArtifactPanelImpl = ({
                 selected={revisionOn}
                 onClick={() => handleRevisionToggle(!revisionOn)}
                 disabled={!canRevise}
-                className="relative"
+                className="relative shrink-0 whitespace-nowrap"
               >
                 修订
                 {hasUnseen && (
@@ -1060,7 +1216,86 @@ const ArtifactPanelImpl = ({
           captureGlobalKeys 默认开：按键不要求焦点停在游戏小框上（点了页面别处也能跳、
           2026-07-15 用户反馈「焦点只有那么点」）；组件内部已忽略 input/textarea 的按键、
           右侧聊天输入不受影响；切走视图组件卸载、监听随之移除 */}
-      {showGame ? (
+      {showProgress ? (
+        <div className="flex flex-1 items-center justify-center overflow-y-auto px-6 py-6">
+          <div className="w-full max-w-md space-y-4 rounded-lg border border-border/70 bg-muted/20 p-5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                {action.status === "running" ? (
+                  <Loader2 className="size-4 animate-spin text-info" />
+                ) : (
+                  <Activity className="size-4 text-muted-foreground" />
+                )}
+                <span>{actionTitle}</span>
+              </div>
+              <span className="rounded-full bg-background px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+                {action.status === "running"
+                  ? `已运行 ${elapsedLabel}`
+                  : action.status === "awaiting_ack"
+                    ? "待审阅确认"
+                    : action.status === "completed"
+                      ? "已完成"
+                      : "已中断"}
+              </span>
+            </div>
+            <div className="space-y-2 text-xs text-muted-foreground">
+              <div className="flex items-center gap-2">
+                <span className="size-2 rounded-full bg-success" />
+                <span className="text-foreground">1. 已启动执行</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={
+                    currentArtifact
+                      ? "size-2 rounded-full bg-success"
+                      : action.status === "running"
+                        ? "size-2 rounded-full bg-info"
+                        : "size-2 rounded-full bg-muted-foreground/40"
+                  }
+                />
+                <span className={currentArtifact ? "text-foreground" : undefined}>
+                  2. {currentArtifact ? `已产出 ${currentArtifact.filename}` : "等待 AI 写入产物"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={
+                    action.status === "completed"
+                      ? "size-2 rounded-full bg-success"
+                      : action.status === "awaiting_ack"
+                        ? "size-2 rounded-full bg-warning"
+                        : "size-2 rounded-full bg-muted-foreground/40"
+                  }
+                />
+                <span>
+                  3. {action.status === "completed" ? "已确认通过" : "产出后自动切回产物供审阅"}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              {currentArtifact && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="default"
+                  onClick={() => switchPanelView("artifact")}
+                >
+                  查看产物
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => switchPanelView("game")}
+              >
+                <Gamepad2 className="size-3.5" />
+                休息一下
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : showGame ? (
         <div className="flex flex-1 items-center justify-center overflow-y-auto px-2 py-3">
           {/* autoStart：进游戏视图就开跑、不用先按键（action 开始即有动静）。
               onStart/onGameOver 喂局中状态：产物到达时局中不打断、局末 1.5s 后自动切回产物 */}
@@ -1167,6 +1402,168 @@ const ArtifactPanelImpl = ({
                       onTrigger={(text) => void handleShareSelection(text)}
                     />
                   )}
+                  <DeliveryReceiptBanner
+                    actionType={action.type}
+                    actionStatus={action.status}
+                    content={currentArtifact.content}
+                    repoShortNames={repoShortNames}
+                  />
+                  {/* #07d：基于真实工具执行事件的验证证据摘要 */}
+                  {(action.status === "awaiting_ack" || action.status === "completed") &&
+                    verificationRuns && (
+                      <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/20 px-3 py-1.5 text-[11px]">
+                        <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+                          <ShieldCheck className="size-3.5" />
+                          验证证据
+                        </span>
+                        {verificationRuns.length === 0 ? (
+                          <span className="text-muted-foreground">
+                            本轮无自动验证执行记录
+                          </span>
+                        ) : (
+                          verificationRuns.map((run, idx) => (
+                            <span
+                              key={`${run.label}-${idx}`}
+                              className="inline-flex items-center gap-1 rounded bg-background px-1.5 py-0.5 text-[11px]"
+                            >
+                              {run.status === "pass" ? (
+                                <CheckCircle2 className="size-3 text-success" />
+                              ) : run.status === "fail" ? (
+                                <XCircle className="size-3 text-destructive" />
+                              ) : (
+                                <Activity className="size-3 text-info" />
+                              )}
+                              <span className="font-mono">{run.label}</span>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  {/* #16b：轻量验收清单（展开时可管理） */}
+                  {acceptanceOpen && (
+                    <div className="mb-4 rounded-lg border border-border/70 bg-muted/20 p-3 text-xs">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                          <ListChecks className="size-3.5 text-brand" />
+                          任务验收清单
+                          {acceptanceItems.length > 0 && (
+                            <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
+                              已完成 {acceptanceItems.filter((i) => i.done).length}/{acceptanceItems.length}
+                            </span>
+                          )}
+                        </span>
+                        {acceptanceItems.some((i) => !i.done) && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              const open = acceptanceItems.filter((i) => !i.done);
+                              const msg = [
+                                `请核对并补齐以下 ${open.length} 项待验收内容：`,
+                                ...open.map((it, idx) => `${idx + 1}. ${it.text}（来源 ${it.actionLabel}）`),
+                              ].join("\n");
+                              if (insertIntoComposer(taskId, msg)) {
+                                toast.success("已把未验收项填入输入框");
+                              }
+                            }}
+                            className="gap-1"
+                          >
+                            <Send className="size-3" />
+                            未验收带回对话
+                          </Button>
+                        )}
+                      </div>
+                      <form
+                        className="mb-2 flex items-center gap-1.5"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          addAcceptanceItem(newAcceptanceText);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={newAcceptanceText}
+                          onChange={(e) => setNewAcceptanceText(e.target.value)}
+                          placeholder="新增验收项，如：窄屏下按钮不溢出、typecheck 通过…"
+                          className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        />
+                        <Button type="submit" size="xs" variant="outline" disabled={!newAcceptanceText.trim()}>
+                          <Plus className="size-3" />
+                          添加
+                        </Button>
+                      </form>
+                      {acceptanceItems.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          还没有验收项。添加后可区分「人工确认」与「工具实跑」，勾选记录会保存在本地。
+                        </p>
+                      ) : (
+                        <ul className="space-y-1">
+                          {acceptanceItems.map((it) => (
+                            <li
+                              key={it.id}
+                              className="flex items-center gap-2 rounded bg-background/80 px-2 py-1"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateAcceptance((prev) =>
+                                    prev.map((x) => (x.id === it.id ? { ...x, done: !x.done } : x)),
+                                  )
+                                }
+                                className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
+                                aria-label={it.done ? "取消完成" : "标记验收通过"}
+                              >
+                                {it.done ? (
+                                  <CheckCircle2 className="size-3.5 text-success" />
+                                ) : (
+                                  <Circle className="size-3.5" />
+                                )}
+                              </button>
+                              <span
+                                className={
+                                  it.done
+                                    ? "min-w-0 flex-1 text-muted-foreground line-through"
+                                    : "min-w-0 flex-1 text-foreground"
+                                }
+                              >
+                                {it.text}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateAcceptance((prev) =>
+                                    prev.map((x) =>
+                                      x.id === it.id
+                                        ? {
+                                            ...x,
+                                            evidence:
+                                              x.evidence === "人工确认" ? "工具实跑" : "人工确认",
+                                          }
+                                        : x,
+                                    ),
+                                  )
+                                }
+                                className="shrink-0 cursor-pointer rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                              >
+                                {it.evidence}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="删除验收项"
+                                onClick={() =>
+                                  updateAcceptance((prev) => prev.filter((x) => x.id !== it.id))
+                                }
+                                className="shrink-0 cursor-pointer text-muted-foreground hover:text-destructive"
+                              >
+                                <Trash2 className="size-3" />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                   {/* max-w-none：覆盖 Tailwind prose 默认的 max-width(65ch) 上限——
                       让正文随左栏拖宽撑满容器、不再卡固定字宽导致右侧大片留白
                       （用户拖中间分隔条把左栏拉宽时、md 应跟着铺满、表格 / 代码块也能多显示） */}
@@ -1198,6 +1595,9 @@ const ArtifactPanelImpl = ({
           open={shareOpen}
           onOpenChange={setShareOpen}
           title={actionTitle}
+          groupName={groupName}
+          chatId={chatId}
+          mrCount={extractMrUrlsFromText(currentArtifact.content).length}
           sharing={sharing}
           onConfirm={() => void handleShareConfirm()}
         />

@@ -31,6 +31,8 @@ import {
   activeTaskIdFromPathname,
   applyNotifyThrottle,
   createNotifyThrottle,
+  loadMutedNotifyTasks,
+  MUTED_NOTIFY_EVENT,
   planTaskNotifications,
 } from "@/lib/task-notify-plan";
 import type { RunStatus, TaskSummary } from "@/lib/types";
@@ -54,11 +56,23 @@ export const TaskAttentionWatcher = () => {
   const prevStatusRef = useRef<Map<string, RunStatus> | null>(null);
   // 上一轮各任务 hasPendingAsk 快照（D6-01）+ 跨轮次节流状态（R11-01）
   const prevAskRef = useRef<Map<string, boolean>>(new Map());
+  // 已发通知的事件指纹（taskId -> "kind|updatedAt"），避免轮询重叠或短任务重复弹窗（#15d）
+  const sentFingerprintRef = useRef<Map<string, string>>(new Map());
+  const mutedRef = useRef<Set<string>>(new Set());
   const throttleRef = useRef(createNotifyThrottle());
   // 正看着的任务 id：放 ref 里给下面的列表 effect 读，不当依赖——
   // 切页本身不该触发一轮「对比 + 通知」（那一轮只该由列表变化驱动）
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = activeTaskIdFromPathname(pathname);
+
+  useEffect(() => {
+    const syncMuted = () => {
+      mutedRef.current = loadMutedNotifyTasks();
+    };
+    syncMuted();
+    window.addEventListener(MUTED_NOTIFY_EVENT, syncMuted);
+    return () => window.removeEventListener(MUTED_NOTIFY_EVENT, syncMuted);
+  }, []);
 
   // 点通知 → 跳对应任务详情页（壳侧已负责聚焦窗口、这里只管路由）
   useEffect(
@@ -75,20 +89,23 @@ export const TaskAttentionWatcher = () => {
     if (!loaded) return;
     const prev = prevStatusRef.current;
     const prevAsk = prevAskRef.current;
+    const updatedMap = new Map(tasks.map((t) => [t.id, t.updatedAt]));
     prevStatusRef.current = new Map(tasks.map((t) => [t.id, t.runStatus]));
     prevAskRef.current = new Map(tasks.map((t) => [t.id, t.hasPendingAsk === true]));
-    // 首轮只建基线：已在等待的是陈旧状态、不补发（planTaskNotifications 内 prev 为 null 返回空）
-    // 静音只在「窗口聚焦 且 正看着的就是这个任务」时成立（V7-03）：
-    // 旧的「聚焦就整体静音」会让后台会话（含定时唤醒的）跑完毫无提示，
-    // 也会让回到 app 时 focus→refresh() 才拿到的转变沿被吞。
-    // 不做 app 层开关（用户拍板：开关本质在系统层、app 内 Switch 多余）
     const due = planTaskNotifications({
       prev,
       prevAsk,
+      mutedTaskIds: mutedRef.current,
       tasks,
       hasFocus: document.hasFocus(),
       activeTaskId: activeTaskIdRef.current,
       describeBody: buildBody,
+    }).filter((item) => {
+      if (!item.taskId) return true;
+      const fp = `${item.kind ?? "reply"}|${updatedMap.get(item.taskId) ?? 0}`;
+      if (sentFingerprintRef.current.get(item.taskId) === fp) return false;
+      sentFingerprintRef.current.set(item.taskId, fp);
+      return true;
     });
     for (const item of applyNotifyThrottle(due, throttleRef.current, Date.now())) {
       sendTaskNotification(item);

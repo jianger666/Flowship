@@ -372,7 +372,10 @@ export const QueueBanner = ({
         className="w-80 p-2"
         initialFocus={!autoOpened}
       >
-        <div className="mb-1.5 px-1 text-xs font-medium">排队中的消息</div>
+        <div className="mb-1.5 flex items-center justify-between px-1">
+          <span className="text-xs font-medium">排队中的消息</span>
+          <span className="text-[11px] text-muted-foreground">默认排在下一轮</span>
+        </div>
         {loading && rows === null && !loadError ? (
           <LoadingState variant="inline" className="px-1" />
         ) : loadError && rows === null ? (
@@ -510,14 +513,15 @@ export const QueueBanner = ({
                           type="button"
                           onClick={() => void handleSendNow(row)}
                           disabled={busy}
-                          aria-label="立即发送"
-                          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                          aria-label={row.sendNowSteerable === false ? "停止当前并发送" : "本轮补充"}
+                          className="flex h-6 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
                         >
                           {sendingNow.has(row.id) ? (
                             <Loader2 className="size-3 animate-spin" />
                           ) : (
                             <Zap className="size-3" />
                           )}
+                          <span>{row.sendNowSteerable === false ? "停止并发送" : "本轮补充"}</span>
                         </button>
                       </span>
                     </Tooltip>

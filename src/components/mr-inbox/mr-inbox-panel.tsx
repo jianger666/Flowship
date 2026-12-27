@@ -20,6 +20,7 @@ import {
   EyeOff,
   GitMerge,
   Inbox,
+  Layers,
   RefreshCw,
   Undo2,
   Wrench,
@@ -1034,6 +1035,8 @@ const RegressionBugRow = ({ entry }: { entry: BugInboxEntry }) => {
   );
 };
 
+type InboxQuickFilter = "all" | "unread" | "mergeable" | "blocked";
+
 export const MrInboxPanel = ({
   filterWorkItemId,
   className,
@@ -1042,6 +1045,9 @@ export const MrInboxPanel = ({
   // 「全部已读」请求进行中（按钮 disabled + 转圈、防双击）
   const [markingAll, setMarkingAll] = useState(false);
   const markingAllRef = useRef(false);
+  // #09c：快速筛选（全部 / 未读 / 可合并 / 被阻塞）与按需求聚合视图
+  const [quickFilter, setQuickFilter] = useState<InboxQuickFilter>("all");
+  const [groupByStory, setGroupByStory] = useState(false);
 
   // 完整 Popover 才出「全部已读」；任务详情条（带 filter）不占位
   const isFullPanel = !filterWorkItemId;
@@ -1051,17 +1057,46 @@ export const MrInboxPanel = ({
     ? new Set<InboxGroupId>(["pendingMr"])
     : inboxGroupsVisibleForRole(getSettings().userRole);
 
-  const pendingMr =
+  const rawPendingMr =
     data?.status === "ok"
       ? filterWorkItemId
         ? data.pendingMr.filter((it) => it.workItemId === filterWorkItemId)
         : data.pendingMr
       : [];
-  const myBugs = data?.status === "ok" && visible.has("myBugs") ? data.myBugs : [];
-  const pendingRegression =
+  const rawMyBugs = data?.status === "ok" && visible.has("myBugs") ? data.myBugs : [];
+  const rawPendingRegression =
     data?.status === "ok" && visible.has("pendingRegression")
       ? data.pendingRegression
       : [];
+
+  const matchMrFilter = (it: MrInboxEntry): boolean => {
+    if (quickFilter === "unread") return it.seenAtMs === null;
+    if (quickFilter === "mergeable") return it.mr?.mergeable === true;
+    if (quickFilter === "blocked") {
+      if (it.mrError) return true;
+      if (!it.mr) return false;
+      const tone = describeMrMergeStatus(it.mr).tone;
+      return tone === "danger" || tone === "warn";
+    }
+    return true;
+  };
+  const matchBugFilter = (it: BugInboxEntry): boolean => {
+    if (quickFilter === "unread") return it.seenAtMs === null;
+    if (quickFilter === "mergeable") return it.mr?.mergeable === true;
+    if (quickFilter === "blocked") {
+      if (it.mrError) return true;
+      if (!it.mr) return false;
+      const tone = describeMrMergeStatus(it.mr).tone;
+      return tone === "danger" || tone === "warn";
+    }
+    return true;
+  };
+
+  const pendingMr = isFullPanel ? rawPendingMr.filter(matchMrFilter) : rawPendingMr;
+  const myBugs = isFullPanel ? rawMyBugs.filter(matchBugFilter) : rawMyBugs;
+  const pendingRegression = isFullPanel
+    ? rawPendingRegression.filter(matchBugFilter)
+    : rawPendingRegression;
 
   const showMr = visible.has("pendingMr");
   const showMyBugs = visible.has("myBugs");
@@ -1219,51 +1254,156 @@ export const MrInboxPanel = ({
           </EmptyHint>
         </div>
       ) : (
-        <div className="max-h-105 space-y-2 overflow-y-auto pb-1">
-          {showMr && (
-            <GroupSection
-              title="待测 MR"
-              icon={<GitMerge className="size-3.5" />}
-              count={pendingMr.length}
-              emptyText={
-                refreshing
-                  ? "扫描中…"
-                  : filterWorkItemId
-                    ? "本需求暂无待测 MR"
-                    : "没有待测的 MR"
-              }
-            >
-              {pendingMr.map((entry) => (
-                <MrInboxRow key={entry.mrUrl} entry={entry} />
+        <div className="flex flex-col">
+          {/* #09c：快速筛选芯片 + 按需求聚合开关 */}
+          {isFullPanel && (
+            <div className="flex flex-wrap items-center gap-1 border-b border-border/50 px-3 pb-2 text-[11px]">
+              {(
+                [
+                  { id: "all", label: "全部" },
+                  { id: "unread", label: "未读" },
+                  { id: "mergeable", label: "可合并" },
+                  { id: "blocked", label: "被阻塞" },
+                ] as const
+              ).map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setQuickFilter(chip.id)}
+                  className={cn(
+                    "cursor-pointer rounded-full px-2 py-0.5 transition-colors",
+                    quickFilter === chip.id
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-muted/60 text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {chip.label}
+                </button>
               ))}
-            </GroupSection>
+              <button
+                type="button"
+                onClick={() => setGroupByStory((v) => !v)}
+                className={cn(
+                  "ml-auto inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 transition-colors",
+                  groupByStory
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <Layers className="size-3" />
+                按需求聚合
+              </button>
+            </div>
           )}
-          {showMyBugs && (
-            <GroupSection
-              title="我的 BUG"
-              icon={<Bug className="size-3.5" />}
-              count={myBugs.length}
-              emptyText={refreshing ? "扫描中…" : "没有待修的 BUG"}
-            >
-              {myBugs.map((entry) => (
-                <MyBugRow key={entry.bugUrl} entry={entry} />
-              ))}
-            </GroupSection>
-          )}
-          {showRegression && (
-            <GroupSection
-              title="待回归"
-              icon={<CheckCircle2 className="size-3.5" />}
-              count={pendingRegression.length}
-              emptyText={refreshing ? "扫描中…" : "没有待回归的 BUG"}
-            >
-              {pendingRegression.map((entry) => (
-                <RegressionBugRow key={entry.bugUrl} entry={entry} />
-              ))}
-            </GroupSection>
-          )}
-          {/* 完整面板才出；任务详情条（filter 模式）不占位 */}
-          {isFullPanel && <IgnoredSection />}
+          <div className="max-h-105 space-y-2 overflow-y-auto pt-1 pb-1">
+            {groupByStory && isFullPanel ? (
+              (() => {
+                const groups = new Map<
+                  string,
+                  { mrs: MrInboxEntry[]; bugs: BugInboxEntry[]; regs: BugInboxEntry[] }
+                >();
+                const ensure = (name: string) => {
+                  const key = name.trim() || "未关联需求";
+                  if (!groups.has(key)) groups.set(key, { mrs: [], bugs: [], regs: [] });
+                  return groups.get(key)!;
+                };
+                if (showMr) pendingMr.forEach((m) => ensure(m.workItemName).mrs.push(m));
+                if (showMyBugs) myBugs.forEach((b) => ensure(b.relatedStoryName ?? "").bugs.push(b));
+                if (showRegression)
+                  pendingRegression.forEach((r) => ensure(r.relatedStoryName ?? "").regs.push(r));
+                const entries = Array.from(groups.entries());
+                if (entries.length === 0) {
+                  return (
+                    <div className="px-3 py-4">
+                      <EmptyHint size="sm" align="center">
+                        当前筛选条件下没有条目
+                      </EmptyHint>
+                    </div>
+                  );
+                }
+                return entries.map(([story, bucket]) => (
+                  <GroupSection
+                    key={story}
+                    title={story}
+                    icon={<Layers className="size-3.5" />}
+                    count={bucket.mrs.length + bucket.bugs.length + bucket.regs.length}
+                    emptyText=""
+                  >
+                    {bucket.mrs.map((entry) => (
+                      <MrInboxRow key={`mr-${entry.mrUrl}`} entry={entry} />
+                    ))}
+                    {bucket.bugs.map((entry) => (
+                      <MyBugRow key={`bug-${entry.bugUrl}`} entry={entry} />
+                    ))}
+                    {bucket.regs.map((entry) => (
+                      <RegressionBugRow key={`reg-${entry.bugUrl}`} entry={entry} />
+                    ))}
+                  </GroupSection>
+                ));
+              })()
+            ) : (
+              <>
+                {showMr && (
+                  <GroupSection
+                    title="待测 MR"
+                    icon={<GitMerge className="size-3.5" />}
+                    count={pendingMr.length}
+                    emptyText={
+                      refreshing
+                        ? "扫描中…"
+                        : filterWorkItemId
+                          ? "本需求暂无待测 MR"
+                          : quickFilter !== "all"
+                            ? "当前筛选下没有待测 MR"
+                            : "没有待测的 MR"
+                    }
+                  >
+                    {pendingMr.map((entry) => (
+                      <MrInboxRow key={entry.mrUrl} entry={entry} />
+                    ))}
+                  </GroupSection>
+                )}
+                {showMyBugs && (
+                  <GroupSection
+                    title="我的 BUG"
+                    icon={<Bug className="size-3.5" />}
+                    count={myBugs.length}
+                    emptyText={
+                      refreshing
+                        ? "扫描中…"
+                        : quickFilter !== "all"
+                          ? "当前筛选下没有 BUG"
+                          : "没有待修的 BUG"
+                    }
+                  >
+                    {myBugs.map((entry) => (
+                      <MyBugRow key={entry.bugUrl} entry={entry} />
+                    ))}
+                  </GroupSection>
+                )}
+                {showRegression && (
+                  <GroupSection
+                    title="待回归"
+                    icon={<CheckCircle2 className="size-3.5" />}
+                    count={pendingRegression.length}
+                    emptyText={
+                      refreshing
+                        ? "扫描中…"
+                        : quickFilter !== "all"
+                          ? "当前筛选下没有待回归 BUG"
+                          : "没有待回归的 BUG"
+                    }
+                  >
+                    {pendingRegression.map((entry) => (
+                      <RegressionBugRow key={entry.bugUrl} entry={entry} />
+                    ))}
+                  </GroupSection>
+                )}
+              </>
+            )}
+            {/* 完整面板才出；任务详情条（filter 模式）不占位 */}
+            {isFullPanel && <IgnoredSection />}
+          </div>
         </div>
       )}
     </div>

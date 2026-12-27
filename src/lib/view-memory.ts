@@ -252,6 +252,52 @@ export const clearAttachmentSnapshot = (
   attachmentSnapshots.delete(attachSnapKey(scope, id));
 };
 
+/**
+ * 判断某会话输入位是否已有未发送的本地草稿（正文 / 页面元素卡片 / 图片或路径附件）。
+ * 新建对话复用空草稿前必须检查，防止把用户已输入的草稿当作空白会话复用（13b）。
+ */
+export const hasUnsentComposerDraft = (
+  scope: DraftScope,
+  taskId: string,
+): boolean => {
+  if (loadDraft(scope, taskId).trim().length > 0) return true;
+  if (loadDraftPicks(scope, taskId).length > 0) return true;
+  const snap = loadAttachmentSnapshot(scope, taskId);
+  if (snap && (snap.images.length > 0 || snap.paths.length > 0)) return true;
+  return false;
+};
+
+/**
+ * 判断某张答题卡（taskId + askId）是否已有用户填写/勾选过的草稿（任意一题选了选项、写了文字或贴了图）。
+ * 用于 06e：用户填了一半答题卡却在底部输入框直接发消息时，弹出跳过确认。
+ */
+export const hasAskDraftWhere = (match: (id: string) => boolean): boolean => {
+  const s = ss();
+  if (s) {
+    const prefix = draftKey("ask", "");
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k && k.startsWith(prefix) && match(k.slice(prefix.length))) {
+        if ((s.getItem(k) ?? "").trim().length > 0) return true;
+      }
+    }
+  }
+  const snapPrefix = attachSnapKey("ask", "");
+  for (const [key, snap] of attachmentSnapshots.entries()) {
+    if (
+      key.startsWith(snapPrefix) &&
+      match(key.slice(snapPrefix.length)) &&
+      (snap.images.length > 0 || snap.paths.length > 0)
+    ) {
+      return true;
+    }
+  }
+  for (const [id, choice] of askChoices.entries()) {
+    if (match(id) && (choice.optionId || choice.otherMode)) return true;
+  }
+  return false;
+};
+
 // ---------- ask 答题卡草稿（单题选择态 + 按条件整体清理） ----------
 //
 // 答题卡每题的「正文 + 图」直接复用上面的通用草稿（scope = "ask"）：正文进 sessionStorage、

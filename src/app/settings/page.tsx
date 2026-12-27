@@ -21,9 +21,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, CircleAlert } from "lucide-react";
+import { ArrowLeft, CheckCircle2, CircleAlert, Search, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
   Card,
@@ -85,6 +86,29 @@ const NAV_ITEMS: Array<{ focus: string; label: string }> = [
   { focus: "browser", label: "内置浏览器" },
   { focus: "repos", label: "仓库" },
   { focus: "data", label: "数据" },
+];
+
+// 设置项静态元数据索引（仅检索名称 / 用途 / 别名，绝不检索凭据值，#10a）
+const SETTING_SEARCH_INDEX: Array<{
+  id: string;
+  label: string;
+  section: string;
+  focus: string;
+  keywords: string;
+}> = [
+  { id: "cursor-api-key", label: "Cursor API Key", section: "模型", focus: "model", keywords: "cursor key token api 模型 凭据" },
+  { id: "default-model", label: "默认模型 / 默认提供方", section: "模型", focus: "model", keywords: "model provider 默认 模型 提供方 antigravity custom" },
+  { id: "gitlab-token", label: "GitLab Token", section: "连接", focus: "connect", keywords: "gitlab git token mr 提测 合并请求" },
+  { id: "feishu-cli", label: "飞书工具 / 飞书群桥接", section: "连接", focus: "connect", keywords: "feishu lark meegle 飞书 看板 群聊 桥接 机器人" },
+  { id: "company-env", label: "公司环境 / 导出环境配置", section: "连接", focus: "connect", keywords: "env 环境 同事 配置 导入 导出" },
+  { id: "wk-harness", label: "WK 产出目录 / Delivery Hub", section: "团队", focus: "team", keywords: "wk harness delivery hub req-id 需求编号 激活" },
+  { id: "user-role", label: "我的角色", section: "偏好", focus: "prefs", keywords: "role 角色 前端 后端 测试 qa fe be 视角" },
+  { id: "memory", label: "记忆系统", section: "偏好", focus: "prefs", keywords: "memory 记忆 自动记忆 全局记忆" },
+  { id: "jump-ide", label: "跳转 IDE / 链接打开方式", section: "偏好", focus: "prefs", keywords: "ide cursor vscode 编辑器 链接 浏览器" },
+  { id: "branch-template", label: "分支模板 / 提交快捷键 / worktree 默认值", section: "偏好", focus: "prefs", keywords: "branch 分支 快捷键 enter worktree 隔离 保活 keepalive" },
+  { id: "browser", label: "内置浏览器权限与标签页上限", section: "内置浏览器", focus: "browser", keywords: "browser 浏览器 权限 标签页 cookie 登录态" },
+  { id: "repos", label: "代码仓库配置", section: "仓库", focus: "repos", keywords: "repo 仓库 路径 分支 上线分支 测试分支" },
+  { id: "data-transfer", label: "数据导出 / 导入迁移", section: "数据", focus: "data", keywords: "data export import zip 迁移 备份 恢复 换机" },
 ];
 
 // 旧 focus 值 → 新分组（全站 settingsUrl("api-key") 等旧跳转不断链）
@@ -284,6 +308,19 @@ const SettingsPage = () => {
     </div>
   );
 
+  // 设置项页内搜索（仅检索静态元数据，#10a）——必须放在 early return 之前遵守 Hooks 规则
+  const [settingQuery, setSettingQuery] = useState("");
+  const settingHits = useMemo(() => {
+    const q = settingQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SETTING_SEARCH_INDEX.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.section.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [settingQuery]);
+
   if (!loaded) {
     return <LoadingState variant="hero" />;
   }
@@ -300,6 +337,8 @@ const SettingsPage = () => {
   // 首次保存失败、正在自动重试的字段（R20-11）：界面显示的是新值、磁盘上仍是旧值，常驻挂在浮顶栏里（滚到哪都看得见），重试成功 / 被拒 / 放弃后自动消失
   const retryNotice = describeRetryPending(retryPending);
 
+
+
   // 返回 = 回来路（任务详情 / 首页都可能）、无历史（直开 /settings）兜底回首页
   const handleBack = () => {
     if (window.history.length > 1) router.back();
@@ -311,8 +350,56 @@ const SettingsPage = () => {
       {/* 左侧锚点导航：sticky 跟随、点击定位、滚动高亮当前节。
           top-8 必须 = 容器 py-8：sticky 吸附位和自然位重合、开始滚动那一刻不跳 8px
           （用户实测「出现顶栏分隔线时导航动一下」的根因） */}
-      <nav className="sticky top-8 hidden h-fit w-40 shrink-0 flex-col gap-0.5 self-start md:flex">
+      <nav className="sticky top-8 hidden h-fit w-44 shrink-0 flex-col gap-0.5 self-start md:flex">
         <div className="mb-2 px-2 text-xs font-medium text-muted-foreground">设置</div>
+        <div className="relative mb-2">
+          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={settingQuery}
+            onChange={(e) => setSettingQuery(e.target.value)}
+            placeholder="搜索设置项…"
+            aria-label="搜索设置项"
+            className="h-7 pl-7 pr-6 text-xs"
+          />
+          {settingQuery && (
+            <button
+              type="button"
+              aria-label="清空设置搜索"
+              onClick={() => setSettingQuery("")}
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </div>
+        {settingQuery.trim() ? (
+          <div className="mb-2 flex flex-col gap-0.5 rounded-md border border-border/70 bg-card p-1">
+            {settingHits.length === 0 ? (
+              <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                没有匹配的设置项
+              </div>
+            ) : (
+              settingHits.map((hit) => (
+                <button
+                  key={hit.id}
+                  type="button"
+                  onClick={() => {
+                    scrollToFocus(hit.focus);
+                    setSettingQuery("");
+                  }}
+                  className="flex flex-col rounded px-2 py-1 text-left transition-colors hover:bg-accent"
+                >
+                  <span className="text-xs font-medium text-foreground">
+                    {hit.label}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {hit.section}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        ) : null}
         {NAV_ITEMS.map((item) => (
           <ChoiceButton
             key={item.focus}
@@ -444,6 +531,109 @@ const SettingsPage = () => {
 
         {!loadFailed && (
           <>
+        {/* ---- 能否开工就绪矩阵（#10e）：按目标一目了然看缺啥并直达修复 ---- */}
+        {(() => {
+          const hasModelCreds =
+            Boolean(settings.apiKey?.trim()) ||
+            Boolean(settings.antigravityPath?.trim()) ||
+            (settings.customProviders ?? []).some(
+              (p) => Boolean(p.apiKey?.trim() || p.baseUrl?.trim()),
+            );
+          const hasFeishu = Boolean(settings.meegleProject?.key?.trim());
+          const hasRepos = (settings.repos ?? []).length > 0;
+          const hasGitToken = Boolean(settings.gitToken?.trim());
+          const goals = [
+            {
+              key: "chat",
+              title: "问答",
+              ready: hasModelCreds,
+              hint: hasModelCreds ? "模型凭据已就绪" : "需配置至少一个模型凭据",
+              focus: "model",
+              cta: "去配模型",
+            },
+            {
+              key: "req",
+              title: "读需求",
+              ready: hasModelCreds && hasFeishu,
+              hint: !hasModelCreds
+                ? "先配模型凭据"
+                : hasFeishu
+                  ? `已绑空间 ${settings.meegleProject?.name ?? ""}`
+                  : "需连接飞书项目空间",
+              focus: !hasModelCreds ? "model" : "connect",
+              cta: !hasModelCreds ? "去配模型" : "去连飞书",
+            },
+            {
+              key: "code",
+              title: "改代码",
+              ready: hasModelCreds && hasRepos,
+              hint: !hasModelCreds
+                ? "先配模型凭据"
+                : hasRepos
+                  ? `已登记 ${settings.repos.length} 个仓库`
+                  : "需登记至少一个本地仓库",
+              focus: !hasModelCreds ? "model" : "repos",
+              cta: !hasModelCreds ? "去配模型" : "去配仓库",
+            },
+            {
+              key: "ship",
+              title: "提测 / MR",
+              ready: hasModelCreds && hasRepos && hasGitToken,
+              hint: !hasModelCreds
+                ? "先配模型凭据"
+                : !hasRepos
+                  ? "先登记仓库"
+                  : hasGitToken
+                    ? "GitLab Token 已配置"
+                    : "需配置 GitLab Token",
+              focus: !hasModelCreds ? "model" : !hasRepos ? "repos" : "connect",
+              cta: !hasModelCreds ? "去配模型" : !hasRepos ? "去配仓库" : "去配 Token",
+            },
+          ];
+          return (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">能否开工</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {goals.map((g) => (
+                    <div
+                      key={g.key}
+                      className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/60 px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-medium">
+                          {g.ready ? (
+                            <CheckCircle2 className="size-3.5 shrink-0 text-success" />
+                          ) : (
+                            <CircleAlert className="size-3.5 shrink-0 text-warning" />
+                          )}
+                          <span>{g.title}</span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                          {g.hint}
+                        </div>
+                      </div>
+                      {!g.ready && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          className="shrink-0"
+                          onClick={() => scrollToFocus(g.focus)}
+                        >
+                          {g.cta}
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          );
+        })()}
+
         {/* ---- 模型：提供方 + 凭据 + 默认模型 ---- */}
         {wrapCard(
           "model",

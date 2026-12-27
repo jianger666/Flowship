@@ -11,6 +11,7 @@
  */
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+
 import {
   AlarmClock,
   Ban,
@@ -22,6 +23,7 @@ import {
   Copy,
   File as FileIcon,
   Folder,
+  ListPlus,
   Loader2,
   Minimize2,
   MessageSquareText,
@@ -909,12 +911,32 @@ const EventRowImpl = ({
   // AI 回复的 hover 动作条：centered / panel 两种版式共用同一份定义（视觉契约在 MessageActionBar）。
   // onRegenerate 只给最后一条 AI 回复（chat / task 同一份，见 event-stream 的 onRegenerate 接线）；
   // 「分享到需求群」只在有飞书需求群入口时才出（数据驱动，不看版式）。
+  const handlePromoteToTask = (rawText: string) => {
+    const clean = rawText.trim();
+    if (!clean) return;
+    const firstLine = clean.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? clean;
+    const title = firstLine.replace(/^[#*>-]+\s*/, "").slice(0, 40);
+    const q = new URLSearchParams({
+      name: title,
+      draft: clean.slice(0, 600),
+    });
+    if (typeof window !== "undefined") {
+      window.location.assign(`/workitems/new?${q.toString()}`);
+    }
+  };
+
   const assistantActions: MessageActionInput[] = [
     {
       key: "copy",
       icon: <Copy className="size-3" />,
       label: "复制原文",
       onClick: () => void handleCopyAssistant(),
+    },
+    ev.text.trim().length > 0 && {
+      key: "promote-task",
+      icon: <ListPlus className="size-3" />,
+      label: "整理为任务",
+      onClick: () => handlePromoteToTask(ev.text),
     },
     canShareToGroup && {
       key: "share",
@@ -1152,6 +1174,13 @@ const EventRowImpl = ({
                   setEditDraft(ev.text);
                   setEditing(true);
                 },
+              },
+              !isScheduleMsg &&
+                displayText.trim().length > 0 && {
+                key: "promote-task",
+                icon: <ListPlus className="size-3" />,
+                label: "整理为任务",
+                onClick: () => handlePromoteToTask(displayText),
               },
             ]}
           />

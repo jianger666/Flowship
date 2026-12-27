@@ -22,9 +22,16 @@ export interface TaskSearchResult {
   mode: TaskMode;
   /** 内容命中时的摘要（标题命中可无） */
   snippet?: string;
+  /** 正文命中时携带的事件 ID，用于跳进任务后直接定位到该条消息（#02a） */
+  eventId?: string;
   matchedIn: "title" | "content";
   /** 排序用时间戳（任务 updatedAt） */
   ts: number;
+}
+
+export interface ContentMatch {
+  snippet: string;
+  eventId?: string;
 }
 
 /** 可注入依赖（单测用 tmp 目录 / mock，生产走默认 listTasks + events 路径） */
@@ -93,7 +100,7 @@ export const findFirstContentMatch = async (
   eventsPath: string,
   query: string,
   signal?: AbortSignal,
-): Promise<string | null> => {
+): Promise<ContentMatch | null> => {
   if (signal?.aborted) return null;
   let stream: ReturnType<typeof createReadStream> | undefined;
   let rl: ReturnType<typeof createInterface> | undefined;
@@ -116,7 +123,7 @@ export const findFirstContentMatch = async (
         continue;
       }
       if (!parsed || typeof parsed !== "object") continue;
-      const ev = parsed as { kind?: unknown; text?: unknown };
+      const ev = parsed as { id?: unknown; kind?: unknown; text?: unknown };
       if (typeof ev.kind !== "string" || !CONTENT_KINDS.has(ev.kind)) continue;
       if (typeof ev.text !== "string" || !ev.text) continue;
       // 用户消息按「用户看到的样子」检索：页面元素块（内置浏览器点选的结果，十几行给 AI 看的样板）先收成
@@ -124,7 +131,10 @@ export const findFirstContentMatch = async (
       // 搜用户自己写的话时摘要（命中词前 40 字）也会带出块的末尾样板——用户对那段样板没有感知
       const shown = ev.kind === "user_reply" ? summarizePickBlocks(ev.text) : ev.text;
       if (includesIgnoreCase(shown, query)) {
-        return buildSnippet(shown, query);
+        return {
+          snippet: buildSnippet(shown, query),
+          eventId: typeof ev.id === "string" && ev.id ? ev.id : undefined,
+        };
       }
     }
     return null;
@@ -191,18 +201,19 @@ export const searchTasks = async (
   for (const c of contentCandidates) {
     if (signal?.aborted) return [];
     if (contentHits.length >= remaining) break;
-    const snippet = await findFirstContentMatch(
+    const match = await findFirstContentMatch(
       deps.getEventsPath(c.id),
       query,
       signal,
     );
     if (signal?.aborted) return [];
-    if (snippet != null) {
+    if (match != null) {
       contentHits.push({
         taskId: c.id,
         title: c.title,
         mode: c.mode,
-        snippet,
+        snippet: match.snippet,
+        ...(match.eventId ? { eventId: match.eventId } : {}),
         matchedIn: "content",
         ts: c.ts,
       });

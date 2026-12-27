@@ -234,7 +234,7 @@ export const ErrorCard = ({
                 )}
               >
                 <Settings />
-                去设置
+                {plan.settings.focus === "model" ? "编辑凭据 / 模型" : "去设置"}
               </Link>
             )}
             {plan.newChat && isCurrent && (
@@ -249,6 +249,15 @@ export const ErrorCard = ({
               >
                 <RotateCcw className={cn(retrying && "animate-spin")} />
                 重试
+              </Button>
+            )}
+            {isCurrent && streamActions?.onRestoreDraft && retrySource?.text?.trim() && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => streamActions.onRestoreDraft?.(retrySource.text)}
+              >
+                放回输入框
               </Button>
             )}
             {canReadvance && (

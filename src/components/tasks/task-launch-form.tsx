@@ -99,7 +99,23 @@ interface Props {
   onCreated: (task: Task) => void;
 }
 
+const DRAFT_STORAGE_PREFIX = "flowship:task-launch-draft:";
+
+interface TaskLaunchDraft {
+  title?: string;
+  storyUrl?: string;
+  reqId?: string;
+  launchKind?: LaunchKind;
+  repoPaths?: string[];
+  featureBranches?: Record<string, string>;
+  runInRepo?: boolean;
+}
+
 export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Props) => {
+  const draftKey = `${DRAFT_STORAGE_PREFIX}${feishuStoryUrl.trim() || "new"}`;
+  // 外部预填入口（?name=...&draft=...）：不读、不写、提交时也不清 "new" 手动建单草稿
+  const isExternalPrefill = !feishuStoryUrl.trim() && Boolean(initialTitle.trim());
+  const draftHydratedRef = useRef(false);
   // 任务标题（预填工作项名、可改）
   const [title, setTitle] = useState(initialTitle);
   // 飞书链接：预填路径用 prop；手动路径本地可编辑（初始空时放开输入）
@@ -243,6 +259,54 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
     }
   };
 
+  // 恢复未提交草稿（按 workitem URL 或 new 区分，刷新 / 误退不丢已填项，#04e）
+  // 外部预填入口既不读也不写 "new" 草稿，避免冲掉用户手动填了一半的建单草稿
+  useEffect(() => {
+    if (typeof window === "undefined" || isExternalPrefill || draftHydratedRef.current) return;
+    draftHydratedRef.current = true;
+    try {
+      const raw = window.sessionStorage.getItem(draftKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as TaskLaunchDraft;
+      if (parsed.title && !initialTitle.trim()) setTitle(parsed.title);
+      if (parsed.storyUrl && !feishuStoryUrl.trim()) setStoryUrl(parsed.storyUrl);
+      if (parsed.reqId) setReqId(parsed.reqId);
+      if (parsed.launchKind === "daily" || parsed.launchKind === "requirement") {
+        setLaunchKind(parsed.launchKind);
+      }
+      if (Array.isArray(parsed.repoPaths) && parsed.repoPaths.length > 0) {
+        setRepoPaths(parsed.repoPaths);
+      }
+      if (parsed.featureBranches && typeof parsed.featureBranches === "object") {
+        setFeatureBranches(parsed.featureBranches);
+      }
+      if (typeof parsed.runInRepo === "boolean") {
+        setRunInRepo(parsed.runInRepo);
+      }
+    } catch {
+      /* ignore malformed draft */
+    }
+  }, [draftKey, initialTitle, feishuStoryUrl, isExternalPrefill]);
+
+  // 持续保存草稿到 sessionStorage
+  useEffect(() => {
+    if (typeof window === "undefined" || isExternalPrefill || !draftHydratedRef.current) return;
+    const draft: TaskLaunchDraft = {
+      title,
+      storyUrl,
+      reqId,
+      launchKind,
+      repoPaths,
+      featureBranches,
+      runInRepo,
+    };
+    try {
+      window.sessionStorage.setItem(draftKey, JSON.stringify(draft));
+    } catch {
+      /* ignore quota */
+    }
+  }, [draftKey, isExternalPrefill, title, storyUrl, reqId, launchKind, repoPaths, featureBranches, runInRepo]);
+
   // initialTitle 异步到位（详情拉回来）时回填未被用户改过的标题
   useEffect(() => {
     setTitle((cur) => (cur.trim() ? cur : initialTitle));
@@ -321,6 +385,25 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
       setFieldErrors(errors);
       if (errors.storyUrl && !urlEditable) {
         toast.error(errors.storyUrl);
+      }
+      // 聚焦并滚动到首个校验失败的字段（#13c）
+      const focusOrder: Array<[LaunchFieldErrorKey, string]> = [
+        ["title", "l-title"],
+        ["storyUrl", "l-story-url"],
+        ["repos", "l-repos-field"],
+      ];
+      for (const [key, domId] of focusOrder) {
+        if (!errors[key]) continue;
+        const el = document.getElementById(domId);
+        if (el) {
+          el.scrollIntoView({ block: "center", behavior: "smooth" });
+          const focusable =
+            el instanceof HTMLInputElement || el instanceof HTMLButtonElement
+              ? el
+              : el.querySelector<HTMLElement>("button, input, [tabindex]");
+          focusable?.focus();
+        }
+        break;
       }
       return;
     }
@@ -418,6 +501,13 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
         model,
         provider: pickedProvider,
       });
+      try {
+        if (!isExternalPrefill) {
+          window.sessionStorage.removeItem(draftKey);
+        }
+      } catch {
+        /* ignore */
+      }
       onCreated(task);
     } catch (err) {
       toast.error(`启动失败：${(err as Error).message}`);
@@ -458,6 +548,11 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
               日常任务
             </ChoiceButton>
           </div>
+          <p className="text-xs text-muted-foreground">
+            {launchKind === "daily"
+              ? "直接在原仓库当前分支运行，适合排查、修复或临时改动"
+              : "关联飞书工作项，默认隔离 worktree，支持方案、实现与提测完整流程"}
+          </p>
         </div>
       )}
 
@@ -471,6 +566,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
           <Input
             id="l-title"
             value={title}
+            aria-invalid={!!fieldErrors.title}
             onChange={(e) => {
               setTitle(e.target.value);
               clearFieldError("title");
@@ -490,6 +586,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
           <Input
             id="l-story-url"
             value={storyUrl}
+            aria-invalid={!!fieldErrors.storyUrl}
             onChange={(e) => {
               setStoryUrl(e.target.value);
               clearFieldError("storyUrl");
@@ -566,6 +663,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
         </Field>
       )}
 
+      <div id="l-repos-field">
       <Field
         label="目标仓库"
         required
@@ -660,6 +758,7 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
           </p>
         )}
       </Field>
+      </div>
 
       {/* 角色选择已隐藏（v1.1.x 用户拍板「去掉」）：默认自适应——AI 从需求 + 仓库
           自己判断视角、比每单点一次枚举更省；字段保留在数据层、editing 兜底 */}
@@ -759,16 +858,21 @@ export const TaskLaunchForm = ({ initialTitle, feishuStoryUrl, onCreated }: Prop
           </CheckboxRow>
         ))}
 
-      {/* 启动：缺项点下去对应 Field 闪红圈，不在按钮旁跟黄字 */}
-      <div className="flex items-center gap-3">
+      {/* 创建任务：创建后进入任务页由用户决定推进动作（#04d） */}
+      <div className="flex flex-wrap items-center gap-3">
         <Button onClick={handleLaunch} disabled={submitting || settingsPhase === "loading"} className="gap-1.5">
           <Rocket className="size-4" />
           {submitting
             ? activateEnabled
               ? "激活中…"
               : "创建中…"
-            : "启动任务"}
+            : isDailyLaunch
+              ? "创建日常任务"
+              : "创建任务"}
         </Button>
+        <span className="text-xs text-muted-foreground">
+          创建后进入任务页，由你选择下一步推进动作
+        </span>
       </div>
     </Form>
   );

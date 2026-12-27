@@ -14,6 +14,7 @@
 
 import {
   clearAskDraftsWhere,
+  hasAskDraftWhere,
   type AskChoiceDraft,
 } from "@/lib/view-memory";
 
@@ -27,6 +28,12 @@ export const askDraftId = (
 /** 一张卡（某 ask）名下所有题目的 id 前缀 */
 const askCardPrefix = (taskId: string, askId: string): string =>
   `${taskId}:${askId}:`;
+
+/** 该答题卡是否已有用户填写或勾选过的未提交草稿（用于 06e 直接发送跳过保护） */
+export const hasAskCardDraft = (taskId: string, askId: string): boolean => {
+  const prefix = askCardPrefix(taskId, askId);
+  return hasAskDraftWhere((id) => id.startsWith(prefix));
+};
 
 /** 提交成功（含「稍后再补充」）后清掉这张卡全部草稿：正文 + 图 + 选择态 */
 export const clearAskDrafts = (taskId: string, askId: string): void => {

@@ -44,7 +44,7 @@ import { resolveBranchTemplate } from "@/lib/branch-template";
 import { getSettings, initSettings } from "@/lib/local-store";
 import { pathBasename, sameRepoPathList } from "@/lib/path-utils";
 import { normalizeReqId, reqIdPatchValue } from "@/lib/req-id";
-import { updateTaskFields } from "@/lib/task-store";
+import { fetchTask, updateTaskFields } from "@/lib/task-store";
 import { isTestingRequirementTask } from "@/lib/testing-task";
 import type { RepoConfig, Task } from "@/lib/types";
 import { guardCloseWhileBusy, withTimeout } from "@/lib/with-timeout";
@@ -144,6 +144,44 @@ export const EditTaskDialog = ({ open, onOpenChange, task, onSaved }: Props) => 
   const branchMap = useRepoBranches(testingTask ? selectedRepos : [], {
     refresh: true,
   });
+
+  // #14e：换仓影响预告与长等待核对状态
+  const repoDiff = useMemo(() => {
+    const origSet = new Set(task.repoPaths);
+    const nextSet = new Set(selectedRepos);
+    const added = selectedRepos.filter((p) => !origSet.has(p));
+    const removed = task.repoPaths.filter((p) => !nextSet.has(p));
+    const changed = !sameRepoPathList(task.repoPaths, selectedRepos);
+    return { added, removed, changed };
+  }, [task.repoPaths, selectedRepos]);
+  const [slowWaiting, setSlowWaiting] = useState(false);
+  const [checkingLatest, setCheckingLatest] = useState(false);
+  useEffect(() => {
+    if (!submitting) {
+      setSlowWaiting(false);
+      return;
+    }
+    const id = window.setTimeout(() => setSlowWaiting(true), 8000);
+    return () => window.clearTimeout(id);
+  }, [submitting]);
+
+  const handleCheckLatest = async () => {
+    if (checkingLatest) return;
+    setCheckingLatest(true);
+    try {
+      const latest = await fetchTask(task.id);
+      if (latest) {
+        onSaved(latest);
+        toast.success("已同步最新任务状态");
+      } else {
+        toast.warning("未找到该任务，可能已被删除");
+      }
+    } catch (err) {
+      toast.error(`核对失败：${(err as Error).message}`);
+    } finally {
+      setCheckingLatest(false);
+    }
+  };
 
   // 需求任务改链接时不可清空（身份闸门）；日常任务不传 feishuStoryUrl；任务至少 1 仓
   const canSubmit =
@@ -347,6 +385,39 @@ export const EditTaskDialog = ({ open, onOpenChange, task, onSaved }: Props) => 
             />
           )}
         </div>
+
+        {repoDiff.changed && (
+          <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+            <div className="font-medium">变更仓库影响说明</div>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
+              {repoDiff.added.length > 0 && (
+                <li>新增仓库：{repoDiff.added.map(repoNameOf).join("、")}</li>
+              )}
+              {repoDiff.removed.length > 0 && (
+                <li>
+                  移除仓库：{repoDiff.removed.map(repoNameOf).join("、")}（将清理对应隔离目录，已建分支与 MR 保留）
+                </li>
+              )}
+              <li>保存后下次推进会重建模型会话，历史对话与产物记录均保留。</li>
+            </ul>
+          </div>
+        )}
+
+        {slowWaiting && (
+          <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            <span>正在同步工作区，等待时间较长…</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={checkingLatest}
+              onClick={() => void handleCheckLatest()}
+            >
+              {checkingLatest && <Loader2 className="size-3 animate-spin" />}
+              核对最新状态
+            </Button>
+          </div>
+        )}
 
         <DialogFooter className="gap-2">
           <Button

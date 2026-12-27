@@ -119,23 +119,36 @@ export const PreferenceSections = ({
   const [autoLaunchBusy, setAutoLaunchBusy] = useState(false);
   // 全局记忆：单行开关 + 管理弹窗（不做定时轮询）
   const [memoryStatus, setMemoryStatus] = useState<MemoryStatusSummary | null>(null);
+  const [memoryLoadState, setMemoryLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [memorySaving, setMemorySaving] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
 
   const refreshMemoryStatus = useCallback(async () => {
+    setMemoryLoadState((prev) => (prev === "ready" ? "ready" : "loading"));
     try {
       const res = await fetch("/api/memory/status");
+      if (!res.ok) {
+        setMemoryLoadState("error");
+        return;
+      }
       const json = (await res.json()) as Partial<MemoryStatusSummary> & {
         ok?: boolean;
         status?: MemoryStatusSummary;
       };
-      if (!json.ok) return;
+      if (!json.ok) {
+        setMemoryLoadState("error");
+        return;
+      }
       const summary = json.status ?? (json.policy ? (json as MemoryStatusSummary) : null);
       if (summary) {
         setMemoryStatus(summary);
+        setMemoryLoadState("ready");
+      } else {
+        setMemoryLoadState("error");
       }
     } catch {
-      // 不阻断设置页
+      // 不阻断设置页，但明确标记状态未知，绝不伪装成关闭或已开启
+      setMemoryLoadState("error");
     }
   }, []);
 
@@ -292,35 +305,48 @@ export const PreferenceSections = ({
         <SettingRow
           label="记忆"
           hint={
-            memoryEnabled === null
-              ? "新对话会沿用你的偏好，并参考相关的过往对话。"
-              : memoryEnabled
-                ? "新对话会沿用你的偏好，并参考相关的过往对话。"
-                : "已暂停。暂停期间的对话不会加入记忆。"
+            memoryLoadState === "error"
+              ? "状态未知：读取记忆服务失败，暂无法确认当前是否开启。"
+              : memoryEnabled === null
+                ? "正在读取记忆状态…"
+                : memoryEnabled
+                  ? "已开启：新对话会沿用你的偏好，并参考相关的过往对话（可在「管理」查看范围或随时暂停）。"
+                  : "已暂停：暂停期间的对话不会加入记忆，也不会自动引用。"
           }
           control={
             <div className="flex items-center gap-3">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 gap-0.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => setMemoryDrawerOpen(true)}
-              >
-                管理
-                <ChevronRight className="size-3.5" aria-hidden="true" />
-              </Button>
-              {memoryEnabled === null ? (
-                <div
-                  aria-hidden="true"
-                  className="h-5 w-9 rounded-full bg-muted/80"
-                />
+              {memoryLoadState === "error" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => void refreshMemoryStatus()}
+                >
+                  重试
+                </Button>
               ) : (
-                <Switch
-                  checked={memoryEnabled}
-                  disabled={memorySaving}
-                  onCheckedChange={(v) => void handleMemoryToggle(v)}
-                />
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-0.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => setMemoryDrawerOpen(true)}
+                  >
+                    管理
+                    <ChevronRight className="size-3.5" aria-hidden="true" />
+                  </Button>
+                  {memoryEnabled === null ? (
+                    <span className="text-xs text-muted-foreground">读取中…</span>
+                  ) : (
+                    <Switch
+                      checked={memoryEnabled}
+                      disabled={memorySaving}
+                      onCheckedChange={(v) => void handleMemoryToggle(v)}
+                    />
+                  )}
+                </>
               )}
             </div>
           }

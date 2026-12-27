@@ -27,7 +27,10 @@ import {
   Circle,
   CircleCheck,
   Copy,
+  ListChecks,
   MessageSquareQuote,
+  Send,
+  Trash2,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -72,6 +75,38 @@ import { cn } from "@/lib/utils";
 
 /** 「全部展开」一次最多露出多少隐藏行（再多 DOM 太重，让用户逐段展开） */
 const MAX_EXPAND_TOTAL_LINES = 4000;
+
+interface DiffFixItem {
+  id: string;
+  path: string;
+  rangeLabel: string;
+  side: "old" | "new";
+  snippet: string;
+  done: boolean;
+}
+
+const fixListStorageKey = (taskId: string) => `flowship:diff-fix-list:${taskId}`;
+
+const loadFixList = (taskId: string): DiffFixItem[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(fixListStorageKey(taskId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as DiffFixItem[]) : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveFixList = (taskId: string, items: DiffFixItem[]) => {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(fixListStorageKey(taskId), JSON.stringify(items));
+  } catch {
+    /* ignore */
+  }
+};
 
 /** 快捷键 n / p / e 要调到查看器内部能力：Sheet 通过这个句柄调用 */
 export interface DiffViewerHandle {
@@ -379,6 +414,63 @@ export const DiffViewer = ({
     }
   };
 
+  // #07c：行级待修清单（按任务持久化，支持批量带回输入框）
+  const [fixItems, setFixItems] = useState<DiffFixItem[]>(() => loadFixList(taskId));
+  const [fixDrawerOpen, setFixDrawerOpen] = useState(false);
+  useEffect(() => {
+    setFixItems(loadFixList(taskId));
+  }, [taskId]);
+  const updateFixItems = useCallback(
+    (updater: (prev: DiffFixItem[]) => DiffFixItem[]) => {
+      setFixItems((prev) => {
+        const next = updater(prev);
+        saveFixList(taskId, next);
+        return next;
+      });
+    },
+    [taskId],
+  );
+  const addSelectionToFixList = () => {
+    if (!selection || selectedLines.length === 0) return;
+    const rangeLabel = describeSelection(selection);
+    const snippet = selectedLines
+      .slice(0, 3)
+      .map((l) => l.text.replace(/\r$/, "").trim())
+      .filter(Boolean)
+      .join(" / ")
+      .slice(0, 120);
+    const item: DiffFixItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      path: file.path,
+      rangeLabel,
+      side: selection.side,
+      snippet,
+      done: false,
+    };
+    updateFixItems((prev) => [...prev, item]);
+    setFixDrawerOpen(true);
+    toast.success(`已记为待修：${file.path} ${rangeLabel}`);
+  };
+  const sendFixListToComposer = () => {
+    const openItems = fixItems.filter((it) => !it.done);
+    if (openItems.length === 0) {
+      toast.info("待修清单里没有未完成项");
+      return;
+    }
+    const body = [
+      `请逐条修改以下 ${openItems.length} 处代码评审待修项：`,
+      ...openItems.map(
+        (it, i) =>
+          `${i + 1}. \`${it.path}\` ${it.rangeLabel}（${it.side === "old" ? "改动前" : "改动后"}）${it.snippet ? `：${it.snippet}` : ""}`,
+      ),
+    ].join("\n");
+    if (insertIntoComposer(taskId, body)) {
+      toast.success(`已把 ${openItems.length} 条待修项填入输入框`);
+    } else {
+      toast.error("找不到输入框，没法带回");
+    }
+  };
+
   // ---------- 内容区 ----------
   const renderBody = () => {
     // 放在最前面：这类条目根本没发请求，baseSlot 永远是「还没有」，往下走会一直转圈
@@ -580,6 +672,10 @@ export const DiffViewer = ({
             <MessageSquareQuote />
             引用到对话
           </Button>
+          <Button type="button" size="xs" variant="outline" onClick={addSelectionToFixList}>
+            <ListChecks />
+            记为待修
+          </Button>
           <Button type="button" size="xs" variant="ghost" onClick={() => void copySelection()}>
             <Copy />
             复制
@@ -602,6 +698,74 @@ export const DiffViewer = ({
           >
             <X />
           </ToolbarButton>
+        </div>
+      )}
+
+      {/* #07c 待修清单抽屉条：仅当有记录时出现 */}
+      {fixItems.length > 0 && (
+        <div className="shrink-0 border-b bg-muted/20 px-3 py-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setFixDrawerOpen((v) => !v)}
+              className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground hover:text-primary"
+            >
+              <ListChecks className="size-3.5 text-brand" />
+              待修清单（{fixItems.filter((it) => !it.done).length}/{fixItems.length}）
+              {fixDrawerOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+            </button>
+            <div className="ml-auto flex items-center gap-1">
+              <Button type="button" size="xs" variant="outline" onClick={sendFixListToComposer}>
+                <Send className="size-3" />
+                批量带回输入框
+              </Button>
+              {fixItems.some((it) => it.done) && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => updateFixItems((prev) => prev.filter((it) => !it.done))}
+                >
+                  清已完成
+                </Button>
+              )}
+            </div>
+          </div>
+          {fixDrawerOpen && (
+            <ul className="mt-1.5 max-h-32 space-y-1 overflow-y-auto">
+              {fixItems.map((it) => (
+                <li
+                  key={it.id}
+                  className="flex items-center gap-1.5 rounded bg-background/80 px-2 py-1"
+                >
+                  <button
+                    type="button"
+                    aria-label={it.done ? "标记未完成" : "标记已完成"}
+                    onClick={() =>
+                      updateFixItems((prev) =>
+                        prev.map((x) => (x.id === it.id ? { ...x, done: !x.done } : x)),
+                      )
+                    }
+                    className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
+                  >
+                    {it.done ? <CircleCheck className="size-3.5 text-success" /> : <Circle className="size-3.5" />}
+                  </button>
+                  <span className={cn("min-w-0 flex-1 truncate font-mono text-[11px]", it.done && "line-through text-muted-foreground")}>
+                    {it.path} {it.rangeLabel}
+                    {it.snippet ? ` · ${it.snippet}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="移除此待修项"
+                    onClick={() => updateFixItems((prev) => prev.filter((x) => x.id !== it.id))}
+                    className="shrink-0 cursor-pointer text-muted-foreground hover:text-destructive"
+                  >
+                    <Trash2 className="size-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 

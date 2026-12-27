@@ -19,9 +19,16 @@ import type { TaskEvent } from "@/lib/types";
 export const normalizeEventStreamSearchQuery = (query: string): string =>
   query.trim().toLowerCase();
 
-/** 事件流搜索只覆盖 AI 最终回复；思考、工具过程、系统提示和用户输入均不索引。 */
-const BODY_INDEX_KINDS = new Set<TaskEvent["kind"]>([
+export type EventStreamSearchScope = "assistant" | "all";
+
+/** 仅 AI 模式只覆盖 AI 最终回复；全部模式同时覆盖用户发言（#13a）。 */
+const ASSISTANT_ONLY_KINDS = new Set<TaskEvent["kind"]>([
   "assistant_message",
+]);
+
+const ALL_BODY_INDEX_KINDS = new Set<TaskEvent["kind"]>([
+  "assistant_message",
+  "user_reply",
 ]);
 
 /** 事件流内走 MarkdownText 渲染、索引须用可见 markdown 分段 */
@@ -32,9 +39,12 @@ const MARKDOWN_BODY_KINDS = new Set<TaskEvent["kind"]>([
 /** 单条事件的可搜索字段（顺序与 UI / occurrence 导航一致） */
 export const extractSearchableFieldsFromEvent = (
   ev: TaskEvent,
+  scope: EventStreamSearchScope = "assistant",
 ): SearchableField[] => {
   if (isEphemeralToolOutputDelta(ev)) return [];
-  if (!BODY_INDEX_KINDS.has(ev.kind)) return [];
+  const allowed =
+    scope === "all" ? ALL_BODY_INDEX_KINDS : ASSISTANT_ONLY_KINDS;
+  if (!allowed.has(ev.kind)) return [];
 
   const t = ev.text?.trim();
   if (!t) return [];
@@ -60,6 +70,7 @@ export interface EventStreamSearchRenderItem {
 export const searchEventStreamRenderOccurrences = (
   items: readonly EventStreamSearchRenderItem[],
   query: string,
+  scope: EventStreamSearchScope = "assistant",
 ): SearchOccurrence[] => {
   const q = normalizeEventStreamSearchQuery(query);
   if (!q) return [];
@@ -79,7 +90,7 @@ export const searchEventStreamRenderOccurrences = (
     }
     if (item.kind === "__pending_local__") return;
     if (item.kind.startsWith("__")) return;
-    fields.push(...extractSearchableFieldsFromEvent(item as TaskEvent));
+    fields.push(...extractSearchableFieldsFromEvent(item as TaskEvent, scope));
   };
 
   items.forEach(visit);

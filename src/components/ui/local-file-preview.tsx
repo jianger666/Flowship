@@ -27,6 +27,7 @@ import {
   Minimize2,
   SquareCode,
 } from "lucide-react";
+import { MessageSquareQuote } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -545,6 +546,36 @@ export const LocalFilePreviewProvider = ({ children }: { children: ReactNode }) 
                       >
                         <ExternalLink className="size-3.5" />
                         打开
+                      </Button>
+                    </Tooltip>
+                  )}
+                  {/* #12c 统一引用回当前对话 */}
+                  {state.absolutePath && (
+                    <Tooltip content="引用此文件路径到当前对话输入框">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="inline-flex h-7 items-center gap-1 px-2 text-muted-foreground"
+                        onClick={() => {
+                          const linePart = state.line != null ? `（第 ${state.line} 行）` : "";
+                          const refText = `请参考文件 \`${state.absolutePath}\`${linePart}：`;
+                          const m = window.location.pathname.match(/^\/tasks\/([^/]+)/);
+                          const tid = m ? decodeURIComponent(m[1]) : "";
+                          void import("@/lib/composer-insert-bridge").then(({ insertIntoComposer }) => {
+                            if (tid && insertIntoComposer(tid, refText)) {
+                              toast.success("已引用到当前对话输入框");
+                            } else {
+                              void navigator.clipboard?.writeText(refText).then(
+                                () => toast.success("已复制文件引用，可粘贴到任意对话"),
+                                () => toast.error("复制失败"),
+                              );
+                            }
+                          });
+                        }}
+                      >
+                        <MessageSquareQuote className="size-3.5" />
+                        引用
                       </Button>
                     </Tooltip>
                   )}

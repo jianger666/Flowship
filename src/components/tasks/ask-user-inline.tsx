@@ -20,7 +20,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { AlertTriangle, Ban, Loader2, Sparkles } from "lucide-react";
+import { AlertTriangle, Ban, Copy, Loader2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -42,6 +42,7 @@ import { useDialog } from "@/hooks/use-dialog";
 import { useRichInput } from "@/hooks/use-rich-input";
 import { useSubmitShortcut } from "@/hooks/use-settings";
 import { MAX_SKILL_REFS } from "@/lib/protocol-signals";
+import { insertIntoComposer } from "@/lib/composer-insert-bridge";
 import { resumeHintFor } from "@/lib/stop-copy";
 import { shouldSubmitOnKeyDown } from "@/lib/submit-shortcut";
 import { submitAskReply } from "@/lib/task-store";
@@ -341,6 +342,8 @@ export const AskUserInlineCard = ({
   // 24h 硬超时后 run 归 idle，SSE 还没把过期标记推到时先把表单收掉，别 Amber 假等
   const isExpiredIdle = task.runStatus === "idle";
   const isStale = isDisconnected || isExpiredIdle;
+  // #06d：提交失败后保留已选草稿并提供「复制到输入框」兜底
+  const [submitFailed, setSubmitFailed] = useState(false);
 
   // 投递中的 90s 兜底解锁 timer：单独存 ref，失败 / 成功 / 重新进入投递 / 换 ask 时都要清——
   // 否则上一次尝试遗留的 timer 会在下一次提交的途中误把 inFlight 放掉（D7-01）
@@ -355,6 +358,7 @@ export const AskUserInlineCard = ({
   // askId 切换时清提交态；子组件靠 key remount 各自重置（输入草稿按 askId 隔离、不在这里清）
   useEffect(() => {
     dispatchSubmit({ type: "reset" });
+    setSubmitFailed(false);
     clearInFlightUnlockTimer();
   }, [askId, clearInFlightUnlockTimer]);
 
@@ -441,6 +445,7 @@ export const AskUserInlineCard = ({
     }
     clearInFlightUnlockTimer();
     dispatchSubmit({ type: "failed" });
+    setSubmitFailed(true);
     toast.error(plan.message);
   };
 
@@ -484,14 +489,61 @@ export const AskUserInlineCard = ({
     }
   };
 
-  // 「稍后再补充」：confirm → deferred 提交、agent 跳过这组 Q 按 default 推进
+  // #06d：把当前已填/已选的回答整理为纯文本，断线/提交失败时可一键带回输入框
+  const formatDraftsText = useCallback((): string => {
+    const lines: string[] = [];
+    questions.forEach((q, idx) => {
+      const d = drafts[q.id];
+      let ans = "";
+      if (d?.optionId) {
+        ans = q.options?.find((o) => o.id === d.optionId)?.label ?? d.optionId;
+      } else if (d?.text.trim()) {
+        ans = d.text.trim();
+      } else if (askId) {
+        const saved = loadAskChoice(askDraftId(task.id, askId, q.id));
+        if (saved?.optionId) {
+          ans = q.options?.find((o) => o.id === saved.optionId)?.label ?? saved.optionId;
+        }
+      }
+      if (ans) lines.push(`Q${idx + 1}: ${q.question}\n答：${ans}`);
+    });
+    return lines.join("\n\n");
+  }, [questions, drafts, askId, task.id]);
+
+  const handleRescueDrafts = useCallback(async () => {
+    const text = formatDraftsText();
+    if (!text) {
+      toast.info("目前还没有已填写的回答");
+      return;
+    }
+    if (insertIntoComposer(task.id, text)) {
+      toast.success("已把已选回答填入输入框");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success("已复制已选回答到剪贴板");
+    } catch {
+      toast.error("复制失败");
+    }
+  }, [formatDraftsText, task.id]);
+
+  // 「稍后再补充」：confirm → deferred 提交、明确列出每题默认回退策略（#06d）
   const handleDefer = async () => {
     if (!askId || submitting || inFlight) return;
+    const fallbackPreview = questions
+      .slice(0, 4)
+      .map((q, idx) => {
+        const firstOpt = q.options?.[0]?.label;
+        const shortQ = q.question.length > 36 ? `${q.question.slice(0, 36)}…` : q.question;
+        return `Q${idx + 1}（${shortQ}）→ ${firstOpt ? `默认「${firstOpt}」` : "由 AI 自行判断"}`;
+      })
+      .join("\n");
+    const moreHint = questions.length > 4 ? `\n…等共 ${questions.length} 题` : "";
     const ok = await confirm({
       title: "稍后再补充这些问题？",
-      description:
-        "AI 会跳过这一组问题、按 default 继续。你可以稍后在输入条里补充。",
-      confirmLabel: "确认稍后补",
+      description: `AI 会跳过这组提问并按默认策略继续（之后仍可在输入框补充）：\n${fallbackPreview}${moreHint}`,
+      confirmLabel: "确认按默认继续",
       cancelLabel: "回去答题",
     });
     if (!ok) return;
@@ -573,15 +625,31 @@ export const AskUserInlineCard = ({
         // 提示叫用户「AI 会读历史（含这组问题）继续」，所以题干必须还看得到（V6-01）：
         // 折叠只读，点开才占地方——已经不再等答、别抢戏
         <>
-          <div className="flex items-start gap-2 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-            {isDisconnected ? (
-              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-            ) : (
-              <Ban className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <div className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              {isDisconnected ? (
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+              ) : (
+                <Ban className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+              )}
+              <span>
+                {isDisconnected
+                  ? `Agent 已断开、这组问题暂时送不达。${resumeHintFor(task.mode)}，AI 会接着读历史（含这组问题）继续。`
+                  : "这组提问已过期。在下方继续即可。"}
+              </span>
+            </div>
+            {formatDraftsText() && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => void handleRescueDrafts()}
+                className="shrink-0 gap-1"
+              >
+                <Copy className="size-3" />
+                带回已选回答
+              </Button>
             )}
-            {isDisconnected
-              ? `Agent 已断开、这组问题暂时送不达。${resumeHintFor(task.mode)}，AI 会接着读历史（含这组问题）继续。`
-              : "这组提问已过期。在下方继续即可。"}
           </div>
           <AskQuestionsReadonly
             meta={ev.meta}
@@ -622,7 +690,19 @@ export const AskUserInlineCard = ({
             <span className="shrink-0 tabular-nums">
               已答 {answeredCount} / {questions.length}
             </span>
-            <div className="ml-auto flex items-center gap-1.5">
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              {submitFailed && answeredCount > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleRescueDrafts()}
+                  className="h-7 gap-1 text-xs"
+                >
+                  <Copy className="size-3" />
+                  复制到输入框
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="ghost"

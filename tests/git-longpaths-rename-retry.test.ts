@@ -129,19 +129,33 @@ describe("core.longpaths 统一走 env（win32 only，覆盖 reset / clean / add
   });
 
   it("gitEnv：win32 带上、其它平台一个字不加；调用方 extra 里的 GIT_CONFIG_* 也不被覆盖", () => {
-    const extra = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "alice" };
-    const win = gitEnv(extra, "win32");
-    expect(win).toMatchObject({
-      GIT_CONFIG_COUNT: "2",
-      GIT_CONFIG_KEY_0: "user.name",
-      GIT_CONFIG_VALUE_0: "alice",
-      GIT_CONFIG_KEY_1: "core.longpaths",
-      GIT_CONFIG_VALUE_1: "true",
-      GIT_TERMINAL_PROMPT: "0",
-    });
-    const mac = gitEnv(extra, "darwin");
-    expect(mac).toMatchObject(extra);
-    expect(mac.GIT_CONFIG_KEY_1).toBeUndefined();
+    const saved: Record<string, string | undefined> = {};
+    for (const k of Object.keys(process.env)) {
+      if (k.toUpperCase().startsWith("GIT_CONFIG_")) {
+        saved[k] = process.env[k];
+        delete process.env[k];
+      }
+    }
+    try {
+      const extra = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "alice" };
+      const win = gitEnv(extra, "win32");
+      expect(win).toMatchObject({
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: "user.name",
+        GIT_CONFIG_VALUE_0: "alice",
+        GIT_CONFIG_KEY_1: "core.longpaths",
+        GIT_CONFIG_VALUE_1: "true",
+        GIT_TERMINAL_PROMPT: "0",
+      });
+      const mac = gitEnv(extra, "darwin");
+      expect(mac).toMatchObject(extra);
+      expect(mac.GIT_CONFIG_KEY_1).toBeUndefined();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   it("真 git（>= 2.31）认这组变量：`git config --get core.longpaths` 读到 true，且不碰任何配置文件", () => {

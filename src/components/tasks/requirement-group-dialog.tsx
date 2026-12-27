@@ -704,6 +704,27 @@ export const RequirementGroupDialog = ({
           </div>
         )}
 
+        {/* 群内协作边界速览（#09b）：明确本人 / 群成员 / 机器人各自权限 */}
+        <details className="rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 text-xs">
+          <summary className="cursor-pointer font-medium text-foreground select-none">
+            群内协作规则（谁能做什么）
+          </summary>
+          <div className="mt-2 space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
+            <div>
+              <span className="font-medium text-foreground">你（任务属主）：</span>
+              可在客户端推进阶段、改代码、调工具、分享产物及变更群关联。
+            </div>
+            <div>
+              <span className="font-medium text-foreground">群成员（@机器人）：</span>
+              可基于当前任务上下文提问或讨论；以属主本机环境答疑为主，不会自动推进或跳过你的审阅确认。
+            </div>
+            <div>
+              <span className="font-medium text-foreground">机器人：</span>
+              仅在被 @ 或你主动分享时发言，流式/整条回复受上方「群里 AI 的回复方式」控制。
+            </div>
+          </div>
+        </details>
+
         <DialogFooter className="gap-2">
           <Button type="button" variant="outline" onClick={() => close(false)}>
             {busy ? "关闭" : "取消"}

@@ -118,22 +118,26 @@ export const BranchSwitcher = ({ task, repoPath, variant, warning }: Props) => {
     const switchedTask = lastTaskIdRef.current !== task.id;
     lastTaskIdRef.current = task.id;
     // 切 task → 立即刷；同任务按 updatedAt 节流（2s 一次）——
-    // worktree 中途从 detached 变成正式分支时 chip 必须跟上（曾实测一直停在「游离 HEAD」）
+    // worktree 中途从 detached 变成正式分支时 chip 必须跟上（曾实测一直停在「游离 HEAD」）。
+    // 只有请求真正落地才更新 lastFetchAtRef：React StrictMode 首次 mount 会立刻 cleanup(alive=false)，
+    // 若在请求前就写 lastFetchAtRef，二次 mount 会命中 2s 节流并永久停在骨架屏（#13d）。
     if (!switchedTask && now - lastFetchAtRef.current < 2000) return;
-    lastFetchAtRef.current = now;
     if (switchedTask) {
+      lastFetchAtRef.current = 0;
       setState(null);
       setLoadError(null);
     }
     void fetchTaskBranches(task.id, repoPath)
       .then((s) => {
         if (alive) {
+          lastFetchAtRef.current = Date.now();
           setState(s);
           setLoadError(null);
         }
       })
       .catch((err) => {
         if (alive) {
+          lastFetchAtRef.current = Date.now();
           setState(null);
           setLoadError(err instanceof Error ? err.message : String(err));
         }
