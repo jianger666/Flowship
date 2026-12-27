@@ -156,7 +156,7 @@ export const ScheduleRow = ({
                   {s.label}
                 </span>
                 {idx < stages.length - 1 && (
-                  <span className="text-muted-foreground/50" aria-hidden>
+                  <span className="text-muted-foreground" aria-hidden>
                     →
                   </span>
                 )}
@@ -208,7 +208,7 @@ export const ScheduleRow = ({
                       {OUTCOME_LABEL[h.outcome]}
                     </Badge>
                     {h.manual && <span>（手动触发）</span>}
-                    {h.note && <span className="text-foreground/80">{h.note}</span>}
+                    {h.note && <span className="text-foreground">{h.note}</span>}
                   </div>
                 ))}
               </div>

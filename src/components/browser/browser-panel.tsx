@@ -22,7 +22,6 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
@@ -69,7 +68,7 @@ import { EmptyHint } from "@/components/ui/empty-hint";
 import { Input } from "@/components/ui/input";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useDialog } from "@/hooks/use-dialog";
-import { addPickToComposer, insertIntoComposer } from "@/lib/composer-insert-bridge";
+import { addPickToComposer } from "@/lib/composer-insert-bridge";
 import { MAX_PICKS } from "@/lib/pick-blocks";
 import { findBookmarkByUrl } from "@/lib/browser-bookmarks";
 import type { AddressSuggestion } from "@/lib/browser-history";
@@ -89,6 +88,7 @@ import { BrowserDialogBar } from "./browser-dialog-bar";
 import { BrowserExtraBars } from "./browser-extra-bars";
 import { BrowserDownloads } from "./browser-downloads";
 import { BrowserFindBar } from "./browser-find-bar";
+import { BugDraftBar } from "./bug-draft-bar";
 import { BrowserUnavailable } from "./browser-unavailable";
 import { BrowserViewport } from "./browser-viewport";
 import {
@@ -383,7 +383,7 @@ const StatusBar = memo(function StatusBar({
             )}
           >
             {extractDomainLabel(currentUrl) && (
-              <span className="mr-1.5 rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              <span className="mr-1.5 rounded bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                 {extractDomainLabel(currentUrl)}
               </span>
             )}
@@ -570,7 +570,6 @@ const BrowserPanelInner = ({
   onToggleMaximize,
   coverTarget = "对话",
 }: BrowserPanelProps) => {
-  const router = useRouter();
   const { state } = useBrowserSession(taskId);
   // #12b：内联缺陷草稿（不遮挡原生 WebContentsView，可填入对话或去建工作项）
   const [lastPicked, setLastPicked] = useState<PickedElement | null>(null);
@@ -1124,86 +1123,16 @@ const BrowserPanelInner = ({
 
       {/* #12b：内联缺陷草稿条（推下视口而不是弹层覆盖原生视图） */}
       {bugDraftOpen && (
-        <div className="shrink-0 space-y-2 border-b bg-muted/25 px-3 py-2 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-              <Bug className="size-3.5 text-warning" />
-              缺陷草稿
-              {extractDomainLabel(activeTab?.url) && (
-                <span className="font-mono text-[10px] font-normal text-muted-foreground">
-                  {extractDomainLabel(activeTab?.url)}
-                </span>
-              )}
-            </span>
-            <button
-              type="button"
-              aria-label="关闭缺陷草稿"
-              onClick={() => setBugDraftOpen(false)}
-              className="cursor-pointer text-muted-foreground hover:text-foreground"
-            >
-              <X className="size-3.5" />
-            </button>
-          </div>
-          <Input
-            value={bugDraftTitle}
-            onChange={(e) => setBugDraftTitle(e.target.value)}
-            placeholder="缺陷标题"
-            className="h-7 text-xs md:text-xs"
-          />
-          <textarea
-            value={bugDraftNote}
-            onChange={(e) => setBugDraftNote(e.target.value)}
-            rows={2}
-            placeholder="补充现象、复现步骤或已拾取元素说明…"
-            className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          />
-          <div className="flex items-center justify-end gap-1.5">
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={() => {
-                const cleanUrl = activeTab?.url?.split("?")[0] ?? "";
-                const payload = [
-                  `【缺陷草稿】${bugDraftTitle.trim() || "未命名问题"}`,
-                  cleanUrl ? `页面：${cleanUrl}` : "",
-                  bugDraftNote.trim() ? `说明：\n${bugDraftNote.trim()}` : "",
-                ]
-                  .filter(Boolean)
-                  .join("\n");
-                if (insertIntoComposer(taskId, payload)) {
-                  toast.success("缺陷草稿已填入输入框");
-                  setBugDraftOpen(false);
-                } else {
-                  toast.error("找不到当前任务输入框");
-                }
-              }}
-            >
-              填入对话
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              onClick={() => {
-                const cleanUrl = activeTab?.url?.split("?")[0] ?? "";
-                const draft = [
-                  cleanUrl ? `页面：${cleanUrl}` : "",
-                  bugDraftNote.trim(),
-                ]
-                  .filter(Boolean)
-                  .join("\n\n");
-                const q = new URLSearchParams({
-                  name: bugDraftTitle.trim() || "页面缺陷",
-                  ...(draft ? { draft: draft.slice(0, 600) } : {}),
-                });
-                setBugDraftOpen(false);
-                router.push(`/workitems/new?${q.toString()}`);
-              }}
-            >
-              去建工作项
-            </Button>
-          </div>
-        </div>
+        <BugDraftBar
+          taskId={taskId}
+          url={activeTab?.url}
+          domainLabel={extractDomainLabel(activeTab?.url)}
+          draftTitle={bugDraftTitle}
+          note={bugDraftNote}
+          onTitleChange={setBugDraftTitle}
+          onNoteChange={setBugDraftNote}
+          onClose={() => setBugDraftOpen(false)}
+        />
       )}
 
       <BrowserViewport taskId={taskId} attachEnabled={attachEnabled} onAttached={handleAttached}>

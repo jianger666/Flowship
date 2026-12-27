@@ -831,7 +831,7 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
               className="flex shrink-0 items-center gap-1 rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
             >
               <Search className="size-3.5" />
-              <span className="text-[10px] opacity-75">⌘K</span>
+              <span className="text-[11px] opacity-75">⌘K</span>
             </button>
           </Tooltip>
         </div>

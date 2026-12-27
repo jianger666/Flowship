@@ -170,8 +170,8 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
   // 添加表单字段
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
-  // 14c：所有者备注改为独立勾选，切回普通文档时保留用户原填标题而不覆盖清空
-  const [ownerNoteMode, setOwnerNoteMode] = useState(false);
+  // 14c：切到所有者备注时暂存用户原填标题，取消勾选可恢复
+  const [savedTitle, setSavedTitle] = useState("");
   // 提交中态、防止双击
   const [submitting, setSubmitting] = useState(false);
   // 当前正在删的 docId、避免重复点击
@@ -200,8 +200,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
 
   // 勾选「作为所有者备注」或手动填「所有者备注」：内容一律按文本存、总长有上限（owner-note.ts）。
   // 超了当场提示并挡住提交——超出的部分 AI 看不到，服务端也会拒绝，不等它拒了才发现
-  const effectiveTitle = ownerNoteMode ? OWNER_NOTE_TITLE : title.trim();
-  const isOwnerNote = ownerNoteMode || title.trim() === OWNER_NOTE_TITLE;
+  const isOwnerNote = title.trim() === OWNER_NOTE_TITLE;
   const noteOverflow = isOwnerNote ? ownerNoteOverflow(docs, content) : null;
   const hasUnsavedDraft =
     title.trim().length > 0 || content.trim().length > 0 || attach.images.length > 0;
@@ -210,18 +209,18 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
   const canSubmit = useMemo(() => {
     if (submitting) return false;
     if (noteOverflow) return false;
-    const hasTitle = effectiveTitle.length > 0;
+    const hasTitle = title.trim().length > 0;
     const hasContent = content.trim().length > 0;
     const hasMain = hasTitle && hasContent;
     const partialMain = hasTitle !== hasContent;
     if (partialMain) return false;
     return hasMain || attach.images.length > 0;
-  }, [submitting, noteOverflow, effectiveTitle, content, attach.images.length]);
+  }, [submitting, noteOverflow, title, content, attach.images.length]);
 
   const resetForm = () => {
     setTitle("");
+    setSavedTitle("");
     setContent("");
-    setOwnerNoteMode(false);
     attach.reset();
   };
 
@@ -230,7 +229,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
     setSubmitting(true);
     try {
       const result = await addContextDoc(task.id, {
-        title: effectiveTitle || undefined,
+        title: title.trim() || undefined,
         content: content.trim() || undefined,
         images: attach.toUploadPayload(),
       });
@@ -300,7 +299,7 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
   const submitLabel = (() => {
     if (submitting) return "提交中…";
     const imgCount = attach.images.length;
-    const hasMain = effectiveTitle.length > 0 && content.trim().length > 0;
+    const hasMain = title.trim().length > 0 && content.trim().length > 0;
     if (hasMain && imgCount > 0) return `添加（1 条 + ${imgCount} 图）`;
     if (hasMain) return "添加";
     if (imgCount > 0)
@@ -515,18 +514,24 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
               </Label>
               <Input
                 id="ctx-title"
-                value={ownerNoteMode ? OWNER_NOTE_TITLE : title}
+                value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                disabled={ownerNoteMode}
                 placeholder="如：后端技术方案 / 设计稿 / 开发补充"
               />
               <CheckboxRow
-                checked={ownerNoteMode}
-                onCheckedChange={(checked) => setOwnerNoteMode(checked)}
+                checked={isOwnerNote}
+                onCheckedChange={(checked) => {
+                  if (checked) {
+                    if (title.trim() !== OWNER_NOTE_TITLE) setSavedTitle(title);
+                    setTitle(OWNER_NOTE_TITLE);
+                  } else {
+                    setTitle(savedTitle);
+                  }
+                }}
                 className="text-xs text-muted-foreground"
               >
                 <span>
-                  作为「{OWNER_NOTE_TITLE}」（群里非宿主成员在字面授权范围内可直接让 AI 办理，如造测试数据；切换不会清空已填标题）
+                  作为「{OWNER_NOTE_TITLE}」（群里非宿主成员在字面范围内的事 AI 会照办，如造测试数据；取消勾选可恢复原标题）
                 </span>
               </CheckboxRow>
             </div>

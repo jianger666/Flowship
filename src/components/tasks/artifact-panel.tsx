@@ -1094,7 +1094,7 @@ const ArtifactPanelImpl = ({
                   <ListChecks className="size-3.5" />
                   验收
                   {acceptanceItems.length > 0 && (
-                    <span className="tabular-nums text-[10px] text-muted-foreground">
+                    <span className="tabular-nums text-[11px] text-muted-foreground">
                       {acceptanceItems.filter((i) => i.done).length}/{acceptanceItems.length}
                     </span>
                   )}
@@ -1544,7 +1544,7 @@ const ArtifactPanelImpl = ({
                                     ),
                                   )
                                 }
-                                className="shrink-0 cursor-pointer rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                                className="shrink-0 cursor-pointer rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
                               >
                                 {it.evidence}
                               </button>

@@ -124,7 +124,7 @@ const SchedulesPage = () => {
       setTitleInput("");
       setMessageInput("");
       setCreateOpen(false);
-      await load({ manual: true });
+      await load();
     } catch (err) {
       toast.error(`创建定时失败：${(err as Error).message}`);
     } finally {

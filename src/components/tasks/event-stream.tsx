@@ -2096,7 +2096,7 @@ const EventStreamImpl = ({
           >
             <div>{STREAM_EMPTY_HINT[kind]}</div>
             {centered && kind === "chat" && (
-              <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-muted-foreground/80">
+              <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 <span>
                   <kbd className="rounded border border-border/70 bg-muted/50 px-1 py-0.5 font-mono text-[11px]">@</kbd>{" "}
                   引用项目文件

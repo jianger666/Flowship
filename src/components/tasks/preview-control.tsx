@@ -171,7 +171,7 @@ export const PreviewControl = ({
                   ? "text-warning hover:text-warning"
                   : "text-muted-foreground hover:text-foreground",
               )}
-              aria-label={iconLabel(`${isOccupied ? "切换预览" : "启动预览"}:${command}`, repoName)}
+              aria-label={iconLabel(`启动预览:${command}`, repoName)}
               disabled={pending}
               onClick={() => {
                 if (isOccupied) setSwitchOpen(true);

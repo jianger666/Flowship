@@ -242,7 +242,7 @@ export const TaskListItem = ({
               <span className="min-w-0 truncate leading-tight">{task.title}</span>
             </Tooltip>
             {duplicateHint && (
-              <span className="shrink-0 font-mono text-[10px] text-muted-foreground/75">
+              <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
                 {duplicateHint}
               </span>
             )}

@@ -215,7 +215,7 @@ export const GroupQaRoundCard = memo(function GroupQaRoundCard({
       {expanded && (
         <div className="space-y-2 px-4 pb-3 pl-4">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[10px]">
+            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-[11px]">
               上下文范围：当前任务文档与代码
             </span>
             {round.askerOpenId && (

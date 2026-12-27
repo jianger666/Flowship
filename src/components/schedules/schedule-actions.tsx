@@ -123,48 +123,33 @@ export const ScheduleActions = ({
               ? `确认${spec.label}`
               : spec.label;
         return (
-          <span key={spec.action} className="inline-flex items-center gap-0.5">
-            <Tooltip content={tooltipText}>
-              <Button
-                variant="ghost"
-                size={isArmed ? "sm" : "icon-sm"}
-                className={
-                  isArmed
-                    ? "h-7 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    : spec.destructive
-                      ? "size-7 text-muted-foreground hover:text-destructive"
-                      : "size-7 text-muted-foreground hover:text-foreground"
-                }
-                disabled={busy !== null}
-                aria-label={
-                  isArmed ? `确认${spec.label}：${record.title}` : `${spec.label}：${record.title}`
-                }
-                onClick={() => void run(spec)}
-              >
-                {isArmed ? (
-                  `确认${spec.label}`
-                ) : busy === spec.action ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Icon className="size-3.5" />
-                )}
-              </Button>
-            </Tooltip>
-            {isArmed && (
-              <Tooltip content="取消操作">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="size-6 text-muted-foreground hover:text-foreground"
-                  aria-label="取消确认"
-                  onClick={() => setArmed(null)}
-                >
-                  <X className="size-3" />
-                </Button>
-              </Tooltip>
-            )}
-          </span>
+          <Tooltip key={spec.action} content={tooltipText}>
+            <Button
+              variant="ghost"
+              size={isArmed ? "sm" : "icon-sm"}
+              className={
+                isArmed
+                  ? "h-7 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  : spec.destructive
+                    ? "size-7 text-muted-foreground hover:text-destructive"
+                    : "size-7 text-muted-foreground hover:text-foreground"
+              }
+              disabled={busy !== null}
+              aria-label={
+                isArmed ? `确认${spec.label}：${record.title}` : `${spec.label}：${record.title}`
+              }
+              onBlur={isArmed ? () => setArmed(null) : undefined}
+              onClick={() => void run(spec)}
+            >
+              {isArmed ? (
+                `确认${spec.label}`
+              ) : busy === spec.action ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Icon className="size-3.5" />
+              )}
+            </Button>
+          </Tooltip>
         );
       })}
     </span>
