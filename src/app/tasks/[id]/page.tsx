@@ -57,7 +57,7 @@ import { useBrowserAvailable } from "@/components/browser/use-browser-session";
 import { MrInboxTaskBanner } from "@/components/mr-inbox/mr-inbox-task-banner";
 import { ActionWorkbenchHeader } from "@/components/tasks/action-workbench-header";
 import { AdvanceDialog } from "@/components/tasks/advance-dialog";
-import { ArtifactPanel, type VerificationRunSummary } from "@/components/tasks/artifact-panel";
+import { ArtifactPanel } from "@/components/tasks/artifact-panel";
 import { ChatView } from "@/components/tasks/chat-view";
 import { ContextDocsPanel } from "@/components/tasks/context-docs-panel";
 import { EditTaskDialog } from "@/components/tasks/edit-task-dialog";
@@ -614,200 +614,6 @@ const TaskDetailPage = () => {
       ? getUniqueRepoDirNames(paths)
       : getRepoShortNames(paths, selectedActionCwd ?? getEffectiveCwd(paths));
   }, [repoPathsKey, isolateWorktree, selectedActionCwd]);
-
-  // #07d / R02：从当前选中 action 的真实工具调用里提取验证命令摘要
-  // - 仅扫描 shell 类工具调用，优先解析 ev.meta.args 中的 command/cmd（截断 JSON 时回退安全正则）
-  // - 仅匹配真实执行命令，排除 cat/sed/grep/head 等只读查看（避免 cat eslint.config.js 点亮 lint）
-  // - 同一检查名跨仓/多次执行不再后覆盖前：累加 pass/fail/ran，任一失败始终标红
-  const verificationRunsRaw = useMemo<VerificationRunSummary[]>(() => {
-    if (!selectedAction || !taskEvents) return [];
-    const found: VerificationRunSummary[] = [];
-    const indexByLabel = new Map<string, number>();
-    const labelsByCallId = new Map<string, string[]>();
-    const SHELL_TOOL_NAME_RE =
-      /^(?:shell|bash|sh|zsh|terminal|exec|cmd|run_command|execute_command|exec_command|run_shell_command|run_terminal_cmd)$/i;
-    const READONLY_PREFIX_RE =
-      /^(?:cat|head|tail|less|more|sed|awk|grep|rg|ag|find|ls|ll|stat|wc|echo|printf|open|code|cursor|git\s+(?:diff|show|status|log|branch))\b/i;
-    const patterns: Array<{ re: RegExp; label: string }> = [
-      {
-        re: /(?:^|[;&|]\s*)(?:(?:pnpm|npm|yarn|bun|npx)\s+(?:run\s+|exec\s+)?(?:typecheck|tsc)\b|tsc\b)/i,
-        label: "typecheck",
-      },
-      {
-        re: /(?:^|[;&|]\s*)(?:(?:pnpm|npm|yarn|bun|npx)\s+(?:run\s+|exec\s+)?(?:lint|eslint)\b|eslint\b)/i,
-        label: "lint",
-      },
-      {
-        re: /(?:^|[;&|]\s*)(?:(?:pnpm|npm|yarn|bun|npx|uv\s+run|poetry\s+run|python3?\s+-m)\s+(?:run\s+|exec\s+)?(?:vitest|jest|pytest|test)\b|(?:vitest|jest|pytest)\b)/i,
-        label: "test",
-      },
-      {
-        re: /(?:^|[;&|]\s*)(?:(?:pnpm|npm|yarn|bun|npx)\s+(?:run\s+|exec\s+)?(?:build|next\s+build)\b)/i,
-        label: "build",
-      },
-    ];
-    const isShellToolEvent = (ev: (typeof taskEvents)[number]): boolean => {
-      const name = typeof ev.meta?.name === "string" ? ev.meta.name.trim() : "";
-      const inner =
-        typeof ev.meta?.innerToolName === "string" ? ev.meta.innerToolName.trim() : "";
-      if (name || inner) {
-        return SHELL_TOOL_NAME_RE.test(name) || SHELL_TOOL_NAME_RE.test(inner);
-      }
-      const callHeader = (ev.text ?? "").match(/^调用\s+([^\s:：]+)/);
-      if (callHeader) {
-        return SHELL_TOOL_NAME_RE.test(callHeader[1]!);
-      }
-      return true;
-    };
-    const extractCommandFromArgsStr = (raw: string): string | null => {
-      const trimmed = raw.trim();
-      if (!trimmed) return null;
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object") {
-          for (const key of ["command", "cmd", "script"] as const) {
-            if (typeof parsed[key] === "string" && parsed[key].trim()) {
-              return parsed[key];
-            }
-          }
-        }
-      } catch {
-        // args 可能被 truncate 截断，回退提取 JSON 字符串里的 command/cmd 字段
-        const m = trimmed.match(/"(?:command|cmd|script)"\s*:\s*"((?:\\.|[^"\\])*)/);
-        if (m?.[1]) {
-          return m[1]
-            .replace(/\\n/g, "\n")
-            .replace(/\\r/g, "\r")
-            .replace(/\\t/g, "\t")
-            .replace(/\\"/g, '"')
-            .replace(/\\\\/g, "\\");
-        }
-      }
-      return null;
-    };
-    const extractShellCommand = (ev: (typeof taskEvents)[number]): string => {
-      const metaArgs = ev.meta?.args;
-      if (typeof metaArgs === "string" && metaArgs.trim()) {
-        const fromArgs = extractCommandFromArgsStr(metaArgs);
-        if (fromArgs) return fromArgs;
-      } else if (metaArgs && typeof metaArgs === "object") {
-        const rec = metaArgs as Record<string, unknown>;
-        for (const key of ["command", "cmd", "script"] as const) {
-          if (typeof rec[key] === "string" && rec[key].trim()) {
-            return rec[key];
-          }
-        }
-      }
-      const text = ev.text ?? "";
-      const callBody = text.match(/^调用\s+[^\s:：]+[:：]\s*([\s\S]+)$/);
-      if (callBody?.[1]) {
-        const fromTextArgs = extractCommandFromArgsStr(callBody[1]);
-        if (fromTextArgs) return fromTextArgs;
-        return callBody[1].trimStart().startsWith("{") ? "" : callBody[1];
-      }
-      return text;
-    };
-    const matchCommandLabels = (rawText: string): string[] => {
-      if (!rawText.trim()) return [];
-      // 按常见 shell 分隔符拆成子命令段，每段先跳过只读查看命令，再检测真实验证命令
-      const segments = rawText
-        .split(/(?:&&|\|\||;|\n)/)
-        .map((s) => s.replace(/^\s*(?:cd\s+\S+\s+)?(?:[A-Z_][A-Z0-9_]*=\S+\s+)*/i, "").trim())
-        .filter(Boolean);
-      const matched = new Set<string>();
-      for (const seg of segments) {
-        if (READONLY_PREFIX_RE.test(seg)) continue;
-        for (const p of patterns) {
-          if (p.re.test(seg)) matched.add(p.label);
-        }
-      }
-      return Array.from(matched);
-    };
-    const recordOutcome = (label: string, status: VerificationRunSummary["status"]) => {
-      let existingIdx = indexByLabel.get(label);
-      if (existingIdx === undefined) {
-        existingIdx = found.length;
-        indexByLabel.set(label, existingIdx);
-        found.push({ label, status, passCount: 0, failCount: 0, ranCount: 0 });
-      }
-      const entry = found[existingIdx]!;
-      if (status === "pass") entry.passCount += 1;
-      else if (status === "fail") entry.failCount += 1;
-      else entry.ranCount += 1;
-      // 任一失败永远保留 fail 状态，不被其他仓的 pass 覆盖
-      entry.status =
-        entry.failCount > 0 ? "fail" : entry.passCount > 0 ? "pass" : "ran";
-    };
-    const classifyResult = (ev: (typeof taskEvents)[number]): VerificationRunSummary["status"] => {
-      const meta = ev.meta ?? {};
-      if (typeof meta.exitCode === "number") {
-        return meta.exitCode === 0 ? "pass" : "fail";
-      }
-      if (meta.status === "error" || meta.isError === true) return "fail";
-      const rawOutput =
-        typeof meta.output === "string"
-          ? `${ev.text ?? ""}\n${meta.output}`
-          : (ev.text ?? "");
-      // 剔除「0 errors / 0 failed / 0 failures」再判失败，避免 eslint 通过输出或含 error 的单测文件名误报失败
-      const normalized = rawOutput.replace(/\b0\s+(errors?|failed|failures?)\b/gi, "");
-      const hasFail =
-        /exit code [1-9]\d*|ERR_|\bFAIL\b|\b[1-9]\d*\s+(errors?|failed|failures?)\b|error\s+TS\d+|Command failed/i.test(
-          normalized,
-        );
-      if (hasFail) return "fail";
-      const hasPass =
-        meta.status === "success" ||
-        /\b0\s+errors?\b|\bpassed\b|succeeded|✓/i.test(rawOutput);
-      return hasPass ? "pass" : "ran";
-    };
-
-    const resolvedCallIds = new Set<string>();
-    const unlinkedCallLabels: string[][] = [];
-    // 第一遍先收集每个 shell tool_call 对应的验证标签
-    for (const ev of taskEvents) {
-      if (ev.actionId !== selectedAction.id) continue;
-      if (ev.kind !== "tool_call") continue;
-      if (!isShellToolEvent(ev)) continue;
-      const callId = typeof ev.meta?.callId === "string" ? ev.meta.callId : "";
-      const matched = matchCommandLabels(extractShellCommand(ev));
-      if (matched.length === 0) continue;
-      if (callId) labelsByCallId.set(callId, matched);
-      else unlinkedCallLabels.push(matched);
-    }
-    // 第二遍按 tool_result 统计明确结果；无 result / 无 callId 的 tool_call 补记为 ran
-    for (const ev of taskEvents) {
-      if (ev.actionId !== selectedAction.id) continue;
-      if (ev.kind !== "tool_result") continue;
-      const callId = typeof ev.meta?.callId === "string" ? ev.meta.callId : "";
-      const paired = callId ? labelsByCallId.get(callId) : undefined;
-      let labels: string[] = [];
-      if (paired && paired.length > 0) {
-        labels = paired;
-      } else if (isShellToolEvent(ev)) {
-        labels = matchCommandLabels(extractShellCommand(ev));
-      }
-      if (labels.length === 0) continue;
-      if (callId) resolvedCallIds.add(callId);
-      const status = classifyResult(ev);
-      for (const label of labels) recordOutcome(label, status);
-    }
-    for (const [callId, labels] of labelsByCallId.entries()) {
-      if (resolvedCallIds.has(callId)) continue;
-      for (const label of labels) recordOutcome(label, "ran");
-    }
-    for (const labels of unlinkedCallLabels) {
-      for (const label of labels) recordOutcome(label, "ran");
-    }
-    return found;
-  }, [selectedAction, taskEvents]);
-  const verificationKey = verificationRunsRaw
-    .map((r) => `${r.label}:${r.status}:${r.passCount}:${r.failCount}:${r.ranCount}`)
-    .join("|");
-  const verificationRuns = useMemo(
-    () => verificationRunsRaw,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [verificationKey],
-  );
 
   // ack 按钮可用态：current action 处于 awaiting_ack 且 runStatus = awaiting_user
   // （hooks 必须在早返回前、所以在这里 useMemo 算、下方渲染区直接用）
@@ -1891,7 +1697,6 @@ const TaskDetailPage = () => {
                     canShareToGroup
                     groupName={task.feishuGroupChatName}
                     chatId={task.feishuGroupChatId}
-                    verificationRuns={verificationRuns}
                   />
                 ) : (
                   <div className="flex h-full items-center justify-center text-sm text-muted-foreground">

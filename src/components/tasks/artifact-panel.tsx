@@ -24,16 +24,12 @@
 import dynamic from "next/dynamic";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   FileText,
   Gamepad2,
   Loader2,
   Share2,
-  ShieldCheck,
-  XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -76,7 +72,6 @@ import {
   STREAMDOWN_CONTROLS,
   STREAMDOWN_REHYPE_PLUGINS,
 } from "@/components/markdown-text";
-import { DeliveryReceiptBanner } from "@/components/tasks/delivery-receipt-banner";
 import { EventStreamSearchBar } from "@/components/tasks/event-stream-search-bar";
 import { ShareToGroupDialog } from "@/components/tasks/share-to-group-dialog";
 import { Button } from "@/components/ui/button";
@@ -306,15 +301,6 @@ const buildMarkdownComponents = (
   },
 }) as unknown as Components);
 
-export interface VerificationRunSummary {
-  label: string;
-  status: "pass" | "fail" | "ran";
-  passCount: number;
-  failCount: number;
-  ranCount: number;
-}
-
-
 interface Props {
   action: ActionRecord;
   taskId: string;
@@ -330,8 +316,6 @@ interface Props {
   /** 已绑定的飞书需求群名 / chatId（用于分享确认弹窗明确展示目标群） */
   groupName?: string;
   chatId?: string;
-  /** #07d：由任务事件流提取的本轮真实命令验证记录（只读、稳定引用） */
-  verificationRuns?: VerificationRunSummary[];
 }
 
 const revisionOptionLabel = (
@@ -354,7 +338,6 @@ const ArtifactPanelImpl = ({
   canShareToGroup = false,
   groupName,
   chatId,
-  verificationRuns,
 }: Props) => {
   const actionTitle = formatActionTitle(action.type);
   const pathLinker = useLocalFilePathLinker(baseDir);
@@ -409,39 +392,9 @@ const ArtifactPanelImpl = ({
   }, [action.id, closeArtifactSearch]);
 
   const [revisionOn, setRevisionOn] = useState(false); // 修订开关：开则正文变内联修订视图
-  // 运行中默认视图偏好（#06c）：支持「进度 / 休息一下」切换；减少动态效果下默认进度
-  const pickDefaultRunningView = useCallback((): "progress" | "game" => {
-    if (typeof window === "undefined") return "progress";
-    try {
-      const saved = window.localStorage.getItem("flowship:running-panel-view");
-      if (saved === "progress" || saved === "game") return saved;
-    } catch {
-      /* ignore */
-    }
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      return "progress";
-    }
-    return "game";
-  }, []);
-  const [panelView, setPanelView] = useState<"artifact" | "progress" | "game">(() =>
-    action.status === "running" ? pickDefaultRunningView() : "artifact",
+  const [panelView, setPanelView] = useState<"artifact" | "game">(() =>
+    action.status === "running" ? "game" : "artifact",
   );
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (panelView !== "progress" || action.status !== "running") return;
-    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [panelView, action.status]);
-  const switchPanelView = useCallback((next: "artifact" | "progress" | "game") => {
-    setPanelView(next);
-    if (next === "progress" || next === "game") {
-      try {
-        window.localStorage.setItem("flowship:running-panel-view", next);
-      } catch {
-        /* ignore */
-      }
-    }
-  }, []);
   // 本 action 是否已做过「自动进游戏」——用户手动切回产物后不再强拉回游戏
   const autoGameAppliedRef = useRef(false);
   // 本 action 是否已提示过「产物已生成」——从无到有只 toast 一次
@@ -523,18 +476,18 @@ const ArtifactPanelImpl = ({
     artifactToastShownRef.current = false;
     prevHadArtifactRef.current = null;
     const defaultRunning = actionStatusRef.current === "running";
-    setPanelView(defaultRunning ? pickDefaultRunningView() : "artifact");
+    setPanelView(defaultRunning ? "game" : "artifact");
     if (defaultRunning) autoGameAppliedRef.current = true;
-  }, [taskId, action.id, pickDefaultRunningView]);
+  }, [taskId, action.id]);
 
-  // 同 action 内：推进刚变为 running 且还没有产物 → 自动切到运行视图（只自动一次）
+  // 同 action 内：推进刚变为 running 且还没有产物 → 自动切到游戏视图（只自动一次）
   useEffect(() => {
     if (autoGameAppliedRef.current) return;
     if (action.status === "running" && !currentArtifact) {
-      setPanelView(pickDefaultRunningView());
+      setPanelView("game");
       autoGameAppliedRef.current = true;
     }
-  }, [action.status, currentArtifact, pickDefaultRunningView]);
+  }, [action.status, currentArtifact]);
 
   // 产物从无到有、且用户还停在游戏视图 → 自动切回策略（2026-07-15 用户拍板）：
   // - 没在局中（Game over / 没开跑）→ 直接自动切回产物
@@ -549,7 +502,7 @@ const ArtifactPanelImpl = ({
     if (
       !hasArtifact ||
       prev === true ||
-      (panelView !== "game" && panelView !== "progress") ||
+      panelView !== "game" ||
       artifactToastShownRef.current
     ) {
       return;
@@ -892,9 +845,6 @@ const ArtifactPanelImpl = ({
   const totalRevisions = revisions.length;
   const canRevise = totalRevisions > 0;
   const showGame = panelView === "game";
-  const showProgress = panelView === "progress";
-  const elapsedSec = Math.max(0, Math.floor((nowTick - (action.startedAt ?? nowTick)) / 1000));
-  const elapsedLabel = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)} 分 ${elapsedSec % 60} 秒` : `${elapsedSec} 秒`;
 
   // 选中段分享：直接发、不再弹确认（选区本身就是用户的明确意图）。
   // kind=message：短内容进卡片正文，不像整份产物那样另发 md 文件。
@@ -950,29 +900,18 @@ const ArtifactPanelImpl = ({
             <ChoiceButton
               shape="tab"
               selected={panelView === "artifact"}
-              onClick={() => switchPanelView("artifact")}
+              onClick={() => setPanelView("artifact")}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
             >
               <FileText className="size-3.5" />
               产物
             </ChoiceButton>
           </Tooltip>
-          <Tooltip content="查看本轮执行进度">
-            <ChoiceButton
-              shape="tab"
-              selected={panelView === "progress"}
-              onClick={() => switchPanelView("progress")}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
-            >
-              <Activity className="size-3.5" />
-              进度
-            </ChoiceButton>
-          </Tooltip>
           <Tooltip content="恐龙快跑（休息一下）">
             <ChoiceButton
               shape="tab"
               selected={panelView === "game"}
-              onClick={() => switchPanelView("game")}
+              onClick={() => setPanelView("game")}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
             >
               <Gamepad2 className="size-3.5" />
@@ -994,7 +933,7 @@ const ArtifactPanelImpl = ({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1">
-          {!showGame && !showProgress && !revisionOn && currentArtifact && (
+          {!showGame && !revisionOn && currentArtifact && (
             <EventStreamSearchBar
               active={searchActive}
               query={searchQuery}
@@ -1125,86 +1064,7 @@ const ArtifactPanelImpl = ({
           captureGlobalKeys 默认开：按键不要求焦点停在游戏小框上（点了页面别处也能跳、
           2026-07-15 用户反馈「焦点只有那么点」）；组件内部已忽略 input/textarea 的按键、
           右侧聊天输入不受影响；切走视图组件卸载、监听随之移除 */}
-      {showProgress ? (
-        <div className="flex flex-1 items-center justify-center overflow-y-auto px-6 py-6">
-          <div className="w-full max-w-md space-y-4 rounded-lg border border-border/70 bg-muted/20 p-5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                {action.status === "running" ? (
-                  <Loader2 className="size-4 animate-spin text-info" />
-                ) : (
-                  <Activity className="size-4 text-muted-foreground" />
-                )}
-                <span>{actionTitle}</span>
-              </div>
-              <span className="rounded-full bg-background px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-                {action.status === "running"
-                  ? `已运行 ${elapsedLabel}`
-                  : action.status === "awaiting_ack"
-                    ? "待审阅确认"
-                    : action.status === "completed"
-                      ? "已完成"
-                      : "已中断"}
-              </span>
-            </div>
-            <div className="space-y-2 text-xs text-muted-foreground">
-              <div className="flex items-center gap-2">
-                <span className="size-2 rounded-full bg-success" />
-                <span className="text-foreground">1. 已启动执行</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={
-                    currentArtifact
-                      ? "size-2 rounded-full bg-success"
-                      : action.status === "running"
-                        ? "size-2 rounded-full bg-info"
-                        : "size-2 rounded-full bg-muted-foreground/40"
-                  }
-                />
-                <span className={currentArtifact ? "text-foreground" : undefined}>
-                  2. {currentArtifact ? `已产出 ${currentArtifact.filename}` : "等待 AI 写入产物"}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={
-                    action.status === "completed"
-                      ? "size-2 rounded-full bg-success"
-                      : action.status === "awaiting_ack"
-                        ? "size-2 rounded-full bg-warning"
-                        : "size-2 rounded-full bg-muted-foreground/40"
-                  }
-                />
-                <span>
-                  3. {action.status === "completed" ? "已确认通过" : "产出后自动切回产物供审阅"}
-                </span>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 pt-1">
-              {currentArtifact && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="default"
-                  onClick={() => switchPanelView("artifact")}
-                >
-                  查看产物
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => switchPanelView("game")}
-              >
-                <Gamepad2 className="size-3.5" />
-                休息一下
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : showGame ? (
+      {showGame ? (
         <div className="flex flex-1 items-center justify-center overflow-y-auto px-2 py-3">
           {/* autoStart：进游戏视图就开跑、不用先按键（action 开始即有动静）。
               onStart/onGameOver 喂局中状态：产物到达时局中不打断、局末 1.5s 后自动切回产物 */}
@@ -1311,72 +1171,6 @@ const ArtifactPanelImpl = ({
                       onTrigger={(text) => void handleShareSelection(text)}
                     />
                   )}
-                  <DeliveryReceiptBanner
-                    actionType={action.type}
-                    actionStatus={action.status}
-                    content={currentArtifact.content}
-                    repoShortNames={repoShortNames}
-                    sideEffectMrs={action.sideEffects?.mrs}
-                  />
-                  {/* #07d / R02：基于真实工具执行事件的验证证据摘要（非代码类动作无记录时不占位） */}
-                  {(action.status === "awaiting_ack" || action.status === "completed") &&
-                    verificationRuns &&
-                    (verificationRuns.length > 0 ||
-                      ["dev", "ship", "test", "qa", "merge", "build"].includes(action.type)) && (
-                      <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/20 px-3 py-1.5 text-[11px]">
-                        <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
-                          <ShieldCheck className="size-3.5" />
-                          验证证据
-                        </span>
-                        {verificationRuns.length === 0 ? (
-                          <span className="text-muted-foreground">
-                            当前已加载记录中未发现自动验证命令
-                          </span>
-                        ) : (
-                          verificationRuns.map((run, idx) => {
-                            const total = run.passCount + run.failCount + run.ranCount;
-                            const detail =
-                              run.failCount > 0 && run.passCount > 0
-                                ? `${run.passCount} 通过 · ${run.failCount} 失败`
-                                : run.failCount > 0
-                                  ? run.failCount > 1
-                                    ? `${run.failCount} 失败`
-                                    : "失败"
-                                  : run.passCount > 1
-                                    ? `${run.passCount} 通过`
-                                    : total > 1 && run.ranCount > 0
-                                      ? `已执行 ${total} 次`
-                                      : null;
-                            return (
-                              <span
-                                key={`${run.label}-${idx}`}
-                                className="inline-flex items-center gap-1 rounded bg-background px-1.5 py-0.5 text-[11px]"
-                              >
-                                {run.status === "pass" ? (
-                                  <CheckCircle2 className="size-3 text-success" />
-                                ) : run.status === "fail" ? (
-                                  <XCircle className="size-3 text-destructive" />
-                                ) : (
-                                  <Activity className="size-3 text-info" />
-                                )}
-                                <span className="font-mono">{run.label}</span>
-                                {detail && (
-                                  <span
-                                    className={
-                                      run.status === "fail"
-                                        ? "text-destructive"
-                                        : "text-muted-foreground"
-                                    }
-                                  >
-                                    {detail}
-                                  </span>
-                                )}
-                              </span>
-                            );
-                          })
-                        )}
-                      </div>
-                    )}
                   {/* max-w-none：覆盖 Tailwind prose 默认的 max-width(65ch) 上限——
                       让正文随左栏拖宽撑满容器、不再卡固定字宽导致右侧大片留白
                       （用户拖中间分隔条把左栏拉宽时、md 应跟着铺满、表格 / 代码块也能多显示） */}
