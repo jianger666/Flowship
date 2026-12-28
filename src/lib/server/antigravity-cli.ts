@@ -839,6 +839,7 @@ const spawnLoginAttempt = (
   args: string[],
   state: AntigravityLoginState,
   spawnFn: typeof spawn = spawn,
+  earlyExitCheckMs: number = EARLY_EXIT_CHECK_MS,
 ): Promise<LoginAttemptResult> =>
   new Promise<LoginAttemptResult>((resolve) => {
     let settled = false;
@@ -879,7 +880,7 @@ const spawnLoginAttempt = (
 
     const earlyTimer = setTimeout(() => {
       done({ exitedEarly: false, code: null, tailText: state.tail.slice(-3).join(" | ") });
-    }, EARLY_EXIT_CHECK_MS);
+    }, earlyExitCheckMs);
     earlyTimer.unref?.();
 
     const timeoutTimer = setTimeout(() => {
@@ -1011,6 +1012,7 @@ export const startAntigravityLogin = async (
     binaryPath?: string;
     resolveBinaryFn?: (customPath?: string) => Promise<string | null>;
     spawnFn?: typeof spawn;
+    earlyExitCheckMs?: number;
   } = {},
 ): Promise<{ ok: boolean; error?: string }> => {
   if (G.__agyCliLogin?.running) {
@@ -1030,7 +1032,8 @@ export const startAntigravityLogin = async (
     return { ok: false, error };
   }
 
-  let attempt = await spawnLoginAttempt(bin, ["login"], state, opts.spawnFn);
+  const earlyExitCheckMs = opts.earlyExitCheckMs ?? EARLY_EXIT_CHECK_MS;
+  let attempt = await spawnLoginAttempt(bin, ["login"], state, opts.spawnFn, earlyExitCheckMs);
 
   // agy < v1.5.28 不支持独立的 `agy login` 子命令，自动回退到 `agy acp --login`
   if (
@@ -1044,7 +1047,7 @@ export const startAntigravityLogin = async (
     state.error = undefined;
     state.exitCode = undefined;
     state.authUrl = undefined;
-    attempt = await spawnLoginAttempt(bin, ["acp", "--login"], state, opts.spawnFn);
+    attempt = await spawnLoginAttempt(bin, ["acp", "--login"], state, opts.spawnFn, earlyExitCheckMs);
   }
 
   if (state.cancelRequested) {

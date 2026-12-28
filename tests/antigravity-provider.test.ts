@@ -297,7 +297,7 @@ describe("antigravity CLI parsers and auth URL guard", () => {
             'if [ "$1" = "--version" ]; then echo "agy 1.5.27"; exit 0; fi',
             'if [ "$1" = "login" ]; then echo \'Error: unexpected argument "login".\' >&2; exit 2; fi',
             'if [ "$1" = "models" ]; then echo "gemini-2.5-pro  Gemini 2.5 Pro"; exit 0; fi',
-            'if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then echo "Starting legacy ACP login..."; sleep 5; exit 0; fi',
+            'if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then echo "Starting legacy ACP login..."; sleep 15; exit 0; fi',
             "exit 1",
           ].join("\n"),
           "utf8",
@@ -314,7 +314,10 @@ describe("antigravity CLI parsers and auth URL guard", () => {
         expect(status.loggedIn).toBe(true);
         expect(status.authDetail).toContain("agy update");
 
-        const started = await startAntigravityLogin({ binaryPath: legacyBin });
+        const started = await startAntigravityLogin({
+          binaryPath: legacyBin,
+          earlyExitCheckMs: 2_000,
+        });
         expect(started).toEqual({ ok: true });
         expect(getAntigravityLoginState()?.running).toBe(true);
         expect(getAntigravityLoginState()?.tail.join(" ")).toContain(
@@ -334,7 +337,10 @@ describe("antigravity CLI parsers and auth URL guard", () => {
         );
         chmodSync(brokenBin, 0o755);
 
-        const failed = await startAntigravityLogin({ binaryPath: brokenBin });
+        const failed = await startAntigravityLogin({
+          binaryPath: brokenBin,
+          earlyExitCheckMs: 5_000,
+        });
         expect(failed.ok).toBe(false);
         expect(failed.error).toContain("code=2");
         expect(getAntigravityLoginState()?.running).toBe(false);
@@ -344,6 +350,7 @@ describe("antigravity CLI parsers and auth URL guard", () => {
         rmSync(tmpDir, { recursive: true, force: true });
       }
     },
+    20_000,
   );
 
   it("folds effort-suffixed agy models into a single model option with native thinking parameter", () => {

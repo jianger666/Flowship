@@ -22,6 +22,7 @@ const { utils: ssh2Utils } = createRequire(import.meta.url)("ssh2") as {
       type: string,
       opts?: Record<string, unknown>,
     ) => { private: string; public: string };
+    parseKey: (data: string) => unknown;
   };
 };
 
@@ -402,11 +403,18 @@ describe("ssh-exec CLI", () => {
         passphrase: "local-passphrase-secret",
         cipher: "aes256-cbc",
       }).private;
-    const plainKey = (type = "ed25519") =>
-      ssh2Utils.generateKeyPairSync(
-        type,
-        type === "ecdsa" ? { bits: 256 } : undefined,
-      ).private;
+    // ssh2@1.17.0 的 generateKeyPairSync("ed25519") 有约 0.4% 概率生成前导零字节导致自家 parseKey 报 Malformed OpenSSH private key；
+    // 测试用例依赖有效明文私钥，生成时用 parseKey 预检并重试，消除偶发 flaky
+    const plainKey = (type = "ed25519") => {
+      for (let i = 0; i < 20; i++) {
+        const priv = ssh2Utils.generateKeyPairSync(
+          type,
+          type === "ecdsa" ? { bits: 256 } : undefined,
+        ).private;
+        if (!(ssh2Utils.parseKey(priv) instanceof Error)) return priv;
+      }
+      throw new Error(`failed to generate parseable ${type} test key`);
+    };
     /** dump 里 authHandler 数组的 key 序列（host 模式逐把尝试的私钥） */
     const authKeys = (dump: Record<string, unknown> | null): string[] =>
       ((dump?.authHandler as { type: string; key: string }[] | undefined) ?? []).map(

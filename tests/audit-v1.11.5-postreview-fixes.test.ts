@@ -613,7 +613,7 @@ describe("#40 persistCheckpointForReply 先落盘再写 user_reply（避免假 c
     expect(finalRefs.length).toBe(MAX_REWIND_POINTS);
     expect(finalRefs).not.toContain(`refs/ai-flow/checkpoints/${task.id}/${committedTreeOids[0]}`);
     expect(finalRefs).toContain(`refs/ai-flow/checkpoints/${task.id}/${finalTreeOid}`);
-  });
+  }, 30_000);
 
   it("第四轮 P2：trimCommittedRewindPoints 严格保持原时间顺序；A 转正写盘失败后提交 B 并回退到 B，仍完整保留更早消息 A 的事件、检查点索引与 Git ref（并清理无事件孤儿）", async () => {
     // 1) 纯函数顺序不变式：[A(pending), B(committed)] 绝不重排成 [B, A]
