@@ -11,6 +11,7 @@
  * 依赖方向（保证无环）：只依赖 types / data-root / task-fs-core、不 import task-fs。
  */
 
+import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -527,4 +528,50 @@ export const readCurrentActionArtifact = async (
   const action = meta.actions.find((a) => a.id === actionId);
   if (!action) return null;
   return await readActionArtifactRaw(taskId, action);
+};
+
+const MAX_DROPPED_FILE_BYTES = 20 * 1024 * 1024;
+
+/**
+ * 网页端拖拽非图片文件兜底落盘到 `data/tasks/<id>/uploads/drop-<ts>-<safeName>`。
+ * 桌面端直接走 Electron `webUtils.getPathForFile` 拿原路径，不复制文件。
+ */
+export const saveDroppedFileAttachment = async (
+  taskId: string,
+  originalName: string,
+  buf: Buffer,
+): Promise<{ absPath: string; filename: string; bytes: number }> => {
+  sanitizeId(taskId);
+  if (buf.length === 0) {
+    throw new Error("文件内容为空");
+  }
+  if (buf.length > MAX_DROPPED_FILE_BYTES) {
+    throw new Error(
+      `文件过大：${(buf.length / 1024 / 1024).toFixed(2)} MB（上限 ${
+        MAX_DROPPED_FILE_BYTES / 1024 / 1024
+      } MB）`,
+    );
+  }
+  const base = path
+    .basename(originalName || "attachment")
+    .replace(/[^\w.\-\u4e00-\u9fa5]/g, "_")
+    .slice(0, 80);
+  const safeBase = base && base !== "." && base !== ".." ? base : "attachment";
+
+  return withTaskLock(taskId, async () => {
+    if (getChatLifecycle(taskId) === "deleting") {
+      throw new Error("任务正在删除、附件未保存");
+    }
+    const meta = await readMetaV06(taskId);
+    if (!meta) {
+      throw new Error("任务不存在或已删除");
+    }
+    const uploadsDir = path.join(taskDir(taskId), "uploads");
+    await fs.mkdir(uploadsDir, { recursive: true });
+    const nonce = crypto.randomBytes(3).toString("hex");
+    const filename = `drop-${Date.now()}-${nonce}-${safeBase}`;
+    const absPath = path.join(uploadsDir, filename);
+    await fs.writeFile(absPath, buf);
+    return { absPath, filename, bytes: buf.length };
+  });
 };

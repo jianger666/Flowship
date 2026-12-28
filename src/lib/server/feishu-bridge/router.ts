@@ -81,7 +81,7 @@ export const SKIP_NOT_OWNER = "非本人消息";
  * 直发路由优先走「当前对话指针」，不受本窗限制——上午聊的下午直发仍进指针对话。
  */
 const ACTIVE_CHAT_WINDOW_MS = 2 * 60 * 60 * 1000;
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 12;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 30 * 1024 * 1024;
 /** review P1#2：入向文件体积上限（方案 4.5 降级「超大 → bot 回提示」） */

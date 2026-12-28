@@ -40,13 +40,15 @@ export const CloseConfirmHandler = () => {
         let ok = false;
         try {
           const { tasks: curTasks, loaded: isLoaded, loadError: listErr } = tasksRef.current;
-          const active = curTasks.filter((t) => !t.archived);
-          const runningCount = active.filter((t) => t.runStatus === "running").length;
-          const subagentCount = active.reduce(
+          // R22：归档会话仍可能在后台运行，退出影响统计不得过滤 archived
+          const runningTasks = curTasks.filter((t) => t.runStatus === "running");
+          const runningCount = runningTasks.length;
+          const archivedRunningCount = runningTasks.filter((t) => t.archived).length;
+          const subagentCount = curTasks.reduce(
             (sum, t) => sum + (t.backgroundSubagentCount ?? 0),
             0,
           );
-          const pendingAskCount = active.filter((t) => t.hasPendingAsk === true).length;
+          const pendingAskCount = curTasks.filter((t) => t.hasPendingAsk === true).length;
 
           let scheduleLine = "定时任务：状态未知（未能拉取）";
           try {
@@ -70,7 +72,13 @@ export const CloseConfirmHandler = () => {
             lines.push("运行中任务：状态未知");
           } else {
             const parts: string[] = [];
-            if (runningCount > 0) parts.push(`${runningCount} 个执行中任务`);
+            if (runningCount > 0) {
+              parts.push(
+                archivedRunningCount > 0
+                  ? `${runningCount} 个执行中任务（含已归档 ${archivedRunningCount} 个）`
+                  : `${runningCount} 个执行中任务`,
+              );
+            }
             if (subagentCount > 0) parts.push(`${subagentCount} 个后台子代理`);
             if (pendingAskCount > 0) parts.push(`${pendingAskCount} 组待答提问`);
             lines.push(

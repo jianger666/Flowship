@@ -214,7 +214,7 @@ export const RichInput = ({
       {attach?.isDragging && (
         <div className="pointer-events-none absolute inset-x-3 top-1.5 z-20 flex justify-center">
           <span className="rounded-full bg-primary/90 px-2.5 py-0.5 text-[11px] font-medium text-primary-foreground shadow-sm">
-            松开以附图片（普通文件请用「附文件」）
+            {onPickPaths ? "松开以附图片或文件" : "松开以附图片"}
           </span>
         </div>
       )}

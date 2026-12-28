@@ -1174,27 +1174,14 @@ const EventStreamImpl = ({
     }
     const url = new URL(window.location.href);
     const targetId = url.searchParams.get("focusEvent");
-    if (!targetId) {
-      setPendingFocusEventId(null);
-      return;
-    }
-    url.searchParams.delete("focusEvent");
-    const nextUrl = `${url.pathname}${url.search}${url.hash}`;
-    window.history.replaceState(null, "", nextUrl);
-    setPendingFocusEventId(targetId);
+    // R13：此处只读取不立刻删 URL 参数，避免 StrictMode 双执行或路由过渡在真正起跳前把目标清空
+    setPendingFocusEventId(targetId || null);
   }, [task.id]);
   useEffect(() => {
     const onFocusEvent = (e: Event) => {
       const detail = (e as CustomEvent<{ taskId?: string; eventId?: string }>).detail;
       if (!detail?.eventId) return;
       if (detail.taskId && detail.taskId !== task.id) return;
-      if (typeof window !== "undefined") {
-        const url = new URL(window.location.href);
-        if (url.searchParams.has("focusEvent")) {
-          url.searchParams.delete("focusEvent");
-          window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
-        }
-      }
       setPendingFocusEventId(detail.eventId);
     };
     window.addEventListener("flowship:focus-event", onFocusEvent);
@@ -1207,6 +1194,13 @@ const EventStreamImpl = ({
     if (task.eventsTruncated && !hasMoreEarlier && !pagedOnceRef.current) return;
     const targetId = pendingFocusEventId;
     setPendingFocusEventId(null);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("focusEvent") === targetId) {
+        url.searchParams.delete("focusEvent");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
     void jumpToOutlineItemRef.current(targetId).then(() => {
       flashFocusedEvent(targetId);
     });
@@ -2095,7 +2089,7 @@ const EventStreamImpl = ({
             )}
           >
             <div>{STREAM_EMPTY_HINT[kind]}</div>
-            {centered && kind === "chat" && (
+            {centered && (
               <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 <span>
                   <kbd className="rounded border border-border/70 bg-muted/50 px-1 py-0.5 font-mono text-[11px]">@</kbd>{" "}
@@ -2105,7 +2099,7 @@ const EventStreamImpl = ({
                   <kbd className="rounded border border-border/70 bg-muted/50 px-1 py-0.5 font-mono text-[11px]">/</kbd>{" "}
                   调用技能
                 </span>
-                <span>支持粘贴或拖拽图片</span>
+                <span>支持粘贴图片或拖拽文件</span>
               </div>
             )}
           </div>

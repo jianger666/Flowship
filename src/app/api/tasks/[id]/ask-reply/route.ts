@@ -128,13 +128,13 @@ interface PostBody {
   };
 }
 
-// 单题最多附 6 张图；全部题加起来最多 12 张（防一次答超多题各塞满图把 agent context 撑爆）
+// 单题最多附 12 张图；全部题加起来最多 24 张（防一次答超多题各塞满图把 agent context 撑爆）
 /** 入口判定读的尾部事件条数（与 task-question-inject 的 B1 窗口同值） */
 const ASK_DECISION_TAIL = 200;
 /** 响应里带回的尾部事件条数（与任务页首屏 EVENT_TAIL 同值；客户端只吸收本地末尾之后的新事件） */
 const RESPONSE_EVENT_TAIL = 300;
-const MAX_IMAGES_PER_QUESTION = 6;
-const MAX_IMAGES_TOTAL = 12;
+const MAX_IMAGES_PER_QUESTION = 12;
+const MAX_IMAGES_TOTAL = 24;
 // skill 上限走 protocol-signals 的 MAX_SKILL_REFS（客户端截断同源）——见 parseAndValidateSkills 默认值
 
 export const runtime = "nodejs";

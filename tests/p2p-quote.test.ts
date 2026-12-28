@@ -11,7 +11,7 @@
  * - 取不到 / 抛错 / 已撤回 / 不是本会话 → 当没引用，消息照常注入；
  * - 命令、待答提问的作答不取引用（那条路径的文本是命令 / 答案，不该夹引用）；
  * - 引用的是机器人自己的旧回复 → 标「你自己（本机器人）」且压到 800 字（回复卡片只是为了路由，别重复塞一大段）；
- * - 属主的引用里的图 / 附件随本条交给 agent，只往余量里塞（图 ≤6、附件 ≤10）；
+ * - 属主的引用里的图 / 附件随本条交给 agent，只往余量里塞（图 ≤12、附件 ≤10）；
  * - 默认取回走真实 `fetchInboundMessageDetail`（+messages-mget）——这里用假 lark exec 验接线。
  *
  * 全 mock 外部调用——禁止真调飞书。
@@ -519,19 +519,19 @@ describe("引用里的图 / 附件随本条交给 agent（属主，只往余量�
     expect(bodyOf().images).toBeUndefined();
   });
 
-  it("总图数封顶 6：用户自己带 5 张图、引用有 3 张 → 只再塞 1 张", async () => {
+  it("总图数封顶 12：用户自己带 11 张图、引用有 3 张 → 只再塞 1 张", async () => {
     applyDeps({
       downloadMessageResource: (async () => makeFile(".png")) as never,
     });
-    const five = [1, 2, 3, 4, 5].map((i) => `![Image](img_v3_u${i})`).join("\n");
+    const eleven = Array.from({ length: 11 }, (_, i) => `![Image](img_v3_u${i + 1})`).join("\n");
     const three = [1, 2, 3].map((i) => `![Image](img_v3_q${i})`).join("\n");
     fetchSpy.mockResolvedValue(detail({ msgType: "post", text: three }));
 
     await routeInboundMessage(
-      baseMsg({ reply_to: QUOTED, message_type: "post", content: `${five}\n看下` }),
+      baseMsg({ reply_to: QUOTED, message_type: "post", content: `${eleven}\n看下` }),
     );
 
-    expect((bodyOf().images as unknown[]).length).toBe(6);
+    expect((bodyOf().images as unknown[]).length).toBe(12);
   });
 
   it("引用里的图下不下来：文字照常带上、不影响注入", async () => {

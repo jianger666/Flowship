@@ -40,6 +40,7 @@ import { useSettings } from "@/hooks/use-settings";
 import { useModels } from "@/hooks/use-models";
 import { useApiKeyInfo } from "@/hooks/use-api-key-info";
 import { normalizeBrowserTabSaver } from "@/lib/browser-tab-saver";
+import { hasActiveModelCreds } from "@/lib/agent-provider";
 import { getSettings } from "@/lib/local-store";
 import { describeSettingsUnreadable } from "@/lib/settings-unreadable";
 import { describeSettingsLoadFailure } from "@/lib/settings-load-state";
@@ -531,14 +532,14 @@ const SettingsPage = () => {
 
         {!loadFailed && (
           <>
-        {/* ---- 能否开工就绪矩阵（#10e）：按目标一目了然看缺啥并直达修复 ---- */}
+        {/* ---- 能否开工就绪矩阵（#10e / R30）：与首装清单共用同一套当前提供方凭据 + 默认模型判据 ---- */}
         {(() => {
-          const hasModelCreds =
-            Boolean(settings.apiKey?.trim()) ||
-            Boolean(settings.antigravityPath?.trim()) ||
-            (settings.customProviders ?? []).some(
-              (p) => Boolean(p.apiKey?.trim() || p.baseUrl?.trim()),
-            );
+          const hasModelCreds = hasActiveModelCreds();
+          const hasDefaultModel = Boolean(defaultModelForProvider(settings).id.trim());
+          const modelReady = hasModelCreds && hasDefaultModel;
+          const modelMissingHint = !hasModelCreds
+            ? "需配置当前提供方的模型凭据"
+            : "请为当前提供方选择默认模型";
           const hasFeishu = Boolean(settings.meegleProject?.key?.trim());
           const hasRepos = (settings.repos ?? []).length > 0;
           const hasGitToken = Boolean(settings.gitToken?.trim());
@@ -546,48 +547,48 @@ const SettingsPage = () => {
             {
               key: "chat",
               title: "问答",
-              ready: hasModelCreds,
-              hint: hasModelCreds ? "模型凭据已就绪" : "需配置至少一个模型凭据",
+              ready: modelReady,
+              hint: modelReady ? "当前提供方凭据与默认模型已就绪" : modelMissingHint,
               focus: "model",
               cta: "去配模型",
             },
             {
               key: "req",
               title: "读需求",
-              ready: hasModelCreds && hasFeishu,
-              hint: !hasModelCreds
-                ? "先配模型凭据"
+              ready: modelReady && hasFeishu,
+              hint: !modelReady
+                ? modelMissingHint
                 : hasFeishu
-                  ? `已绑空间 ${settings.meegleProject?.name ?? ""}`
+                  ? `已绑空间 ${settings.meegleProject?.name ?? ""}（登录态以飞书连接区为准）`
                   : "需连接飞书项目空间",
-              focus: !hasModelCreds ? "model" : "connect",
-              cta: !hasModelCreds ? "去配模型" : "去连飞书",
+              focus: !modelReady ? "model" : "connect",
+              cta: !modelReady ? "去配模型" : "去连飞书",
             },
             {
               key: "code",
               title: "改代码",
-              ready: hasModelCreds && hasRepos,
-              hint: !hasModelCreds
-                ? "先配模型凭据"
+              ready: modelReady && hasRepos,
+              hint: !modelReady
+                ? modelMissingHint
                 : hasRepos
                   ? `已登记 ${settings.repos.length} 个仓库`
                   : "需登记至少一个本地仓库",
-              focus: !hasModelCreds ? "model" : "repos",
-              cta: !hasModelCreds ? "去配模型" : "去配仓库",
+              focus: !modelReady ? "model" : "repos",
+              cta: !modelReady ? "去配模型" : "去配仓库",
             },
             {
               key: "ship",
               title: "提测 / MR",
-              ready: hasModelCreds && hasRepos && hasGitToken,
-              hint: !hasModelCreds
-                ? "先配模型凭据"
+              ready: modelReady && hasRepos && hasGitToken,
+              hint: !modelReady
+                ? modelMissingHint
                 : !hasRepos
                   ? "先登记仓库"
                   : hasGitToken
                     ? "GitLab Token 已配置"
                     : "需配置 GitLab Token",
-              focus: !hasModelCreds ? "model" : !hasRepos ? "repos" : "connect",
-              cta: !hasModelCreds ? "去配模型" : !hasRepos ? "去配仓库" : "去配 Token",
+              focus: !modelReady ? "model" : !hasRepos ? "repos" : "connect",
+              cta: !modelReady ? "去配模型" : !hasRepos ? "去配仓库" : "去配 Token",
             },
           ];
           return (

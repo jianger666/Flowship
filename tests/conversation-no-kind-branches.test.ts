@@ -151,7 +151,7 @@ const ALLOWED: ReadonlyArray<readonly [site: string, why: string]> = [
 const NON_SHARED_BRANCH_FILES: ReadonlyArray<readonly [file: string, count: number, why: string]> = [
   ["src/app/sessions/page.tsx", 8, "会话列表页：chat / task 分组、筛选、跳转路径"],
   ["src/app/tasks/[id]/page.tsx", 5, "页面容器：按形态选 chat 视图 / task 视图、摆各自独有的头部与面板（容器本来就该按自己的形态写）"],
-  ["src/components/app-sidebar.tsx", 12, "侧栏：chat 与 task 分组、图标、路由与 chat 专属行菜单（重命名/无记忆切换）"],
+  ["src/components/app-sidebar.tsx", 14, "侧栏：chat 与 task 分组、图标、路由与 chat 专属行菜单（重命名/无记忆切换）"],
   ["src/components/mr-inbox/mr-inbox-panel.tsx", 1, "MR 收件箱只关心 task（chat 没有 MR / 工作项）"],
   ["src/components/search-dialog.tsx", 1, "搜索结果按形态分组 / 跳转"],
   ["src/components/task-attention-watcher.tsx", 1, "完成通知的文案按形态（chat：「AI 已回复」）"],

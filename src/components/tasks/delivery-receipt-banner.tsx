@@ -1,56 +1,122 @@
 "use client";
 
 /**
- * 多仓交付回执（只读先行，#07a）
+ * 多仓交付回执（只读先行，#07a / R01）
  *
- * 在联调 / 提测 / 实现产物上方，按仓库汇总 MR 链接、提及状态与待核对项，
- * 让用户在多仓交付时一眼看出哪一仓已出 MR、哪一仓仍待确认或未提及。
+ * 在联调 / 提测 / 实现产物上方，按仓库汇总 MR 链接与核对状态：
+ * - 优先使用结构化 `action.sideEffects.mrs`（精确绑定 repoPath 与分支），不靠模糊子串猜测
+ * - 正文兜底提取仅按 URL 路径段边界匹配（如 `/<repo>/-/merge_requests/` 或 `/<repo>/pull/`），
+ *   避免 `api` 误命中 `shop/api-admin/-/merge_requests/218`
+ * - 无法唯一归属的链接单独列在「正文提到的链接」，绝不重复背书给多个仓库
  */
 
 import { useMemo } from "react";
-import { CheckCircle2, ExternalLink, GitPullRequest, HelpCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ExternalLink, GitPullRequest, HelpCircle, Link2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { Tooltip } from "@/components/ui/tooltip";
 import { extractMrUrlsFromText } from "@/lib/mr-inbox";
+
+export interface SideEffectMrRecord {
+  repoPath: string;
+  targetBranch?: string;
+  mrUrl: string;
+  mrVersion: number;
+  branch: string;
+  commitHash: string;
+  hasConflicts?: boolean;
+}
 
 interface Props {
   actionType: string;
   actionStatus: string;
   content: string;
   repoShortNames?: string[];
+  sideEffectMrs?: SideEffectMrRecord[];
 }
 
 const DELIVERY_ACTION_TYPES = new Set(["dev", "ship", "test", "qa", "merge", "build"]);
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const basenameOf = (p: string) => {
+  const parts = p.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return (parts[parts.length - 1] ?? p).trim();
+};
+
+/** 仅按 URL 完整仓库路径段匹配，避免短仓名（如 api）误命中 api-admin */
+const urlMatchesRepoSegment = (url: string, repoName: string): boolean => {
+  const escaped = escapeRegExp(repoName.toLowerCase());
+  const re = new RegExp(`/${escaped}(?:/-/merge_requests/|/pull/|/merge_requests/)`, "i");
+  return re.test(url);
+};
+
+interface RepoReceiptRow {
+  name: string;
+  verifiedMrs: SideEffectMrRecord[];
+  inferredMrUrls: string[];
+  mentioned: boolean;
+}
 
 export const DeliveryReceiptBanner = ({
   actionType,
   actionStatus,
   content,
   repoShortNames,
+  sideEffectMrs,
 }: Props) => {
   const summary = useMemo(() => {
-    const mrUrls = extractMrUrlsFromText(content);
-    const repos = (repoShortNames ?? []).filter(Boolean);
+    const structuredMrs = (sideEffectMrs ?? []).filter((m) => Boolean(m.mrUrl?.trim()));
+    const textMrUrls = extractMrUrlsFromText(content);
+    const structuredUrlSet = new Set(structuredMrs.map((m) => m.mrUrl.trim()));
+    const extraTextMrUrls = textMrUrls.filter((u) => !structuredUrlSet.has(u));
+
+    const repoList = Array.from(
+      new Set([
+        ...(repoShortNames ?? []).filter(Boolean),
+        ...structuredMrs.map((m) => basenameOf(m.repoPath)).filter(Boolean),
+      ]),
+    );
+
+    const totalMrCount = structuredUrlSet.size + extraTextMrUrls.length;
     const shouldShow =
-      mrUrls.length > 0 || (DELIVERY_ACTION_TYPES.has(actionType) && repos.length > 1);
+      totalMrCount > 0 || (DELIVERY_ACTION_TYPES.has(actionType) && repoList.length > 1);
     if (!shouldShow) return null;
 
-    const lowerContent = content.toLowerCase();
-    const repoRows = repos.map((name) => {
+    // 对正文提取的 MR，仅当恰好唯一匹配 1 个仓库路径段时才归入该仓；多仓歧义或无匹配归入「正文提到的链接」
+    const inferredByRepo = new Map<string, string[]>();
+    const unattributedUrls: string[] = [];
+    for (const url of extraTextMrUrls) {
+      const candidates = repoList.filter((name) => urlMatchesRepoSegment(url, name));
+      if (candidates.length === 1) {
+        const key = candidates[0]!.toLowerCase();
+        const arr = inferredByRepo.get(key) ?? [];
+        arr.push(url);
+        inferredByRepo.set(key, arr);
+      } else {
+        unattributedUrls.push(url);
+      }
+    }
+
+    const repoRows: RepoReceiptRow[] = repoList.map((name) => {
       const lowerName = name.toLowerCase();
-      const matchedMrs = mrUrls.filter((u) => u.toLowerCase().includes(lowerName));
-      const mentioned = lowerContent.includes(lowerName);
+      const verifiedMrs = structuredMrs.filter(
+        (m) => basenameOf(m.repoPath).toLowerCase() === lowerName,
+      );
+      const inferredMrUrls = inferredByRepo.get(lowerName) ?? [];
+      // 仅按独立词边界判断正文是否提及仓名，避免 api 命中 api-admin
+      const mentionRe = new RegExp(`(?<![a-z0-9_-])${escapeRegExp(lowerName)}(?![a-z0-9_-])`, "i");
+      const mentioned = mentionRe.test(content);
       return {
         name,
-        mrUrls: matchedMrs,
+        verifiedMrs,
+        inferredMrUrls,
         mentioned,
       };
     });
 
-    const matchedSet = new Set(repoRows.flatMap((r) => r.mrUrls));
-    const unmatchedMrs = mrUrls.filter((u) => !matchedSet.has(u));
-    return { mrUrls, repoRows, unmatchedMrs };
-  }, [actionType, content, repoShortNames]);
+    return { totalMrCount, repoRows, unattributedUrls };
+  }, [actionType, content, repoShortNames, sideEffectMrs]);
 
   if (!summary) return null;
 
@@ -62,7 +128,7 @@ export const DeliveryReceiptBanner = ({
           <span>交付回执（只读汇总）</span>
         </div>
         <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-          <span>MR 链接：{summary.mrUrls.length}</span>
+          <span>MR 链接：{summary.totalMrCount}</span>
           {summary.repoRows.length > 0 && <span>· 涉及仓库：{summary.repoRows.length}</span>}
           <Badge variant="outline" size="xs">
             {actionStatus === "completed"
@@ -78,63 +144,97 @@ export const DeliveryReceiptBanner = ({
 
       {summary.repoRows.length > 0 && (
         <div className="mt-2.5 divide-y divide-border/50 rounded-md border border-border/60 bg-background">
-          {summary.repoRows.map((row) => (
-            <div
-              key={row.name}
-              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
-            >
-              <div className="flex min-w-0 items-center gap-1.5">
-                {row.mrUrls.length > 0 ? (
-                  <CheckCircle2 className="size-3.5 shrink-0 text-success" />
-                ) : (
-                  <HelpCircle className="size-3.5 shrink-0 text-warning" />
-                )}
-                <span className="truncate font-mono text-[11px] font-medium text-foreground">
-                  {row.name}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {row.mrUrls.length > 0 ? (
-                  row.mrUrls.map((url, idx) => (
+          {summary.repoRows.map((row) => {
+            const hasConflict = row.verifiedMrs.some((m) => m.hasConflicts);
+            const hasVerified = row.verifiedMrs.length > 0;
+            const hasInferred = row.inferredMrUrls.length > 0;
+            return (
+              <div
+                key={row.name}
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {hasConflict ? (
+                    <AlertTriangle className="size-3.5 shrink-0 text-destructive" />
+                  ) : hasVerified ? (
+                    <CheckCircle2 className="size-3.5 shrink-0 text-success" />
+                  ) : hasInferred ? (
+                    <Link2 className="size-3.5 shrink-0 text-info" />
+                  ) : (
+                    <HelpCircle className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="truncate font-mono text-[11px] font-medium text-foreground">
+                    {row.name}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {row.verifiedMrs.map((mr, idx) => (
+                    <Tooltip
+                      key={mr.mrUrl}
+                      content={`${mr.branch}${mr.targetBranch ? ` → ${mr.targetBranch}` : ""}`}
+                    >
+                      <a
+                        href={mr.mrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-6 items-center gap-1 rounded bg-info/10 px-2 py-0.5 text-[11px] text-info hover:underline"
+                      >
+                        <span>
+                          {row.name} MR{row.verifiedMrs.length > 1 ? ` ${idx + 1}` : ""}
+                          {mr.targetBranch ? ` → ${mr.targetBranch}` : ""}
+                        </span>
+                        {mr.hasConflicts && (
+                          <span className="text-destructive">（有冲突）</span>
+                        )}
+                        <ExternalLink className="size-2.5 shrink-0" />
+                      </a>
+                    </Tooltip>
+                  ))}
+                  {row.inferredMrUrls.map((url, idx) => (
                     <a
                       key={url}
                       href={url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-0.5 rounded bg-info/10 px-1.5 py-0.5 text-[11px] text-info hover:underline"
+                      className="inline-flex min-h-6 items-center gap-1 rounded bg-muted px-2 py-0.5 text-[11px] text-foreground hover:underline"
                     >
-                      MR{row.mrUrls.length > 1 ? ` ${idx + 1}` : ""}
-                      <ExternalLink className="size-2.5" />
+                      <span>
+                        正文链接{row.inferredMrUrls.length > 1 ? ` ${idx + 1}` : ""}（待核对）
+                      </span>
+                      <ExternalLink className="size-2.5 shrink-0" />
                     </a>
-                  ))
-                ) : row.mentioned ? (
-                  <span className="text-[11px] text-muted-foreground">
-                    正文已提及 · 未识别到 MR 链接（请核对）
-                  </span>
-                ) : (
-                  <span className="text-[11px] text-warning">
-                    正文未提及此仓（待确认是否需要改动）
-                  </span>
-                )}
+                  ))}
+                  {!hasVerified && !hasInferred && (
+                    row.mentioned ? (
+                      <span className="text-[11px] text-muted-foreground">
+                        正文提及 · 无 MR 记录（请核对）
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">
+                        未记录 MR（待确认是否涉及改动）
+                      </span>
+                    )
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
-      {summary.unmatchedMrs.length > 0 && (
+      {summary.unattributedUrls.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-          <span>其他 MR 链接：</span>
-          {summary.unmatchedMrs.map((url, idx) => (
+          <span>正文提到的链接（未自动归属仓库）：</span>
+          {summary.unattributedUrls.map((url, idx) => (
             <a
               key={url}
               href={url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-0.5 rounded bg-info/10 px-1.5 py-0.5 text-info hover:underline"
+              className="inline-flex min-h-6 items-center gap-1 rounded bg-info/10 px-2 py-0.5 text-[11px] text-info hover:underline"
             >
-              MR {idx + 1}
-              <ExternalLink className="size-2.5" />
+              链接 {idx + 1}
+              <ExternalLink className="size-2.5 shrink-0" />
             </a>
           ))}
         </div>

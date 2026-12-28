@@ -43,7 +43,7 @@ const errorResponse = (message: string, status = 400) =>
   });
 
 // 上下文文档允许的贴图张数（一次提交、防一次性塞 N 张超大图把任务上下文撑爆）
-const MAX_IMAGES_PER_DOC = 6;
+const MAX_IMAGES_PER_DOC = 12;
 
 export const runtime = "nodejs";
 

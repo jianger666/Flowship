@@ -284,15 +284,15 @@ describe("编辑框渲染：图片按「附件快照 + 用户全删了标记」�
     expect(isDisabled(buttonContaining(render(empty), "发送"))).toBe(true);
   });
 
-  it("图满 6 张：附图按钮禁用（上限与输入框一致）", () => {
+  it("图满 12 张：附图按钮禁用（上限与输入框一致）", () => {
     const ev = userEv("u1", 0);
     startEditing(ev, "x", false);
     setSnapshot(
       ev,
-      Array.from({ length: 6 }, (_, i) => snapImg(`a${i}`, `ZGF0YQ${i}`)),
+      Array.from({ length: 12 }, (_, i) => snapImg(`a${i}`, `ZGF0YQ${i}`)),
     );
     const html = render(ev);
-    expect(countImgs(html)).toBe(6);
+    expect(countImgs(html)).toBe(12);
     expect(isDisabled(buttonContaining(html, 'aria-label="附图"'))).toBe(true);
   });
 

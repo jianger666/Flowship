@@ -180,8 +180,8 @@ export const ContextDocsPanel = ({ task, onTaskUpdate }: Props) => {
   // 存 id 不存对象、删除/刷新后从最新 task.contextDocs 反查、不会看到过期内容
   const [detailDocId, setDetailDocId] = useState<string | null>(null);
 
-  // 贴图 hook：粘贴 / 拖拽 / 选文件 → 缩略图 → 上传
-  const attach = useImageAttach({ maxImages: 6 });
+  // 贴图 hook：粘贴 / 拖拽 / 选文件 → 缩略图 → 上传（复用默认 12 张上限）
+  const attach = useImageAttach();
 
   const docs = task.contextDocs ?? [];
 

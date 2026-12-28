@@ -28,16 +28,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Circle,
   FileText,
   Gamepad2,
-  ListChecks,
   Loader2,
-  Plus,
-  Send,
   Share2,
   ShieldCheck,
-  Trash2,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -83,7 +78,6 @@ import {
 } from "@/components/markdown-text";
 import { DeliveryReceiptBanner } from "@/components/tasks/delivery-receipt-banner";
 import { EventStreamSearchBar } from "@/components/tasks/event-stream-search-bar";
-import { insertIntoComposer } from "@/lib/composer-insert-bridge";
 import { ShareToGroupDialog } from "@/components/tasks/share-to-group-dialog";
 import { Button } from "@/components/ui/button";
 import { ChoiceButton } from "@/components/ui/choice-button";
@@ -315,39 +309,11 @@ const buildMarkdownComponents = (
 export interface VerificationRunSummary {
   label: string;
   status: "pass" | "fail" | "ran";
+  passCount: number;
+  failCount: number;
+  ranCount: number;
 }
 
-interface AcceptanceItem {
-  id: string;
-  text: string;
-  actionLabel: string;
-  done: boolean;
-  evidence: "人工确认" | "工具实跑";
-}
-
-const acceptanceStorageKey = (taskId: string) =>
-  `flowship:acceptance-checklist:${taskId}`;
-
-const loadAcceptanceItems = (taskId: string): AcceptanceItem[] => {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(acceptanceStorageKey(taskId));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as AcceptanceItem[]) : [];
-  } catch {
-    return [];
-  }
-};
-
-const saveAcceptanceItems = (taskId: string, items: AcceptanceItem[]) => {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(acceptanceStorageKey(taskId), JSON.stringify(items));
-  } catch {
-    /* ignore */
-  }
-};
 
 interface Props {
   action: ActionRecord;
@@ -404,43 +370,6 @@ const ArtifactPanelImpl = ({
   const [shareOpen, setShareOpen] = useState(false); // 分享确认 dialog 开关
   const [sharing, setSharing] = useState(false); // 整份产物分享飞行中、防双击
   const [sharingSelection, setSharingSelection] = useState(false); // 选中段分享飞行中
-  // #16b：轻量验收清单（按任务持久化，空时不占视觉）
-  const [acceptanceItems, setAcceptanceItems] = useState<AcceptanceItem[]>(() =>
-    loadAcceptanceItems(taskId),
-  );
-  const [acceptanceOpen, setAcceptanceOpen] = useState(false);
-  const [newAcceptanceText, setNewAcceptanceText] = useState("");
-  useEffect(() => {
-    setAcceptanceItems(loadAcceptanceItems(taskId));
-  }, [taskId]);
-  const updateAcceptance = useCallback(
-    (updater: (prev: AcceptanceItem[]) => AcceptanceItem[]) => {
-      setAcceptanceItems((prev) => {
-        const next = updater(prev);
-        saveAcceptanceItems(taskId, next);
-        return next;
-      });
-    },
-    [taskId],
-  );
-  const addAcceptanceItem = useCallback(
-    (rawText: string) => {
-      const text = rawText.trim();
-      if (!text) return;
-      updateAcceptance((prev) => [
-        ...prev,
-        {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          text,
-          actionLabel: `#${action.n} ${ACTION_LABEL_SHORT[action.type] ?? action.type}`,
-          done: false,
-          evidence: "人工确认",
-        },
-      ]);
-      setNewAcceptanceText("");
-    },
-    [action.n, action.type, updateAcceptance],
-  );
 
   // 产物栏内联搜索
   const [searchActive, setSearchActive] = useState(false);
@@ -1013,10 +942,10 @@ const ArtifactPanelImpl = ({
       data-pane-search="artifact"
       onPointerDown={() => setActivePaneSearchScope("artifact")}
     >
-      {/* toolbar：左视图切换 / 右修订 + 搜索（跟修订同栏、切换别抢戏） */}
-      <div className="flex h-10 shrink-0 items-center gap-2 overflow-x-auto border-b px-4 text-xs">
+      {/* toolbar：左视图切换 / 右修订 + 搜索（窄窗自动换行，避免按钮重叠压盖 #R04） */}
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b px-4 py-1 text-xs">
         {/* 左组：视图切换 tabs + 当前产物文件名（跟在后面、左对齐、截断） */}
-        <div className="flex min-w-0 flex-1 items-center gap-0.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-0.5">
           <Tooltip content="查看产物">
             <ChoiceButton
               shape="tab"
@@ -1064,7 +993,7 @@ const ArtifactPanelImpl = ({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 flex-wrap items-center gap-1">
           {!showGame && !showProgress && !revisionOn && currentArtifact && (
             <EventStreamSearchBar
               active={searchActive}
@@ -1081,26 +1010,6 @@ const ArtifactPanelImpl = ({
               ariaLabel="搜索产物"
               className="mr-1"
             />
-          )}
-          {!showGame && !showProgress && currentArtifact && (
-            <Tooltip content="管理本任务验收清单">
-              <span className="inline-flex">
-                <ChoiceButton
-                  shape="tab"
-                  selected={acceptanceOpen}
-                  onClick={() => setAcceptanceOpen((v) => !v)}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
-                >
-                  <ListChecks className="size-3.5" />
-                  验收
-                  {acceptanceItems.length > 0 && (
-                    <span className="tabular-nums text-[11px] text-muted-foreground">
-                      {acceptanceItems.filter((i) => i.done).length}/{acceptanceItems.length}
-                    </span>
-                  )}
-                </ChoiceButton>
-              </span>
-            </Tooltip>
           )}
           {/* 有飞书链接 + 有产物正文才显示；日常轻量任务隐藏。
               「需求群」建/进群入口在 task 顶栏 WorkspaceActions，不挂产物栏 */}
@@ -1407,10 +1316,13 @@ const ArtifactPanelImpl = ({
                     actionStatus={action.status}
                     content={currentArtifact.content}
                     repoShortNames={repoShortNames}
+                    sideEffectMrs={action.sideEffects?.mrs}
                   />
-                  {/* #07d：基于真实工具执行事件的验证证据摘要 */}
+                  {/* #07d / R02：基于真实工具执行事件的验证证据摘要（非代码类动作无记录时不占位） */}
                   {(action.status === "awaiting_ack" || action.status === "completed") &&
-                    verificationRuns && (
+                    verificationRuns &&
+                    (verificationRuns.length > 0 ||
+                      ["dev", "ship", "test", "qa", "merge", "build"].includes(action.type)) && (
                       <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/20 px-3 py-1.5 text-[11px]">
                         <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
                           <ShieldCheck className="size-3.5" />
@@ -1418,152 +1330,53 @@ const ArtifactPanelImpl = ({
                         </span>
                         {verificationRuns.length === 0 ? (
                           <span className="text-muted-foreground">
-                            本轮无自动验证执行记录
+                            当前已加载记录中未发现自动验证命令
                           </span>
                         ) : (
-                          verificationRuns.map((run, idx) => (
-                            <span
-                              key={`${run.label}-${idx}`}
-                              className="inline-flex items-center gap-1 rounded bg-background px-1.5 py-0.5 text-[11px]"
-                            >
-                              {run.status === "pass" ? (
-                                <CheckCircle2 className="size-3 text-success" />
-                              ) : run.status === "fail" ? (
-                                <XCircle className="size-3 text-destructive" />
-                              ) : (
-                                <Activity className="size-3 text-info" />
-                              )}
-                              <span className="font-mono">{run.label}</span>
-                            </span>
-                          ))
+                          verificationRuns.map((run, idx) => {
+                            const total = run.passCount + run.failCount + run.ranCount;
+                            const detail =
+                              run.failCount > 0 && run.passCount > 0
+                                ? `${run.passCount} 通过 · ${run.failCount} 失败`
+                                : run.failCount > 0
+                                  ? run.failCount > 1
+                                    ? `${run.failCount} 失败`
+                                    : "失败"
+                                  : run.passCount > 1
+                                    ? `${run.passCount} 通过`
+                                    : total > 1 && run.ranCount > 0
+                                      ? `已执行 ${total} 次`
+                                      : null;
+                            return (
+                              <span
+                                key={`${run.label}-${idx}`}
+                                className="inline-flex items-center gap-1 rounded bg-background px-1.5 py-0.5 text-[11px]"
+                              >
+                                {run.status === "pass" ? (
+                                  <CheckCircle2 className="size-3 text-success" />
+                                ) : run.status === "fail" ? (
+                                  <XCircle className="size-3 text-destructive" />
+                                ) : (
+                                  <Activity className="size-3 text-info" />
+                                )}
+                                <span className="font-mono">{run.label}</span>
+                                {detail && (
+                                  <span
+                                    className={
+                                      run.status === "fail"
+                                        ? "text-destructive"
+                                        : "text-muted-foreground"
+                                    }
+                                  >
+                                    {detail}
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          })
                         )}
                       </div>
                     )}
-                  {/* #16b：轻量验收清单（展开时可管理） */}
-                  {acceptanceOpen && (
-                    <div className="mb-4 rounded-lg border border-border/70 bg-muted/20 p-3 text-xs">
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                          <ListChecks className="size-3.5 text-brand" />
-                          任务验收清单
-                          {acceptanceItems.length > 0 && (
-                            <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
-                              已完成 {acceptanceItems.filter((i) => i.done).length}/{acceptanceItems.length}
-                            </span>
-                          )}
-                        </span>
-                        {acceptanceItems.some((i) => !i.done) && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            onClick={() => {
-                              const open = acceptanceItems.filter((i) => !i.done);
-                              const msg = [
-                                `请核对并补齐以下 ${open.length} 项待验收内容：`,
-                                ...open.map((it, idx) => `${idx + 1}. ${it.text}（来源 ${it.actionLabel}）`),
-                              ].join("\n");
-                              if (insertIntoComposer(taskId, msg)) {
-                                toast.success("已把未验收项填入输入框");
-                              }
-                            }}
-                            className="gap-1"
-                          >
-                            <Send className="size-3" />
-                            未验收带回对话
-                          </Button>
-                        )}
-                      </div>
-                      <form
-                        className="mb-2 flex items-center gap-1.5"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          addAcceptanceItem(newAcceptanceText);
-                        }}
-                      >
-                        <input
-                          type="text"
-                          value={newAcceptanceText}
-                          onChange={(e) => setNewAcceptanceText(e.target.value)}
-                          placeholder="新增验收项，如：窄屏下按钮不溢出、typecheck 通过…"
-                          className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        />
-                        <Button type="submit" size="xs" variant="outline" disabled={!newAcceptanceText.trim()}>
-                          <Plus className="size-3" />
-                          添加
-                        </Button>
-                      </form>
-                      {acceptanceItems.length === 0 ? (
-                        <p className="text-[11px] text-muted-foreground">
-                          还没有验收项。添加后可区分「人工确认」与「工具实跑」，勾选记录会保存在本地。
-                        </p>
-                      ) : (
-                        <ul className="space-y-1">
-                          {acceptanceItems.map((it) => (
-                            <li
-                              key={it.id}
-                              className="flex items-center gap-2 rounded bg-background/80 px-2 py-1"
-                            >
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateAcceptance((prev) =>
-                                    prev.map((x) => (x.id === it.id ? { ...x, done: !x.done } : x)),
-                                  )
-                                }
-                                className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
-                                aria-label={it.done ? "取消完成" : "标记验收通过"}
-                              >
-                                {it.done ? (
-                                  <CheckCircle2 className="size-3.5 text-success" />
-                                ) : (
-                                  <Circle className="size-3.5" />
-                                )}
-                              </button>
-                              <span
-                                className={
-                                  it.done
-                                    ? "min-w-0 flex-1 text-muted-foreground line-through"
-                                    : "min-w-0 flex-1 text-foreground"
-                                }
-                              >
-                                {it.text}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateAcceptance((prev) =>
-                                    prev.map((x) =>
-                                      x.id === it.id
-                                        ? {
-                                            ...x,
-                                            evidence:
-                                              x.evidence === "人工确认" ? "工具实跑" : "人工确认",
-                                          }
-                                        : x,
-                                    ),
-                                  )
-                                }
-                                className="shrink-0 cursor-pointer rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
-                              >
-                                {it.evidence}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="删除验收项"
-                                onClick={() =>
-                                  updateAcceptance((prev) => prev.filter((x) => x.id !== it.id))
-                                }
-                                className="shrink-0 cursor-pointer text-muted-foreground hover:text-destructive"
-                              >
-                                <Trash2 className="size-3" />
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
                   {/* max-w-none：覆盖 Tailwind prose 默认的 max-width(65ch) 上限——
                       让正文随左栏拖宽撑满容器、不再卡固定字宽导致右侧大片留白
                       （用户拖中间分隔条把左栏拉宽时、md 应跟着铺满、表格 / 代码块也能多显示） */}

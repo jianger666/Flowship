@@ -5,10 +5,9 @@
  * 只读；任务不存在（含非法的会话 id）→ 404；定时文件读不出来 → 500（带 JSON 体 `{ error, code: "read_failed" }`）。
  */
 
-import { validateScheduleCreate } from "@/lib/schedule";
 import { errorResponse } from "@/lib/server/route-helpers";
 import { ensureScheduleRunnerStarted } from "@/lib/server/schedule-service";
-import { createSchedule, readSchedules } from "@/lib/server/schedule-store";
+import { readSchedules } from "@/lib/server/schedule-store";
 import { getTaskMeta } from "@/lib/server/task-fs";
 import { sanitizeId } from "@/lib/server/task-fs-core";
 
@@ -45,47 +44,3 @@ export const GET = async (_req: Request, { params }: Ctx) => {
   });
 };
 
-/** #08c 在定时管理页直接新建定时计划（校验与工具调用共用 validateScheduleCreate） */
-export const POST = async (req: Request, { params }: Ctx) => {
-  const { id } = await params;
-  try {
-    sanitizeId(id);
-  } catch {
-    return errorResponse("会话不存在", 404, { code: "not_found" });
-  }
-  const task = await getTaskMeta(id);
-  if (!task) return errorResponse("会话不存在", 404, { code: "not_found" });
-  if (task.archived) {
-    return errorResponse("已归档会话为只读，无法新建定时计划，请先恢复会话", 409, {
-      code: "task_archived",
-    });
-  }
-
-  let body: Record<string, unknown>;
-  try {
-    const parsed = (await req.json()) as unknown;
-    if (!parsed || typeof parsed !== "object") {
-      return errorResponse("请求体格式错误", 400, { code: "bad_request" });
-    }
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return errorResponse("无法解析 JSON 请求体", 400, { code: "bad_request" });
-  }
-
-  const now = Date.now();
-  const validated = validateScheduleCreate(body, now);
-  if (!validated.ok) {
-    return errorResponse(validated.error, 400, { code: "invalid_input" });
-  }
-  const created = await createSchedule(id, validated.value, now);
-  if (!created.ok) {
-    return errorResponse(created.error, 400, { code: "create_failed" });
-  }
-  return new Response(
-    JSON.stringify({ schedule: created.record, deduped: created.deduped ?? false }),
-    {
-      status: 201,
-      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-    },
-  );
-};

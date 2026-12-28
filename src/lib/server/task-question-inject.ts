@@ -378,7 +378,7 @@ const staleResponse = (taskId: string): Response =>
     ? stoppingResponse(TASK_OP_STALE_HTTP_MESSAGE)
     : errorResponse(TASK_OP_STALE_HTTP_MESSAGE, 409);
 
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 12;
 const MAX_ATTACHMENTS = 10;
 
 /**

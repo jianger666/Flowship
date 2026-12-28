@@ -1300,17 +1300,52 @@ export const MrInboxPanel = ({
               (() => {
                 const groups = new Map<
                   string,
-                  { mrs: MrInboxEntry[]; bugs: BugInboxEntry[]; regs: BugInboxEntry[] }
+                  {
+                    title: string;
+                    mrs: MrInboxEntry[];
+                    bugs: BugInboxEntry[];
+                    regs: BugInboxEntry[];
+                  }
                 >();
-                const ensure = (name: string) => {
-                  const key = name.trim() || "未关联需求";
-                  if (!groups.has(key)) groups.set(key, { mrs: [], bugs: [], regs: [] });
+                const ensure = (
+                  projectKey: string | undefined,
+                  storyId: string | undefined,
+                  name: string,
+                ) => {
+                  const cleanProject = projectKey?.trim() || "";
+                  const cleanId = storyId?.trim() || "";
+                  const cleanName = name.trim();
+                  // R15：优先按 projectKey + 需求 ID 稳定分组，防止不同项目的同名需求合并
+                  const key = cleanId
+                    ? `${cleanProject || "_"}:${cleanId}`
+                    : cleanName
+                      ? `unlinked:${cleanProject || "_"}:${cleanName}`
+                      : "unlinked:none";
+                  const displayTitle = cleanId
+                    ? `${cleanName || "未命名需求"}（${cleanProject ? `${cleanProject} ` : ""}#${cleanId}）`
+                    : cleanName
+                      ? `${cleanName}（关联待确认）`
+                      : "未关联需求";
+                  if (!groups.has(key)) {
+                    groups.set(key, { title: displayTitle, mrs: [], bugs: [], regs: [] });
+                  }
                   return groups.get(key)!;
                 };
-                if (showMr) pendingMr.forEach((m) => ensure(m.workItemName).mrs.push(m));
-                if (showMyBugs) myBugs.forEach((b) => ensure(b.relatedStoryName ?? "").bugs.push(b));
-                if (showRegression)
-                  pendingRegression.forEach((r) => ensure(r.relatedStoryName ?? "").regs.push(r));
+                if (showMr) {
+                  pendingMr.forEach((m) =>
+                    ensure(m.projectKey, m.workItemId, m.workItemName).mrs.push(m),
+                  );
+                }
+                if (showMyBugs) {
+                  myBugs.forEach((b) =>
+                    ensure(b.projectKey, b.relatedStoryId, b.relatedStoryName ?? "").bugs.push(b),
+                  );
+                }
+                if (showRegression) {
+                  pendingRegression.forEach((r) =>
+                    ensure(r.projectKey, r.relatedStoryId, r.relatedStoryName ?? "").regs.push(r),
+                  );
+                }
                 const entries = Array.from(groups.entries());
                 if (entries.length === 0) {
                   return (
@@ -1321,10 +1356,10 @@ export const MrInboxPanel = ({
                     </div>
                   );
                 }
-                return entries.map(([story, bucket]) => (
+                return entries.map(([groupKey, bucket]) => (
                   <GroupSection
-                    key={story}
-                    title={story}
+                    key={groupKey}
+                    title={bucket.title}
                     icon={<Layers className="size-3.5" />}
                     count={bucket.mrs.length + bucket.bugs.length + bucket.regs.length}
                     emptyText=""

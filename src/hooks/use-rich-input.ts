@@ -21,7 +21,7 @@
  * `@` 引用 / ↑ 历史不在本 hook——它们读 ComposerSessionProvider（调用方注入 task 上下文）。
  */
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { useSlashSkills, type SlashSkillsApi } from "@/components/slash-skills";
@@ -38,6 +38,7 @@ import {
 } from "@/hooks/use-path-attach";
 import { usePickAttach, type UsePickAttachReturn } from "@/hooks/use-pick-attach";
 import { MAX_PICKS } from "@/lib/pick-blocks";
+import { getDroppedFilePath } from "@/lib/native-picker";
 import { MAX_SKILL_REFS } from "@/lib/protocol-signals";
 import {
   buildRichInputPayload,
@@ -178,10 +179,114 @@ export const useRichInput = (
   const [value, setValueState] = useState(() =>
     draftScope && draftId ? loadDraft(draftScope, draftId) : "",
   );
-  // 图附件（粘贴 / 拖拽 / 按钮）；有 persist 时切页/切任务不丢
-  const attach = useImageAttach({ disabled, maxImages, persist });
-  // 文件 / 目录路径附件（原生 picker + 粘贴长文本落盘）；同上
+  // 文件 / 目录路径附件（原生 picker + 拖拽文件 + 粘贴长文本落盘）；有 persist 时切页/切任务不丢
   const pathAttach = usePathAttach({ persist });
+  // 拖拽上传竞态守卫：组件卸载或切换任务后，丢弃仍在途的网页端上传结果，避免旧任务附件串入新任务
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const activeTaskIdRef = useRef(taskId);
+  activeTaskIdRef.current = taskId;
+
+  // 拖拽非图片文件：桌面端直接取真实本地路径挂入 pathAttach；纯网页端回退上传到任务 uploads 目录
+  const handleDropNonImageFiles = useCallback(
+    (files: File[]) => {
+      if (!enablePaths || disabled || files.length === 0) return;
+      const fallbackUpload: File[] = [];
+      for (const file of files) {
+        const absPath = getDroppedFilePath(file);
+        if (absPath) {
+          pathAttach.addAbsPath(absPath);
+        } else {
+          fallbackUpload.push(file);
+        }
+      }
+      if (fallbackUpload.length === 0) return;
+      if (!taskId) {
+        toast.info(
+          `已跳过 ${fallbackUpload.length} 个非图片文件（无法读取本地路径，请使用「附文件」按钮）`,
+        );
+        return;
+      }
+
+      const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+      const currentCount =
+        typeof pathAttach.getLatestPaths === "function"
+          ? pathAttach.getLatestPaths().length
+          : pathAttach.paths.length;
+      const remainingSlots = Math.max(0, MAX_PATHS - currentCount);
+      if (remainingSlots === 0) {
+        toast.warning(`最多附加 ${MAX_PATHS} 个文件/目录`);
+        return;
+      }
+
+      const eligible: File[] = [];
+      const oversizedNames: string[] = [];
+      let overflowCount = 0;
+      for (const file of fallbackUpload) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          oversizedNames.push(file.name || "文件");
+          continue;
+        }
+        if (eligible.length >= remainingSlots) {
+          overflowCount += 1;
+          continue;
+        }
+        eligible.push(file);
+      }
+      if (oversizedNames.length > 0) {
+        toast.warning(
+          `单文件上限 20 MB，已跳过：${oversizedNames.slice(0, 3).join("、")}${oversizedNames.length > 3 ? ` 等 ${oversizedNames.length} 个` : ""}`,
+        );
+      }
+      if (overflowCount > 0) {
+        toast.warning(`最多附加 ${MAX_PATHS} 个文件/目录，已跳过超出上限的 ${overflowCount} 个文件`);
+      }
+      if (eligible.length === 0) return;
+
+      const targetTaskId = taskId;
+      void (async () => {
+        for (const file of eligible) {
+          if (!mountedRef.current || activeTaskIdRef.current !== targetTaskId) return;
+          try {
+            const form = new FormData();
+            form.append("file", file, file.name || "attachment");
+            const res = await fetch(
+              `/api/tasks/${encodeURIComponent(targetTaskId)}/upload-file`,
+              { method: "POST", body: form },
+            );
+            const data = (await res.json().catch(() => ({}))) as {
+              absPath?: string;
+              error?: string;
+            };
+            if (!mountedRef.current || activeTaskIdRef.current !== targetTaskId) return;
+            if (!res.ok || !data.absPath) {
+              throw new Error(data.error || `HTTP ${res.status}`);
+            }
+            pathAttach.addAbsPath(data.absPath);
+          } catch (err) {
+            if (!mountedRef.current || activeTaskIdRef.current !== targetTaskId) return;
+            const label = file.name || "文件";
+            toast.error(
+              `附加「${label}」失败：${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      })();
+    },
+    [disabled, enablePaths, pathAttach, taskId],
+  );
+  // 图附件（粘贴 / 拖拽 / 按钮）；有 persist 时切页/切任务不丢
+  const attach = useImageAttach({
+    disabled,
+    maxImages,
+    persist,
+    onDropNonImageFiles: enablePaths ? handleDropNonImageFiles : undefined,
+  });
   // 页面元素卡片（浏览器点选的结果）；没开 enablePicks 就不持久化、恒为空
   const pickAttach = usePickAttach({ persist: enablePicks ? persist : null });
   // 编辑器聚焦句柄（自动聚焦 / slash 补全后回落光标）

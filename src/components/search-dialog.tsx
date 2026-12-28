@@ -417,11 +417,14 @@ export const SearchDialog = ({
   // 高亮跟随实时过滤列表：commands 按 query 即时滤、results 按 debounce——
   // 只跟 debouncedQuery/results 会在输入过程中让 activeIndex 指到已消失的旧项。
   // 依赖 items.length + 首项 key，列表一变就重置；越界再 clamp 兜底。
+  // R29：键入或用方向键期间锁定键盘选择，静止鼠标不抢占高亮；鼠标真实移动后才接管
+  const pointerMovedRef = useRef(false);
   const itemsSignature =
     items.length === 0
       ? "empty"
       : `${items.length}:${items[0]!.kind === "command" ? items[0]!.entry.key : items[0]!.hit.taskId}`;
   useEffect(() => {
+    pointerMovedRef.current = false;
     setActiveIndex(0);
   }, [itemsSignature]);
 
@@ -440,12 +443,14 @@ export const SearchDialog = ({
     if (isImeComposing(e)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      pointerMovedRef.current = false;
       setActiveIndex((i) => {
         const cur = items.length === 0 ? 0 : Math.min(i, items.length - 1);
         return items.length ? (cur + 1) % items.length : 0;
       });
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      pointerMovedRef.current = false;
       setActiveIndex((i) => {
         const cur = items.length === 0 ? 0 : Math.min(i, items.length - 1);
         return items.length ? (cur - 1 + items.length) % items.length : 0;
@@ -494,14 +499,23 @@ export const SearchDialog = ({
           <div className="border-b p-2">
             <Input
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                pointerMovedRef.current = false;
+                setQuery(e.target.value);
+              }}
               onKeyDown={onInputKeyDown}
               placeholder="搜索对话或命令…"
               autoFocus
               className="h-8 border-none shadow-none focus-visible:ring-0 dark:bg-transparent"
             />
           </div>
-          <div ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
+          <div
+            ref={listRef}
+            onPointerMove={() => {
+              pointerMovedRef.current = true;
+            }}
+            className="max-h-80 overflow-y-auto p-1.5"
+          >
             {showEmpty && !showError ? (
               <div role="status" aria-live="polite">
                 <EmptyHint size="sm" align="center">
@@ -517,7 +531,9 @@ export const SearchDialog = ({
                       type="button"
                       data-search-index={i}
                       onClick={item.entry.run}
-                      onMouseEnter={() => setActiveIndex(i)}
+                      onMouseEnter={() => {
+                        if (pointerMovedRef.current) setActiveIndex(i);
+                      }}
                       onFocus={() => setActiveIndex(i)}
                       className={cn(
                         "flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm",
@@ -541,7 +557,9 @@ export const SearchDialog = ({
                       type="button"
                       data-search-index={i}
                       onClick={() => goTo(item.hit)}
-                      onMouseEnter={() => setActiveIndex(i)}
+                      onMouseEnter={() => {
+                        if (pointerMovedRef.current) setActiveIndex(i);
+                      }}
                       onFocus={() => setActiveIndex(i)}
                       className={cn(
                         "flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2.5 py-2 text-left",

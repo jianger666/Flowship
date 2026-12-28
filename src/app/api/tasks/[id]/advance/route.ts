@@ -164,7 +164,7 @@ interface PostBody {
   expectedCurrentActionId?: string | null;
 }
 
-const MAX_IMAGES_PER_REQUEST = 6;
+const MAX_IMAGES_PER_REQUEST = 12;
 const MAX_ATTACHMENTS_PER_REQUEST = 10;
 // skill 上限走 protocol-signals 的 MAX_SKILL_REFS（客户端截断同源）——见 parseAndValidateSkills 默认值
 

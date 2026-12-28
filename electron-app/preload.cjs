@@ -8,7 +8,7 @@
  * CJS 后缀：electron-app/package.json 是 "type": "module"、preload 在 sandbox
  * 下只支持 CommonJS、用 .cjs 显式声明。
  */
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("__nativePicker", {
   /**
@@ -16,6 +16,21 @@ contextBridge.exposeInMainWorld("__nativePicker", {
    * @returns {Promise<{ paths?: string[], canceled?: boolean }>}
    */
   pick: (opts) => ipcRenderer.invoke("native-pick", opts),
+  /**
+   * 拖拽文件 / 文件夹到输入框时，从原生 File 对象提取真实本地路径（Electron 32+ 需走 webUtils）。
+   * @param {File} file
+   * @returns {string}
+   */
+  getPathForFile: (file) => {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === "function") {
+        return webUtils.getPathForFile(file) || "";
+      }
+    } catch {
+      /* ignore */
+    }
+    return file && typeof file.path === "string" ? file.path : "";
+  },
 });
 
 // 自动更新桥（设置页「检查更新」+ 右上角 UpdateBadge 共用）：

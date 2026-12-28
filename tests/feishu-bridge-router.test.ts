@@ -181,7 +181,7 @@ describe("parseInboundContent markdown 图提取", () => {
     expect(parsed.images).toHaveLength(1);
   });
 
-  it("超过 6 张图只下载前 6 张（超限降级）", async () => {
+  it("超过 12 张图只下载前 12 张（超限降级）", async () => {
     const keys: string[] = [];
     __setRouterDepsForTest(
       baseRouterDeps({
@@ -193,7 +193,7 @@ describe("parseInboundContent markdown 图提取", () => {
       }),
     );
     const parts = Array.from(
-      { length: 8 },
+      { length: 14 },
       (_, i) => `![Image](img_v3_key_${i}_abcdef)`,
     );
     const parsed = await parseInboundContent(
@@ -202,8 +202,8 @@ describe("parseInboundContent markdown 图提取", () => {
         content: `${parts.join("\n")}\n说明`,
       }),
     );
-    expect(parsed.images).toHaveLength(6);
-    expect(keys).toHaveLength(6);
+    expect(parsed.images).toHaveLength(12);
+    expect(keys).toHaveLength(12);
     expect(parsed.text).toBe("说明");
   });
 

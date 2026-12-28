@@ -528,22 +528,29 @@ export const AskUserInlineCard = ({
     }
   }, [formatDraftsText, task.id]);
 
-  // 「稍后再补充」：confirm → deferred 提交、明确列出每题默认回退策略（#06d）
+  // 「稍后再补充」：confirm → deferred 提交，诚实说明跳过不会发送任何答案（#06d / R20）
   const handleDefer = async () => {
     if (!askId || submitting || inFlight) return;
-    const fallbackPreview = questions
-      .slice(0, 4)
+    const answeredCount = questions.filter((q) => {
+      const d = drafts[q.id];
+      return Boolean(
+        d && (d.optionId || d.text.trim() || d.images.length > 0),
+      );
+    }).length;
+    const questionList = questions
       .map((q, idx) => {
-        const firstOpt = q.options?.[0]?.label;
-        const shortQ = q.question.length > 36 ? `${q.question.slice(0, 36)}…` : q.question;
-        return `Q${idx + 1}（${shortQ}）→ ${firstOpt ? `默认「${firstOpt}」` : "由 AI 自行判断"}`;
+        const shortQ = q.question.length > 42 ? `${q.question.slice(0, 42)}…` : q.question;
+        return `Q${idx + 1}：${shortQ}`;
       })
       .join("\n");
-    const moreHint = questions.length > 4 ? `\n…等共 ${questions.length} 题` : "";
+    const answeredWarn =
+      answeredCount > 0
+        ? `注意：你已填写的 ${answeredCount} 题也不会发送。`
+        : "";
     const ok = await confirm({
-      title: "稍后再补充这些问题？",
-      description: `AI 会跳过这组提问并按默认策略继续（之后仍可在输入框补充）：\n${fallbackPreview}${moreHint}`,
-      confirmLabel: "确认按默认继续",
+      title: "全部跳过，让 AI 自行判断？",
+      description: `本次跳过不会向 AI 提交任何预设答案（${questions.length} 题均由 AI 自行判断并继续；涉及外发、提交或删除等操作仍会单独确认）。${answeredWarn}\n\n${questionList}`,
+      confirmLabel: "确认跳过并继续",
       cancelLabel: "回去答题",
     });
     if (!ok) return;

@@ -225,7 +225,7 @@ export interface ChatInjectOptions {
   foreignContentTurn?: boolean;
 }
 
-const MAX_IMAGES_PER_REPLY = 6;
+const MAX_IMAGES_PER_REPLY = 12;
 const MAX_ATTACHMENTS_PER_REPLY = 10;
 // skill 上限走 protocol-signals 的 MAX_SKILL_REFS（客户端截断同源）——见 parseAndValidateSkills 默认值
 // 切模型懒重启：cancel 旧 Run 后等它真退的上限（对齐 task-runner force-new 的 5s）、超时强清继续

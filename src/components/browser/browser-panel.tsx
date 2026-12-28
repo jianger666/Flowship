@@ -27,7 +27,6 @@ import {
   ArrowRight,
   BookMarked,
   Bot,
-  Bug,
   ChevronRight,
   Code,
   ExternalLink,
@@ -88,7 +87,6 @@ import { BrowserDialogBar } from "./browser-dialog-bar";
 import { BrowserExtraBars } from "./browser-extra-bars";
 import { BrowserDownloads } from "./browser-downloads";
 import { BrowserFindBar } from "./browser-find-bar";
-import { BugDraftBar } from "./bug-draft-bar";
 import { BrowserUnavailable } from "./browser-unavailable";
 import { BrowserViewport } from "./browser-viewport";
 import {
@@ -571,11 +569,6 @@ const BrowserPanelInner = ({
   coverTarget = "对话",
 }: BrowserPanelProps) => {
   const { state } = useBrowserSession(taskId);
-  // #12b：内联缺陷草稿（不遮挡原生 WebContentsView，可填入对话或去建工作项）
-  const [lastPicked, setLastPicked] = useState<PickedElement | null>(null);
-  const [bugDraftOpen, setBugDraftOpen] = useState(false);
-  const [bugDraftTitle, setBugDraftTitle] = useState("");
-  const [bugDraftNote, setBugDraftNote] = useState("");
   const { confirm } = useDialog();
   // 地址栏记忆：只记「用户亲自敲的网址、且成功打开了」的访问（判定见 typed-visit.ts）；AI 导航 / 无痕标签 / 搜索词都不走这条
   const history = useHistory();
@@ -668,15 +661,12 @@ const BrowserPanelInner = ({
     if (exists) setStarted(false);
   }, [exists]);
 
-  // 拾取：onPicked → 输入框；同时记住最近一次拾取元素供 #12b 生成缺陷草稿
+  // 拾取：onPicked → 输入框
   useEffect(() => {
     const bridge = window.__browser;
     if (!bridge) return;
     return bridge.onPicked((tid, picked) => {
-      if (tid === taskId) {
-        setLastPicked(picked);
-        deliverPickedElement(taskId, picked);
-      }
+      if (tid === taskId) deliverPickedElement(taskId, picked);
     });
   }, [taskId]);
   const picking = !!state?.picking;
@@ -959,21 +949,6 @@ const BrowserPanelInner = ({
           >
             <MousePointerClick />
           </IconButton>
-          <IconButton
-            label="基于当前页面记录缺陷草稿"
-            pressed={bugDraftOpen}
-            disabled={!exists}
-            onClick={() => {
-              if (!bugDraftOpen) {
-                const pageTitle = activeTab?.title?.trim() || extractDomainLabel(activeTab?.url) || "页面问题";
-                setBugDraftTitle(`页面问题：${pageTitle.slice(0, 32)}`);
-                setBugDraftNote(lastPicked ? composePickedText(lastPicked).slice(0, 400) : "");
-              }
-              setBugDraftOpen((v) => !v);
-            }}
-          >
-            <Bug />
-          </IconButton>
 
           <DropdownMenu>
             <Tooltip content="更多" side="top">
@@ -1120,20 +1095,6 @@ const BrowserPanelInner = ({
       <BrowserExtraBars taskId={taskId} state={state} />
 
       {findOpen && <BrowserFindBar taskId={taskId} focusToken={findToken} onClose={closeFind} />}
-
-      {/* #12b：内联缺陷草稿条（推下视口而不是弹层覆盖原生视图） */}
-      {bugDraftOpen && (
-        <BugDraftBar
-          taskId={taskId}
-          url={activeTab?.url}
-          domainLabel={extractDomainLabel(activeTab?.url)}
-          draftTitle={bugDraftTitle}
-          note={bugDraftNote}
-          onTitleChange={setBugDraftTitle}
-          onNoteChange={setBugDraftNote}
-          onClose={() => setBugDraftOpen(false)}
-        />
-      )}
 
       <BrowserViewport taskId={taskId} attachEnabled={attachEnabled} onAttached={handleAttached}>
         {!attachEnabled && (

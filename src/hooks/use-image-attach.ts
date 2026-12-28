@@ -63,8 +63,8 @@ const DEFAULT_ALLOWED_MIMES = new Set([
 
 // 单图上限 10MB（跟后端 task-fs.ts 保持一致、前端先拦防止白白上传）
 const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-// 默认最多 6 张（跟 chat-reply / phase-ack 后端常量对齐）
-const DEFAULT_MAX_IMAGES = 6;
+// 默认最多 12 张（跟 chat-reply / advance / question 后端常量对齐）
+const DEFAULT_MAX_IMAGES = 12;
 
 /**
  * 输入框待发送的图片附件、UI 内部状态、发送后清空。
@@ -86,7 +86,7 @@ interface PendingImage {
 export interface UseImageAttachOptions {
   // 禁用时所有 handler 短路、用于「未到可输入态」场景（如 chat awaiting_user=false）
   disabled?: boolean;
-  // 覆盖默认上限、不传走 DEFAULT_MAX_IMAGES（6）
+  // 覆盖默认上限、不传走 DEFAULT_MAX_IMAGES（12）
   maxImages?: number;
   // 覆盖默认单图 size 上限
   maxBytesPerImage?: number;
@@ -95,6 +95,8 @@ export interface UseImageAttachOptions {
    * 弹窗 / 答题卡这类「关掉就该没了」的输入不该留快照。
    */
   persist?: { scope: DraftScope; id: string } | null;
+  /** 拖拽入非图片文件时的回调（启用路径附件的输入框用于直接挂载普通文件/文件夹） */
+  onDropNonImageFiles?: (files: File[]) => void;
 }
 
 export interface UseImageAttachReturn {
@@ -793,11 +795,15 @@ export const useImageAttach = (
     setIsDragging(false);
     const allFiles = Array.from(e.dataTransfer.files ?? []);
     const files = allFiles.filter((f) => f.type.startsWith("image/"));
-    const skipped = allFiles.length - files.length;
-    if (skipped > 0) {
-      toast.info(
-        `拖拽仅支持图片，已跳过 ${skipped} 个非图片文件（普通文件请使用「附文件」按钮）`,
-      );
+    const nonImageFiles = allFiles.filter((f) => !f.type.startsWith("image/"));
+    if (nonImageFiles.length > 0) {
+      if (options?.onDropNonImageFiles) {
+        options.onDropNonImageFiles(nonImageFiles);
+      } else {
+        toast.info(
+          `当前输入区仅支持拖拽图片，已跳过 ${nonImageFiles.length} 个非图片文件`,
+        );
+      }
     }
     if (files.length > 0) void addFiles(files);
   };

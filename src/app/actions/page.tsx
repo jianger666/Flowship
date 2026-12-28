@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, CheckCircle2, Copy, Loader2, Plus, Sparkles, Stethoscope } from "lucide-react";
+import { ArrowLeft, Copy, Loader2, Plus, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -571,16 +571,6 @@ const CapabilitiesPage = () => {
   const router = useRouter();
   // 当前 tab（?tab= 初始化、切换时 replaceState 同步 URL、深链 / 刷新不丢）
   const [tab, setTab] = useState<CapTab>("action");
-  // #11b 只读诊断：检查当前启用能力与潜在缺失引用，不启动任何 LLM
-  const [diagnosing, setDiagnosing] = useState(false);
-  const [diagResult, setDiagResult] = useState<{
-    activeTasks: number;
-    enabledSkills: number;
-    disabledSkills: number;
-    mcpServers: number;
-    disabledMcp: number;
-    missingActionSkills: string[];
-  } | null>(null);
 
   useEffect(() => {
     const t = new URLSearchParams(window.location.search).get("tab");
@@ -592,42 +582,6 @@ const CapabilitiesPage = () => {
     window.history.replaceState(null, "", `/actions?tab=${t}`);
   };
 
-  const handleDiagnose = async () => {
-    if (diagnosing) return;
-    setDiagnosing(true);
-    try {
-      const [skillsRes, actionsList, tasksRes] = await Promise.all([
-        fetch("/api/skills", { cache: "no-store" }).then((r) =>
-          r.ok ? (r.json() as Promise<{ skills?: Array<{ name?: string }> }>) : { skills: [] },
-        ),
-        fetchCustomActions().catch(() => [] as CustomActionDef[]),
-        fetch("/api/tasks", { cache: "no-store" }).then((r) =>
-          r.ok ? (r.json() as Promise<{ tasks?: Array<{ archived?: boolean }> }>) : { tasks: [] },
-        ),
-      ]);
-      const s = getSettings();
-      const skillSet = new Set(
-        (skillsRes.skills ?? []).map((x) => x.name).filter((x): x is string => Boolean(x)),
-      );
-      const disabledSkills = s.disabledSkills ?? [];
-      const missingActionSkills = actionsList
-        .filter((a) => a.skill && !skillSet.has(a.skill))
-        .map((a) => `${a.label}（缺 ${a.skill}）`);
-      const activeTasks = (tasksRes.tasks ?? []).filter((t) => !t.archived).length;
-      setDiagResult({
-        activeTasks,
-        enabledSkills: Math.max(0, skillSet.size - disabledSkills.length),
-        disabledSkills: disabledSkills.length,
-        mcpServers: Object.keys(s.mcpServers ?? {}).length,
-        disabledMcp: (s.disabledMcpServers ?? []).length,
-        missingActionSkills,
-      });
-    } catch (err) {
-      toast.error(`能力检查失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setDiagnosing(false);
-    }
-  };
 
   // 返回 = 回来路（首页 / 设置页都可能进）、无历史兜底回首页
   const handleBack = () => {
@@ -649,62 +603,13 @@ const CapabilitiesPage = () => {
           <ArrowLeft />
           返回
         </Button>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h1 className="text-lg font-semibold">能力中心</h1>
-            <p className="mt-0.5 text-sm text-muted-foreground">
-              AI 干活用的四类能力：推进动作（Action）、技能（Skill）、外部工具（MCP）、规则（Rules）
-            </p>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={diagnosing}
-            onClick={() => void handleDiagnose()}
-          >
-            {diagnosing ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <Stethoscope className="size-3.5" />
-            )}
-            检查当前能力配置
-          </Button>
-        </div>
+        <h1 className="text-lg font-semibold">能力中心</h1>
+        <p className="mt-0.5 text-sm text-muted-foreground">
+          AI 干活用的四类能力：推进动作（Action）、技能（Skill）、外部工具（MCP）、规则（Rules）
+        </p>
         <p className="mt-2 rounded-md border border-border/60 bg-muted/25 px-3 py-1.5 text-xs text-muted-foreground">
           生效范围：此处开关与配置默认对后续新轮次生效，不会打断正在运行中的任务；单个任务可在详情页顶部单独覆写 MCP。
         </p>
-        {diagResult && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-card px-3 py-2 text-xs">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                <CheckCircle2 className="size-3.5 text-success" />
-                只读检查完成
-              </span>
-              <span className="text-muted-foreground">
-                活跃会话 {diagResult.activeTasks} 个
-              </span>
-              <span className="text-muted-foreground">
-                技能已启用 {diagResult.enabledSkills}（停用 {diagResult.disabledSkills}）
-              </span>
-              <span className="text-muted-foreground">
-                自管 MCP {diagResult.mcpServers}（默认禁用 {diagResult.disabledMcp}）
-              </span>
-              {diagResult.missingActionSkills.length > 0 && (
-                <span className="text-warning">
-                  存在缺失引用：{diagResult.missingActionSkills.join("、")}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setDiagResult(null)}
-              className="text-[11px] text-muted-foreground hover:text-foreground"
-            >
-              收起
-            </button>
-          </div>
-        )}
         <div className="mt-4 flex flex-wrap items-center gap-1 border-b pb-2">
           {CAP_TABS.map((t) => (
             <ChoiceButton

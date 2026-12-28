@@ -11,10 +11,12 @@ const readSrc = (rel: string) =>
   fs.readFile(path.join(process.cwd(), rel), "utf-8");
 
 describe("audit-v1.11.5 Batch 5 regressions", () => {
-  it("#8 drop handler reports skipped non-image files and drag overlay indicates image-only", async () => {
+  it("#8 drop handler routes non-image files to path callback and drag overlay matches capability", async () => {
     const attachSrc = await readSrc("src/hooks/use-image-attach.ts");
-    expect(attachSrc).toContain("拖拽仅支持图片，已跳过");
+    expect(attachSrc).toContain("onDropNonImageFiles");
+    expect(attachSrc).toContain("仅支持拖拽图片，已跳过");
     const richInputSrc = await readSrc("src/components/rich-input.tsx");
+    expect(richInputSrc).toContain("松开以附图片或文件");
     expect(richInputSrc).toContain("松开以附图片");
   });
 

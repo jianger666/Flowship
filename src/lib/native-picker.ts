@@ -23,9 +23,26 @@ declare global {
     /** Electron preload 暴露的原生选择器通道（仅桌面端有） */
     __nativePicker?: {
       pick: (opts: PickOpts) => Promise<{ paths?: string[]; canceled?: boolean }>;
+      getPathForFile?: (file: File) => string;
     };
   }
 }
+
+/** 从拖拽进页面的原生 File 对象提取本机绝对路径（仅桌面端可用，网页端返回空串） */
+export const getDroppedFilePath = (file: File): string => {
+  if (typeof window !== "undefined") {
+    try {
+      const viaPreload = window.__nativePicker?.getPathForFile?.(file);
+      if (typeof viaPreload === "string" && viaPreload.trim()) {
+        return viaPreload.trim();
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const legacyPath = (file as File & { path?: unknown }).path;
+  return typeof legacyPath === "string" ? legacyPath.trim() : "";
+};
 
 export const pickNativePaths = async (opts: PickOpts): Promise<string[] | null> => {
   // 仅桌面端 Electron 壳有原生选择器通道（preload 暴露 __nativePicker）

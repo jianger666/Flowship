@@ -26,8 +26,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import {
-  Bell,
-  Brain,
   CalendarRange,
   ChevronDown,
   ChevronRight,
@@ -38,8 +36,6 @@ import {
   Search,
 } from "lucide-react";
 import { toast } from "sonner";
-
-import { AttentionDrawer, useAttentionSummary } from "@/components/attention-drawer";
 import { CorruptTasksNotice } from "@/components/corrupt-tasks-notice";
 import { TaskListItem } from "@/components/tasks/task-list-item";
 import { Button } from "@/components/ui/button";
@@ -194,12 +190,9 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
   // 归档中 id（防双击连发；ref 提供同步防重入，state 驱动按钮禁用）
   const [archivingIds, setArchivingIds] = useState<Set<string>>(new Set());
   const archivingIdsRef = useRef<Set<string>>(new Set());
-  // 已点「展开其余」的组（默认每组只展 4 条）；置顶组不限、不进这里
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-  // 跨模式「待我处理」抽屉（#03a + #16c）
-  const [attentionOpen, setAttentionOpen] = useState(false);
-  const attentionSummary = useAttentionSummary();
-  const { counts: attentionCounts } = attentionSummary;
+  // R26：按组记录额外展开条数（每次 +30，避免 2,000 条一次灌进 DOM 卡主线程）；置顶组不限
+  const GROUP_EXPAND_STEP = 30;
+  const [expandedGroupLimits, setExpandedGroupLimits] = useState<Record<string, number>>({});
 
   // 挂载时读 view-memory（SSR 安全：仅客户端）
   useEffect(() => {
@@ -366,7 +359,7 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
     activeGroupKey,
     sorted,
     collapsedKeys,
-    expandedGroups,
+    expandedGroupLimits,
   ]);
 
   // 新建后即时插入列表 + 跳详情
@@ -388,11 +381,17 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
     });
   };
 
-  const toggleGroupExpanded = (key: string) => {
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+  const expandGroupMore = (key: string) => {
+    setExpandedGroupLimits((prev) => ({
+      ...prev,
+      [key]: (prev[key] ?? 0) + GROUP_EXPAND_STEP,
+    }));
+  };
+  const collapseGroupExtra = (key: string) => {
+    setExpandedGroupLimits((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
       return next;
     });
   };
@@ -629,16 +628,17 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
         const isPinned = group.key === "pinned";
         // 置顶无单一 cwd，不展示「+」；仓组 / Home 可预绑新建
         const createPaths = repoPathsForGroupCreate(group);
-        // 非置顶组默认只展 4 条
-        const expanded = expandedGroups.has(group.key);
-        // 当前打开的对话即使排在第 4 条之后也要露出来（见 pickVisibleGroupItems）；
+        // 非置顶组默认只展 4 条，每次展开追加 30 条（#R26）
+        const extraLimit = expandedGroupLimits[group.key] ?? 0;
+        const expanded = extraLimit > 0;
+        // 当前打开的对话即使排在限额之后也要露出来（见 pickVisibleGroupItems）；
         // 在跑 / 有后台子代理 / 有未答提问的行同样不许折进「展开其余」（V7-02）：
         // 转圈、等回答这些信号只画在行上，被折叠就等于看不见
         const { visible: visibleItems, hiddenCount } = pickVisibleGroupItems(
           group.items,
           {
-            limit: isPinned ? Number.POSITIVE_INFINITY : GROUP_VISIBLE_LIMIT,
-            expanded,
+            limit: isPinned ? Number.POSITIVE_INFINITY : GROUP_VISIBLE_LIMIT + extraLimit,
+            expanded: false,
             activeId,
             alwaysShow: isSidebarAlwaysShowItem,
           },
@@ -687,19 +687,39 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
                 {!isPinned &&
                   group.items.length > GROUP_VISIBLE_LIMIT &&
                   (expanded || hiddenCount > 0) && (
-                    <button
-                      type="button"
-                      onClick={() => toggleGroupExpanded(group.key)}
-                      aria-expanded={expanded}
-                      className="ml-6 flex w-fit items-center gap-1 px-1 py-1 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      {expanded ? (
-                        <ChevronUp className="size-3 shrink-0" />
-                      ) : (
-                        <ChevronDown className="size-3 shrink-0" />
+                    <div className="ml-6 flex flex-wrap items-center gap-2 px-1 py-1 text-[11px] text-muted-foreground">
+                      {hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => expandGroupMore(group.key)}
+                          className="flex items-center gap-1 text-left transition-colors hover:text-foreground"
+                        >
+                          <ChevronDown className="size-3 shrink-0" />
+                          {hiddenCount > GROUP_EXPAND_STEP
+                            ? `再展 ${GROUP_EXPAND_STEP} 条（余 ${hiddenCount}）`
+                            : `展开其余 ${hiddenCount} 条`}
+                        </button>
                       )}
-                      {expanded ? "收起" : `展开其余 ${hiddenCount} 条`}
-                    </button>
+                      {expanded && (
+                        <button
+                          type="button"
+                          onClick={() => collapseGroupExtra(group.key)}
+                          className="flex items-center gap-0.5 text-left transition-colors hover:text-foreground"
+                        >
+                          <ChevronUp className="size-3 shrink-0" />
+                          收起
+                        </button>
+                      )}
+                      {hiddenCount > GROUP_EXPAND_STEP && (
+                        <button
+                          type="button"
+                          onClick={() => window.dispatchEvent(new Event("flowship:open-search"))}
+                          className="text-info transition-colors hover:underline"
+                        >
+                          查找 ⌘K
+                        </button>
+                      )}
+                    </div>
                   )}
               </>
             )}
@@ -725,42 +745,22 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
     >
       {/* 固定内容宽度、收起时被外层裁掉、不挤压换行 */}
       <div className="flex h-full flex-col" style={{ width }}>
-        {/* 顶部（v1.0 按模式变）：对话模式 =「新建对话」+「新建无记忆对话」（#10c）；
+        {/* 顶部（v1.0 按模式变）：对话模式 =「新建对话」；
             工作台模式 = 活跃任务小标题 + 排期入口（#15a）+ 手动建任务（#04c） */}
         <div className="flex items-center gap-1 p-2 pb-1">
           {mode === "chat" ? (
-            <>
-              <Button
-                className="flex-1"
-                onClick={() => void createChat()}
-                disabled={creatingChat}
-              >
-                {creatingChat ? (
-                  <Loader2 className="animate-spin" />
-                ) : (
-                  <Plus />
-                )}
-                新建对话
-              </Button>
-              <Tooltip
-                content="新建无记忆对话：本窗口不读写长期记忆（不影响全局记忆开关）"
-                side="right"
-              >
-                <span className="inline-flex">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    className="shrink-0"
-                    aria-label="新建无记忆对话"
-                    disabled={creatingChat}
-                    onClick={() => void createChat({ disableMemory: true })}
-                  >
-                    <Brain className="size-4 text-muted-foreground" />
-                  </Button>
-                </span>
-              </Tooltip>
-            </>
+            <Button
+              className="flex-1"
+              onClick={() => void createChat()}
+              disabled={creatingChat}
+            >
+              {creatingChat ? (
+                <Loader2 className="animate-spin" />
+              ) : (
+                <Plus />
+              )}
+              新建对话
+            </Button>
           ) : (
             <div className="flex h-9 flex-1 items-center justify-between gap-1 pl-3 pr-1">
               <span className="text-xs font-medium text-muted-foreground">
@@ -796,44 +796,20 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
           )}
         </div>
 
-        {/* 跨模式「待我处理」（#03a + #16c）与「查找 ⌘K」（#02b）常驻入口 */}
-        <div className="flex items-center gap-1.5 px-2 pb-1.5">
+        {/* 「查找 ⌘K」（#02b）常驻入口 */}
+        <div className="px-2 pb-1.5">
           <button
             type="button"
-            onClick={() => setAttentionOpen(true)}
-            className={cn(
-              "flex min-w-0 flex-1 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
-              attentionCounts.total > 0
-                ? "border-warning/40 bg-warning/10 text-foreground hover:bg-warning/15"
-                : "border-border/50 bg-background/60 text-muted-foreground hover:bg-muted/50 hover:text-foreground",
-            )}
+            onClick={() => window.dispatchEvent(new Event("flowship:open-search"))}
+            aria-label="查找"
+            className="flex w-full items-center justify-between gap-2 rounded-md border border-border/50 bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
           >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <Bell className="size-3.5 shrink-0" />
-              <span className="truncate">待我处理</span>
-            </span>
-            <span
-              className={cn(
-                "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums",
-                attentionCounts.total > 0
-                  ? "bg-warning/20 text-warning"
-                  : "text-muted-foreground",
-              )}
-            >
-              {attentionCounts.total}
-            </span>
-          </button>
-          <Tooltip content="全文搜索与快捷命令（⌘K）" side="right">
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new Event("flowship:open-search"))}
-              aria-label="查找"
-              className="flex shrink-0 items-center gap-1 rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
-            >
+            <span className="flex items-center gap-1.5">
               <Search className="size-3.5" />
-              <span className="text-[11px] opacity-75">⌘K</span>
-            </button>
-          </Tooltip>
+              <span>查找</span>
+            </span>
+            <kbd className="font-sans text-[11px] opacity-75">⌘K</kbd>
+          </button>
         </div>
 
         {/* 列表滚动区 */}
@@ -893,11 +869,6 @@ export const AppSidebar = ({ open, width, resizing = false }: AppSidebarProps) =
             不随长列表滚走；没有损坏时不渲染（F3-02） */}
         <CorruptTasksNotice corrupt={corrupt} listTrusted={loaded && !loadError} />
       </div>
-      <AttentionDrawer
-        open={attentionOpen}
-        onOpenChange={setAttentionOpen}
-        summary={attentionSummary}
-      />
     </aside>
   );
 };
