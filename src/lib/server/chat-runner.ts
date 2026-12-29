@@ -130,7 +130,11 @@ import {
 import { signedContextDocs } from "@/lib/context-docs-signature";
 import { browserPromptSection } from "./browser/prompt";
 import { getComputerUseEnabledSync } from "./computer/settings";
-import { cancelComputerTask } from "./computer/controller";
+import {
+  beginComputerUserTurn,
+  cancelComputerTask,
+  releaseComputerTurn,
+} from "./computer/controller";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
@@ -3485,8 +3489,8 @@ const finalizeChatRunIfCurrent = async (
     // 取文本若发生在本分支**之前**，队同样是空的，这里什么都不用做。
     const stopRacedWithFinish = isRegisteredCallerTokenRevoked(taskId, rec.callerToken);
     rec.runActive = false;
-    // 本轮对话自然结束：同步释放未主动 finish 的电脑操作控制权与悬浮条
-    cancelComputerTask(taskId);
+    // 本轮对话自然结束：同步释放未主动 finish 的桌面控制权与悬浮条，但不打 stopped（热会话下轮用户说「继续」可直接复用）
+    releaseComputerTurn(taskId);
     if (doneTask) publish(taskId, { kind: "task", task: doneTask });
     publish(taskId, {
       kind: "done",
@@ -4921,6 +4925,10 @@ export const sendChatMessage = async (
   rec.lastActiveAt = Date.now();
   // X3：run 已受理——记序号并按文本认出这一轮是不是定时触发（收尾时据此决定要不要回收会话）
   markChatRunAccepted(rec, text);
+  // 真人用户主动发来新消息（非定时、非外来内容）：复位上一轮可能残留的电脑操作 stopped 状态
+  if (!rec.scheduledRun && !opts?.foreignContentTurn) {
+    beginComputerUserTurn(task.id);
+  }
 
   // 切 running + fire-and-forget 消费
   //（此 await 期间若 stop：共享取消闭包已持 acceptedRun、会直接 cancel run）

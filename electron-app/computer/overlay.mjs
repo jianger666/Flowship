@@ -117,20 +117,41 @@ const OVERLAY_HTML = `<!doctype html>
 </html>`;
 
 /**
- * @param {{ BrowserWindow: any, screen: any, onTakeover: () => void, onHandback: () => void, onResumeAfterUnlock: () => void, onStop: () => void }} deps
+ * @param {{ BrowserWindow: any, screen: any, getMainWindow?: () => any, onTakeover: () => void, onHandback: () => void, onResumeAfterUnlock: () => void, onStop: () => void }} deps
  */
 export const createComputerOverlay = (deps) => {
-  const { BrowserWindow, screen } = deps;
+  const { BrowserWindow, screen, getMainWindow } = deps;
   /** @type {any} */
   let win = null;
   let lastState = null;
 
+  const pickDisplayWorkArea = (avoidRect) => {
+    try {
+      if (avoidRect && typeof avoidRect.x === "number" && typeof avoidRect.width === "number" && screen?.getDisplayMatching) {
+        const d = screen.getDisplayMatching({
+          x: Math.round(avoidRect.x),
+          y: Math.round(avoidRect.y),
+          width: Math.max(1, Math.round(avoidRect.width)),
+          height: Math.max(1, Math.round(avoidRect.height)),
+        });
+        if (d?.workArea) return d.workArea;
+      }
+      const mw = getMainWindow?.();
+      if (mw && !mw.isDestroyed?.() && typeof mw.getBounds === "function" && screen?.getDisplayMatching) {
+        const d = screen.getDisplayMatching(mw.getBounds());
+        if (d?.workArea) return d.workArea;
+      }
+    } catch {
+      /* fallback to primary */
+    }
+    return screen?.getPrimaryDisplay?.()?.workArea ?? { x: 0, y: 0, width: 1440, height: 900 };
+  };
+
   const computeBounds = (avoidRect) => {
     const width = 430;
     const height = 44;
-    const primary = screen?.getPrimaryDisplay?.();
-    const wa = primary?.workArea ?? { x: 0, y: 0, width: 1440, height: 900 };
-    // 默认放主屏右上角安全区；如果与目标窗口重叠则放底部居中
+    const wa = pickDisplayWorkArea(avoidRect);
+    // 默认放当前目标窗口（或主窗口）所在屏幕右上角安全区；如果与目标窗口重叠则放底部居中
     let x = Math.round(wa.x + wa.width - width - 16);
     let y = Math.round(wa.y + 12);
     if (avoidRect && typeof avoidRect.x === "number") {
@@ -195,15 +216,16 @@ export const createComputerOverlay = (deps) => {
       if (!BrowserWindow) return;
       lastState = state;
       const w = ensureWindow();
-      if (avoidRect) {
-        const b = computeBounds(avoidRect);
+      const wasVisible = w.isVisible();
+      if (avoidRect || !wasVisible) {
+        const b = computeBounds(avoidRect ?? null);
         try {
           w.setBounds(b, false);
         } catch {
           /* ignore */
         }
       }
-      if (!w.isVisible()) {
+      if (!wasVisible) {
         if (typeof w.showInactive === "function") w.showInactive();
         else w.show();
       }

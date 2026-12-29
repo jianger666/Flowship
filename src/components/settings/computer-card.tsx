@@ -76,7 +76,7 @@ export const ComputerSection = ({ enabled, onEnabledChange }: ComputerSectionPro
       <SettingRow
         label="允许 AI 操作这台电脑"
         hint="开启后，AI 可直接操作当前登录桌面上的应用与窗口（默认关闭）。"
-        detail="运行期间会在目标窗口外显示悬浮状态条，可随时动键鼠接管或点击「我来操作 / 停止」（快捷键 Cmd+Shift+Esc / Ctrl+Shift+Esc）；密码框自动拦截；锁屏时自动暂停并在解锁后等待确认。"
+        detail="运行期间会在目标窗口外显示悬浮状态条，可随时点击「我来操作 / 停止」接管或中止（急停快捷键 Cmd+Shift+Esc / Ctrl+Shift+Esc），日常动鼠标不会误打断 AI；密码框自动拦截；锁屏时自动暂停并在解锁后等待确认。"
         control={
           <Switch
             checked={enabled}
@@ -152,7 +152,7 @@ export const ComputerSection = ({ enabled, onEnabledChange }: ComputerSectionPro
               label="当前平台支持"
               hint={
                 perms?.platform === "win32"
-                  ? "Windows 桌面控制（UI Automation + SendInput + 低级键鼠接管监测）已接入，无需单独授辅助功能或录屏权限。"
+                  ? "Windows 桌面控制（UI Automation + SendInput + 急停快捷键监测）已接入，无需单独授辅助功能或录屏权限。"
                   : `当前系统（${perms?.platform ?? "未知"}）暂未接入本机桌面控制助手。`
               }
               control={<StatusPill ok={perms?.helperAvailable === true} label={perms?.helperAvailable ? "已支持" : "未就绪"} />}

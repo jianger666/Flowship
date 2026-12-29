@@ -46,7 +46,15 @@ export const ComputerBar = ({ taskId, inset }: ComputerBarProps) => {
   useEffect(() => {
     if (typeof window.__computer?.onState !== "function") return;
     void fetchState();
-    const unsub = window.__computer.onState(() => {
+    const unsub = window.__computer.onState((snap) => {
+      if (snap && typeof snap === "object") {
+        setState((prev) => ({
+          enabled: prev?.enabled ?? true,
+          needsReobserve: prev?.needsReobserve ?? false,
+          ...(prev ?? {}),
+          ...(snap as Partial<ComputerUiState>),
+        } as ComputerUiState));
+      }
       void fetchState();
     });
     return () => {

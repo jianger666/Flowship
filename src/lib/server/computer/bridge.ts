@@ -20,6 +20,15 @@ export class ComputerError extends Error {
   }
 }
 
+/** 跨 Next.js server bundle 识别错误码（instrumentation 与 API route 可能加载不同一份 ComputerError 构造函数） */
+export const getComputerErrorCode = (err: unknown): string => {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && code.trim() !== "") return code;
+  }
+  return "INTERNAL_ERROR";
+};
+
 export interface ComputerBridgeEvent {
   name: string;
   taskId: string | null;

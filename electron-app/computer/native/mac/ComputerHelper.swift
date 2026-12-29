@@ -261,21 +261,55 @@ private func findApps(query: String?, bundleId: String?, runningOnly: Bool) -> [
     return out.map { $0.toDict() }
 }
 
+private func waitForVisibleWindow(pid: Int32, maxAttempts: Int = 15, sleepUs: useconds_t = 100_000) -> [String: Any]? {
+    for _ in 0..<maxAttempts {
+        let wins = listWindows(pidFilter: pid, bundleIdFilter: nil)
+        if let first = wins.first { return first }
+        usleep(sleepUs)
+    }
+    return nil
+}
+
+private func reopenRunningAppWindow(_ running: NSRunningApplication, appURL: URL?) -> [String: Any]? {
+    running.unhide()
+    running.activate(options: [.activateAllWindows])
+    usleep(120_000)
+    if let existing = listWindows(pidFilter: running.processIdentifier, bundleIdFilter: nil).first {
+        return existing
+    }
+    // macOS 上如微信等常驻托盘应用关闭主窗后，仅 activate() 不会重建窗口；
+    // 需通过 NSWorkspace.openApplication 触发标准 kAEReopenApplication 唤起主窗口。
+    let url = appURL
+        ?? running.bundleURL
+        ?? (running.bundleIdentifier.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) })
+    if let u = url {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        let sem = DispatchSemaphore(value: 0)
+        NSWorkspace.shared.openApplication(at: u, configuration: cfg) { _, _ in
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 4.0)
+        return waitForVisibleWindow(pid: running.processIdentifier, maxAttempts: 15, sleepUs: 100_000)
+    }
+    return nil
+}
+
 private func openApp(bundleId: String?, appPath: String?, query: String?) -> Result<[String: Any], HelperError> {
     var targetURL: URL?
     if let bid = bundleId, !bid.isEmpty {
         if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
-            running.unhide()
-            running.activate(options: [.activateAllWindows])
-            usleep(180_000)
-            return .success([
+            let win = reopenRunningAppWindow(running, appURL: nil)
+            var payload: [String: Any] = [
                 "bundleId": bid,
                 "pid": Int(running.processIdentifier),
                 "localizedName": running.localizedName ?? bid,
                 "bundlePath": running.bundleURL?.path ?? "",
                 "running": true,
                 "active": running.isActive,
-            ])
+            ]
+            if let w = win { payload["window"] = w }
+            return .success(payload)
         }
         targetURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid)
     }
@@ -285,23 +319,24 @@ private func openApp(bundleId: String?, appPath: String?, query: String?) -> Res
     if targetURL == nil, let q = query, !q.isEmpty {
         let matches = findApps(query: q, bundleId: nil, runningOnly: false)
         if let first = matches.first {
+            let bp = (first["bundlePath"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
             if let running = first["running"] as? Bool, running,
                let pid = first["pid"] as? Int,
                let runApp = NSRunningApplication(processIdentifier: Int32(pid)) {
-                runApp.unhide()
-                runApp.activate(options: [.activateAllWindows])
-                usleep(180_000)
-                return .success([
+                let win = reopenRunningAppWindow(runApp, appURL: bp)
+                var payload: [String: Any] = [
                     "bundleId": runApp.bundleIdentifier ?? "",
                     "pid": Int(runApp.processIdentifier),
                     "localizedName": runApp.localizedName ?? q,
                     "bundlePath": runApp.bundleURL?.path ?? "",
                     "running": true,
                     "active": runApp.isActive,
-                ])
+                ]
+                if let w = win { payload["window"] = w }
+                return .success(payload)
             }
-            if let p = first["bundlePath"] as? String, !p.isEmpty {
-                targetURL = URL(fileURLWithPath: p)
+            if let u = bp {
+                targetURL = u
             }
         }
     }
@@ -325,15 +360,17 @@ private func openApp(bundleId: String?, appPath: String?, query: String?) -> Res
     guard let app = launchedApp else {
         return .failure(HelperError(code: "APP_OPEN_TIMEOUT", message: "打开应用超时"))
     }
-    usleep(250_000)
-    return .success([
+    let win = waitForVisibleWindow(pid: app.processIdentifier, maxAttempts: 15, sleepUs: 120_000)
+    var payload: [String: Any] = [
         "bundleId": app.bundleIdentifier ?? "",
         "pid": Int(app.processIdentifier),
         "localizedName": app.localizedName ?? "",
         "bundlePath": app.bundleURL?.path ?? appURL.path,
         "running": true,
         "active": app.isActive,
-    ])
+    ]
+    if let w = win { payload["window"] = w }
+    return .success(payload)
 }
 
 // ----------------- Windows & Focus -----------------
@@ -450,9 +487,14 @@ private func focusWindow(pid: Int32?, bundleId: String?, windowId: Int?) -> Resu
         }
     }
 
-    usleep(180_000)
+    usleep(120_000)
+    var wins = listWindows(pidFilter: app.processIdentifier, bundleIdFilter: nil)
+    if wins.isEmpty && windowId == nil {
+        if let reopened = reopenRunningAppWindow(app, appURL: nil) {
+            wins = [reopened]
+        }
+    }
     let front = frontmostAppInfo()
-    let wins = listWindows(pidFilter: app.processIdentifier, bundleIdFilter: nil)
     let matched = windowId != nil ? wins.first(where: { ($0["windowId"] as? Int) == windowId }) : wins.first
     return .success([
         "focused": (front["pid"] as? Int) == Int(app.processIdentifier),
@@ -985,7 +1027,7 @@ private func analyzeFrame(_ image: CGImage) -> (isBlack: Bool, isBlank: Bool) {
 }
 
 @available(macOS 14.0, *)
-private func captureWindowSCK(windowId: Int, scale: Double) -> Result<CGImage, HelperError> {
+private func captureWindowSCK(windowId: Int, targetPid: Int32, maxWidth: Int = 1920) -> Result<CGImage, HelperError> {
     let sem = DispatchSemaphore(value: 0)
     var result: Result<CGImage, HelperError> = .failure(HelperError(code: "CAPTURE_TIMEOUT", message: "窗口截图超时"))
 
@@ -997,13 +1039,61 @@ private func captureWindowSCK(windowId: Int, scale: Double) -> Result<CGImage, H
                 sem.signal()
                 return
             }
-            let filter = SCContentFilter(desktopIndependentWindow: scWin)
+            // 默认按 1x 逻辑分辨率截取（像素与逻辑坐标 1:1 对应、体积降为 1/4、大幅提速并消除 2x 缩放错点）
+            let logicalW = max(2.0, Double(scWin.frame.width))
+            let logicalH = max(2.0, Double(scWin.frame.height))
+            let downscale = logicalW > Double(maxWidth) ? Double(maxWidth) / logicalW : 1.0
             let cfg = SCStreamConfiguration()
-            cfg.width = max(2, Int(scWin.frame.width * scale))
-            cfg.height = max(2, Int(scWin.frame.height * scale))
+            cfg.width = max(2, Int((logicalW * downscale).rounded()))
+            cfg.height = max(2, Int((logicalH * downscale).rounded()))
             cfg.showsCursor = false
             cfg.capturesAudio = false
-            let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+
+            // 优先使用同应用显示器裁剪过滤（同时捕获微信搜索下拉框/右键菜单/弹窗等同进程子浮窗，
+            // 同时依然严格排除其他应用、桌面通知与 Flowship 悬浮条）；跨屏或找不到显示器时回落单窗过滤。
+            let winCenter = CGPoint(x: scWin.frame.midX, y: scWin.frame.midY)
+            let matchedDisplay = content.displays.first(where: { $0.frame.contains(winCenter) })
+            let matchedApp = scWin.owningApplication
+                ?? content.applications.first(where: { $0.processID == targetPid })
+
+            let img: CGImage
+            if let disp = matchedDisplay, let scApp = matchedApp {
+                let inter = scWin.frame.intersection(disp.frame)
+                if !inter.isNull && inter.width >= scWin.frame.width * 0.9 && inter.height >= scWin.frame.height * 0.9 {
+                    let appFilter = SCContentFilter(display: disp, including: [scApp], exceptingWindows: [])
+                    cfg.sourceRect = CGRect(
+                        x: scWin.frame.origin.x - disp.frame.origin.x,
+                        y: scWin.frame.origin.y - disp.frame.origin.y,
+                        width: scWin.frame.width,
+                        height: scWin.frame.height
+                    )
+                    cfg.scalesToFit = true
+                    if let appImg = try? await SCScreenshotManager.captureImage(contentFilter: appFilter, configuration: cfg),
+                       !analyzeFrame(appImg).isBlack {
+                        img = appImg
+                    } else {
+                        let winCfg = SCStreamConfiguration()
+                        winCfg.width = cfg.width
+                        winCfg.height = cfg.height
+                        winCfg.showsCursor = false
+                        winCfg.capturesAudio = false
+                        img = try await SCScreenshotManager.captureImage(
+                            contentFilter: SCContentFilter(desktopIndependentWindow: scWin),
+                            configuration: winCfg
+                        )
+                    }
+                } else {
+                    img = try await SCScreenshotManager.captureImage(
+                        contentFilter: SCContentFilter(desktopIndependentWindow: scWin),
+                        configuration: cfg
+                    )
+                }
+            } else {
+                img = try await SCScreenshotManager.captureImage(
+                    contentFilter: SCContentFilter(desktopIndependentWindow: scWin),
+                    configuration: cfg
+                )
+            }
             result = .success(img)
         } catch {
             result = .failure(HelperError(code: "CAPTURE_FAILED", message: error.localizedDescription))
@@ -1029,12 +1119,13 @@ private func captureWindow(windowId: Int, region: [String: Double]?, outputPath:
         return .failure(HelperError(code: "WINDOW_NOT_FOUND", message: "目标窗口不存在或不可见"))
     }
     let scale = (win["scaleFactor"] as? Double) ?? 2.0
+    let targetPid = Int32((win["pid"] as? Int) ?? 0)
     let logicalW = b["width"] ?? 0
     let logicalH = b["height"] ?? 0
 
     let fullImg: CGImage
     if #available(macOS 14.0, *) {
-        switch captureWindowSCK(windowId: windowId, scale: scale) {
+        switch captureWindowSCK(windowId: windowId, targetPid: targetPid) {
         case .success(let img): fullImg = img
         case .failure(let err): return .failure(err)
         }
@@ -1045,7 +1136,7 @@ private func captureWindow(windowId: Int, region: [String: Double]?, outputPath:
             return .failure(HelperError(code: "UNSUPPORTED_OS", message: "当前系统缺少窗口截图接口，请升级至 macOS 14.0 及以上"))
         }
         let fn = unsafeBitCast(sym, to: LegacyCaptureFn.self)
-        guard let unmanagedImg = fn(.null, .optionIncludingWindow, CGWindowID(windowId), [.boundsIgnoreFraming, .bestResolution]) else {
+        guard let unmanagedImg = fn(.null, .optionIncludingWindow, CGWindowID(windowId), [.boundsIgnoreFraming, .nominalResolution]) else {
             return .failure(HelperError(code: "CAPTURE_FAILED", message: "macOS 13 降级窗口截图失败，请检查屏幕录制权限"))
         }
         fullImg = unmanagedImg.takeRetainedValue()
@@ -1084,17 +1175,20 @@ private func captureWindow(windowId: Int, region: [String: Double]?, outputPath:
 
     let digest = SHA256.hash(data: pngData)
     let sha256 = digest.map { String(format: "%02x", $0) }.joined()
+    let imageScale = logicalW > 0 ? Double(finalImg.width) / logicalW : 1.0
 
     return .success([
         "windowId": windowId,
         "appName": (win["appName"] as? String) ?? "",
         "windowTitle": (win["title"] as? String) ?? "",
+        "windowBounds": b,
         "outputPath": outputPath,
         "width": finalImg.width,
         "height": finalImg.height,
         "logicalWidth": logicalW,
         "logicalHeight": logicalH,
         "scaleFactor": scale,
+        "imageScale": (imageScale * 1000).rounded() / 1000,
         "blackFrame": isBlack,
         "isBlackFrame": isBlack,
         "isBlankFrame": isBlank,
@@ -1104,7 +1198,7 @@ private func captureWindow(windowId: Int, region: [String: Double]?, outputPath:
     ])
 }
 
-// ----------------- User-Input Monitor (CGEventTap) -----------------
+// ----------------- Emergency Stop Hotkey Monitor (CGEventTap) -----------------
 
 private final class UserInputMonitor {
     private var tap: CFMachPort?
@@ -1127,11 +1221,8 @@ private final class UserInputMonitor {
         var started = false
 
         let thread = Thread {
-            let mask: CGEventMask =
-                (1 << CGEventType.keyDown.rawValue)
-                | (1 << CGEventType.leftMouseDown.rawValue)
-                | (1 << CGEventType.rightMouseDown.rawValue)
-                | (1 << CGEventType.scrollWheel.rawValue)
+            // 仅监听键盘事件以响应全局急停快捷键 Cmd+Shift+Esc；日常动鼠标/点击/滚动/打字不自动触发接管
+            let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue)
 
             let refcon = Unmanaged.passUnretained(self).toOpaque()
             guard let eventTap = CGEvent.tapCreate(
@@ -1204,27 +1295,17 @@ private final class UserInputMonitor {
         if tag == FLOWSHIP_SYNTHETIC_TAG {
             return
         }
-        let kind: String
-        var emergency = false
-        switch type {
-        case .keyDown:
-            kind = "keyboard"
-            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-            let flags = event.flags
-            if keyCode == 0x35 && flags.contains(.maskCommand) && flags.contains(.maskShift) {
-                emergency = true
-            }
-        case .leftMouseDown, .rightMouseDown:
-            kind = "mouse"
-        case .scrollWheel:
-            kind = "scroll"
-        default:
-            kind = "other"
+        guard type == .keyDown else { return }
+
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        let flags = event.flags
+        guard keyCode == 0x35 && flags.contains(.maskCommand) && flags.contains(.maskShift) else {
+            return
         }
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         lock.lock()
-        if !emergency && nowMs - lastEmitMs < 120 {
+        if nowMs - lastEmitMs < 250 {
             lock.unlock()
             return
         }
@@ -1232,8 +1313,8 @@ private final class UserInputMonitor {
         lock.unlock()
 
         emitJSON([
-            "event": emergency ? "emergency_stop" : "user_input",
-            "kind": kind,
+            "event": "emergency_stop",
+            "kind": "keyboard",
             "ts": nowMs,
         ])
     }

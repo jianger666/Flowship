@@ -1125,9 +1125,11 @@ namespace FlowshipComputerHelper
                     { "windowId", hwndVal },
                     { "appName", Convert.ToString(target["appName"]) ?? "" },
                     { "windowTitle", Convert.ToString(target["title"]) ?? "" },
+                    { "windowBounds", target["bounds"] },
                     { "outputPath", outputPath },
                     { "width", bmp.Width },
                     { "height", bmp.Height },
+                    { "imageScale", 1.0 },
                     { "bytes", pngBytes.Length },
                     { "byteSize", pngBytes.Length },
                     { "sha256", sha256 },
@@ -1389,7 +1391,7 @@ namespace FlowshipComputerHelper
             }
         }
 
-        // ----------------- Low-Level Hook User Input Monitor -----------------
+        // ----------------- Low-Level Hook Emergency Stop Monitor -----------------
 
         private sealed class UserInputMonitor
         {
@@ -1398,9 +1400,7 @@ namespace FlowshipComputerHelper
             private Thread _thread;
             private uint _threadId;
             private IntPtr _kbHook = IntPtr.Zero;
-            private IntPtr _msHook = IntPtr.Zero;
             private LowLevelProc _kbProc;
-            private LowLevelProc _msProc;
             private long _lastEmitMs = 0;
 
             public void Start()
@@ -1410,7 +1410,6 @@ namespace FlowshipComputerHelper
                     if (_running) return;
                     _running = true;
                     _kbProc = KbCallback;
-                    _msProc = MsCallback;
                     _thread = new Thread(MessageLoop);
                     _thread.IsBackground = true;
                     _thread.Start();
@@ -1441,9 +1440,9 @@ namespace FlowshipComputerHelper
                         return;
                     }
                 }
+                // 仅监听低级键盘钩子以响应全局急停快捷键 Ctrl+Shift+Esc；日常动鼠标/点击/打字不自动触发接管
                 IntPtr hMod = GetModuleHandle(null);
                 _kbHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbProc, hMod, 0);
-                _msHook = SetWindowsHookEx(WH_MOUSE_LL, _msProc, hMod, 0);
 
                 MSG msg;
                 while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
@@ -1453,7 +1452,6 @@ namespace FlowshipComputerHelper
                 }
 
                 if (_kbHook != IntPtr.Zero) { UnhookWindowsHookEx(_kbHook); _kbHook = IntPtr.Zero; }
-                if (_msHook != IntPtr.Zero) { UnhookWindowsHookEx(_msHook); _msHook = IntPtr.Zero; }
                 lock (_lock) { _threadId = 0; }
             }
 
@@ -1466,38 +1464,27 @@ namespace FlowshipComputerHelper
                     {
                         bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
                         bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
-                        bool emergency = (info.vkCode == 0x1B && ctrl && shift); // Ctrl+Shift+Esc
-                        EmitThrottled(emergency ? "emergency_stop" : "user_input", "keyboard");
+                        if (info.vkCode == 0x1B && ctrl && shift) // Ctrl+Shift+Esc
+                        {
+                            EmitEmergencyStop();
+                        }
                     }
                 }
                 return CallNextHookEx(_kbHook, nCode, wParam, lParam);
             }
 
-            private IntPtr MsCallback(int nCode, IntPtr wParam, IntPtr lParam)
-            {
-                if (nCode >= 0 && (wParam == (IntPtr)WM_LBUTTONDOWN || wParam == (IntPtr)WM_RBUTTONDOWN || wParam == (IntPtr)WM_MOUSEWHEEL))
-                {
-                    MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                    if (info.dwExtraInfo.ToInt64() != FLOWSHIP_SYNTHETIC_TAG)
-                    {
-                        EmitThrottled("user_input", wParam == (IntPtr)WM_MOUSEWHEEL ? "scroll" : "mouse");
-                    }
-                }
-                return CallNextHookEx(_msHook, nCode, wParam, lParam);
-            }
-
-            private void EmitThrottled(string evName, string kind)
+            private void EmitEmergencyStop()
             {
                 long now = UtcNowMs();
                 lock (_lock)
                 {
-                    if (evName != "emergency_stop" && now - _lastEmitMs < 150) return;
+                    if (now - _lastEmitMs < 250) return;
                     _lastEmitMs = now;
                 }
                 EmitJson(new Dictionary<string, object>
                 {
-                    { "event", evName },
-                    { "kind", kind },
+                    { "event", "emergency_stop" },
+                    { "kind", "keyboard" },
                     { "ts", now }
                 });
             }
@@ -1528,12 +1515,8 @@ namespace FlowshipComputerHelper
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
         private const int WH_KEYBOARD_LL = 13;
-        private const int WH_MOUSE_LL = 14;
         private const int WM_KEYDOWN = 0x0100;
         private const int WM_SYSKEYDOWN = 0x0104;
-        private const int WM_LBUTTONDOWN = 0x0201;
-        private const int WM_RBUTTONDOWN = 0x0204;
-        private const int WM_MOUSEWHEEL = 0x020A;
         private const uint WM_QUIT = 0x0012;
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -1568,12 +1551,6 @@ namespace FlowshipComputerHelper
         private struct KBDLLHOOKSTRUCT
         {
             public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MSLLHOOKSTRUCT
-        {
-            public int x; public int y; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo;
         }
 
         [StructLayout(LayoutKind.Sequential)]

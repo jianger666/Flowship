@@ -139,6 +139,7 @@ export const createComputerManager = (deps) => {
   const overlay = createComputerOverlay({
     BrowserWindow,
     screen,
+    getMainWindow,
     onTakeover: () => handleTakeover(),
     onHandback: () => handleHandback(),
     onResumeAfterUnlock: () => handleResumeAfterUnlock(),
@@ -297,13 +298,9 @@ export const createComputerManager = (deps) => {
       log(`[computer-helper] 非 JSON 输出：${trimmed.slice(0, 160)}`);
       return;
     }
-    // 异步事件（用户输入 / 紧急停止快捷键）
+    // 异步事件（全局紧急停止快捷键；日常动鼠标/打字不再自动接管，手动接管由悬浮条/底栏「我来操作」显式触发）
     if (typeof msg.event === "string") {
-      if (msg.event === "user_input") {
-        if (phase === COMPUTER_PHASES.RUNNING && lock.getOwner()) {
-          handleTakeover("检测到本地键鼠输入，已自动暂停并交给你操作");
-        }
-      } else if (msg.event === "emergency_stop") {
+      if (msg.event === "emergency_stop") {
         if (lock.getOwner()) {
           handleStop("检测到紧急停止快捷键，已立即中止操作");
         }
@@ -488,7 +485,7 @@ export const createComputerManager = (deps) => {
       if (phase === COMPUTER_PHASES.PAUSED_BY_USER) {
         throw {
           code: COMPUTER_ERROR_CODES.PAUSED_BY_USER,
-          message: "当前由用户接管操作，请等待用户点击「交还 AI」后再继续",
+          message: "当前已暂停交由用户操作，请立即停手，等待用户点击「交还 AI」或直接回复「继续」后再重新查看窗口继续",
         };
       }
       const res = lock.acquire(taskId, runId, args?.appName || "", args?.stepLabel || "");
@@ -553,7 +550,7 @@ export const createComputerManager = (deps) => {
       if (phase === COMPUTER_PHASES.PAUSED_BY_USER) {
         throw {
           code: COMPUTER_ERROR_CODES.PAUSED_BY_USER,
-          message: "当前由用户接管操作，请等待用户点击「交还 AI」后再继续",
+          message: "当前已暂停交由用户操作，请立即停手，等待用户点击「交还 AI」或直接回复「继续」后再重新查看窗口继续",
         };
       }
       if (phase !== COMPUTER_PHASES.RUNNING) {
@@ -568,7 +565,13 @@ export const createComputerManager = (deps) => {
       }
     }
 
-    return callHelper(op, args || {});
+    const helperRes = await callHelper(op, args || {});
+    // 若操作返回了目标窗口边界，同步刷新悬浮控制条停靠屏与避让区
+    const rect = helperRes?.windowBounds ?? helperRes?.window?.bounds ?? null;
+    if (rect && typeof rect.x === "number" && OVERLAY_ACTIVE_PHASES.has(phase)) {
+      pushStateToRendererAndOverlay(rect);
+    }
+    return helperRes;
   };
 
   const handleServerMessage = (msg) => {

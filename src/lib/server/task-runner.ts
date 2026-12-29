@@ -406,7 +406,11 @@ import { buildSkillDirective } from "@/lib/protocol-signals";
 import { TASK_RESUME_HINT, resumeHintFor } from "@/lib/stop-copy";
 import { supersedePendingAsks } from "./ask-supersede";
 import { closeBrowserSession } from "./browser/bridge";
-import { cancelComputerTask } from "./computer/controller";
+import {
+  beginComputerUserTurn,
+  cancelComputerTask,
+  releaseComputerTurn,
+} from "./computer/controller";
 
 const log = createLogger("task-runner");
 
@@ -5344,8 +5348,8 @@ const consumeSessionRun = async (
         //（读标志的地方全在本函数 finally 之前；只在仍是自己的 record 时清，不碰后继的）。
         forkPendingTasks.delete(task.id);
         runningTasks.delete(task.id);
-        // 本轮任务结束（正常/异常/取消）同步释放未归还的电脑操作控制权与悬浮条
-        cancelComputerTask(task.id);
+        // 本轮任务结束同步释放未归还的桌面控制权与悬浮条（不锁死后续新轮次）
+        releaseComputerTurn(task.id);
       }
       // V12：正常 / 失败收尾都 release——owner 匹配才删；observer 内部 no-op
       releaseTaskOpIf(opts.opHandle);
@@ -7068,6 +7072,7 @@ const sendToTaskSessionBody = async (
     if (entryLost()) return "stale";
     // 上一轮已排空：属主自己的 send 起点无条件清掉可能残留的非属主标记（漏清 = 属主的 submit_work 被拒）
     if (!opts.nonOwnerTurn) clearNonOwnerTurn(task.id);
+    if (!opts.nonOwnerTurn) beginComputerUserTurn(task.id);
     // 堆内存门：高压直接抛（冒到 UI，不建新 agent——no_session 分流会起新会话、反向加重内存）。
     // try/finally 会放行 starting 态，安全。调用方用 instanceof HeapPressureError 识别。
     try {

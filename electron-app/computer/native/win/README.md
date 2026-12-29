@@ -5,7 +5,7 @@
 - 窗口级截图：`PrintWindow(PW_RENDERFULLCONTENT)`（失败时回落 `Graphics.CopyFromScreen`）+ 黑屏/空白帧像素检测 + SHA-256
 - 输入合成：带 `FLOWSHIP_SYNTHETIC_TAG (0x464C5753)` 标记的 `SendInput`（点击/双击/右键/滚轮/拖拽/按键与 `KEYEVENTF_UNICODE` 文字输入，不覆盖用户剪贴板）
 - 跨应用传图：STA 线程 `Clipboard.SetFileDropList`
-- 用户接管与紧急停止：低级键盘/鼠标钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）过滤 Flowship 自身合成事件，检测人工输入自动暂停，支持 `Ctrl+Shift+Esc` 紧急停止
+- 接管与紧急停止：低级键盘钩子（`WH_KEYBOARD_LL`）过滤 Flowship 自身合成事件，支持 `Ctrl+Shift+Esc` 全局紧急停止（不因日常误碰鼠标/键盘而误打断 AI；手动接管通过悬浮条/底栏「我来操作」显式触发）
 - 锁屏检测：`OpenInputDesktop` 实时检测锁屏状态，配合 Electron `powerMonitor` 立即停采停输
 
 ## 运行方式（双模式）

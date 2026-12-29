@@ -7,14 +7,17 @@ import {
   __emitComputerBridgeEventForTest,
   __setComputerBridgeTransportForTest,
   ComputerError,
+  getComputerErrorCode,
   type ComputerTransport,
 } from "../src/lib/server/computer/bridge";
 import {
   __resetComputerControllerForTest,
+  beginComputerUserTurn,
   cancelComputerTask,
   executeComputerAction,
   getComputerUiState,
   handleComputerUiControl,
+  releaseComputerTurn,
 } from "../src/lib/server/computer/controller";
 import {
   __resetComputerSettingsForTest,
@@ -173,8 +176,11 @@ const createMockTransport = (opts: MockDesktopOptions = {}) => {
         await fs.writeFile(outPath, MINIMAL_PNG);
         return {
           blackFrame: false,
-          width: 1,
-          height: 1,
+          width: 1031,
+          height: 784,
+          imageScale: 1,
+          windowId: 101,
+          windowBounds: { x: 245, y: 121, width: 1031, height: 784 },
           sha256: "abc123def456",
           bytes: MINIMAL_PNG.byteLength,
           appName: String(args.app || "Cursor"),
@@ -490,5 +496,107 @@ describe("Computer Use（「操作这台电脑」）安全与可靠性状态机"
     // 新一轮用户消息（新 runId）可以正常重新 observe
     const nextObs = await executeComputerAction({ action: "observe", app: "WeChat" }, { taskId: "task_stop", runId: "r2" });
     expect(nextObs.observation).toBeTruthy();
+  });
+
+  it("10. 热会话多轮恢复：自然结束 releaseComputerTurn 不锁死后续轮次；用户新发消息 beginComputerUserTurn 解除同 runId 的 STOPPED", async () => {
+    __resetComputerSettingsForTest(true);
+    const mock = createMockTransport();
+    __setComputerBridgeTransportForTest(mock.transport);
+
+    await executeComputerAction({ action: "observe", app: "WeChat" }, { taskId: "task_hot", runId: "same_session_token" });
+    // 本轮自然结束释放锁与浮条，但不得打 STOPPED
+    releaseComputerTurn("task_hot");
+    expect(mock.cancelled).toContain("task_hot");
+
+    // 同一个热会话 runId 下一轮直接可继续操作
+    const res1 = await executeComputerAction({ action: "observe", app: "WeChat" }, { taskId: "task_hot", runId: "same_session_token" });
+    expect(res1.observation).toBeTruthy();
+
+    // 若用户显式停止，则同轮次内禁止复活
+    __emitComputerBridgeEventForTest({ name: "user_stop", taskId: "task_hot", data: {} });
+    await expect(
+      executeComputerAction({ action: "observe", app: "WeChat" }, { taskId: "task_hot", runId: "same_session_token" }),
+    ).rejects.toMatchObject({ code: "STOPPED" });
+
+    // 用户新发一条消息（如「你继续啊」触发 beginComputerUserTurn）：即便热会话 callerToken 未变，也能立刻恢复
+    beginComputerUserTurn("task_hot");
+    const res2 = await executeComputerAction({ action: "observe", app: "WeChat" }, { taskId: "task_hot", runId: "same_session_token" });
+    expect(res2.observation).toBeTruthy();
+  });
+
+  it("11. 跨 bundle 错误码保真：非同构造函数 Error 实例（带 .code）仍保留 PAUSED_BY_USER 而非退化成 INTERNAL_ERROR", async () => {
+    const foreignErr = Object.assign(new Error("当前由用户接管操作"), { code: "PAUSED_BY_USER" });
+    expect(foreignErr instanceof ComputerError).toBe(false);
+    expect(getComputerErrorCode(foreignErr)).toBe("PAUSED_BY_USER");
+    expect(getComputerErrorCode(new Error("plain"))).toBe("INTERNAL_ERROR");
+  });
+
+  it("12. 高效组合动作：open_app(captureAfter) 一步建立视觉观测，type_text 支持相对坐标 (rx, ry) + pressEnter + captureAfter 一步到位", async () => {
+    __resetComputerSettingsForTest(true);
+    const mock = createMockTransport();
+    __setComputerBridgeTransportForTest(mock.transport);
+
+    // 1) open_app + captureAfter 一步拿到 1x 截图与 windowBounds，无需额外调用 observe
+    const openRes = await executeComputerAction(
+      { action: "open_app", app: "WeChat", captureAfter: true, waitMs: 0 },
+      { taskId: "task_fast", runId: "r1" },
+    );
+    const cap1 = openRes.capture as { windowBounds?: { x: number; y: number }; imageScale?: number };
+    expect(cap1.windowBounds).toEqual({ x: 245, y: 121, width: 1031, height: 784 });
+    expect(cap1.imageScale).toBe(1);
+
+    // 2) 直接使用窗口相对坐标 (rx=100, ry=200) + pressEnter + captureAfter 一步完成点击+输入+回车+回传截图
+    const typeRes = await executeComputerAction(
+      {
+        action: "type_text",
+        app: "WeChat",
+        rx: 100,
+        ry: 200,
+        text: "你好",
+        pressEnter: true,
+        captureAfter: true,
+        waitMs: 0,
+      },
+      { taskId: "task_fast", runId: "r1" },
+    );
+    expect(typeRes.pressedEnter).toBe(true);
+    expect(typeRes.clickedPoint).toEqual({ x: 345, y: 321 });
+    expect(typeRes.capture).toBeTruthy();
+
+    // 验证底层按序发起了 click(345,321) -> type_text("你好") -> key("return") -> capture
+    const ops = mock.calls.map((c) => c.op);
+    const clickIdx = ops.indexOf("click");
+    const typeIdx = ops.indexOf("type_text");
+    const keyIdx = ops.indexOf("key");
+    const lastCapIdx = ops.lastIndexOf("capture");
+    expect(clickIdx).toBeGreaterThan(-1);
+    expect(typeIdx).toBeGreaterThan(clickIdx);
+    expect(keyIdx).toBeGreaterThan(typeIdx);
+    expect(lastCapIdx).toBeGreaterThan(keyIdx);
+    expect(mock.calls[clickIdx]?.args).toMatchObject({ x: 345, y: 321 });
+    expect(mock.calls[keyIdx]?.args).toMatchObject({ key: "return" });
+  });
+
+  it("13. 轻动鼠标/打字不误触发自动接管：原生助手仅监听急停快捷键，主进程忽略 user_input 事件", async () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const [swiftSrc, csSrc, indexSrc] = await Promise.all([
+      fs.readFile(path.join(repoRoot, "electron-app/computer/native/mac/ComputerHelper.swift"), "utf8"),
+      fs.readFile(path.join(repoRoot, "electron-app/computer/native/win/ComputerHelper.cs"), "utf8"),
+      fs.readFile(path.join(repoRoot, "electron-app/computer/index.mjs"), "utf8"),
+    ]);
+
+    // macOS / Windows 助手不再监听鼠标事件或上报 user_input，只保留全局急停快捷键 emergency_stop
+    expect(swiftSrc).not.toContain('"user_input"');
+    expect(swiftSrc).not.toContain("CGEventType.leftMouseDown");
+    expect(swiftSrc).not.toContain("CGEventType.rightMouseDown");
+    expect(swiftSrc).toContain('"emergency_stop"');
+
+    expect(csSrc).not.toContain('"user_input"');
+    expect(csSrc).not.toContain("WH_MOUSE_LL");
+    expect(csSrc).toContain('"emergency_stop"');
+
+    // Electron 主进程也不响应 user_input 自动触发接管，仅响应 emergency_stop
+    expect(indexSrc).not.toContain('msg.event === "user_input"');
+    expect(indexSrc).toContain('msg.event === "emergency_stop"');
   });
 });

@@ -4,9 +4,10 @@
  * 落地基础安全与可靠性边界：
  * 1. fail-closed 总开关检查（computerUseEnabled === true）及关闭开关实时停机
  * 2. 单桌面互斥锁 + 接管/暂停/锁屏/停止拦截
- * 3. 观测（observe）新鲜度与 generation 绑定（接管交还/解锁后必须重新 observe 才允许继续点击输入）
+ * 3. 观测（observe / capture）新鲜度与 generation 绑定（接管交还/解锁后必须重新观察才允许继续点击输入）
  * 4. 敏感字段拦截（密码/验证码/支付框禁止 AI 自动读取明文与自动填充）
  * 5. 黑屏/无权限空白帧拦截（blackFrame === true 直接返回错误并提示检查录屏权限，不盲点）
+ * 6. 高效组合动作：支持窗口相对坐标 (rx, ry)、type_text 点击+输入+回车一站式、以及 captureAfter 顺手回图，减少模型往返
  */
 
 import { randomUUID } from "node:crypto";
@@ -14,6 +15,7 @@ import {
   cancelComputerMain,
   ComputerError,
   getComputerBridgeState,
+  getComputerErrorCode,
   onComputerBridgeEvent,
   requestComputerMain,
 } from "./bridge";
@@ -32,6 +34,7 @@ import type {
   ComputerAction,
   ComputerCaptureMeta,
   ComputerObservation,
+  ComputerRect,
   ComputerUiState,
 } from "./types";
 
@@ -43,7 +46,7 @@ interface TaskSessionState {
   generation: number;
   lastObservation: ComputerObservation | null;
   needsReobserve: boolean;
-  /** 本 runId 已被用户停止/急停或关开关：禁止同一轮继续复活操作，需等待新 runId */
+  /** 本轮已被用户显式停止/急停或关开关：禁止同一轮继续复活操作，需等待新 runId 或用户新发消息（beginComputerUserTurn） */
   stopped: boolean;
 }
 
@@ -145,15 +148,24 @@ export interface ExecuteComputerInput {
   ref?: string;
   x?: number;
   y?: number;
+  /** 目标窗口相对坐标 X（逻辑像素，与 1x 截图 1:1 对应） */
+  rx?: number;
+  /** 目标窗口相对坐标 Y（逻辑像素，与 1x 截图 1:1 对应） */
+  ry?: number;
   endX?: number;
   endY?: number;
+  endRx?: number;
+  endRy?: number;
   button?: "left" | "right" | "double";
   deltaY?: number;
   deltaX?: number;
   text?: string;
+  clearFirst?: boolean;
+  pressEnter?: boolean;
   key?: string;
   modifiers?: string[];
   captureId?: string;
+  captureAfter?: boolean;
   stepLabel?: string;
   waitMs?: number;
   question?: string;
@@ -165,7 +177,17 @@ export interface ExecuteComputerContext {
   runId: string;
 }
 
-/** 校验 ref 是否仍属于最新观测，且非敏感字段 */
+const isValidRect = (v: unknown): v is ComputerRect =>
+  Boolean(
+    v &&
+      typeof v === "object" &&
+      typeof (v as ComputerRect).x === "number" &&
+      typeof (v as ComputerRect).y === "number" &&
+      typeof (v as ComputerRect).width === "number" &&
+      typeof (v as ComputerRect).height === "number",
+  );
+
+/** 校验当前是否有新鲜观测（observe 或 capture），并返回指定 ref 控件 */
 const resolveObservedElement = (
   s: TaskSessionState,
   ref: string | undefined,
@@ -174,13 +196,13 @@ const resolveObservedElement = (
   if (!s.lastObservation || s.needsReobserve) {
     throw new ComputerError(
       "STALE_OBSERVATION",
-      "当前没有有效的界面观测（或已发生接管/解锁/切换窗口），请先调用 action='observe' 重新核对当前窗口",
+      "当前没有有效的界面观测（或已发生接管/解锁/切换窗口），请先调用 action='capture' 或 action='observe' 重新核对当前窗口",
     );
   }
   if (s.lastObservation.generation !== s.generation) {
     throw new ComputerError(
       "STALE_OBSERVATION",
-      "界面观测已过期，请先重新调用 action='observe' 获取最新控件坐标",
+      "界面观测已过期，请先重新调用 action='capture' 或 action='observe' 获取最新窗口画面",
     );
   }
   if (!ref) return null;
@@ -198,6 +220,137 @@ const resolveObservedElement = (
     );
   }
   return el;
+};
+
+/** 将绝对坐标 (x, y) 或窗口相对坐标 (rx, ry) 换算为屏幕逻辑坐标 */
+const resolveTargetPoint = (
+  s: TaskSessionState,
+  x: number | undefined,
+  y: number | undefined,
+  rx: number | undefined,
+  ry: number | undefined,
+): { x: number; y: number } | null => {
+  if (typeof x === "number" && typeof y === "number") {
+    return { x, y };
+  }
+  if (typeof rx === "number" && typeof ry === "number") {
+    const b = s.lastObservation?.windowBounds;
+    if (!isValidRect(b)) {
+      throw new ComputerError(
+        "STALE_OBSERVATION",
+        "使用窗口相对坐标 (rx, ry) 前需要先有目标窗口边界，请先调用 capture 或 observe",
+      );
+    }
+    return {
+      x: Math.round(b.x + rx),
+      y: Math.round(b.y + ry),
+    };
+  }
+  return null;
+};
+
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const performCapture = async (
+  s: TaskSessionState,
+  ctx: ExecuteComputerContext,
+  opts: {
+    app?: string;
+    windowId?: number;
+    stepLabel?: string;
+    now: () => number;
+  },
+): Promise<{
+  captureId: string;
+  url: string;
+  width: number;
+  height: number;
+  imageScale: number;
+  sha256: string;
+  appName: string;
+  windowId?: number;
+  windowTitle: string;
+  windowBounds?: ComputerRect;
+}> => {
+  const target = await createCaptureTargetPath(ctx.taskId);
+  const res = await requestComputerMain<{
+    width?: number;
+    height?: number;
+    imageScale?: number;
+    sha256?: string;
+    bytes?: number;
+    blackFrame?: boolean;
+    appName?: string;
+    windowId?: number;
+    windowTitle?: string;
+    windowBounds?: ComputerRect;
+  }>(
+    "capture",
+    {
+      app: opts.app || s.lastObservation?.appName || "",
+      windowId: opts.windowId ?? s.lastObservation?.windowId,
+      outputPath: target.filePath,
+      stepLabel: opts.stepLabel || `截取 ${opts.app || s.lastObservation?.appName || "目标窗口"}`,
+    },
+    ctx,
+  );
+  if (res.blackFrame) {
+    throw new ComputerError(
+      "BLACK_FRAME_DETECTED",
+      "截取到的画面为全黑或空白帧（通常是缺少「屏幕录制」权限或窗口受保护），请检查系统权限后重试",
+    );
+  }
+  const appName = res.appName || opts.app || s.lastObservation?.appName || "";
+  const windowTitle = res.windowTitle || s.lastObservation?.windowTitle || "";
+  const windowId = typeof res.windowId === "number" ? res.windowId : (opts.windowId ?? s.lastObservation?.windowId);
+  const windowBounds = isValidRect(res.windowBounds)
+    ? res.windowBounds
+    : s.lastObservation?.windowBounds;
+  const imageScale = typeof res.imageScale === "number" && res.imageScale > 0 ? res.imageScale : 1;
+
+  const meta: ComputerCaptureMeta = {
+    captureId: target.captureId,
+    taskId: ctx.taskId,
+    filePath: target.filePath,
+    url: target.url,
+    width: Number(res.width) || 0,
+    height: Number(res.height) || 0,
+    sha256: String(res.sha256 || ""),
+    bytes: Number(res.bytes) || 0,
+    blackFrame: false,
+    appName,
+    windowTitle,
+    createdAt: opts.now(),
+  };
+  await saveCaptureMeta(meta);
+
+  // capture 本身即为有效的视觉观测：同步刷新 lastObservation 与窗口边界，免去微信等稀疏控件树应用每步重复 observe
+  const sameWindow = s.lastObservation && windowId !== undefined && s.lastObservation.windowId === windowId;
+  s.lastObservation = {
+    observationId: sameWindow ? s.lastObservation!.observationId : `cap_${meta.captureId}`,
+    generation: s.generation,
+    capturedAt: opts.now(),
+    appName,
+    bundleId: s.lastObservation?.bundleId,
+    windowId,
+    windowTitle,
+    windowBounds,
+    elements: sameWindow ? s.lastObservation!.elements : [],
+  };
+  s.needsReobserve = false;
+
+  return {
+    captureId: meta.captureId,
+    url: meta.url,
+    width: meta.width,
+    height: meta.height,
+    imageScale,
+    sha256: meta.sha256,
+    appName: meta.appName,
+    ...(windowId !== undefined ? { windowId } : {}),
+    windowTitle: meta.windowTitle,
+    ...(windowBounds ? { windowBounds } : {}),
+  };
 };
 
 export const executeComputerAction = async (
@@ -221,6 +374,25 @@ export const executeComputerAction = async (
       code,
       summary,
     });
+  };
+
+  const maybeCaptureAfter = async (
+    baseRes: Record<string, unknown>,
+    opts: { app?: string; windowId?: number; defaultWaitMs?: number },
+  ): Promise<Record<string, unknown>> => {
+    if (!input.captureAfter) return baseRes;
+    const settleMs =
+      typeof input.waitMs === "number"
+        ? Math.max(0, Math.min(5_000, input.waitMs))
+        : (opts.defaultWaitMs ?? 250);
+    if (settleMs > 0) await sleepMs(settleMs);
+    const capture = await performCapture(s, ctx, {
+      app: opts.app,
+      windowId: opts.windowId,
+      stepLabel: input.stepLabel,
+      now: h.now,
+    });
+    return { ...baseRes, capture };
   };
 
   try {
@@ -261,7 +433,7 @@ export const executeComputerAction = async (
 
     if (input.action === "wait") {
       const ms = Math.max(100, Math.min(10_000, Number(input.waitMs) || 1000));
-      await new Promise((r) => setTimeout(r, ms));
+      await sleepMs(ms);
       await audit(true, undefined, `wait ${ms}ms`);
       return { waitedMs: ms };
     }
@@ -311,8 +483,19 @@ export const executeComputerAction = async (
         { app: input.app, stepLabel: input.stepLabel || `打开 ${input.app}` },
         { taskId, runId },
       );
-      await audit(true, undefined, `open_app=${input.app}`);
-      return res;
+      const winObj = (res.window && typeof res.window === "object" ? res.window : null) as {
+        windowId?: number;
+        title?: string;
+        appName?: string;
+        bounds?: ComputerRect;
+      } | null;
+      const out = await maybeCaptureAfter(res, {
+        app: winObj?.appName || input.app,
+        windowId: typeof winObj?.windowId === "number" ? winObj.windowId : undefined,
+        defaultWaitMs: 150,
+      });
+      await audit(true, undefined, `open_app=${input.app}${input.captureAfter ? "+capture" : ""}`);
+      return out;
     }
 
     if (input.action === "focus") {
@@ -326,8 +509,17 @@ export const executeComputerAction = async (
         },
         { taskId, runId },
       );
-      await audit(true, undefined, `focus app=${input.app || ""}`);
-      return res;
+      const winObj = (res.window && typeof res.window === "object" ? res.window : null) as {
+        windowId?: number;
+        appName?: string;
+      } | null;
+      const out = await maybeCaptureAfter(res, {
+        app: winObj?.appName || input.app,
+        windowId: typeof winObj?.windowId === "number" ? winObj.windowId : input.windowId,
+        defaultWaitMs: 120,
+      });
+      await audit(true, undefined, `focus app=${input.app || ""}${input.captureAfter ? "+capture" : ""}`);
+      return out;
     }
 
     if (input.action === "observe") {
@@ -337,7 +529,7 @@ export const executeComputerAction = async (
         bundleId?: string;
         windowId?: number;
         windowTitle?: string;
-        windowBounds?: { x: number; y: number; width: number; height: number };
+        windowBounds?: ComputerRect;
         elements?: ComputerObservation["elements"];
       }>(
         "observe",
@@ -365,64 +557,24 @@ export const executeComputerAction = async (
       };
       s.lastObservation = obs;
       s.needsReobserve = false;
+      const out = await maybeCaptureAfter({ observation: obs }, {
+        app: obs.appName,
+        windowId: obs.windowId,
+        defaultWaitMs: 0,
+      });
       await audit(true, undefined, `observe ${obs.appName} elements=${elements.length}`);
-      return { observation: obs };
+      return out;
     }
 
     if (input.action === "capture") {
-      const target = await createCaptureTargetPath(taskId);
-      const res = await requestComputerMain<{
-        width?: number;
-        height?: number;
-        sha256?: string;
-        bytes?: number;
-        blackFrame?: boolean;
-        appName?: string;
-        windowTitle?: string;
-      }>(
-        "capture",
-        {
-          app: input.app || s.lastObservation?.appName || "",
-          windowId: input.windowId ?? s.lastObservation?.windowId,
-          outputPath: target.filePath,
-          stepLabel: input.stepLabel || `截取 ${input.app || "目标窗口"}`,
-        },
-        { taskId, runId },
-      );
-      if (res.blackFrame) {
-        await audit(false, "BLACK_FRAME_DETECTED", "检测到全黑/空白帧");
-        throw new ComputerError(
-          "BLACK_FRAME_DETECTED",
-          "截取到的画面为全黑或空白帧（通常是缺少「屏幕录制」权限或窗口受保护），请检查系统权限后重试",
-        );
-      }
-      const meta: ComputerCaptureMeta = {
-        captureId: target.captureId,
-        taskId,
-        filePath: target.filePath,
-        url: target.url,
-        width: Number(res.width) || 0,
-        height: Number(res.height) || 0,
-        sha256: String(res.sha256 || ""),
-        bytes: Number(res.bytes) || 0,
-        blackFrame: false,
-        appName: res.appName || input.app || s.lastObservation?.appName || "",
-        windowTitle: res.windowTitle || s.lastObservation?.windowTitle || "",
-        createdAt: h.now(),
-      };
-      await saveCaptureMeta(meta);
-      await audit(true, undefined, `capture ${meta.captureId} ${meta.width}x${meta.height}`);
-      return {
-        capture: {
-          captureId: meta.captureId,
-          url: meta.url,
-          width: meta.width,
-          height: meta.height,
-          sha256: meta.sha256,
-          appName: meta.appName,
-          windowTitle: meta.windowTitle,
-        },
-      };
+      const capture = await performCapture(s, ctx, {
+        app: input.app,
+        windowId: input.windowId,
+        stepLabel: input.stepLabel,
+        now: h.now,
+      });
+      await audit(true, undefined, `capture ${capture.captureId} ${capture.width}x${capture.height}`);
+      return { capture };
     }
 
     if (input.action === "attach") {
@@ -455,13 +607,14 @@ export const executeComputerAction = async (
         },
         { taskId, runId },
       );
+      const out = await maybeCaptureAfter(res, { app: input.app, windowId: input.windowId });
       await audit(true, undefined, `invoke ${el.ref}`);
-      return res;
+      return out;
     }
 
     if (input.action === "click") {
-      let x = input.x;
-      let y = input.y;
+      let x: number | undefined;
+      let y: number | undefined;
       if (input.ref) {
         const el = resolveObservedElement(s, input.ref, true);
         if (el?.bounds) {
@@ -471,9 +624,14 @@ export const executeComputerAction = async (
       } else {
         // 即使使用坐标，也要求当前有新鲜观测（防止接管/解锁后盲点旧坐标）
         resolveObservedElement(s, undefined, false);
+        const pt = resolveTargetPoint(s, input.x, input.y, input.rx, input.ry);
+        if (pt) {
+          x = pt.x;
+          y = pt.y;
+        }
       }
       if (typeof x !== "number" || typeof y !== "number") {
-        throw new ComputerError("INTERNAL_ERROR", "click 需要提供有效 ref 或 (x, y) 坐标");
+        throw new ComputerError("INTERNAL_ERROR", "click 需要提供有效 ref、(rx, ry) 窗口相对坐标或 (x, y) 屏幕坐标");
       }
       const res = await requestComputerMain<Record<string, unknown>>(
         "click",
@@ -485,50 +643,51 @@ export const executeComputerAction = async (
         },
         { taskId, runId },
       );
-      await audit(true, undefined, `click (${x},${y})`);
-      return res;
+      const out = await maybeCaptureAfter(res, { app: input.app, windowId: input.windowId });
+      await audit(true, undefined, `click (${x},${y})${input.captureAfter ? "+capture" : ""}`);
+      return out;
     }
 
     if (input.action === "scroll") {
       resolveObservedElement(s, undefined, false);
+      const pt = resolveTargetPoint(s, input.x, input.y, input.rx, input.ry);
       const res = await requestComputerMain<Record<string, unknown>>(
         "scroll",
         {
-          x: input.x,
-          y: input.y,
+          x: pt?.x,
+          y: pt?.y,
           deltaX: input.deltaX ?? 0,
           deltaY: input.deltaY ?? -3,
           stepLabel: input.stepLabel || "滚动页面",
         },
         { taskId, runId },
       );
+      const out = await maybeCaptureAfter(res, { app: input.app, windowId: input.windowId });
       await audit(true, undefined, `scroll dy=${input.deltaY ?? -3}`);
-      return res;
+      return out;
     }
 
     if (input.action === "drag") {
       resolveObservedElement(s, undefined, false);
-      if (
-        typeof input.x !== "number" ||
-        typeof input.y !== "number" ||
-        typeof input.endX !== "number" ||
-        typeof input.endY !== "number"
-      ) {
-        throw new ComputerError("INTERNAL_ERROR", "drag 需要提供起点 (x, y) 与终点 (endX, endY)");
+      const startPt = resolveTargetPoint(s, input.x, input.y, input.rx, input.ry);
+      const endPt = resolveTargetPoint(s, input.endX, input.endY, input.endRx, input.endRy);
+      if (!startPt || !endPt) {
+        throw new ComputerError("INTERNAL_ERROR", "drag 需要提供起点 (x, y)/(rx, ry) 与终点 (endX, endY)/(endRx, endRy)");
       }
       const res = await requestComputerMain<Record<string, unknown>>(
         "drag",
         {
-          x: input.x,
-          y: input.y,
-          endX: input.endX,
-          endY: input.endY,
+          x: startPt.x,
+          y: startPt.y,
+          endX: endPt.x,
+          endY: endPt.y,
           stepLabel: input.stepLabel || "拖拽元素",
         },
         { taskId, runId },
       );
+      const out = await maybeCaptureAfter(res, { app: input.app, windowId: input.windowId });
       await audit(true, undefined, "drag");
-      return res;
+      return out;
     }
 
     if (input.action === "type_text") {
@@ -537,19 +696,67 @@ export const executeComputerAction = async (
         : (resolveObservedElement(s, undefined, false), null);
       const text = typeof input.text === "string" ? input.text : "";
       if (!text) throw new ComputerError("INTERNAL_ERROR", "type_text 需要提供非空 text");
+
+      // 支持先点坐标再输入（一步完成聚焦+输入，省去单独 click 往返）
+      const clickPt = !targetEl ? resolveTargetPoint(s, input.x, input.y, input.rx, input.ry) : null;
+      if (clickPt) {
+        await requestComputerMain<Record<string, unknown>>(
+          "click",
+          {
+            x: clickPt.x,
+            y: clickPt.y,
+            button: "left",
+            stepLabel: input.stepLabel || "点击输入框",
+          },
+          { taskId, runId },
+        );
+        await sleepMs(80);
+      }
+
       const res = await requestComputerMain<Record<string, unknown>>(
         "type_text",
         {
           text,
           ...(targetEl ? { ref: targetEl.ref } : {}),
+          ...(input.clearFirst ? { clearFirst: true } : {}),
           observationId: s.lastObservation?.observationId,
           stepLabel: input.stepLabel || "输入文字",
         },
         { taskId, runId },
       );
+
+      let pressedEnter = false;
+      if (input.pressEnter) {
+        await sleepMs(60);
+        await requestComputerMain<Record<string, unknown>>(
+          "key",
+          {
+            key: "return",
+            modifiers: [],
+            stepLabel: input.stepLabel || "发送消息",
+          },
+          { taskId, runId },
+        );
+        pressedEnter = true;
+      }
+
+      const combined = {
+        ...res,
+        ...(clickPt ? { clickedPoint: clickPt } : {}),
+        ...(pressedEnter ? { pressedEnter: true } : {}),
+      };
+      const out = await maybeCaptureAfter(combined, {
+        app: input.app,
+        windowId: input.windowId,
+        defaultWaitMs: pressedEnter ? 300 : 250,
+      });
       // 审计中绝不记录原始键入内容
-      await audit(true, undefined, `type_text len=${text.length}`);
-      return res;
+      await audit(
+        true,
+        undefined,
+        `type_text len=${text.length}${clickPt ? "+click" : ""}${pressedEnter ? "+enter" : ""}${input.captureAfter ? "+capture" : ""}`,
+      );
+      return out;
     }
 
     if (input.action === "key") {
@@ -564,13 +771,14 @@ export const executeComputerAction = async (
         },
         { taskId, runId },
       );
-      await audit(true, undefined, `key=${input.key}`);
-      return res;
+      const out = await maybeCaptureAfter(res, { app: input.app, windowId: input.windowId });
+      await audit(true, undefined, `key=${input.key}${input.captureAfter ? "+capture" : ""}`);
+      return out;
     }
 
     throw new ComputerError("INTERNAL_ERROR", `不支持的电脑操作动作：${String(input.action)}`);
   } catch (err) {
-    const code = err instanceof ComputerError ? err.code : "INTERNAL_ERROR";
+    const code = getComputerErrorCode(err);
     const message = err instanceof Error ? err.message : String(err);
     await audit(false, code, message);
     throw err;
@@ -615,12 +823,14 @@ export const handleComputerUiControl = async (
     if (s) {
       s.generation += 1;
       s.needsReobserve = true;
+      s.stopped = false;
     }
     await requestComputerMain("handback", {}, { taskId, runId: s?.runId || "" }).catch(() => {});
   } else if (control.type === "resume_unlock") {
     if (s) {
       s.generation += 1;
       s.needsReobserve = true;
+      s.stopped = false;
     }
     await requestComputerMain("resume_after_unlock", {}, { taskId, runId: s?.runId || "" }).catch(() => {});
   } else if (control.type === "stop") {
@@ -636,7 +846,36 @@ export const handleComputerUiControl = async (
   return getComputerUiState(taskId);
 };
 
-/** 停止任务或取消执行时的统一清理（由 stop-task.ts / task-runner.ts / chat-runner.ts / DELETE 路由调用） */
+/**
+ * 新一轮真人用户消息开始时调用（chat-runner / task-runner）：
+ * 复位上一轮可能残留的 stopped 标记，避免用户在热会话里说「继续」时因 callerToken 未变而被永久 STOPPED 锁死。
+ */
+export const beginComputerUserTurn = (taskId: string): void => {
+  const h = getHolder();
+  const s = h.sessions.get(taskId);
+  if (s) {
+    s.stopped = false;
+    s.lastObservation = null;
+    s.needsReobserve = true;
+  }
+};
+
+/**
+ * 单轮对话/任务自然结束时调用（chat-runner / task-runner）：
+ * 释放未主动 finish 的桌面锁与悬浮条，但不打 stopped 标记（下一轮热会话继续时仍可正常使用）。
+ */
+export const releaseComputerTurn = (taskId: string): void => {
+  const h = getHolder();
+  const s = h.sessions.get(taskId);
+  if (s) {
+    s.generation += 1;
+    s.lastObservation = null;
+    s.needsReobserve = true;
+  }
+  cancelComputerMain(taskId);
+};
+
+/** 显式停止任务、归档、删除或关闭会话时的清理：释放桌面锁并阻止本轮残留调用继续操作 */
 export const cancelComputerTask = (taskId: string): void => {
   const h = getHolder();
   const s = h.sessions.get(taskId);

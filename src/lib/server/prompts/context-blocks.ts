@@ -189,10 +189,11 @@ export const BROWSER_SAFETY_SECTION = [
  */
 export const COMPUTER_USE_SAFETY_SECTION = [
   "## 电脑操作安全边界（computer_use）",
-  "- 点击/输入前必须先 `observe`；用户接管交还或系统解锁后，必须先重新 `observe` 核对目标窗口，禁止复用旧坐标。",
+  "- 提速原则：直接用 `open_app(app, capture_after: true)` 唤起窗口并看图，优先使用窗口相对坐标 `rx`/`ry`（与 1x 截图 1:1 对应），并善用 `type_text(rx, ry, text, press_enter, capture_after: true)` 合并点击+输入+发送+截屏，避免拆成过多零碎回合。",
+  "- 点击/输入前必须先有有效 `capture` 或 `observe`；用户接管交还或系统解锁后，必须先重新查看窗口，禁止复用旧坐标。",
   "- 密码、验证码、支付密码等敏感输入框禁止自动读取明文或自动填充，必须调用 `ask` 请用户亲自输入。",
   "- 发送消息或提交表单前先核对当前目标应用与会话/对象无误，确认后可直接执行发送，无需二次弹窗确认；用户可随时接管或停止。",
-  "- 收到 `PAUSED_BY_USER`、`AWAITING_UNLOCK_CONFIRM`、`DESKTOP_LOCKED_BY_OTHER_TASK`、`SCREEN_LOCKED`、`STOPPED` 或 `BLACK_FRAME_DETECTED` 时立刻停手并如实告知用户。",
+  "- 收到 `PAUSED_BY_USER` 时立刻停手并结束本轮，告知用户已暂停交由其操作，操作完成后直接回复「继续」即可让我重新查看窗口并接着做；收到 `AWAITING_UNLOCK_CONFIRM`、`DESKTOP_LOCKED_BY_OTHER_TASK`、`SCREEN_LOCKED`、`STOPPED` 或 `BLACK_FRAME_DETECTED` 时立刻停手并如实告知用户。",
 ].join("\n");
 
 

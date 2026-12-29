@@ -7,7 +7,7 @@ import {
   getComputerUiState,
   handleComputerUiControl,
 } from "@/lib/server/computer/controller";
-import { ComputerError } from "@/lib/server/computer/bridge";
+import { getComputerErrorCode } from "@/lib/server/computer/bridge";
 
 export const runtime = "nodejs";
 
@@ -71,8 +71,8 @@ export const POST = async (req: Request) => {
       },
     });
   } catch (err) {
-    const status = err instanceof ComputerError ? 409 : 500;
-    const code = err instanceof ComputerError ? err.code : "INTERNAL_ERROR";
+    const code = getComputerErrorCode(err);
+    const status = code !== "INTERNAL_ERROR" ? 409 : 500;
     const msg = err instanceof Error ? err.message : String(err);
     return new Response(JSON.stringify({ ok: false, code, error: msg }), {
       status,
