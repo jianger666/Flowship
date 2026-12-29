@@ -31,3 +31,6 @@ scripts/.smoke-*.json
 
 # DSH vision toolkit 临时图片（用完即删，不入库）
 .dsh-vision-toolkit/
+
+# 电脑操作原生助手编译产物（由 build-computer-helper.mjs 按目标架构构建，不入库）
+electron-app/computer/native/*/bin/

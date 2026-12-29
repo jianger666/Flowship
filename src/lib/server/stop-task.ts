@@ -52,6 +52,7 @@ import {
 } from "./chat-pending";
 import { clearActionSideEffects } from "./action-side-effects";
 import { getTaskWorkRepoPaths } from "./task-worktrees";
+import { cancelComputerTask } from "./computer/controller";
 
 type StopResult = { hadAgent: boolean; task: Task };
 
@@ -137,6 +138,8 @@ const runStopTaskAgent = async (task: Task): Promise<StopResult> => {
     // chat task 的 run 在 chat-runner 的 runningChats、正经 task 在 task-runner 的 runningTasks、
     // 一个 task 只落其一、两个都试、命中即停（cancelTaskRun 命中即短路、不会误触发 cancelChatRun）
     const hadAgent = cancelTaskRun(id) || cancelChatRun(id);
+    // 停止任务时同步释放/取消电脑操作锁与审批
+    cancelComputerTask(id);
     // 停止清队走唯一 sink（queue_failed + recentSettled），禁止直调 clear；
     // chat 输入条排的队（含纯图片 / 文件条）也要在清之前同步取走文本 / 附件占位——清完就没了，
     // 「未送达」事件等下面「用户停止了…」落盘后再写（Q6-02 / Q6-04，与 task 的 droppedTalk 对称；定时样板在里面被剔）

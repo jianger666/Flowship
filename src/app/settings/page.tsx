@@ -69,6 +69,7 @@ import { DataTransferCard } from "@/components/settings/data-transfer-card";
 import { GitLabSection } from "@/components/settings/git-card";
 import { PreferenceSections } from "@/components/settings/preference-card";
 import { BrowserSection } from "@/components/settings/browser-card";
+import { ComputerSection } from "@/components/settings/computer-card";
 import { CompanyEnvSection } from "@/components/settings/company-env-card";
 import { CheckUpdateButton } from "@/components/settings/check-update-button";
 import { DiagnosticsButton } from "@/components/settings/diagnostics-button";
@@ -85,6 +86,7 @@ const NAV_ITEMS: Array<{ focus: string; label: string }> = [
   { focus: "team", label: "团队" },
   { focus: "prefs", label: "偏好" },
   { focus: "browser", label: "内置浏览器" },
+  { focus: "computer", label: "电脑操作" },
   { focus: "repos", label: "仓库" },
   { focus: "data", label: "数据" },
 ];
@@ -108,6 +110,7 @@ const SETTING_SEARCH_INDEX: Array<{
   { id: "jump-ide", label: "跳转 IDE / 链接打开方式", section: "偏好", focus: "prefs", keywords: "ide cursor vscode 编辑器 链接 浏览器" },
   { id: "branch-template", label: "分支模板 / 提交快捷键 / worktree 默认值", section: "偏好", focus: "prefs", keywords: "branch 分支 快捷键 enter worktree 隔离 保活 keepalive" },
   { id: "browser", label: "内置浏览器权限与标签页上限", section: "内置浏览器", focus: "browser", keywords: "browser 浏览器 权限 标签页 cookie 登录态" },
+  { id: "computer-use", label: "允许 AI 操作这台电脑", section: "电脑操作", focus: "computer", keywords: "computer desktop 电脑 操作 辅助功能 录屏 权限 桌面" },
   { id: "repos", label: "代码仓库配置", section: "仓库", focus: "repos", keywords: "repo 仓库 路径 分支 上线分支 测试分支" },
   { id: "data-transfer", label: "数据导出 / 导入迁移", section: "数据", focus: "data", keywords: "data export import zip 迁移 备份 恢复 换机" },
 ];
@@ -856,6 +859,22 @@ const SettingsPage = () => {
                 onTabSaverKeepAliveChange={(v) =>
                   saveFieldValue("browserTabSaverKeepAlive", v)
                 }
+              />
+            </CardContent>
+          </Card>,
+        )}
+
+        {/* ---- 电脑操作（桌面端）：总开关 + 系统权限引导；左侧导航有独立入口（id=card-computer） ---- */}
+        {wrapCard(
+          "computer",
+          <Card>
+            <CardHeader>
+              <CardTitle>电脑操作</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <ComputerSection
+                enabled={settings.computerUseEnabled === true}
+                onEnabledChange={(v) => saveFieldValue("computerUseEnabled", v)}
               />
             </CardContent>
           </Card>,

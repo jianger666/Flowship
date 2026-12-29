@@ -89,6 +89,7 @@ import {
 } from "./advance-chain";
 import { listVisibleCustomActions } from "./advance-options";
 import { getBrowserTools } from "./browser/tools";
+import { COMPUTER_USE_TOOL_NAME, getComputerTools } from "./computer/tools";
 import { PREVIEW_TOOL_ACTIONS, dispatchPreviewTool } from "./preview-launch";
 import { ADVANCE_NEXT_TOOL_NAME } from "./one-shot-tools";
 import {
@@ -1680,9 +1681,10 @@ export const groupOpenTurnToolDenied = (
  */
 const DESKTOP_END_SESSION_TOOL_NAME = "desktop_end_session";
 const desktopDeniedInNonOwnerTurn = (toolName: string): boolean =>
-  toolName.startsWith("desktop_") && toolName !== DESKTOP_END_SESSION_TOOL_NAME;
+  toolName === COMPUTER_USE_TOOL_NAME ||
+  (toolName.startsWith("desktop_") && toolName !== DESKTOP_END_SESSION_TOOL_NAME);
 const DESKTOP_NON_OWNER_DENIED =
-  "[DENIED] 本轮由群里的非任务所有者触发（或包含他人外来内容），系统禁止调用电脑操作工具（desktop_*）。请直接用文字回答对方，不要重试。";
+  "[DENIED] 本轮由群里的非任务所有者触发（或包含他人外来内容），系统禁止调用电脑操作工具（computer_use / desktop_*）。请直接用文字回答对方，不要重试。";
 
 export const isStaleSessionRestrictedCall = (
   toolName: string,
@@ -1700,9 +1702,11 @@ export const isStaleSessionRestrictedCall = (
  */
 const staleSessionDenial = (toolName: string): FlowshipToolResult =>
   denial(
-    toolName === ADVANCE_NEXT_TOOL_NAME || toolName === OWNER_NOTE_TOOL_NAME || toolName === SEARCH_MEMORY_TOOL_NAME
-      ? JSON.stringify({ ok: false, error: CALLER_MISMATCH_ERROR })
-      : CALLER_MISMATCH_ERROR,
+    toolName === COMPUTER_USE_TOOL_NAME
+      ? JSON.stringify({ ok: false, code: "STOPPED", error: CALLER_MISMATCH_ERROR })
+      : toolName === ADVANCE_NEXT_TOOL_NAME || toolName === OWNER_NOTE_TOOL_NAME || toolName === SEARCH_MEMORY_TOOL_NAME
+        ? JSON.stringify({ ok: false, error: CALLER_MISMATCH_ERROR })
+        : CALLER_MISMATCH_ERROR,
   );
 
 /**
@@ -1832,8 +1836,9 @@ export const buildSdkCustomTools = (
   // 浏览器工具不进 flowShipTools 常量（它是静态清单、不少测试按它的长度 / 名字断言）：
   // 按会话动态追加——只有桌面壳在、有 taskId 才有；到这里一定带 callerToken（readOnly / 受限答疑没有 callerToken、不会调本函数）
   const browserTools = getBrowserTools({ taskId: opts?.taskId, readOnly: false });
+  const computerTools = getComputerTools({ taskId: opts?.taskId, readOnly: false });
   const systemTools = pickSystemTools(opts?.systemToolNames);
-  for (const t of [...systemTools, ...browserTools]) {
+  for (const t of [...systemTools, ...computerTools, ...browserTools]) {
     tools[t.name] = {
       description: t.description,
       inputSchema: typeBoxToJsonSchema(t.parameters),

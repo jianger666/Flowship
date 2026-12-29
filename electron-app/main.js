@@ -26,6 +26,7 @@ import {
   Notification,
   powerMonitor,
   powerSaveBlocker,
+  screen,
   shell,
   Tray,
   // 内置浏览器（docs/BROWSER-AUTOMATION.md）：每个 tab 是一个 WebContentsView，session 用来配独立 partition 的权限 / 下载
@@ -211,6 +212,7 @@ import { parseNotifyPayload } from "./notify-target.mjs";
 // createBrowserManager 总入口在 ./browser/index.mjs；createIsAppUrl 只判「本应用自己的 origin（回环别名 + 自己的 server 端口）」
 import { createBrowserManager } from "./browser/index.mjs";
 import { createIsAppUrl } from "./browser/app-origin.mjs";
+import { createComputerManager } from "./computer/index.mjs";
 
 // 测试实例（v0.7.9 用户拍板）：本地验证打包 app 时用 `pnpm electron:dist:test`
 // 产出「FlowshipTest」、自动走独立端口 + 独立数据目录、跟用户日常在用的正式实例
@@ -429,13 +431,25 @@ const mermaidRenderer = createMermaidRenderer({
   getBaseUrl: () => BASE_URL,
   log,
 });
-// 停车场窗口、Mermaid 渲染窗口都不算「用户窗口」：window-all-closed 的判定要忽略它们
+// 电脑操作（Computer Use）管理器：负责原生助手进程、单桌面锁、悬浮状态条与锁屏暂停
+const computerManager = createComputerManager({
+  app,
+  BrowserWindow,
+  screen,
+  ipcMain,
+  shell,
+  getMainWindow: () => mainWindow,
+  isTrustedIpcSender: (e, channel) => isTrustedIpcSender(e, channel ?? "computer:*"),
+  log,
+});
+// 停车场窗口、Mermaid 渲染窗口、电脑操作悬浮条都不算「用户窗口」：window-all-closed 的判定要忽略它们
 const hasUserWindows = () =>
   BrowserWindow.getAllWindows().some(
     (w) =>
       !w.isDestroyed() &&
       !browserManager.isParkingWindow(w) &&
-      !mermaidRenderer.isRenderWindow(w),
+      !mermaidRenderer.isRenderWindow(w) &&
+      !computerManager.isOverlayWindow(w),
   );
 // 内置浏览器 destroy 不可逆、只做一次：放在 will-quit（退出已确定）里，见 app.on("will-quit")
 let browserManagerDestroyed = false;
@@ -995,6 +1009,12 @@ const startServer = () => {
     mermaidRenderer.attachServerProc(proc);
   } catch (err) {
     log(`[main] Mermaid 渲染挂 server 通道失败（不影响 server 启动）：${err?.message || err}`);
+  }
+  // 电脑操作（Computer Use）：同一条 IPC 上的独立协议（kind 以 computer- 开头）
+  try {
+    computerManager.attachServerProc(proc);
+  } catch (err) {
+    log(`[main] 电脑操作挂 server 通道失败（不影响 server 启动）：${err?.message || err}`);
   }
   if (typeof proc.pid === "number") writeServerPidRecord(proc.pid);
   bootTimeline.mark("serverSpawn");
@@ -3600,6 +3620,11 @@ if (!app.requestSingleInstanceLock()) {
     } catch (err) {
       log(`[main] 内置浏览器注册 IPC 失败（浏览器面板不可用，不影响其它功能）：${err?.message || err}`);
     }
+    try {
+      computerManager.registerIpc();
+    } catch (err) {
+      log(`[main] 电脑操作注册 IPC 失败（不影响其它功能）：${err?.message || err}`);
+    }
     // 系统关机 / 重启 / 注销：标记一下，before-quit 据此跳过「优雅停 server」（拖住退出会打断关机）
     try {
       powerMonitor.on("shutdown", () => {
@@ -3635,6 +3660,14 @@ if (!app.requestSingleInstanceLock()) {
       powerMonitor.on("unlock-screen", () => lockDisplayOff.onUnlock());
     } catch (err) {
       log(`[main] 锁屏熄屏监听注册失败（不影响使用）：${err?.message || err}`);
+    }
+    try {
+      powerMonitor.on("lock-screen", () => computerManager.onScreenLocked());
+      powerMonitor.on("unlock-screen", () => computerManager.onScreenUnlocked());
+      powerMonitor.on("suspend", () => computerManager.onScreenLocked());
+      powerMonitor.on("resume", () => computerManager.onSystemResume());
+    } catch (err) {
+      log(`[main] 电脑操作锁屏监听注册失败（不影响使用）：${err?.message || err}`);
     }
     // 机器快照（启动慢定位用：内存/CPU 不够的机器冷启动天然慢，先排除硬件因素）
     try {
@@ -3989,6 +4022,11 @@ if (!app.requestSingleInstanceLock()) {
       mermaidRenderer.destroy();
     } catch (err) {
       log(`[main] Mermaid 渲染窗口销毁出错（不挡退出）：${err?.message || err}`);
+    }
+    try {
+      computerManager.destroy();
+    } catch (err) {
+      log(`[main] 电脑操作管理器销毁出错（不挡退出）：${err?.message || err}`);
     }
   });
 

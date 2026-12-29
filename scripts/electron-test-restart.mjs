@@ -230,6 +230,9 @@ async function main() {
   log("2/6", "pnpm electron:server");
   await runSpawn(buildPnpmSpawnSpec(["electron:server"]), { label: "electron:server" });
 
+  log("2/6", "pnpm electron:helper");
+  await runSpawn(buildPnpmSpawnSpec(["electron:helper"]), { label: "electron:helper" });
+
   log("3/6", "pnpm exec electron-builder 打 staging unpacked test 包");
   // electron-builder 默认会去 GitHub 下载/校验 Electron 运行时 zip；本地已有
   // node_modules/electron/dist 时直接指给它，test 打包完全离线（远程缺失时保留原行为）

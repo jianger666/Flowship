@@ -304,3 +304,24 @@ contextBridge.exposeInMainWorld("__browser", {
    */
   serveLocalHtml: (absPath) => ipcRenderer.invoke("browser:serveLocalHtml", absPath),
 });
+
+// 电脑操作（Computer Use）桥：设置页权限检查与跳转、任务栏接管/交还/解锁继续/停止
+contextBridge.exposeInMainWorld("__computer", {
+  /** @returns {Promise<{ platform: string, supported: boolean, accessibility: boolean, screenRecording: boolean, helperAvailable: boolean, message?: string }>} */
+  checkPermissions: () => ipcRenderer.invoke("computer:checkPermissions"),
+  /** @param {"accessibility" | "screen_recording"} kind */
+  openPermissionSettings: (kind) => ipcRenderer.invoke("computer:openPermissionSettings", kind),
+  /** @returns {Promise<object>} */
+  getState: () => ipcRenderer.invoke("computer:getState"),
+  takeover: () => ipcRenderer.invoke("computer:takeover"),
+  handback: () => ipcRenderer.invoke("computer:handback"),
+  resumeAfterUnlock: () => ipcRenderer.invoke("computer:resumeAfterUnlock"),
+  stop: () => ipcRenderer.invoke("computer:stop"),
+  /** @param {(state: object) => void} callback */
+  onState: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on("computer:state", listener);
+    return () => ipcRenderer.removeListener("computer:state", listener);
+  },
+});

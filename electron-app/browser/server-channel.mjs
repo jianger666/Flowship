@@ -213,8 +213,9 @@ export const createServerChannel = ({
           }
           return;
         default:
-          // `mermaid-render-*` 是同一条 IPC 上的另一套协议（electron-app/mermaid-render.mjs 自己挂监听处理），不是未知消息，别刷日志
+          // `mermaid-render-*` 与 `computer-*` 是同一条 IPC 上的独立协议，各自挂监听处理，不视为未知消息
           if (msg.kind.startsWith("mermaid-render-")) return;
+          if (msg.kind.startsWith("computer-")) return;
           log(`[browser-channel] 忽略未知 kind=${msg.kind}`);
       }
     } catch (err) {

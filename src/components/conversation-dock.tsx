@@ -22,6 +22,7 @@
 import { useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 
 import { ConversationComposer } from "@/components/conversation-composer";
+import { ComputerBar } from "@/components/tasks/computer-bar";
 import { ScheduleChip } from "@/components/tasks/schedule-chip";
 import {
   useConversationComposer,
@@ -146,6 +147,7 @@ export const ConversationDock = ({
         <div className="mx-auto w-full max-w-3xl">
           {/* 没有输入岛可挂时（只读终态）队列条退到岛外，照常显示 */}
           {hideComposer ? queue : null}
+          <ComputerBar taskId={task.id} />
           {/* 会话里已设的定时（AI 用 schedule 工具给自己设的「到点叫我」）：没有时整条收起；chat / task 同一条 */}
           <ScheduleChip taskId={task.id} events={task.events} />
           {pendingAskBanner}
@@ -157,6 +159,7 @@ export const ConversationDock = ({
   return (
     <>
       {queue}
+      <ComputerBar taskId={task.id} inset />
       <ScheduleChip taskId={task.id} events={task.events} inset />
       {hideComposer ? null : (
         <div ref={rootRef} className="border-t px-3 py-2">

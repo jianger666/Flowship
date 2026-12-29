@@ -907,6 +907,22 @@ const EventRowImpl = ({
       />
     );
   }
+  if (ev.meta?.subkind === "computer_capture" && typeof ev.meta?.url === "string") {
+    return (
+      <div className="my-1.5 flex items-start gap-2.5 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs">
+        <ImageThumb
+          src={ev.meta.url}
+          alt={ev.text || "桌面截图"}
+          title={ev.text || "桌面截图"}
+          className="size-24 shrink-0"
+        />
+        <div className="min-w-0 flex-1 space-y-1 pt-0.5">
+          <div className="font-medium text-foreground">{ev.text || "桌面截图"}</div>
+          <div className="text-[11px] text-muted-foreground">{formatTs(ev.ts)}</div>
+        </div>
+      </div>
+    );
+  }
 
   // AI 回复的 hover 动作条：centered / panel 两种版式共用同一份定义（视觉契约在 MessageActionBar）。
   // onRegenerate 只给最后一条 AI 回复（chat / task 同一份，见 event-stream 的 onRegenerate 接线）；

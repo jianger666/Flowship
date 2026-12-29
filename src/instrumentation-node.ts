@@ -49,6 +49,27 @@ export const registerNode = (): void => {
       );
     });
 
+  // 电脑操作（Computer Use）IPC 桥与 fail-closed 设置缓存初始化
+  void import("./lib/server/computer/bridge")
+    .then((m) => m.initComputerBridge())
+    .catch((err) => {
+      console.warn(
+        "[instrumentation] 电脑操作桥启动失败（不阻断）:",
+        err instanceof Error ? err.message : err,
+      );
+    });
+  void import("./lib/server/computer/settings")
+    .then((m) => {
+      m.watchComputerUseSettings();
+      return m.refreshComputerUseSettings();
+    })
+    .catch((err) => {
+      console.warn(
+        "[instrumentation] 电脑操作开关初始化失败（不阻断）:",
+        err instanceof Error ? err.message : err,
+      );
+    });
+
   // test 实例的 lark-cli 配置隔离（2026-07-19 用户拍板）：
   // lark-cli 默认读全局 ~/.lark-cli/config.json——test 和正式会绑同一个飞书机器人、
   // 事件互抢。test 实例把配置目录指到独立目录（绑独立机器人）；

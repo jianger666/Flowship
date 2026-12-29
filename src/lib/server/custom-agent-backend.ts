@@ -91,6 +91,7 @@ import {
 import { dataRoot } from "./data-root";
 import { invokeFlowshipTool, pickSystemTools } from "./flowship-tools";
 import { getBrowserTools } from "./browser/tools";
+import { getComputerTools } from "./computer/tools";
 import { stripImageBlocks } from "./browser/image-redact";
 import { createPersistedPiSession, openPersistedPiSession } from "./pi-session-persist";
 import {
@@ -873,7 +874,7 @@ const buildCustomTools = (
     // 浏览器工具：不在 flowShipTools 常量里（见 buildSdkCustomTools 的同款说明），按会话追加；仍走 invokeFlowshipTool。
     // 与上面的映射刻意分开写、不合并成一个数组再 map：tests/wait-tool.test.ts 按源码字面钉着上面那一段的形状
     ...(callerToken
-      ? getBrowserTools({ taskId, readOnly: false }).map(
+      ? [...getComputerTools({ taskId, readOnly: false }), ...getBrowserTools({ taskId, readOnly: false })].map(
           (t) =>
             ({
               name: t.name,

@@ -302,6 +302,7 @@ export interface OneShotMemoryHandoff {
 }
 import {
   BROWSER_SAFETY_SECTION,
+  COMPUTER_USE_SAFETY_SECTION,
   buildCompanyEnvSafetyFallback,
   buildGitlabSafetyFallback,
   normalizeGitlabAccessState,
@@ -311,6 +312,7 @@ import {
 import { formatRepoSectionForPrompt } from "@/lib/path-utils";
 import { isBrowserBridgeAvailable } from "./browser/bridge";
 import { browserPromptSection } from "./browser/prompt";
+import { getComputerUseEnabledSync } from "./computer/settings";
 import { mediaDisplayPromptSection } from "./media-display-prompt";
 import {
   contextDocsSignature,
@@ -404,6 +406,7 @@ import { buildSkillDirective } from "@/lib/protocol-signals";
 import { TASK_RESUME_HINT, resumeHintFor } from "@/lib/stop-copy";
 import { supersedePendingAsks } from "./ask-supersede";
 import { closeBrowserSession } from "./browser/bridge";
+import { cancelComputerTask } from "./computer/controller";
 
 const log = createLogger("task-runner");
 
@@ -1951,6 +1954,8 @@ export const archiveTaskWithReport = async (
     // 内置浏览器会话（标签页 / 登录态之外的运行时：视图、CDP、缓冲）随归档释放；best-effort、无桌面壳时无操作。
     // 放在取消定时之后、早退分支之前：chat / 非 worktree 的早退路径同样要释放
     closeBrowserSession(taskId);
+    // 电脑操作控制权与悬浮条同样随归档释放，避免任务归档后继续占锁
+    cancelComputerTask(taskId);
     // 非任务模式 / 非隔离工作区任务：只翻标记（chat 沿用“后台继续跑”语义）
     // （条件字面保持原样：tests/schedule-wiring-contract 钉着「取消定时在这个早退之前」）
     if (task.mode === "chat" || !isWorktreeTask(task)) {
@@ -5339,6 +5344,8 @@ const consumeSessionRun = async (
         //（读标志的地方全在本函数 finally 之前；只在仍是自己的 record 时清，不碰后继的）。
         forkPendingTasks.delete(task.id);
         runningTasks.delete(task.id);
+        // 本轮任务结束（正常/异常/取消）同步释放未归还的电脑操作控制权与悬浮条
+        cancelComputerTask(task.id);
       }
       // V12：正常 / 失败收尾都 release——owner 匹配才删；observer 内部 no-op
       releaseTaskOpIf(opts.opHandle);
@@ -6540,6 +6547,9 @@ export const startOneShotQuestion = (
             ...(browserBlock
               ? [mkSec("browserPrompt", 1, browserBlock, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
               : []),
+            ...(getComputerUseEnabledSync()
+              ? [mkSec("computerUsePrompt", 1, COMPUTER_USE_SAFETY_SECTION, COMPUTER_USE_SAFETY_SECTION, COMPUTER_USE_SAFETY_SECTION)]
+              : []),
             ...(oneshotDocsSection
               ? [mkSec("contextDocs", 3, oneshotDocsSection, "（上下文文档因 prompt 预算精简，按 task 元信息读取）")]
               : []),
@@ -6600,6 +6610,9 @@ export const startOneShotQuestion = (
               : []),
             ...(capsChanged
               ? [mkSec("followCaps", 1, browserBlock || BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
+              : []),
+            ...(getComputerUseEnabledSync()
+              ? [mkSec("followComputerUse", 1, COMPUTER_USE_SAFETY_SECTION, COMPUTER_USE_SAFETY_SECTION, COMPUTER_USE_SAFETY_SECTION)]
               : []),
             mkSec("followQuestion", 0, `${sectionTitle}\n${askedText}`),
             ...(scheduled || modeChanged

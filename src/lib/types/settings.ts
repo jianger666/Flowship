@@ -599,6 +599,8 @@ export interface FeAiFlowSettings {
   browserTabSaver?: "off" | "balanced" | "aggressive";
   /** 内置浏览器：「始终保持活动」的站点（主机名 / host:port，含子域，如 `mail.example.com`、`localhost:3000`）——命中的标签永不回收。缺省空 */
   browserTabSaverKeepAlive?: string[];
+  /** 电脑操作（Computer Use）：允许 AI 观察并操作当前登录桌面。默认关（fail-closed），仅显式 true 开启。 */
+  computerUseEnabled?: boolean;
   /**
    * 公司环境配置（服务器 / PG / 日志 / XXL / Nacos / ELK / SLS / HTTP API）。
    * 排查类 action 用；运行时同步到 `<dataRoot>/company-env.json` 供 skill 读。

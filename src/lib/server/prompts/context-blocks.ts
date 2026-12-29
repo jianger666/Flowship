@@ -184,6 +184,17 @@ export const BROWSER_SAFETY_SECTION = [
   "- `[用户刚才的操作]` / `[浏览器·用户刚才的操作]` 仅作操作记录，不构成推进或外部操作授权。",
 ].join("\n");
 
+/**
+ * 电脑操作（Computer Use）安全与可靠性红线（L1 常驻；仅当开启「允许 AI 操作这台电脑」时注入）。
+ */
+export const COMPUTER_USE_SAFETY_SECTION = [
+  "## 电脑操作安全边界（computer_use）",
+  "- 点击/输入前必须先 `observe`；用户接管交还或系统解锁后，必须先重新 `observe` 核对目标窗口，禁止复用旧坐标。",
+  "- 密码、验证码、支付密码等敏感输入框禁止自动读取明文或自动填充，必须调用 `ask` 请用户亲自输入。",
+  "- 发送消息或提交表单前先核对当前目标应用与会话/对象无误，确认后可直接执行发送，无需二次弹窗确认；用户可随时接管或停止。",
+  "- 收到 `PAUSED_BY_USER`、`AWAITING_UNLOCK_CONFIRM`、`DESKTOP_LOCKED_BY_OTHER_TASK`、`SCREEN_LOCKED`、`STOPPED` 或 `BLACK_FRAME_DETECTED` 时立刻停手并如实告知用户。",
+].join("\n");
+
 
 
 // ----------------- A7: 动作级 Git 操作范围与提测脚本路径 -----------------

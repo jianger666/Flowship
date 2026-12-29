@@ -118,6 +118,7 @@ import {
 } from "./media-display-prompt";
 import {
   BROWSER_SAFETY_SECTION,
+  COMPUTER_USE_SAFETY_SECTION,
   buildCompanyEnvSafetyFallback,
   buildGitlabSafetyFallback,
   inferGitlabAccessStateFromSection,
@@ -128,6 +129,8 @@ import {
 } from "./prompts/context-blocks";
 import { signedContextDocs } from "@/lib/context-docs-signature";
 import { browserPromptSection } from "./browser/prompt";
+import { getComputerUseEnabledSync } from "./computer/settings";
+import { cancelComputerTask } from "./computer/controller";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
@@ -936,6 +939,7 @@ const closeChatSession = (
     }
   }
   if (hadBackgroundJobs) publishBackgroundSubagents(taskId);
+  cancelComputerTask(taskId);
   if (!opts.keepPersisted && agentIdToClear) {
     // 条件清——finalGuard 现查「盘上仍是本 agentId + 内存无后继」
     void clearTaskSessionAgentIdIf(
@@ -1726,6 +1730,9 @@ const buildInitialPrompt = (
     // A6: 浏览器 / 电脑操作安全边界升为 L1（可压缩至精简安全版，永不整段删除）
     ...(browserBlock
       ? [sec("browserPrompt", 1, browserBlock, BROWSER_SAFETY_SECTION, BROWSER_SAFETY_SECTION)]
+      : []),
+    ...(getComputerUseEnabledSync()
+      ? [sec("computerUsePrompt", 1, COMPUTER_USE_SAFETY_SECTION, COMPUTER_USE_SAFETY_SECTION, COMPUTER_USE_SAFETY_SECTION)]
       : []),
     sec("taskMeta", 0, taskMetaLines.join("\n")),
     sec("cwdSection", 0, cwdLines.join("\n")),
@@ -3478,6 +3485,8 @@ const finalizeChatRunIfCurrent = async (
     // 取文本若发生在本分支**之前**，队同样是空的，这里什么都不用做。
     const stopRacedWithFinish = isRegisteredCallerTokenRevoked(taskId, rec.callerToken);
     rec.runActive = false;
+    // 本轮对话自然结束：同步释放未主动 finish 的电脑操作控制权与悬浮条
+    cancelComputerTask(taskId);
     if (doneTask) publish(taskId, { kind: "task", task: doneTask });
     publish(taskId, {
       kind: "done",

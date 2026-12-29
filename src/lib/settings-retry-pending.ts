@@ -57,6 +57,7 @@ export const SETTING_FIELD_LABELS = {
   browserMaxTabs: "标签页数量上限",
   browserTabSaver: "闲置标签页回收",
   browserTabSaverKeepAlive: "始终保持活动的站点",
+  computerUseEnabled: "允许 AI 操作这台电脑",
   companyEnv: "环境配置",
 } as const satisfies Record<keyof FeAiFlowSettings, string>;
 

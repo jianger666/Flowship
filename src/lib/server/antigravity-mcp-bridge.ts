@@ -22,6 +22,7 @@ import {
 import type { AddressInfo } from "node:net";
 
 import { getBrowserTools } from "./browser/tools";
+import { COMPUTER_USE_TOOL_NAME, getComputerTools } from "./computer/tools";
 import {
   flowShipTools,
   invokeFlowshipTool,
@@ -113,7 +114,7 @@ const isKnownFlowshipToolName = (
     return knownToolNames.has(candidate);
   }
   if (KNOWN_SYSTEM_TOOL_NAMES.has(candidate)) return true;
-  if (candidate.startsWith("browser_") || candidate.startsWith("desktop_")) {
+  if (candidate === COMPUTER_USE_TOOL_NAME || candidate.startsWith("browser_") || candidate.startsWith("desktop_")) {
     return true;
   }
   return false;
@@ -353,8 +354,8 @@ export const createFlowshipMcpRequestHandler = (
 } => {
   const toolList: readonly FlowshipToolDef[] = opts.toolsOverride ?? [
     ...pickSystemTools(opts.systemToolNames),
+    ...getComputerTools({ taskId: opts.taskId, readOnly: false }),
     ...getBrowserTools({ taskId: opts.taskId, readOnly: false }),
-
   ];
 
   const toolMap = new Map<string, FlowshipToolDef>();

@@ -22,8 +22,9 @@
     "release:tag": "node scripts/release-gate.mjs tag",
     "electron:server": "node scripts/assemble-electron-server.mjs",
     "electron:dev": "electron electron-app",
-    "electron:dist": "electron-builder",
-    "electron:dist:test": "electron-builder --mac --dir -c.productName=FlowshipTest",
+    "electron:helper": "node scripts/build-computer-helper.mjs",
+    "electron:dist": "node scripts/build-computer-helper.mjs && electron-builder",
+    "electron:dist:test": "node scripts/build-computer-helper.mjs && electron-builder --mac --dir -c.productName=FlowshipTest",
     "electron:test:restart": "node scripts/electron-test-restart.mjs",
     "repair:sdk-store": "node scripts/repair-sdk-store.mjs"
   },

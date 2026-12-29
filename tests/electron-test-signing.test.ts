@@ -518,17 +518,19 @@ describe("scripts/electron-test-restart.mjs 的接线（脚本本身没法在单
 });
 
 describe("afterPack：签名后核对指定要求（假 codesign）", () => {
-  const prepare = (): { cwd: string; context: unknown } => {
+  const prepare = (): { cwd: string; resourcesDir: string; context: unknown } => {
     const cwd = mkTmp();
     fs.mkdirSync(path.join(cwd, "dist", "app-server"), { recursive: true });
     fs.writeFileSync(path.join(cwd, "dist", "app-server", "server.js"), "// server");
+    fs.mkdirSync(path.join(cwd, "dist", "computer-helper", "mac"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "dist", "computer-helper", "mac", "flowship-computer-helper"), "stub-helper");
     const out = mkTmp();
     const resourcesDir = path.join(out, "Flowship.app", "Contents", "Resources");
     fs.mkdirSync(resourcesDir, { recursive: true });
     vi.spyOn(process, "cwd").mockReturnValue(cwd);
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    return { cwd, context: { appOutDir: out, electronPlatformName: "darwin", arch: 3, packager: { getResourcesDir: () => resourcesDir } } };
+    return { cwd, resourcesDir, context: { appOutDir: out, electronPlatformName: "darwin", arch: 3, packager: { getResourcesDir: () => resourcesDir } } };
   };
 
   /** 假 child_process：记录 codesign 调用；`codesign -d -r-` 返回指定的指定要求 */
@@ -552,15 +554,20 @@ describe("afterPack：签名后核对指定要求（假 codesign）", () => {
     return afterPack(context as never);
   };
 
-  it("本机 test 证书（没被系统信任）：指定要求打印成 certificate leaf → 通过；用专用钥匙串签", async () => {
+  it("本机 test 证书（没被系统信任）：指定要求打印成 certificate leaf → 通过；用专用钥匙串签（含桌面助手与主应用）", async () => {
     vi.stubEnv("FLOWSHIP_SIGN_IDENTITY", FP);
     vi.stubEnv("FLOWSHIP_SIGN_KEYCHAIN", "/d/test-sign.keychain-db");
     vi.stubEnv("FLOWSHIP_REQUIRE_STABLE_SIGN", "");
-    const { context } = prepare();
+    const { context, resourcesDir } = prepare();
     const calls = mockCodesign(`designated => identifier "com.jianger.fe-ai-flow.test" and certificate leaf = H"${FP}"`);
     await expect(runAfterPack(context)).resolves.toBeUndefined();
-    const sign = calls.find((c) => c.includes("--sign"))!;
-    expect(sign).toEqual(expect.arrayContaining(["--sign", FP, "--keychain", "/d/test-sign.keychain-db"]));
+    const helperDest = path.join(resourcesDir, "computer-helper", "flowship-computer-helper");
+    expect(fs.existsSync(helperDest)).toBe(true);
+    const signCalls = calls.filter((c) => c.includes("--sign"));
+    expect(signCalls.some((c) => c.includes(helperDest))).toBe(true);
+    for (const sign of signCalls) {
+      expect(sign).toEqual(expect.arrayContaining(["--sign", FP, "--keychain", "/d/test-sign.keychain-db"]));
+    }
     expect(calls.some((c) => c[0] === "codesign" && c[1] === "-d")).toBe(true);
   });
 

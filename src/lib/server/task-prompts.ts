@@ -24,6 +24,7 @@ import { renderContextDocsSection } from "./context-docs-prompt";
 import { buildWindowsToolDisciplineDirective } from "./windows-tool-discipline";
 import { mediaDisplayPromptSection } from "./media-display-prompt";
 import { browserPromptSection } from "./browser/prompt";
+import { getComputerUseEnabledSync } from "./computer/settings";
 import { type AgentShellKind } from "./agent-shell";
 import { formatRepoSectionForPrompt, repoTail } from "@/lib/path-utils";
 import { resolveFlowLock } from "@/lib/flow-mutex";
@@ -55,6 +56,7 @@ import {
   buildCompanyEnvSafetyFallback,
   buildGitlabAccessDirectiveFromState,
   buildGitlabSafetyFallback,
+  COMPUTER_USE_SAFETY_SECTION,
   inferGitlabAccessStateFromSection,
   normalizeGitlabAccessState,
   resolveBackendContextKind,
@@ -360,7 +362,8 @@ const loadSharedPrompt = async (task: Task): Promise<string> => {
   // 所以字节计入 L1、永不被裁。_shared.md §3 第 5 条的「不要写绝对路径」对展示 / 交付给用户的文件有一句例外指向它。
   // 内置浏览器一节同理（单一源在 browser/prompt.ts；chat 侧同一段）：无桌面壳时返回空串、不占 token
   const browserSection = browserPromptSection();
-  return `${filled.replace(/\s+$/, "")}\n\n${mediaDisplayPromptSection()}${browserSection ? `\n\n${browserSection}` : ""}\n`;
+  const computerSection = getComputerUseEnabledSync() ? COMPUTER_USE_SAFETY_SECTION : "";
+  return `${filled.replace(/\s+$/, "")}\n\n${mediaDisplayPromptSection()}${browserSection ? `\n\n${browserSection}` : ""}${computerSection ? `\n\n${computerSection}` : ""}\n`;
 };
 
 // ----------------- ship「再次提测」精简版选择 -----------------

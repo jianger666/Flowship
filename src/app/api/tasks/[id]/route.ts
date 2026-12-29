@@ -84,6 +84,7 @@ import {
 } from "@/lib/server/chat-gate";
 import { cleanupChatTaskState } from "@/lib/server/chat-pending";
 import { closeBrowserSession } from "@/lib/server/browser/bridge";
+import { cancelComputerTask } from "@/lib/server/computer/controller";
 import { isValidReqId } from "@/lib/req-id";
 import { firstNonLocalRepoPath } from "@/lib/unc-path";
 import { isTailAnchorEvent } from "@/lib/tail-anchor";
@@ -708,6 +709,8 @@ export const DELETE = async (_req: Request, { params }: Ctx) => {
     cleanupChatTaskState(id);
     // 内置浏览器会话随任务删除而关（视图 / CDP / 缓冲）；best-effort、无桌面壳时无操作
     closeBrowserSession(id);
+    // 电脑操作控制权与悬浮条同样随删除释放
+    cancelComputerTask(id);
     // 清 action 屏障 Map——防 DELETE 后工具 wait 永久挂死泄漏
     clearActionSideEffects(id);
     // V0.8.18：连带杀掉可能还在后台跑的后置 check 子进程（删 task 后 check 跑完也无处落、防孤儿）

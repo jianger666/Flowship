@@ -40,6 +40,68 @@ export default async (context) => {
   await fs.cp(src, dest, { recursive: true, verbatimSymlinks: true });
   console.log(`  • afterPack：server 布局已拷入 ${dest}`);
 
+  // 拷入桌面控制原生助手（位于 resources/computer-helper/，解包在 app.asar 之外）
+  // 产物来自 dist/computer-helper/（不放在 electron-app/ 下，防止被 electron-builder 重复打进 app.asar）。
+  const helperDestDir = path.join(resourcesDir, "computer-helper");
+  await fs.rm(helperDestDir, { recursive: true, force: true });
+  await fs.mkdir(helperDestDir, { recursive: true });
+  let macHelperDest = null;
+  if (context.electronPlatformName === "darwin") {
+    const macHelperSrc = path.join(
+      process.cwd(),
+      "dist",
+      "computer-helper",
+      "mac",
+      "flowship-computer-helper",
+    );
+    try {
+      await fs.access(macHelperSrc);
+    } catch {
+      throw new Error(
+        `afterPack：缺少 macOS 桌面控制助手 ${macHelperSrc}，请先运行 node scripts/build-computer-helper.mjs`,
+      );
+    }
+    macHelperDest = path.join(helperDestDir, "flowship-computer-helper");
+    await fs.copyFile(macHelperSrc, macHelperDest);
+    await fs.chmod(macHelperDest, 0o755);
+    console.log(`  • afterPack：macOS 桌面控制助手已拷入 ${macHelperDest}`);
+  } else if (context.electronPlatformName === "win32") {
+    const winNativeDir = path.join(
+      process.cwd(),
+      "electron-app",
+      "computer",
+      "native",
+      "win",
+    );
+    const copied = [];
+    const winExeSrc = path.join(
+      process.cwd(),
+      "dist",
+      "computer-helper",
+      "win",
+      "flowship-computer-helper.exe",
+    );
+    try {
+      await fs.access(winExeSrc);
+      await fs.copyFile(
+        winExeSrc,
+        path.join(helperDestDir, "flowship-computer-helper.exe"),
+      );
+      copied.push("flowship-computer-helper.exe");
+    } catch {
+      // 未预编译 .exe 时允许退回内置 PowerShell/.NET 运行器
+    }
+    for (const file of ["ComputerHelper.ps1", "ComputerHelper.cs"]) {
+      await fs.copyFile(
+        path.join(winNativeDir, file),
+        path.join(helperDestDir, file),
+      );
+      copied.push(file);
+    }
+    console.log(
+      `  • afterPack：Windows 桌面控制助手已拷入 ${helperDestDir} (${copied.join(", ")})`,
+    );
+  }
 
   if (context.electronPlatformName === "darwin") {
     // appOutDir 下找 .app（产物只有一个）
@@ -57,6 +119,20 @@ export default async (context) => {
       // 发版 CI 置位：宁可红、也不悄悄发出 ad-hoc 版（那会让所有用户的系统授权白白再失效一次）
       throw new Error(
         "afterPack：发版要求固定签名身份、但没配 FLOWSHIP_SIGN_IDENTITY",
+      );
+    }
+    // Contents/Resources/ 下的独立 Mach-O 不会被 `codesign --deep` 签入，需先单独用同一身份签名
+    if (macHelperDest) {
+      await execFileP(
+        "codesign",
+        [
+          "--force",
+          "--sign",
+          identity || "-",
+          ...(identity && keychain ? ["--keychain", keychain] : []),
+          macHelperDest,
+        ],
+        { maxBuffer: 4 * 1024 * 1024 },
       );
     }
     // --deep 已被 Apple 标记弃用、但整包签名场景仍是社区标准做法且有效；

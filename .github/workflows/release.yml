@@ -259,6 +259,18 @@ jobs:
           fi
           echo "签名探针通过：$FLOWSHIP_SIGN_IDENTITY"
 
+      # 编译对应平台与架构的桌面控制原生 helper（macOS 按 arm64/x64 精确交叉编译，Windows 产出 .exe）
+      - name: 编译桌面控制原生 helper
+        shell: bash
+        run: |
+          if [ "${{ matrix.artifact_key }}" = "mac-arm64" ]; then
+            node scripts/build-computer-helper.mjs --force --arch arm64
+          elif [ "${{ matrix.artifact_key }}" = "mac-x64" ]; then
+            node scripts/build-computer-helper.mjs --force --arch x64
+          else
+            node scripts/build-computer-helper.mjs --force
+          fi
+
       # 仅本地打包不直传 Release（--publish never），统一交由 finalize 单线程上传与签名
       - run: npx electron-builder ${{ matrix.args }} --publish never
         env:
